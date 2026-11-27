@@ -22,7 +22,10 @@ mine() { [[ "$(head -c ${#OWNER} "$LEASE_DIR/$LEASE.request" 2>/dev/null || true
 
 QUIET_PID=""
 cleanup() {
-    [[ -n "$QUIET_PID" ]] && kill "$QUIET_PID" 2>/dev/null || true
+    if [[ -n "$QUIET_PID" ]]; then
+        pkill -P "$QUIET_PID" 2>/dev/null || true
+        kill "$QUIET_PID" 2>/dev/null || true
+    fi
     rm -f "$QUIET_FILE" "$LEASE_DIR/$OWNER.$LEASE"
     mine && rm -f "$LEASE_DIR/$LEASE.request"
 }
@@ -56,7 +59,7 @@ echo "$OWNER $$ slot=$LEASE" > "$LEASE_DIR/$OWNER.$LEASE.tmp" && mv "$LEASE_DIR/
         touch "$QUIET_FILE"
         sleep 240
     done
-) &
+) </dev/null >/dev/null 2>&1 &
 QUIET_PID=$!
 
 unset ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES || true
@@ -74,8 +77,10 @@ print(f"Verified HIP 4 PCI bus: {bus}")
 '
 
 echo "[$(date +%T)] running $BIN..."
+set +e
 "$BIN" > "$OUT_DIR/microbench_gfx1030.log" 2>&1
 rc=$?
+set -e
 echo "[$(date +%T)] microbench exited with rc=$rc"
 cat "$OUT_DIR/microbench_gfx1030.log"
 exit "$rc"
