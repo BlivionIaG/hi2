@@ -468,6 +468,7 @@ def _run_arm_v32(
             log=print,
             head_inputs=head_inputs,
         )
+        torch.save({"tensors": fk_map, "dense": fk_dense}, arm_work / "final_kl.pt")
         m_fk = _apply_weights_and_norms(args.model, fk_map, fk_dense, is_v4=False)
         ev_fk = _eval_model(m_fk, tok, eval_sets, teacher, ex.primary)
         del m_fk
@@ -642,6 +643,7 @@ def _run_arm_v4(
             log=print,
             head_inputs=head_inputs,
         )
+        torch.save({"tensors": fk_map, "dense": fk_dense}, arm_work / "final_kl.pt")
         m_fk = _apply_weights_and_norms(args.model, fk_map, fk_dense, is_v4=True)
         ev_fk = _eval_model(m_fk, tok, eval_sets, teacher, dev)
         del m_fk
