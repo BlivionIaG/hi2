@@ -128,6 +128,21 @@ def rot_2d(
     return z.reshape(rows, cols).to(w.dtype)
 
 
+def _col_signs(
+    ct: int,
+    col_seed: int,
+    col_off: int,
+    dtype: torch.dtype,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """``[ct, TILE]`` Rademacher signs keyed by global column index."""
+    return torch.tensor(
+        [[_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)] for ci in range(ct)],
+        dtype=dtype,
+        device=device,
+    )
+
+
 def rot_1d(
     w: torch.Tensor,
     col_seed: int = SEED_COL,
@@ -146,16 +161,33 @@ def rot_1d(
     ct = cols // TILE
     work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
     z = w.to(work).reshape(*w.shape[:-1], ct, TILE)
-    dr = torch.tensor(
-        [[_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)] for ci in range(ct)],
-        dtype=work,
-        device=w.device,
-    )
+    dr = _col_signs(ct, col_seed, col_off, work, w.device)
     z = fwht_ortho(z * dr, axis=-1)
     return z.reshape(w.shape).to(w.dtype)
 
 
-def rot_activation(x: torch.Tensor, col_seed: int = SEED_COL) -> torch.Tensor:
+def unrot_1d(
+    w_rot: torch.Tensor,
+    col_seed: int = SEED_COL,
+    col_off: int = 0,
+) -> torch.Tensor:
+    """Inverse of :func:`rot_1d`: ``W = (W~) H D_R`` per ``128``-wide column strip."""
+    if w_rot.dim() < 2:
+        raise ValueError("expected at least 2-D weights")
+    cols = w_rot.shape[-1]
+    if cols % TILE:
+        raise ValueError(f"K={cols} must be a multiple of {TILE}")
+    ct = cols // TILE
+    work = w_rot.dtype if w_rot.dtype in (torch.float32, torch.float64) else torch.float64
+    z = w_rot.to(work).reshape(*w_rot.shape[:-1], ct, TILE)
+    dr = _col_signs(ct, col_seed, col_off, work, w_rot.device)
+    z = fwht_ortho(z, axis=-1) * dr
+    return z.reshape(w_rot.shape).to(w_rot.dtype)
+
+
+def rot_activation(
+    x: torch.Tensor, col_seed: int = SEED_COL, col_off: int = 0
+) -> torch.Tensor:
     """``H D_R x`` for a ``[..., K]`` activation, the pre-GEMM rotation."""
     k = x.shape[-1]
     if k % TILE:
@@ -164,7 +196,9 @@ def rot_activation(x: torch.Tensor, col_seed: int = SEED_COL) -> torch.Tensor:
     y = x.to(work)
     parts = []
     for c0 in range(0, k, TILE):
-        dr = rademacher(TILE, col_seed, offset=c0).to(dtype=work, device=x.device)
+        dr = rademacher(TILE, col_seed, offset=col_off + c0).to(
+            dtype=work, device=x.device
+        )
         parts.append(fwht_ortho(y[..., c0 : c0 + TILE] * dr))
     return torch.cat(parts, dim=-1).to(x.dtype)
 

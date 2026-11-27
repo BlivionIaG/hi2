@@ -1,7 +1,15 @@
 # HI2-v4 Concept Study: TFQ-Inspired Metadata Elimination and Data-Free Ranking on RDNA2 (gfx1030)
 
-**Status:** Experimental design note (CPU offline study complete; no GPU kernel or end-to-end model KLD measured yet).  
+**Status:** Experimental design note (CPU offline study complete; see [`format-spec-v4.md`](./format-spec-v4.md) for the v4.0 format specification and end-to-end `Qwen3.5-0.8B` PPL/KLD measurements).  
 **Related:** [`BlivionIaG/hi2#119`](https://github.com/BlivionIaG/hi2/issues/119) · [`hi2/transform.py`](../hi2/transform.py) · [`hi2/datafree.py`](../hi2/datafree.py) · [`experiments/tfq_concept_study.py`](../experiments/tfq_concept_study.py) · [`experiments/results/tfq_concept_study.json`](../experiments/results/tfq_concept_study.json)
+
+## Credits and Attribution
+
+This work explicitly credits **Ash (`ashhart`)** and **[`ashhart/TFQ`](https://github.com/ashhart/TFQ)** (Apache-2.0) for the specific concepts adapted here:
+- Deterministic `128`-wide randomized Walsh–Hadamard transform with Knuth multiplicative-hash signs (`pw_sgn`, `SEED_COL = 0x12345678`, `SEED_ROW = 0x9E3779B9`) and global index offsets for TP shard invariance;
+- Coarse-scale metadata elimination following `FWHT-128` Gaussianization;
+- Wave32 zero-LDS butterfly mapping (`pw_fwht128_simd4`);
+- Data-free MoE expert scoring (`0.5·z(router L2) + 0.5·z(scale energy)` from `src/converters/moe_heat_rank.hpp`).
 
 ---
 

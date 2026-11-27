@@ -21,6 +21,7 @@ from hi2.transform import (
     rot_1d,
     rot_2d,
     rot_activation,
+    unrot_1d,
     unrot_output,
 )
 
@@ -167,6 +168,10 @@ def test_rot_1d_orthogonality_round_trip_and_offsets():
     assert torch.allclose(shard, full[:, 128:256], atol=1e-12)
     with pytest.raises(ValueError):
         rot_1d(torch.zeros(128, 100))
+    assert torch.allclose(unrot_1d(rot_1d(w, col_off=128), col_off=128), w, atol=1e-12)
+    assert torch.allclose(rot_activation(x[:, 128:], col_off=128), rot_activation(x)[:, 128:], atol=1e-12)
+    with pytest.raises(ValueError):
+        unrot_1d(torch.zeros(128, 100))
 
 
 def test_quantize_tile_gauss_polish_scale_does_not_worsen_rms():
