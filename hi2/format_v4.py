@@ -52,6 +52,13 @@ def codebook_fp16(
     return grid.to(dtype=torch.float16, device=device)
 
 
+def codebook_mag_fp16(
+    nbits: int, kind: str = "gauss_lm", device: torch.device | str = "cpu"
+) -> torch.Tensor:
+    """Positive half of :func:`codebook_fp16` in ascending magnitude order (``2**(nbits-1)`` fp16s)."""
+    return codebook_fp16(nbits, kind=kind, device=device)[1 << (nbits - 1) :]
+
+
 def row_words_v4(k: int, nbits: int) -> int:
     """Number of ``int32`` words required for one row of length ``k`` at ``nbits``."""
     if nbits not in SUPPORTED_NBITS:
@@ -62,7 +69,13 @@ def row_words_v4(k: int, nbits: int) -> int:
 
 
 def pack_codes_v4(codes: torch.Tensor, nbits: int) -> torch.Tensor:
-    """Pack ``[..., n]`` integer codes into ``int32`` words (LSB-first for 2/4; ``2+1`` split for 3)."""
+    """Pack ``[..., n]`` ascending logical codes into ``int32`` words.
+
+    ``nbits`` in ``{2, 4}`` pack LSB-first. ``nbits == 3`` uses ``2+1`` split
+    sign-magnitude packing per 32 weights: ``w0`` holds 2-bit magnitudes ``0..3``
+    for weights ``0..15``, ``w1`` for ``16..31``, and ``w2`` holds IEEE-754 sign
+    bits (``1`` = negative for logical codes ``0..3``, ``0`` = positive for ``4..7``).
+    """
     if nbits in (2, 4):
         return pack_codes(codes, nbits)
     if nbits != 3:
@@ -74,18 +87,19 @@ def pack_codes_v4(codes: torch.Tensor, nbits: int) -> torch.Tensor:
         raise ValueError("3-bit code outside [0, 7]")
     g = n // 32
     c = codes.to(torch.int64).reshape(*codes.shape[:-1], g, 32)
-    lo = c & 0x3
-    hi = (c >> 2) & 0x1
-    w0 = pack_codes(lo[..., :16], 2)[..., 0]
-    w1 = pack_codes(lo[..., 16:], 2)[..., 0]
+    neg = c < 4
+    sign = neg.to(torch.int64)
+    mag = torch.where(neg, 3 - c, c - 4)
+    w0 = pack_codes(mag[..., :16], 2)[..., 0]
+    w1 = pack_codes(mag[..., 16:], 2)[..., 0]
     shifts = torch.arange(32, dtype=torch.int64, device=codes.device)
-    word2 = (hi << shifts).sum(dim=-1)
+    word2 = (sign << shifts).sum(dim=-1)
     w2 = torch.where(word2 >= (1 << 31), word2 - (1 << 32), word2).to(torch.int32)
     return torch.stack([w0, w1, w2], dim=-1).reshape(*codes.shape[:-1], g * 3)
 
 
 def unpack_codes_v4(words: torch.Tensor, nbits: int) -> torch.Tensor:
-    """Inverse of :func:`pack_codes_v4`."""
+    """Inverse of :func:`pack_codes_v4`, returning ascending logical codes."""
     if nbits in (2, 4):
         return unpack_codes(words, nbits)
     if nbits != 3:
@@ -95,12 +109,13 @@ def unpack_codes_v4(words: torch.Tensor, nbits: int) -> torch.Tensor:
         raise ValueError(f"{nw} words is not a multiple of 3 for 3-bit unpacking")
     g = nw // 3
     grp = words.reshape(*words.shape[:-1], g, 3)
-    lo0 = unpack_codes(grp[..., 0:1], 2)
-    lo1 = unpack_codes(grp[..., 1:2], 2)
+    mag0 = unpack_codes(grp[..., 0:1], 2)
+    mag1 = unpack_codes(grp[..., 1:2], 2)
+    mag = torch.cat([mag0, mag1], dim=-1)
     w2 = grp[..., 2].to(torch.int64) & 0xFFFFFFFF
     shifts = torch.arange(32, dtype=torch.int64, device=words.device)
-    hi = (w2.unsqueeze(-1) >> shifts) & 0x1
-    return (torch.cat([lo0, lo1], dim=-1) | (hi << 2)).reshape(*words.shape[:-1], g * 32)
+    sign = ((w2.unsqueeze(-1) >> shifts) & 0x1).bool()
+    return torch.where(sign, 3 - mag, 4 + mag).reshape(*words.shape[:-1], g * 32)
 
 
 @dataclass

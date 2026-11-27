@@ -13,6 +13,7 @@ from hi2.encode_v4 import (
     quantize_linear_v4,
     transform_sigma_v4,
 )
+from hi2.format import unpack_codes
 from hi2.format_v4 import (
     SEED_COL,
     TILE,
@@ -20,6 +21,7 @@ from hi2.format_v4 import (
     assemble_v4,
     build_stack_v4,
     codebook_fp16,
+    codebook_mag_fp16,
     dequantize_v4,
     from_tensors_v4,
     pack_codes_v4,
@@ -39,15 +41,39 @@ def test_pack_unpack_v4_round_trip(nbits):
     g = torch.Generator().manual_seed(100 + nbits)
     codes = torch.randint(0, 1 << nbits, (5, 128), dtype=torch.uint8, generator=g)
     if nbits == 3:
-        # Force code 7 at index 31 (and 32..63 boundaries) to verify bit-31 sign extension in w2.
-        codes[:, 31] = 7
-        codes[:, 63] = 5
-        codes[:, 0] = 4
+        # Code 0 at index 31 forces sign bit 31 = 1 in w2 (signed int32 MSB edge case).
+        codes[:, 31] = 0
+        codes[:, 63] = 3
+        codes[:, 0] = 7
     packed = pack_codes_v4(codes, nbits)
     assert packed.dtype is torch.int32
     assert packed.shape == (5, (128 * nbits) // 32)
     unpacked = unpack_codes_v4(packed, nbits)
     assert torch.equal(unpacked, codes.to(torch.int64))
+
+
+@pytest.mark.parametrize("kind", ["gauss_lm", "uniform_sym"])
+def test_int3_wire_format_is_sign_magnitude_and_bit_exact_with_mag_lut(kind):
+    # First 8 entries cover every logical code 0..7; weight 31 is negative to exercise bit 31.
+    codes = torch.zeros(1, 32, dtype=torch.uint8)
+    codes[0, :8] = torch.arange(8, dtype=torch.uint8)
+    codes[0, 31] = 3  # -m0
+    packed = pack_codes_v4(codes, 3)  # [1, 3]
+    w0, w1, w2 = packed[0, 0], packed[0, 1], int(packed[0, 2].item()) & 0xFFFFFFFF
+
+    # Check exact wire layout: codes 0..3 -> mag [3,2,1,0], sign=1; 4..7 -> mag [0,1,2,3], sign=0
+    mag = torch.cat([unpack_codes(w0.reshape(1, 1), 2), unpack_codes(w1.reshape(1, 1), 2)], dim=-1)[0]
+    assert mag[:8].tolist() == [3, 2, 1, 0, 0, 1, 2, 3]
+    assert mag[31].item() == 0
+    assert (w2 & 0xFF) == 0b00001111
+    assert ((w2 >> 31) & 1) == 1
+
+    # Hardware-equivalent decode: 4-entry fp16 magnitude LUT + IEEE-754 sign bit XOR (0x8000)
+    mag_lut_u16 = codebook_mag_fp16(3, kind).view(torch.uint16).to(torch.int64)
+    sign_bits = torch.tensor([(w2 >> i) & 1 for i in range(32)], dtype=torch.int64)
+    hw_u16 = (mag_lut_u16[mag] ^ (sign_bits << 15)).to(torch.uint16)
+    ref_u16 = codebook_fp16(3, kind)[unpack_codes_v4(packed, 3)[0]].view(torch.uint16)
+    assert torch.equal(hw_u16, ref_u16)
 
 
 @pytest.mark.parametrize("codebook", ["gauss_lm", "uniform_sym"])

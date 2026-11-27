@@ -83,17 +83,20 @@ with one `fp32` multiply and one round-to-nearest-even to `fp16` (exact in `dequ
 
 `cb[i] = fp16((i - (2**nbits - 1) / 2) * delta)` with $\Delta_2 = 0.9957$, $\Delta_3 = 0.5860$, $\Delta_4 = 0.3352$ (`UNIFORM_DELTA`). In a kernel, `step_eff = fp16(row_scale[r] * delta)` can be pre-multiplied once per row so inner-loop dequantization uses pure integer-to-fp16 FMA with zero table lookup.
 
-### 2.4 Bit Packing (`2`, `4`, and `2+1` Split `3`-bit)
+### 2.4 Bit Packing (`2`, `4`, and `2+1` Sign-Magnitude `3`-bit)
 
 Rows are packed into flat `int32` words (`row_words(K, nbits) = (K * nbits) // 32`):
 - **`nbits = 2`**: 16 codes per `int32` word, LSB-first (`(w >> (2*i)) & 0x3` for `i = 0..15`).
 - **`nbits = 4`**: 8 codes per `int32` word, LSB-first (`(w >> (4*i)) & 0xF` for `i = 0..7`).
-- **`nbits = 3` (`2+1` split packing)**: Every group of **32** weights (`c[0..31] ∈ {0..7}`) occupies **3 `int32` words** (`w0, w1, w2`) with zero cross-word bit splits:
-  - `w0`: low 2 bits (`c[0..15] & 0x3`), LSB-first identical to `nbits=2`;
-  - `w1`: low 2 bits (`c[16..31] & 0x3`), LSB-first identical to `nbits=2`;
-  - `w2`: high bit (`(c[0..31] >> 2) & 0x1`) at bit `i` of `w2` for `i = 0..31`.
+- **`nbits = 3` (`2+1` split sign-magnitude packing)**: Every group of **32** weights (`c[0..31] ∈ {0..7}` ascending logical codes) occupies **3 `int32` words** (`w0, w1, w2`) with zero cross-word bit splits:
+  - Logical-to-wire bijection (`codebook_mag_fp16(3)` = `[0x33d8, 0x3a0c, 0x3d60, 0x404e]` = `[0.245117, 0.755859, 1.343750, 2.152344]`):
+    - `c ∈ {0,1,2,3}` (negative) → `sign = 1`, `mag = 3 - c` (`{3,2,1,0}`)
+    - `c ∈ {4,5,6,7}` (positive) → `sign = 0`, `mag = c - 4` (`{0,1,2,3}`)
+  - `w0`: 2-bit magnitude indices `mag[0..15]`, LSB-first identical to `nbits=2`;
+  - `w1`: 2-bit magnitude indices `mag[16..31]`, LSB-first identical to `nbits=2`;
+  - `w2`: IEEE-754 sign bits (`sign[i]` at bit `i` of `w2` for `i = 0..31`, `1` = negative).
 
-This lets a 32-lane wave fetch 32 3-bit codes in 3 aligned `int32` loads (`w0, w1` reuse the 2-bit shift/mask path plus one 1-bit `bfe`/`& 1` test on `w2`).
+On `gfx1030`, the 4 positive `fp16` magnitudes occupy **8 bytes (two `uint32` SGPRs)**, so decoding 2 weights is a single `v_perm_b32` byte-permute select plus `v_xor_b32(..., 0x8000)` to apply sign bits from `w2` (bit-for-bit identical to `codebook_fp16(3)[c]`).
 
 ### 2.5 Container Layout and Metadata Schema
 
@@ -140,7 +143,7 @@ When `row_nbits` is uniform across a tensor, `hi2v4_code_off` is fixed-stride an
 
 1. **Wave32 `FWHT-128` (`pw_fwht128_simd4`):** Each 32-lane wave loads 4 input activations per lane (`idx = c0 + lane + {0,32,64,96}`), multiplies by `pw_sgn(0x12345678u, col_off + idx)` (and optional `1/col_scale`), runs 5 `__shfl_xor(..., d, 32)` stages + 2 local register butterflies + `0.08838835f` scale, and writes/consumes `X_rot` with **0 bytes LDS**.
 2. **8-HQD fusion:** Because RDNA2 has 8 HQDs, launching a standalone `FWHT-128` kernel before every linear layer hurts at high concurrency; `rot_activation` should be fused into GEMM input staging or shared across sibling projections (`q/k/v`, `in_proj_*`, `gate/up`). Crucially, `1D FWHT-128` outputs standard unrotated activations, so **`gate_proj` and `up_proj` feed SwiGLU directly with zero `unrot_output`**.
-3. **Hoisted `row_scale` inner loop:** Because `row_scale[r]` is invariant across the entire `K` reduction of row $r$, the inner K-loop accumulates `acc += sum_k x_rot[k] * cb[code[r, k]]` using 4- or 8-entry register constants (`gauss_lm`) or zero-LUT integer FMA (`uniform_sym`), and multiplies by `row_scale[r]` **once in the epilogue** — eliminating v3.2's per-block `blk_params` loads, `decode_params` FMAs, and `lo/step` VGPR pressure.
+3. **Hoisted `row_scale` inner loop:** Because `row_scale[r]` is invariant across the entire `K` reduction of row $r$, the inner K-loop decodes INT3 via `v_perm_b32` against the 4-entry `fp16` magnitude SGPR pair + `v_xor_b32` (`0x8000`) from `w2` (or register constants / zero-LUT integer FMA for `uniform_sym`), accumulates `acc += sum_k x_rot[k] * cb[code[r, k]]`, and multiplies by `row_scale[r]` **once in the epilogue** — eliminating v3.2's per-block `blk_params` loads, `decode_params` FMAs, and `lo/step` VGPR pressure.
 4. **MTP2 determinism:** Any MoE epilogue must preserve a fixed split/reduction order (no order-dependent CAS atomics).
 5. **QAD / recovery compatibility:** In QAD, codes use straight-through quantization (`encode_rows_v4_gptq` init) while the only continuous scale parameters per layer are **`row_scale` (`[R]` fp16 latents per tensor)** — roughly `K/64` (16–56×) fewer scale parameters than v3.2's `blk_params` (`2 * R * K/B`), avoiding v3.2's 8-bit `lo_u8`/`step_u8` discretization noise during gradient updates.
 
