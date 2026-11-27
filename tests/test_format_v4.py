@@ -221,3 +221,42 @@ def test_allocate_global_v4_targets_bpw_and_orders_errors():
         picks = alloc.picks["t0"]
         # High-error first half should receive >= bits of low-error second half
         assert float(picks[:6].float().mean()) >= float(picks[6:].float().mean())
+
+
+def test_export_and_verify_v4_safetensors_round_trip(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    g = torch.Generator().manual_seed(600)
+    w_lin = torch.randn(8, 128, dtype=torch.bfloat16, generator=g)
+    w_norm = torch.randn(128, dtype=torch.bfloat16, generator=g)
+    save_file(
+        {"model.layers.0.proj.weight": w_lin, "model.layers.0.norm.weight": w_norm},
+        str(src / "model.safetensors"),
+    )
+    (src / "config.json").write_text('{"model_type": "dummy"}\n')
+
+    qt = quantize_linear_v4(
+        w_lin.float(),
+        torch.tensor([2, 3, 4, 3, 2, 3, 4, 3], dtype=torch.uint8),
+        codebook="gauss_lm",
+    )
+    out = dict(to_tensors_v4(qt, "model.layers.0.proj"))
+    out["model.layers.0.norm.weight"] = w_norm
+    save_file(out, str(dst / "model.safetensors"))
+
+    with safe_open(dst / "model.safetensors", framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        assert "model.layers.0.norm.weight" in keys
+        assert torch.equal(f.get_tensor("model.layers.0.norm.weight"), w_norm)
+        loaded = {k: f.get_tensor(k) for k in keys if ".hi2v4_" in k}
+        qt2 = from_tensors_v4(loaded, "model.layers.0.proj", codebook="gauss_lm")
+
+    x = torch.randn(3, 128, dtype=torch.float64, generator=g)
+    assert torch.allclose(reference_linear_v4(x, qt2), x @ dequantize_v4(qt2).T, atol=1e-9)
+    assert torch.equal(qt2.codes, qt.codes)
