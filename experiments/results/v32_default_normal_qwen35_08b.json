@@ -1,0 +1,138 @@
+{
+  "model": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+  "calib_tokens": 6144,
+  "eval_tokens": 3072,
+  "eligible_layers": 186,
+  "total_linear_weights": 497614848,
+  "fp32_ppl": 18.3230729241326,
+  "v32_effort": "normal",
+  "total_sec": 2468.45,
+  "runs": [
+    {
+      "name": "v32_df_normal@3.00",
+      "family": "v32_df_normal",
+      "target_bpw": 3.0,
+      "quant_sec": 244.62,
+      "eval_sec": 29.97,
+      "modeled_bpw": 2.9999538156867858,
+      "actual_bytes": 190471360,
+      "actual_bpw": 3.0621491423021205,
+      "frac_by_bits": {
+        "2": 0.7237432989278284,
+        "4": 0.27625670107217154
+      },
+      "ppl": 59.596278649657954,
+      "ppl_ratio": 3.2525264128139795,
+      "kl_nats": 0.986442391730879,
+      "top1": 0.5342465753424658
+    },
+    {
+      "name": "v32_df_normal@3.50",
+      "family": "v32_df_normal",
+      "target_bpw": 3.5,
+      "quant_sec": 246.64,
+      "eval_sec": 29.24,
+      "modeled_bpw": 3.4999556162761447,
+      "actual_bytes": 221572464,
+      "actual_bpw": 3.562151971799684,
+      "frac_by_bits": {
+        "2": 0.4632566210593695,
+        "4": 0.5367433789406305
+      },
+      "ppl": 33.14624451216172,
+      "ppl_ratio": 1.8089893900114378,
+      "kl_nats": 0.4931272841401918,
+      "top1": 0.6330724070450098
+    },
+    {
+      "name": "v32_df_normal@4.00",
+      "family": "v32_df_normal",
+      "target_bpw": 4.0,
+      "quant_sec": 246.59,
+      "eval_sec": 26.19,
+      "modeled_bpw": 3.9999430121506343,
+      "actual_bytes": 252673312,
+      "actual_bpw": 4.062150685664427,
+      "frac_by_bits": {
+        "2": 0.18594725156024963,
+        "4": 0.8140527484397504
+      },
+      "ppl": 22.717875103274075,
+      "ppl_ratio": 1.2398507170352007,
+      "kl_nats": 0.20600179434600252,
+      "top1": 0.7599478147423353
+    },
+    {
+      "name": "v32_gptq_normal_r0@3.00",
+      "family": "v32_gptq_normal_r0",
+      "target_bpw": 3.0,
+      "quant_sec": 400.8,
+      "eval_sec": 19.56,
+      "modeled_bpw": 2.9999522723244785,
+      "actual_bytes": 190471328,
+      "actual_bpw": 3.062148627848018,
+      "frac_by_bits": {
+        "2": 0.7338199111857897,
+        "4": 0.2661800888142103
+      },
+      "ppl": 42.75396202807498,
+      "ppl_ratio": 2.333340166526621,
+      "kl_nats": 0.6883541935810604,
+      "top1": 0.6229615133724723
+    },
+    {
+      "name": "v32_gptq_normal_r0@3.50",
+      "family": "v32_gptq_normal_r0",
+      "target_bpw": 3.5,
+      "quant_sec": 396.51,
+      "eval_sec": 19.34,
+      "modeled_bpw": 3.4999509861892224,
+      "actual_bytes": 221572432,
+      "actual_bpw": 3.5621514573455815,
+      "frac_by_bits": {
+        "2": 0.4708178308529365,
+        "4": 0.5291821691470635
+      },
+      "ppl": 30.38144001673885,
+      "ppl_ratio": 1.6580974240802506,
+      "kl_nats": 0.3781062335806272,
+      "top1": 0.7084148727984344
+    },
+    {
+      "name": "v32_gptq_normal_r2@3.00",
+      "family": "v32_gptq_normal_r2",
+      "target_bpw": 3.0,
+      "quant_sec": 698.99,
+      "eval_sec": 19.09,
+      "modeled_bpw": 2.9999522723244785,
+      "actual_bytes": 190471328,
+      "actual_bpw": 3.062148627848018,
+      "frac_by_bits": {
+        "2": 0.7338199111857897,
+        "4": 0.2661800888142103
+      },
+      "ppl": 44.01671238837415,
+      "ppl_ratio": 2.402256028267042,
+      "kl_nats": 0.708658595374419,
+      "top1": 0.6232876712328768
+    },
+    {
+      "name": "v32_gptq_normal_r2@3.50",
+      "family": "v32_gptq_normal_r2",
+      "target_bpw": 3.5,
+      "quant_sec": 678.06,
+      "eval_sec": 18.57,
+      "modeled_bpw": 3.4999509861892224,
+      "actual_bytes": 221572432,
+      "actual_bpw": 3.5621514573455815,
+      "frac_by_bits": {
+        "2": 0.4708178308529365,
+        "4": 0.5291821691470635
+      },
+      "ppl": 30.947502576995625,
+      "ppl_ratio": 1.6889908535066673,
+      "kl_nats": 0.3783730483879393,
+      "top1": 0.6996086105675147
+    }
+  ]
+}

@@ -35,7 +35,7 @@ HI2 v4.0 is a synthesis of complementary ideas from **Ash (`ashhart`)**'s **[`as
 | --- | --- | --- | --- |
 | Rotation | Optional order-16 group Hadamard (`fwht_groups`, `K/16` flags) | **Mandatory `1D FWHT-128`** (`W D_R H_128`, `SEED_COL = 0x12345678`, zero flag array) | Halves worst-case tile kurtosis (`0.296 -> 0.134`), no `unrot_output` needed |
 | Block parameters | 8-bit `(lo_u8, step_u8)` per `B ∈ {16,32,64}` + `3×fp16` row constants (`0.25–1.0 bpw` + `48/K`) | **Eliminated** — replaced by **1 `fp16` `row_scale` per row** (`16/K bpw`) | Saves `0.27–1.02 bpw` metadata; removes `blk_params` traffic & decode FMAs |
-| Code widths | `2, 4` (opt-in `8`) | **`2, 3, 4`** (`2+1` split packing for INT3: `3` `int32` words / 32 weights) | **-40.5% KL** (`0.3659 -> 0.2177`) at `3.50` modeled bpw (`-0.032` actual bpw) |
+| Code widths | `2, 4` (opt-in `8`) | **`2, 3, 4`** (`2+1` split sign-magnitude INT3: `3` `int32` words / 32 weights) | **-42.5% KL** (`0.3784 -> 0.2177`) vs CLI-default v3.2 (`normal, r=2`) at `3.50` modeled bpw (`-0.032` actual bpw) |
 | Codebook | Uniform per-block affine ladder `lo + code * step` | **Gaussian Lloyd–Max (`gauss_lm`)** default, or zero-LUT `uniform_sym` | `gauss_lm` beats `uniform_sym` by `-0.124` KL at `3.5` bpw (`0.218` vs `0.342`) |
 | Smoothing (`col_scale`) | `smooth = 0.5` default (`16*K` extra bits) | **Default off (`smooth = 0.0`)**; `col_scale` optional | Under `1D FWHT-128` + GPTQ, `s=0.0` beats `s=0.5` (`0.2177` vs `0.2572` KL) |
 | `K` divisibility | `K % 64 == 0` | `K % 128 == 0` | Verified 186/186 linear layers on `Qwen3.5-0.8B`, all Inkling experts |
@@ -158,50 +158,56 @@ From [`experiments/results/tfq_concept_study.json`](../experiments/results/tfq_c
 - **Offline relative Frobenius error (`d=1`) at `3.50` bpw:** HI2 v3.2 `B=64` = `0.2100` (`13.56 dB`); `1D FWHT-128 + row_scale (2b/4b)` = `0.1922` (`14.32 dB`, `+0.76 dB`); `2D FWHT-128 + tile_scale (3b/4b)` = `0.1484` (`16.57 dB`, `+3.01 dB`).
 - **24-layer data-free MoE ranking:** `hi2/datafree.py` `energy_only` achieves `0.173` Spearman / `63.1%` top-58% overlap on NVFP4 layers (`0–19`), while `router_only` is uncorrelated (`-0.006`) due to `e_score_correction_bias` — making it a valid `--data-free` fallback when `n_tokens == 0`, not a replacement for routing traces.
 
-### 4.2 End-to-End `Qwen3.5-0.8B` Quality (`experiments/results/v4_vs_v32_qwen35_08b.json`)
+### 4.2 End-to-End `Qwen3.5-0.8B` Quality ([`v4_vs_v32_qwen35_08b.json`](../experiments/results/v4_vs_v32_qwen35_08b.json), [`v32_default_normal_qwen35_08b.json`](../experiments/results/v32_default_normal_qwen35_08b.json))
 
-Protocol: `Qwen/Qwen3.5-0.8B` (`fp32` teacher PPL = `18.3231`), all `186` eligible text linear layers (`497,614,848` weights, embeddings/`lm_head`/norms/`conv1d`/`visual`/`mtp` dense `fp32`), `12 × 512` = `6,144` calibration tokens (`calib.txt`), `6 × 512` = `3,072` held-out tokens (`heldout_wiki.txt`), `effort="fast"` for v3.2 `fit_ladder`.
+Protocol: `Qwen/Qwen3.5-0.8B` (`fp32` teacher PPL = `18.3231`), all `186` eligible text linear layers (`497,614,848` weights, embeddings/`lm_head`/norms/`conv1d`/`visual`/`mtp` dense `fp32`), `12 × 512` = `6,144` calibration tokens (`calib.txt`), `6 × 512` = `3,072` held-out tokens (`heldout_wiki.txt`). Both the **true CLI-default v3.2** (`effort="normal"`, `refine_passes=2`, and `r=0`) and the earlier `effort="fast"` sweep (`v32_b128_gptq`) were measured on the exact same split (`fp32_ppl = 18.3231`).
 
 #### Data-Free (`nearest` rounding, zero calibration)
 
 | Config | Modeled bpw | Actual bpw (MiB) | Bits `2 / 3 / 4` | PPL (`ratio`) | KL (nats) | Top-1 |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
-| `v32_df@3.00` | `3.0000` | `3.0621` (`181.65`) | `74.7 / — / 25.3%` | `61.051` (`3.332×`) | `1.0371` | `0.535` |
+| `v32_df_normal@3.00` (default) | `3.0000` | `3.0621` (`181.65`) | `72.4 / — / 27.6%` | `59.596` (`3.253×`) | `0.9864` | `0.534` |
 | `v4_df_lm_24@3.00` | `3.0000` | `3.0314` (`179.82`) | `55.9 / — / 44.1%` | `73.680` (`4.021×`) | `1.1814` | `0.479` |
 | `v4_df_uni_234@3.00` | `3.0000` | `3.0306` (`179.77`) | `22.2 / 60.7 / 17.1%` | `53.809` (`2.937×`) | `0.9183` | `0.549` |
 | **`v4_df_lm_234@3.00`** | `3.0000` | **`3.0306` (`179.77`)** | `21.2 / 62.6 / 16.2%` | **`44.515` (`2.429×`)** | **`0.7510`** | `0.538` |
-| `v32_df@3.50` | `3.4999` | `3.5621` (`211.31`) | `48.3 / — / 51.7%` | `34.031` (`1.857×`) | `0.5224` | `0.653` |
+| `v32_df_normal@3.50` (default) | `3.5000` | `3.5622` (`211.31`) | `46.3 / — / 53.7%` | `33.146` (`1.809×`) | `0.4931` | `0.633` |
 | `v4_df_lm_24@3.50` | `3.5000` | `3.5314` (`209.48`) | `29.0 / — / 71.0%` | `37.183` (`2.029×`) | `0.5747` | `0.618` |
 | `v4_df_uni_234@3.50` | `3.4998` | `3.5306` (`209.43`) | `6.5 / 43.8 / 49.7%` | `32.234` (`1.759×`) | `0.4864` | `0.625` |
 | **`v4_df_lm_234@3.50`** | `3.4998` | **`3.5306` (`209.43`)** | `5.5 / 45.6 / 48.9%` | **`30.480` (`1.663×`)** | **`0.4077`** | `0.648` |
-| `v32_df@4.00` | `3.9999` | `4.0622` (`240.97`) | `19.7 / — / 80.3%` | `25.549` (`1.394×`) | `0.2431` | `0.740` |
+| `v32_df_normal@4.00` (default) | `3.9999` | `4.0622` (`240.97`) | `18.6 / — / 81.4%` | `22.718` (`1.240×`) | `0.2060` | `0.760` |
 | `v4_df_lm_24@4.00` | `3.9996` | `4.0314` (`239.14`) | `0.5 / — / 99.5%` | `23.313` (`1.272×`) | `0.1959` | `0.773` |
 | `v4_df_uni_234@4.00` | `3.9991` | `4.0306` (`239.09`) | `0.0 / 1.2 / 98.8%` | `24.065` (`1.313×`) | `0.2601` | `0.738` |
 | **`v4_df_lm_234@4.00`** | `3.9991` | **`4.0306` (`239.09`)** | `0.0 / 1.2 / 98.8%` | **`23.224` (`1.267×`)** | **`0.1886`** | **`0.785`** |
+
+*(For reference, `v32_df` at `effort="fast"` scored `61.051 / 1.0371`, `34.031 / 0.5224`, `25.549 / 0.2431` at `3.0 / 3.5 / 4.0` bpw.)*
 
 #### Calibrated + Hessian-Aware GPTQ (`3.00` and `3.50` bpw)
 
 | Config | Modeled bpw | Actual bpw (MiB) | Bits `2 / 3 / 4` | PPL (`ratio`) | KL (nats) | Top-1 |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
-| `v32_gptq@3.00` (`s=0.5`) | `2.9999` | `3.0621` (`181.65`) | `75.6 / — / 24.4%` | `41.823` (`2.283×`) | `0.7080` | `0.608` |
-| `v32_b128_gptq@3.00` (`#107`) | `3.0000` | `3.0621` (`181.65`) | `71.8 / — / 28.2%` | `41.234` (`2.250×`) | `0.6888` | `0.604` |
+| `v32_gptq_normal_r2@3.00` (**CLI default**) | `3.0000` | `3.0621` (`181.65`) | `73.4 / — / 26.6%` | `44.017` (`2.402×`) | `0.7087` | `0.623` |
+| `v32_gptq_normal_r0@3.00` (`normal`, no refine) | `3.0000` | `3.0621` (`181.65`) | `73.4 / — / 26.6%` | `42.754` (`2.333×`) | `0.6884` | `0.623` |
+| `v32_b128_gptq@3.00` (`fast`, `#107`) | `3.0000` | `3.0621` (`181.65`) | `71.8 / — / 28.2%` | `41.234` (`2.250×`) | `0.6888` | `0.604` |
 | `v4_gptq_lm_24_s05@3.00` | `3.0000` | `3.0314` (`179.82`) | `55.8 / — / 44.2%` | `43.066` (`2.350×`) | `0.6903` | `0.603` |
 | `v4_gptq_uni_234_s05@3.00` (`#112`) | `2.9999` | `3.0306` (`179.77`) | `24.5 / 57.4 / 18.1%` | `36.252` (`1.978×`) | `0.5338` | `0.636` |
 | `v4_gptq_lm_234_s05@3.00` | `2.9999` | `3.0305` (`179.77`) | `23.4 / 59.5 / 17.1%` | `34.107` (`1.861×`) | `0.4814` | `0.653` |
 | **`v4_gptq_lm_234_s00@3.00`** | `2.9999` | **`3.0306` (`179.77`)** | `21.9 / 61.7 / 16.4%` | **`32.424` (`1.770×`)** | **`0.4467`** | **`0.659`** |
-| `v32_gptq@3.50` (`s=0.5`) | `3.5000` | `3.5622` (`211.31`) | `48.8 / — / 51.2%` | `28.586` (`1.560×`) | `0.3659` | `0.697` |
-| `v32_b128_gptq@3.50` (`#107`) | `3.5000` | `3.5622` (`211.31`) | `42.9 / — / 57.1%` | `29.710` (`1.621×`) | `0.3588` | `0.696` |
+| `v32_gptq_normal_r2@3.50` (**CLI default**) | `3.5000` | `3.5622` (`211.31`) | `47.1 / — / 52.9%` | `30.948` (`1.689×`) | `0.3784` | `0.700` |
+| `v32_gptq_normal_r0@3.50` (`normal`, no refine) | `3.5000` | `3.5622` (`211.31`) | `47.1 / — / 52.9%` | `30.381` (`1.658×`) | `0.3781` | `0.708` |
+| `v32_b128_gptq@3.50` (`fast`, `#107`) | `3.5000` | `3.5622` (`211.31`) | `42.9 / — / 57.1%` | `29.710` (`1.621×`) | `0.3588` | `0.696` |
 | `v4_gptq_lm_24_s05@3.50` | `3.5000` | `3.5313` (`209.48`) | `29.6 / — / 70.4%` | `29.969` (`1.636×`) | `0.3591` | `0.704` |
 | `v4_gptq_uni_234_s05@3.50` (`#112`) | `3.4998` | `3.5306` (`209.43`) | `8.2 / 41.1 / 50.7%` | `28.738` (`1.568×`) | `0.3416` | `0.692` |
 | `v4_gptq_lm_234_s05@3.50` | `3.4998` | `3.5306` (`209.43`) | `7.0 / 43.3 / 49.6%` | `25.707` (`1.403×`) | `0.2572` | `0.744` |
 | **`v4_gptq_lm_234_s00@3.50`** | `3.4998` | **`3.5306` (`209.43`)** | `6.2 / 44.1 / 49.6%` | **`23.794` (`1.299×`)** | **`0.2177`** | **`0.765`** |
 
+*(For reference, `v32_gptq` at `effort="fast"` scored `41.823 / 0.7080 / 0.608` at `3.00` bpw and `28.586 / 0.3659 / 0.697` at `3.50` bpw.)*
+
 ### 4.3 Issue-Backlog Decisions (`BlivionIaG/hi2`)
 
 | Issue | Question | Decision from Measured Evidence |
 | --- | --- | --- |
-| **`#107`** | Standalone `B=128` affine blocks under `had16`? | **Reject standalone `B=128` on v3.2:** `v32_b128_gptq@3.50` worsens PPL (`29.710` vs `28.586`) with negligible KL change (`0.3588` vs `0.3659`). |
+| **`#107`** | Standalone `B=128` affine blocks under `had16`? | **Reject standalone `B=128` on v3.2:** `v32_b128_gptq@3.50` worsens PPL (`29.710` vs `28.586`) with minimal KL gain (`0.3588` vs `0.3659`). |
 | **`#108`** | Wider `128`-wide Hadamard transform? | **Adopt `1D FWHT-128` (`hi2v4`):** eliminates `unrot_output`, collapses tail kurtosis, and pairs cleanly with row-scale elimination (`s=0.0`). |
-| **`#111`** | Is INT3 worthwhile for HI2? | **Adopt `2+1` split INT3:** without INT3, `v4_gptq_lm_24` only ties `v3.2` (`0.3591` vs `0.3659` KL at `3.5`); adding INT3 drops KL **-40.5%** (`0.2177`) and cuts data-free KL **-22.0% to -27.6%**. |
-| **`#112`** | Nonlinear scalar LUT (`gauss_lm`) vs linear grid? | **Adopt `gauss_lm` (16-entry register LUT, zero trellis/2D coset):** `gauss_lm` beats `uniform_sym` by **`-0.124` KL** at `3.5` bpw (`0.2177` vs `0.3416`) and **`-0.087` KL** at `3.0` bpw (`0.4467` vs `0.5338`). |
+| **`#111`** | Is INT3 worthwhile for HI2? | **Adopt `2+1` sign-magnitude INT3:** without INT3, `v4_gptq_lm_24` only slightly edges `v3.2` KL (`0.3591` vs `0.3784` at `3.5`); adding INT3 drops KL **-42.5%** (`0.2177` vs `0.3784` CLI-default v3.2) and cuts data-free KL **-17.3% to -23.9%** (`effort="normal"`). |
+| **`#112`** | Nonlinear scalar LUT (`gauss_lm`) vs linear grid? | **Adopt `gauss_lm` (4-mag `v_perm_b32` INT3 / 8-mag INT4, zero trellis/2D coset):** `gauss_lm` beats `uniform_sym` by **`-0.124` KL** at `3.5` bpw (`0.2177` vs `0.3416`) and **`-0.087` KL** at `3.0` bpw (`0.4467` vs `0.5338`). |
 | **`#119`** | Larger transform + data-free + GPTQ in transformed domain? | **Adopt as HI2 v4.0:** `smooth = 0.0` + `1D FWHT-128` + `transform_sigma_v4` + GPTQ is strictly better on both quality and serialized size; **next gate is native `gfx1030` kernel throughput + QAD recovery verification** (and checking `#109` outlier residual only if `3.0` bpw still needs closing). |

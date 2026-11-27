@@ -253,6 +253,9 @@ def _run_v32_family(
     rounding: str,
     targets: list[float],
     ex: Executor,
+    effort: str = "fast",
+    refine_passes: int = 0,
+    tables_cache: dict | None = None,
 ) -> dict[float, tuple[dict[str, HI2Tensor], float]]:
     t0 = time.time()
     cfg = Config(
@@ -260,13 +263,21 @@ def _run_v32_family(
         rotation="on",
         smooth=smooth,
         rounding=rounding,
-        effort="fast",
+        refine_passes=refine_passes,
+        effort=effort,
     )
-    tables: dict[str, object] = {}
-    for name, w in orig_weights.items():
-        cs = None if col_stats is None else col_stats[name]
-        tables[name] = build_table(name, w, cs, cfg, ex)
-    t_table = time.time() - t0
+    if tables_cache is not None and "tables" in tables_cache:
+        tables = tables_cache["tables"]
+        t_table = tables_cache["t_table"]
+    else:
+        tables = {}
+        for name, w in orig_weights.items():
+            cs = None if col_stats is None else col_stats[name]
+            tables[name] = build_table(name, w, cs, cfg, ex)
+        t_table = time.time() - t0
+        if tables_cache is not None:
+            tables_cache["tables"] = tables
+            tables_cache["t_table"] = t_table
 
     sigmas = (
         None
@@ -393,6 +404,8 @@ def main() -> None:
     ap.add_argument("--calib-seqs", type=int, default=12)
     ap.add_argument("--eval-seqs", type=int, default=6)
     ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--effort", choices=("fast", "normal", "max"), default="fast")
+    ap.add_argument("--v32-default-only", action="store_true")
     ap.add_argument(
         "--out",
         type=Path,
@@ -459,59 +472,83 @@ def main() -> None:
                 flush=True,
             )
 
-    # 1. Data-free paths (#119 Idea 2)
-    evaluate_family(
-        "v32_df",
-        _run_v32_family(orig_weights, mods, None, None, name_to_gid, ALL_CANDIDATES, 0.0, "nearest", df_targets, ex),
-        is_v4=False,
-    )
-    evaluate_family(
-        "v4_df_lm_24",
-        _run_v4_family(orig_weights, None, name_to_gid, [2, 4], "gauss_lm", 0.0, False, df_targets),
-        is_v4=True,
-    )
-    evaluate_family(
-        "v4_df_lm_234",
-        _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, False, df_targets),
-        is_v4=True,
-    )
-    evaluate_family(
-        "v4_df_uni_234",
-        _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "uniform_sym", 0.0, False, df_targets),
-        is_v4=True,
-    )
+    if args.v32_default_only:
+        cal_cache: dict = {}
+        evaluate_family(
+            f"v32_df_{args.effort}",
+            _run_v32_family(
+                orig_weights, mods, None, None, name_to_gid, ALL_CANDIDATES, 0.0, "nearest", df_targets, ex, effort=args.effort
+            ),
+            is_v4=False,
+        )
+        evaluate_family(
+            f"v32_gptq_{args.effort}_r0",
+            _run_v32_family(
+                orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort, refine_passes=0, tables_cache=cal_cache
+            ),
+            is_v4=False,
+        )
+        evaluate_family(
+            f"v32_gptq_{args.effort}_r2",
+            _run_v32_family(
+                orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort, refine_passes=2, tables_cache=cal_cache
+            ),
+            is_v4=False,
+        )
+    else:
+        # 1. Data-free paths (#119 Idea 2)
+        evaluate_family(
+            "v32_df",
+            _run_v32_family(orig_weights, mods, None, None, name_to_gid, ALL_CANDIDATES, 0.0, "nearest", df_targets, ex, effort=args.effort),
+            is_v4=False,
+        )
+        evaluate_family(
+            "v4_df_lm_24",
+            _run_v4_family(orig_weights, None, name_to_gid, [2, 4], "gauss_lm", 0.0, False, df_targets),
+            is_v4=True,
+        )
+        evaluate_family(
+            "v4_df_lm_234",
+            _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, False, df_targets),
+            is_v4=True,
+        )
+        evaluate_family(
+            "v4_df_uni_234",
+            _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "uniform_sym", 0.0, False, df_targets),
+            is_v4=True,
+        )
 
-    # 2. Calibrated + GPTQ paths (#107, #108, #111, #112, #119)
-    evaluate_family(
-        "v32_gptq",
-        _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex),
-        is_v4=False,
-    )
-    evaluate_family(
-        "v32_b128_gptq",
-        _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES + [(2, 128), (4, 128)], 0.5, "gptq", cal_targets, ex),
-        is_v4=False,
-    )
-    evaluate_family(
-        "v4_gptq_lm_24_s05",
-        _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 4], "gauss_lm", 0.5, True, cal_targets),
-        is_v4=True,
-    )
-    evaluate_family(
-        "v4_gptq_lm_234_s05",
-        _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.5, True, cal_targets),
-        is_v4=True,
-    )
-    evaluate_family(
-        "v4_gptq_lm_234_s00",
-        _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, True, cal_targets),
-        is_v4=True,
-    )
-    evaluate_family(
-        "v4_gptq_uni_234_s05",
-        _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "uniform_sym", 0.5, True, cal_targets),
-        is_v4=True,
-    )
+        # 2. Calibrated + GPTQ paths (#107, #108, #111, #112, #119)
+        evaluate_family(
+            "v32_gptq",
+            _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort),
+            is_v4=False,
+        )
+        evaluate_family(
+            "v32_b128_gptq",
+            _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES + [(2, 128), (4, 128)], 0.5, "gptq", cal_targets, ex, effort=args.effort),
+            is_v4=False,
+        )
+        evaluate_family(
+            "v4_gptq_lm_24_s05",
+            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 4], "gauss_lm", 0.5, True, cal_targets),
+            is_v4=True,
+        )
+        evaluate_family(
+            "v4_gptq_lm_234_s05",
+            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.5, True, cal_targets),
+            is_v4=True,
+        )
+        evaluate_family(
+            "v4_gptq_lm_234_s00",
+            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, True, cal_targets),
+            is_v4=True,
+        )
+        evaluate_family(
+            "v4_gptq_uni_234_s05",
+            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "uniform_sym", 0.5, True, cal_targets),
+            is_v4=True,
+        )
 
     payload = {
         "model": str(args.model),
@@ -520,7 +557,7 @@ def main() -> None:
         "eligible_layers": len(elig),
         "total_linear_weights": total_weights,
         "fp32_ppl": fp32_ppl,
-        "v32_effort": "fast",
+        "v32_effort": args.effort,
         "total_sec": round(time.time() - t_start, 2),
         "runs": runs,
     }
