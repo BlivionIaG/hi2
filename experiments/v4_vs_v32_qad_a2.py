@@ -3,8 +3,8 @@
 """Controlled Qwen3.5-0.8B QAD benchmark: HI2 v4.0 (PTQ + QAD + final-KL) vs HI2 v3.2 default.
 
 Runs both arms on identical calibration/QAD windows, eligible layers, and held-out
-teacher logits. Supports ``--smoke-cpu`` for fast end-to-end CPU verification before
-scheduling on par1-cs25 ``a2`` (HIP 0, 1).
+teacher logits across multi-domain held-out text sets (wiki + mixed). Supports
+``--smoke-cpu`` for fast end-to-end CPU verification or 2-GPU execution on ``par1-cs25``.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ DEFAULT_MODEL = (
 )
 DEFAULT_CALIB = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/calib.txt"
 DEFAULT_EVAL = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_wiki.txt"
+DEFAULT_EVAL_MIXED = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_mixed.txt"
 DEFAULT_PROMPTS = (
     "The capital of France is",
     "def fibonacci(n):",
@@ -94,8 +95,11 @@ def _collect_stats_and_teacher(
     model: torch.nn.Module,
     elig: list[tuple[str, torch.nn.Linear]],
     calib_ids: torch.Tensor,
-    eval_ids: torch.Tensor,
+    eval_sets: dict[str, torch.Tensor],
+    dev: torch.device,
 ):
+    model.to(dev)
+    model.eval()
     col_stats: dict[str, ColumnStats] = {}
     hess_stats: dict[str, HessianStats] = {}
     ptr_to_gid: dict[tuple[str, int, tuple[int, ...]], str] = {}
@@ -119,8 +123,8 @@ def _collect_stats_and_teacher(
                     gid = f"g{len(unique_hess)}_{name}"
                     ptr_to_gid[key] = gid
                     leader_of[gid] = name
-                    unique_hess[gid] = HessianStats(k)
-                    unique_cols[gid] = ColumnStats(k)
+                    unique_hess[gid] = HessianStats(k, dev)
+                    unique_cols[gid] = ColumnStats(k, dev)
                 name_to_gid[name] = gid
             else:
                 gid = name_to_gid[name]
@@ -132,63 +136,80 @@ def _collect_stats_and_teacher(
 
     handles = [mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig]
     for b in range(calib_ids.shape[0]):
-        model(calib_ids[b : b + 1], use_cache=False)
+        model(calib_ids[b : b + 1].to(dev), use_cache=False)
         if recording:
             kept_refs.clear()
             recording = False
     for h in handles:
         h.remove()
 
+    for h in unique_hess.values():
+        h.S = h.S.cpu()
+    for c in unique_cols.values():
+        c.S = c.S.cpu()
     for n, _ in elig:
         gid = name_to_gid[n]
         col_stats[n] = unique_cols[gid]
         hess_stats[n] = unique_hess[gid]
 
-    t_lp, t_arg = [], []
-    nll_sum = 0.0
-    tok_count = 0
-    bs = 1
-    for i in range(0, eval_ids.shape[0], bs):
-        batch = eval_ids[i : i + bs]
-        logits = model(batch, use_cache=False).logits[:, :-1, :].float()
-        labels = batch[:, 1:]
-        lp = F.log_softmax(logits, dim=-1)
-        nll_sum += float(-lp.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
-        tok_count += int(labels.numel())
-        t_lp.append(lp.cpu())
-        t_arg.append(logits.argmax(dim=-1).cpu())
-    fp32_ppl = math.exp(nll_sum / tok_count)
-    return col_stats, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl
+    teacher: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]] = {}
+    for label, ids in eval_sets.items():
+        t_lp, t_arg = [], []
+        nll_sum = 0.0
+        tok_count = 0
+        for i in range(ids.shape[0]):
+            batch = ids[i : i + 1].to(dev)
+            logits = model(batch, use_cache=False).logits[:, :-1, :].float()
+            labels = batch[:, 1:]
+            lp = F.log_softmax(logits, dim=-1)
+            nll_sum += float(-lp.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
+            tok_count += int(labels.numel())
+            t_lp.append(lp.cpu())
+            t_arg.append(logits.argmax(dim=-1).cpu())
+        teacher[label] = (t_lp, t_arg, math.exp(nll_sum / tok_count))
+
+    model.cpu()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    return col_stats, hess_stats, name_to_gid, teacher
 
 
 @torch.no_grad()
 def _eval_model(
     model: torch.nn.Module,
     tokenizer,
-    eval_ids: torch.Tensor,
-    t_lp: list[torch.Tensor],
-    t_arg: list[torch.Tensor],
-    fp32_ppl: float,
+    eval_sets: dict[str, torch.Tensor],
+    teacher: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]],
     dev: torch.device,
 ) -> dict:
     model.to(dev)
     model.eval()
-    nll_sum = 0.0
-    kl_sum = 0.0
-    agree_sum = 0
-    tok_count = 0
-    bs = 1
-    for bi, i in enumerate(range(0, eval_ids.shape[0], bs)):
-        batch = eval_ids[i : i + bs].to(dev)
-        logits = model(batch, use_cache=False).logits[:, :-1, :].float().cpu()
-        labels = eval_ids[i : i + bs][:, 1:]
-        lp_s = F.log_softmax(logits, dim=-1)
-        lp_t = t_lp[bi]
-        p_t = lp_t.exp()
-        nll_sum += float(-lp_s.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
-        kl_sum += float((p_t * (lp_t - lp_s)).sum(dim=-1).sum())
-        agree_sum += int((logits.argmax(dim=-1) == t_arg[bi]).sum())
-        tok_count += int(labels.numel())
+    per_set: dict[str, dict] = {}
+    for label, ids in eval_sets.items():
+        t_lp, t_arg, fp32_ppl = teacher[label]
+        nll_sum = 0.0
+        kl_sum = 0.0
+        agree_sum = 0
+        tok_count = 0
+        for bi in range(ids.shape[0]):
+            batch = ids[bi : bi + 1].to(dev)
+            logits = model(batch, use_cache=False).logits[:, :-1, :].float().cpu()
+            labels = ids[bi : bi + 1][:, 1:]
+            lp_s = F.log_softmax(logits, dim=-1)
+            lp_t = t_lp[bi]
+            p_t = lp_t.exp()
+            nll_sum += float(-lp_s.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
+            kl_sum += float((p_t * (lp_t - lp_s)).sum(dim=-1).sum())
+            agree_sum += int((logits.argmax(dim=-1) == t_arg[bi]).sum())
+            tok_count += int(labels.numel())
+        ppl = math.exp(nll_sum / tok_count)
+        per_set[label] = {
+            "fp32_ppl": fp32_ppl,
+            "ppl": ppl,
+            "ppl_ratio": ppl / fp32_ppl,
+            "kl_nats": kl_sum / tok_count,
+            "top1": agree_sum / tok_count,
+        }
 
     gens = {}
     for p in DEFAULT_PROMPTS:
@@ -200,16 +221,15 @@ def _eval_model(
             pad_token_id=tokenizer.eos_token_id,
         )
         gens[p] = tokenizer.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True)
+
     model.cpu()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
-    ppl = math.exp(nll_sum / tok_count)
+    primary = per_set.get("wiki") or next(iter(per_set.values()))
     return {
-        "ppl": ppl,
-        "ppl_ratio": ppl / fp32_ppl,
-        "kl_nats": kl_sum / tok_count,
-        "top1": agree_sum / tok_count,
+        **primary,
+        **per_set,
         "generations": gens,
     }
 
@@ -302,18 +322,28 @@ def _load_or_init_qad_stats_for_v32(
         torch.save(col_stats[n].state(), sp)
 
 
+def _fmt_ev(tag: str, ev: dict, extra: str = "") -> str:
+    parts = [f"[{tag}]"]
+    for k in ("wiki", "mixed"):
+        if k in ev:
+            s = ev[k]
+            parts.append(
+                f"{k}: ppl={s['ppl']:.3f}({s['ppl_ratio']:.3f}x) kl={s['kl_nats']:.4f} top1={s['top1']:.3f}"
+            )
+    if extra:
+        parts.append(extra)
+    return " | ".join(parts)
+
+
 def _run_arm_v32(
     args,
     tok,
-    calib_ids: torch.Tensor,
     qad_ids: torch.Tensor,
-    eval_ids: torch.Tensor,
+    eval_sets: dict[str, torch.Tensor],
     col_stats: dict[str, ColumnStats],
     hess_stats: dict[str, HessianStats],
     name_to_gid: dict[str, str],
-    t_lp: list[torch.Tensor],
-    t_arg: list[torch.Tensor],
-    fp32_ppl: float,
+    teacher: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]],
     ex: Executor,
 ) -> dict:
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32)
@@ -352,14 +382,10 @@ def _run_arm_v32(
     print(f"[v32] PTQ complete in {ptq_sec:.1f}s ({_stats_v32(ptq_map)['modeled_bpw']:.4f} bpw)", flush=True)
 
     m_ptq = _apply_weights_and_norms(args.model, ptq_map, {}, is_v4=False)
-    ev_ptq = _eval_model(m_ptq, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+    ev_ptq = _eval_model(m_ptq, tok, eval_sets, teacher, ex.primary)
     del m_ptq
     gc.collect()
-    print(
-        f"[v32 PTQ] ppl={ev_ptq['ppl']:.3f} ({ev_ptq['ppl_ratio']:.3f}x) "
-        f"kl={ev_ptq['kl_nats']:.4f} top1={ev_ptq['top1']:.3f}",
-        flush=True,
-    )
+    print(_fmt_ev("v32 PTQ", ev_ptq), flush=True)
 
     arm_work = args.workdir / "v32"
     _load_or_init_qad_stats_for_v32(elig, col_stats, hess_stats, name_to_gid, arm_work)
@@ -409,14 +435,10 @@ def _run_arm_v32(
     lw_map = dict(ptq_map)
     lw_map.update(q_res.tensors)
     m_lw = _apply_weights_and_norms(args.model, lw_map, q_res.dense, is_v4=False)
-    ev_lw = _eval_model(m_lw, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+    ev_lw = _eval_model(m_lw, tok, eval_sets, teacher, ex.primary)
     del m_lw
     gc.collect()
-    print(
-        f"[v32 QAD-LW] ppl={ev_lw['ppl']:.3f} ({ev_lw['ppl_ratio']:.3f}x) "
-        f"kl={ev_lw['kl_nats']:.4f} top1={ev_lw['top1']:.3f} ({qad_sec:.1f}s)",
-        flush=True,
-    )
+    print(_fmt_ev("v32 QAD-LW", ev_lw, f"({qad_sec:.1f}s)"), flush=True)
 
     tf0 = time.time()
     ev_fk = None
@@ -441,23 +463,21 @@ def _run_arm_v32(
             lw_map,
             q_res.dense,
             qc,
-            ex.devices,
+            [ex.primary],
             lambda n: n,
             log=print,
             head_inputs=head_inputs,
         )
         m_fk = _apply_weights_and_norms(args.model, fk_map, fk_dense, is_v4=False)
-        ev_fk = _eval_model(m_fk, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+        ev_fk = _eval_model(m_fk, tok, eval_sets, teacher, ex.primary)
         del m_fk
         gc.collect()
-        print(
-            f"[v32 Final-KL] ppl={ev_fk['ppl']:.3f} ({ev_fk['ppl_ratio']:.3f}x) "
-            f"kl={ev_fk['kl_nats']:.4f} top1={ev_fk['top1']:.3f} ({time.time() - tf0:.1f}s)",
-            flush=True,
-        )
+        print(_fmt_ev("v32 Final-KL", ev_fk, f"({time.time() - tf0:.1f}s)"), flush=True)
 
     del model
     gc.collect()
+    if ex.primary.type == "cuda":
+        torch.cuda.empty_cache()
     return {
         "arm": "v32",
         "size": _stats_v32(fk_map),
@@ -478,75 +498,79 @@ def _run_arm_v4(
     args,
     tok,
     qad_ids: torch.Tensor,
-    eval_ids: torch.Tensor,
+    eval_sets: dict[str, torch.Tensor],
     hess_stats: dict[str, HessianStats],
     name_to_gid: dict[str, str],
-    t_lp: list[torch.Tensor],
-    t_arg: list[torch.Tensor],
-    fp32_ppl: float,
+    teacher: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]],
     ex: Executor,
 ) -> dict:
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32)
     model.eval()
     elig, excl = _eligible(model)
+    dev = ex.primary
 
     t0 = time.time()
     cands = [2, 3, 4]
     codebook = "gauss_lm"
     factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    prepared: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     tables: dict[str, TensorTableV4] = {}
-    for n, mod in elig:
-        ck = f"{n}.weight"
-        w = mod.weight.detach()
-        r, k = w.shape
-        w_rot = rot_1d(w.float())
-        gid = name_to_gid[n]
-        if gid not in factors:
-            hs = transform_sigma_v4(hess_stats[n].mean(), None)
-            d = hs.diagonal().clone()
-            u = inverse_factor(hs, damp=0.01)
-            factors[gid] = (d, u)
-        d, u = factors[gid]
-        prepared[ck] = (w_rot, d, u)
-        sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands])
-        energy = float((d * (w_rot ** 2)).sum())
-        tables[ck] = TensorTableV4(
-            name=ck,
-            shape=(r, k),
-            sse=sses,
-            candidates=cands,
-            energy=energy,
-            n_tokens=hess_stats[n].n,
-            codebook=codebook,
-            col_scale=None,
-        )
-
-    alloc = allocate_global_v4(list(tables.values()), target_bpw=args.target_bpw)
     ptq_map: dict[str, HI2V4Tensor] = {}
-    for ck, (w_rot, d, u) in prepared.items():
-        picks = alloc.picks[ck]
-        row_nbits = torch.tensor([cands[i] for i in picks.tolist()], dtype=torch.uint8)
-        pieces = []
-        for ci, nb in enumerate(cands):
-            rows = (picks == ci).nonzero().flatten()
-            if rows.numel() == 0:
-                continue
-            enc = encode_rows_v4_gptq(w_rot[rows], d, u, nb, codebook)
-            pieces.append((rows, enc.codes, enc.row_scale))
-        ptq_map[ck] = assemble_v4(pieces, row_nbits=row_nbits, k=w_rot.shape[1], codebook=codebook)
+
+    # Compute Hessian factors on dev (grouped by shared input) and encode per tensor.
+    with torch.no_grad():
+        for n, _ in elig:
+            gid = name_to_gid[n]
+            if gid not in factors:
+                hs = transform_sigma_v4(hess_stats[n].mean().to(dev), None)
+                d = hs.diagonal().clone()
+                u = inverse_factor(hs, damp=0.01)
+                del hs
+                factors[gid] = (d, u)
+        staged: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        for n, mod in elig:
+            ck = f"{n}.weight"
+            gid = name_to_gid[n]
+            d, u = factors[gid]
+            w_rot = rot_1d(mod.weight.detach().to(dev, dtype=torch.float32))
+            sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands]).cpu()
+            energy = float((d * (w_rot ** 2)).sum())
+            tables[ck] = TensorTableV4(
+                name=ck,
+                shape=tuple(w_rot.shape),
+                sse=sses,
+                candidates=cands,
+                energy=energy,
+                n_tokens=hess_stats[n].n,
+                codebook=codebook,
+                col_scale=None,
+            )
+            staged[ck] = (w_rot, d, u)
+
+        alloc = allocate_global_v4(list(tables.values()), target_bpw=args.target_bpw)
+        for ck, (w_rot, d, u) in staged.items():
+            picks = alloc.picks[ck]
+            row_nbits = torch.tensor([cands[i] for i in picks.tolist()], dtype=torch.uint8)
+            pieces = []
+            for ci, nb in enumerate(cands):
+                rows = (picks == ci).nonzero().flatten()
+                if rows.numel() == 0:
+                    continue
+                enc = encode_rows_v4_gptq(w_rot[rows.to(dev)], d, u, nb, codebook)
+                pieces.append((rows, enc.codes, enc.row_scale))
+            ptq_map[ck] = assemble_v4(pieces, row_nbits=row_nbits, k=w_rot.shape[1], codebook=codebook)
+        staged.clear()
+        factors.clear()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     ptq_sec = time.time() - t0
     print(f"[v4] PTQ complete in {ptq_sec:.1f}s ({_stats_v4(ptq_map)['modeled_bpw']:.4f} bpw)", flush=True)
 
     m_ptq = _apply_weights_and_norms(args.model, ptq_map, {}, is_v4=True)
-    ev_ptq = _eval_model(m_ptq, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+    ev_ptq = _eval_model(m_ptq, tok, eval_sets, teacher, dev)
     del m_ptq
     gc.collect()
-    print(
-        f"[v4 PTQ] ppl={ev_ptq['ppl']:.3f} ({ev_ptq['ppl_ratio']:.3f}x) "
-        f"kl={ev_ptq['kl_nats']:.4f} top1={ev_ptq['top1']:.3f}",
-        flush=True,
-    )
+    print(_fmt_ev("v4 PTQ", ev_ptq), flush=True)
 
     arm_work = args.workdir / "v4"
     qc = QadConfig(
@@ -585,14 +609,10 @@ def _run_arm_v4(
     lw_map = dict(ptq_map)
     lw_map.update(q_res.tensors)
     m_lw = _apply_weights_and_norms(args.model, lw_map, q_res.dense, is_v4=True)
-    ev_lw = _eval_model(m_lw, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+    ev_lw = _eval_model(m_lw, tok, eval_sets, teacher, dev)
     del m_lw
     gc.collect()
-    print(
-        f"[v4 QAD-LW] ppl={ev_lw['ppl']:.3f} ({ev_lw['ppl_ratio']:.3f}x) "
-        f"kl={ev_lw['kl_nats']:.4f} top1={ev_lw['top1']:.3f} ({qad_sec:.1f}s)",
-        flush=True,
-    )
+    print(_fmt_ev("v4 QAD-LW", ev_lw, f"({qad_sec:.1f}s)"), flush=True)
 
     tf0 = time.time()
     ev_fk = None
@@ -617,23 +637,21 @@ def _run_arm_v4(
             lw_map,
             q_res.dense,
             qc,
-            ex.devices,
+            [dev],
             lambda n: n,
             log=print,
             head_inputs=head_inputs,
         )
         m_fk = _apply_weights_and_norms(args.model, fk_map, fk_dense, is_v4=True)
-        ev_fk = _eval_model(m_fk, tok, eval_ids, t_lp, t_arg, fp32_ppl, ex.primary)
+        ev_fk = _eval_model(m_fk, tok, eval_sets, teacher, dev)
         del m_fk
         gc.collect()
-        print(
-            f"[v4 Final-KL] ppl={ev_fk['ppl']:.3f} ({ev_fk['ppl_ratio']:.3f}x) "
-            f"kl={ev_fk['kl_nats']:.4f} top1={ev_fk['top1']:.3f} ({time.time() - tf0:.1f}s)",
-            flush=True,
-        )
+        print(_fmt_ev("v4 Final-KL", ev_fk, f"({time.time() - tf0:.1f}s)"), flush=True)
 
     del model
     gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     return {
         "arm": "v4",
         "size": _stats_v4(fk_map),
@@ -655,16 +673,18 @@ def main() -> None:
     ap.add_argument("--model", type=Path, default=Path(DEFAULT_MODEL))
     ap.add_argument("--calib", type=Path, default=Path(DEFAULT_CALIB))
     ap.add_argument("--eval", type=Path, default=Path(DEFAULT_EVAL))
+    ap.add_argument("--eval-mixed", type=Path, default=Path(DEFAULT_EVAL_MIXED))
     ap.add_argument("--workdir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--arms", default="v32,v4")
     ap.add_argument("--devices", default="cuda:0,cuda:1")
     ap.add_argument("--target-bpw", type=float, default=3.5)
-    ap.add_argument("--calib-seqs", type=int, default=64)
-    ap.add_argument("--qad-seqs", type=int, default=64)
+    ap.add_argument("--calib-seqs", type=int, default=128)
+    ap.add_argument("--qad-seqs", type=int, default=128)
     ap.add_argument("--qad-val", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--eval-seqs", type=int, default=8)
+    ap.add_argument("--mixed-eval-seqs", type=int, default=16)
     ap.add_argument("--qad-steps", type=int, default=300)
     ap.add_argument("--qad-batch", type=int, default=4)
     ap.add_argument("--final-kl", type=int, default=200)
@@ -691,6 +711,7 @@ def main() -> None:
         args.qad_val = 1
         args.seq_len = 128
         args.eval_seqs = 2
+        args.mixed_eval_seqs = 2
         args.qad_steps = 2
         args.qad_batch = 1
         args.final_kl = 2
@@ -711,18 +732,31 @@ def main() -> None:
     all_calib = _load_token_windows(args.calib, tok, n_cal, args.seq_len)
     calib_ids = all_calib[: args.calib_seqs]
     qad_ids = all_calib[: args.qad_seqs]
-    eval_ids = _load_token_windows(args.eval, tok, args.eval_seqs, args.seq_len)
+    eval_sets = {
+        "wiki": _load_token_windows(args.eval, tok, args.eval_seqs, args.seq_len),
+    }
+    if args.eval_mixed and args.mixed_eval_seqs > 0 and Path(args.eval_mixed).exists():
+        eval_sets["mixed"] = _load_token_windows(
+            Path(args.eval_mixed), tok, args.mixed_eval_seqs, args.seq_len
+        )
 
     base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32)
     base_model.eval()
     elig, _ = _eligible(base_model)
-    print(f"collecting stats & teacher logits on CPU ({args.calib_seqs}x{args.seq_len} calib)...", flush=True)
-    col_stats, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl = _collect_stats_and_teacher(
-        base_model, elig, calib_ids, eval_ids
+    print(
+        f"collecting stats & teacher logits on {ex.primary} "
+        f"({args.calib_seqs}x{args.seq_len} calib, eval={list(eval_sets)})...",
+        flush=True,
     )
-    print(f"teacher fp32_ppl={fp32_ppl:.4f} (eligible={len(elig)})", flush=True)
+    col_stats, hess_stats, name_to_gid, teacher = _collect_stats_and_teacher(
+        base_model, elig, calib_ids, eval_sets, ex.primary
+    )
+    fp32_summary = {k: round(v[2], 4) for k, v in teacher.items()}
+    print(f"teacher fp32_ppl={fp32_summary} (eligible={len(elig)})", flush=True)
     del base_model
     gc.collect()
+    if ex.primary.type == "cuda":
+        torch.cuda.empty_cache()
 
     results: dict = {
         "model": str(args.model),
@@ -731,12 +765,12 @@ def main() -> None:
         "calib_seqs": args.calib_seqs,
         "qad_seqs": args.qad_seqs,
         "seq_len": args.seq_len,
-        "eval_seqs": args.eval_seqs,
+        "eval_seqs": {k: int(v.shape[0]) for k, v in eval_sets.items()},
         "qad_steps": args.qad_steps,
         "final_kl_steps": args.final_kl,
         "v32_effort": args.v32_effort,
         "v32_refine": args.v32_refine,
-        "fp32_ppl": fp32_ppl,
+        "fp32_ppl": {k: v[2] for k, v in teacher.items()},
         "arms": {},
     }
 
@@ -748,11 +782,11 @@ def main() -> None:
     for arm in arms:
         if arm == "v32":
             results["arms"]["v32"] = _run_arm_v32(
-                args, tok, calib_ids, qad_ids, eval_ids, col_stats, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl, ex
+                args, tok, qad_ids, eval_sets, col_stats, hess_stats, name_to_gid, teacher, ex
             )
         elif arm == "v4":
             results["arms"]["v4"] = _run_arm_v4(
-                args, tok, qad_ids, eval_ids, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl, ex
+                args, tok, qad_ids, eval_sets, hess_stats, name_to_gid, teacher, ex
             )
         else:
             raise SystemExit(f"unknown arm {arm!r} (expected v32 or v4)")
