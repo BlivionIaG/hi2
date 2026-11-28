@@ -455,3 +455,119 @@ def tensor_nbytes_v4(t: HI2V4Tensor) -> int:
     if t.codebook_tables:
         total += sum(cb.numel() * cb.element_size() for cb in t.codebook_tables.values())
     return int(total)
+
+
+def _read_v4_fields(f, base: str, keys: set[str]) -> dict[str, torch.Tensor]:
+    out = {fld: f.get_tensor(f"{base}.{TENSOR_PREFIX_V4}{fld}") for fld in FIELDS_V4}
+    for opt in (STACK_MARK_V4, "col_scale", *(f"cb{nb}" for nb in SUPPORTED_NBITS)):
+        key = f"{base}.{TENSOR_PREFIX_V4}{opt}"
+        if key in keys:
+            out[opt] = f.get_tensor(key)
+    return out
+
+
+class HI2V4Checkpoint:
+    """Read access to HI2 v4.0/v4.1 stacked or per-tensor safetensors checkpoints."""
+
+    def __init__(self, d):
+        import json
+        from pathlib import Path
+
+        from .checkpoint import weight_map
+        from .stack import GROUPS
+
+        self.dir = Path(d)
+        self.wmap = weight_map(self.dir)
+        cfg_path = self.dir / "config.json"
+        qc = (
+            json.loads(cfg_path.read_text()).get("quantization_config", {})
+            if cfg_path.exists()
+            else {}
+        )
+        self.qc = qc
+        self.codebook = str(qc.get("codebook", "gauss_lm"))
+        self.col_seed = int(qc.get("col_seed", SEED_COL))
+        self.col_off = int(qc.get("col_off", 0))
+        self.groups = {
+            **GROUPS,
+            **{g: tuple(p) for g, p in qc.get("moe_stacks", {}).items()},
+        }
+        mark = f".{TENSOR_PREFIX_V4}{STACK_MARK_V4}"
+        codes_sfx = f".{TENSOR_PREFIX_V4}codes"
+        self.stacked = sorted(n.removesuffix(mark) for n in self.wmap if n.endswith(mark))
+        st_set = set(self.stacked)
+        self.single = sorted(
+            b
+            for b in (n.removesuffix(codes_sfx) for n in self.wmap if n.endswith(codes_sfx))
+            if b not in st_set
+        )
+        self._handles: dict[str, object] = {}
+        self._keys: dict[str, set[str]] = {}
+        self._cache: dict[str, list[list[HI2V4Tensor]]] = {}
+
+    def close(self) -> None:
+        self._handles.clear()
+        self._keys.clear()
+        self._cache.clear()
+
+    def __enter__(self) -> "HI2V4Checkpoint":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def parts(self, stack: str) -> tuple[str, ...]:
+        return self.groups[stack.rpartition(".")[2]]
+
+    def shard(self, base: str) -> str:
+        return self.wmap[f"{base}.{TENSOR_PREFIX_V4}codes"]
+
+    def _open(self, shard: str):
+        from safetensors import safe_open
+
+        f = self._handles.get(shard)
+        if f is None:
+            f = self._handles[shard] = safe_open(self.dir / shard, "pt")
+            self._keys[shard] = set(f.keys())
+        return f, self._keys[shard]
+
+    def members(self, stack: str) -> list[list[HI2V4Tensor]]:
+        if stack in self._cache:
+            return self._cache[stack]
+        shard = self.shard(stack)
+        f, keys = self._open(shard)
+        out = split_stack_v4(
+            _read_v4_fields(f, stack, keys),
+            len(self.parts(stack)),
+            codebook=self.codebook,
+            col_seed=self.col_seed,
+            col_off=self.col_off,
+        )
+        if len(self._cache) >= 4:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[stack] = out
+        return out
+
+    def get(self, base: str) -> HI2V4Tensor:
+        from .moe import expert_parts
+        from .stack import PART_GROUP
+
+        if base in self.single:
+            shard = self.shard(base)
+            f, keys = self._open(shard)
+            prefix = f"{base}.{TENSOR_PREFIX_V4}"
+            raw = {f"{prefix}{k}": v for k, v in _read_v4_fields(f, base, keys).items()}
+            return from_tensors_v4(
+                raw,
+                base,
+                codebook=self.codebook,
+                col_seed=self.col_seed,
+                col_off=self.col_off,
+            )
+        p = expert_parts(base)
+        if p is not None and p[2] in PART_GROUP:
+            g, idx = PART_GROUP[p[2]]
+            stack = f"{p[0]}.{g}"
+            if stack in self.stacked:
+                return self.members(stack)[p[1]][idx]
+        raise KeyError(base)

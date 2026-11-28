@@ -25,6 +25,7 @@ from hi2.encode_v4 import (
 )
 from hi2.format_v4 import (
     TENSOR_PREFIX_V4,
+    HI2V4Checkpoint,
     HI2V4Tensor,
     assemble_v4,
     build_stack_v4,
@@ -33,13 +34,16 @@ from hi2.format_v4 import (
     split_stack_v4,
 )
 from hi2.hessian import inverse_factor
+from hi2.qad import QadConfig
+from hi2.qad_looped_v4 import build_group_quants_v4
+from hi2.qad_v4 import v41_default_options
 from hi2.transform import TILE, rot_1d
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from experiments.eval_inkling_v41_kl import HI2V4Checkpoint  # noqa: E402
+from experiments.eval_inkling_v41_kl import aggregate_eval_set  # noqa: E402
 
 
 def test_encode_rows_v4_gptq_mixed_bit_identical():
@@ -226,3 +230,111 @@ def test_hi2v4_checkpoint_stacked_roundtrip(tmp_path: Path):
         for name, ref_t in expected.items():
             got = ck.get(name)
             assert torch.equal(dequantize_v4(got), dequantize_v4(ref_t))
+
+
+def test_eval_set_aggregation_schema():
+    def make_st(kl_vals, top_vals, nll_t, nll_s):
+        return {
+            "kl": torch.tensor(kl_vals, dtype=torch.float64),
+            "top1": torch.tensor(top_vals, dtype=torch.float64),
+            "ear": torch.tensor(top_vals, dtype=torch.float64),
+            "nll_teacher": torch.tensor(nll_t, dtype=torch.float64),
+            "nll_student": torch.tensor(nll_s, dtype=torch.float64),
+        }
+
+    entries = [
+        ("code__python__2048", {"category": "code", "language": "python", "length": 2048}, make_st([0.02, 0.04], [0.95, 0.93], [1.5, 1.6], [1.52, 1.64])),
+        ("code__rust__2048", {"category": "code", "language": "rust", "length": 2048}, make_st([0.03], [0.94], [1.7], [1.73])),
+        ("agentic__en__2048", {"category": "agentic", "language": "en", "length": 2048}, make_st([0.10, 0.14], [0.91, 0.89], [1.4, 1.5], [1.50, 1.64])),
+    ]
+    agg = aggregate_eval_set(entries)
+    assert set(agg["sets"]) == {"code__python__2048", "code__rust__2048", "agentic__en__2048"}
+    assert abs(agg["category"]["code"]["kl_mean"] - 0.03) < 1e-12
+    assert abs(agg["category"]["agentic"]["kl_mean"] - 0.12) < 1e-12
+    assert agg["student"]["windows"] == 5
+    assert abs(agg["student"]["kl_mean"] - (0.02 + 0.04 + 0.03 + 0.10 + 0.14) / 5) < 1e-12
+
+
+def _make_synthetic_expert_layer(r: int = 8, k: int = TILE):
+    import torch.nn as nn
+
+    torch.manual_seed(55)
+    layer = nn.Module()
+    experts = nn.ModuleList()
+    inits: dict[str, HI2V4Tensor] = {}
+    targets: dict[str, torch.Tensor] = {}
+    for e in range(2):
+        mlp = nn.Module()
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            lin = nn.Linear(k, r, bias=False)
+            with torch.no_grad():
+                lin.weight.normal_(0.0, 0.05)
+            setattr(mlp, proj, lin)
+            nm = f"mlp.experts.{e}.{proj}"
+            nb = torch.tensor([3, 4] * (r // 2), dtype=torch.uint8)
+            inits[nm] = quantize_linear_v4(lin.weight.detach(), nb)
+            targets[nm] = lin.weight.detach().clone() + 0.01 * torch.randn_like(lin.weight)
+        experts.append(mlp)
+    layer.mlp = nn.Module()
+    layer.mlp.experts = experts
+    return layer, inits, targets
+
+
+def _run_adapter_steps_and_stack(mode: str):
+    layer, inits, targets = _make_synthetic_expert_layer()
+    names = list(inits.keys())
+    qc = QadConfig(init="ptq", latent_units="step", dtype="float32")
+    opts = v41_default_options()
+    from hi2.pinned import PinnedWindow
+
+    fq = build_group_quants_v4(layer, names, inits, qc, PinnedWindow(), mode=mode, v4_opts=opts)
+    # up_proj shares gate_proj's cs_mult cleanly without duplicate submodule registration
+    assert len(fq["mlp.experts.0.up_proj"]._cs_owner) == 1
+    assert "shared_cs_owner" not in fq["mlp.experts.0.up_proj"].state_dict()
+
+    lat, aux = [], []
+    for m in fq.values():
+        a, b = m.param_groups()
+        lat += a
+        aux += b
+    opt = torch.optim.AdamW([{"params": lat, "lr": 5e-3}, {"params": aux, "lr": 5e-3}])
+    for _ in range(3):
+        opt.zero_grad()
+        loss = sum(((m() - targets[n]) ** 2).mean() for n, m in fq.items())
+        loss.backward()
+        if mode == "continuous":
+            g_mod = fq["mlp.experts.0.gate_proj"].inner
+            assert g_mod.scale_mult[0].grad is not None and g_mod.scale_mult[0].grad.abs().sum() > 0
+            assert g_mod.cb_params[0].grad is not None and g_mod.cb_params[0].grad.abs().sum() > 0
+            assert g_mod.cs_mult is not None and g_mod.cs_mult.grad is not None and g_mod.cs_mult.grad.abs().sum() > 0
+        else:
+            g_mod = fq["mlp.experts.0.gate_proj"]
+            assert g_mod.latent.grad is not None and g_mod.latent.grad.abs().sum() > 0
+            assert g_mod.cs_mult is not None and g_mod.cs_mult.grad is not None and g_mod.cs_mult.grad.abs().sum() > 0
+        opt.step()
+        for m in fq.values():
+            m.project()
+
+    exported = {n: m.export() for n, m in fq.items()}
+    gu_experts = [[exported[f"mlp.experts.{e}.gate_proj"], exported[f"mlp.experts.{e}.up_proj"]] for e in range(2)]
+    dn_experts = [[exported[f"mlp.experts.{e}.down_proj"]] for e in range(2)]
+    for e in range(2):
+        assert torch.equal(gu_experts[e][0].col_scale, gu_experts[e][1].col_scale)
+
+    gu_stk = build_stack_v4(gu_experts)
+    dn_stk = build_stack_v4(dn_experts)
+    assert "col_scale" in gu_stk and "cb3" in gu_stk and "cb4" in gu_stk
+    gu_back = split_stack_v4(gu_stk, nparts=2)
+    dn_back = split_stack_v4(dn_stk, nparts=1)
+    for e in range(2):
+        assert torch.equal(dequantize_v4(gu_back[e][0]), dequantize_v4(gu_experts[e][0]))
+        assert torch.equal(dequantize_v4(gu_back[e][1]), dequantize_v4(gu_experts[e][1]))
+        assert torch.equal(dequantize_v4(dn_back[e][0]), dequantize_v4(dn_experts[e][0]))
+
+
+def test_scale_weight_adapter_shared_col_scale_and_stack():
+    _run_adapter_steps_and_stack("continuous")
+
+
+def test_fake_quant_v4_shared_col_scale_and_stack():
+    _run_adapter_steps_and_stack("full")

@@ -1,0 +1,116 @@
+{
+  "src": "/home/chenco_adm/hfcache/inkling2-mini",
+  "ptq_dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/bpw3.5-v41-ptq",
+  "layers": [
+    0,
+    12,
+    18
+  ],
+  "samples": 64,
+  "val": 8,
+  "seq_len": 2048,
+  "modes": {
+    "continuous": {
+      "selected": 3,
+      "improved": 3,
+      "seconds": 1641.4,
+      "gpu_peak_gib": 20.006551265716553,
+      "layers": [
+        {
+          "layer": 0,
+          "kept": "ptq",
+          "kept_per_group": [
+            "trained",
+            "ptq"
+          ],
+          "val_before": 0.003453612283919938,
+          "val_after": 0.0034248013253090903,
+          "delta_pct": -0.834226781766783,
+          "seconds": 520.9,
+          "gpu_peak_gib": 19.908557415008545
+        },
+        {
+          "layer": 12,
+          "kept": "trained",
+          "kept_per_group": [
+            "trained",
+            "trained"
+          ],
+          "val_before": 0.0030879441765137017,
+          "val_after": 0.0030562717341429866,
+          "delta_pct": -1.025680535665427,
+          "seconds": 591.8,
+          "gpu_peak_gib": 20.006551265716553
+        },
+        {
+          "layer": 18,
+          "kept": "ptq",
+          "kept_per_group": [
+            "trained",
+            "ptq"
+          ],
+          "val_before": 0.0032262435415759683,
+          "val_after": 0.0032194407540373504,
+          "delta_pct": -0.2108578429046555,
+          "seconds": 528.7,
+          "gpu_peak_gib": 19.868605136871338
+        }
+      ],
+      "wall_seconds": 1834.7
+    },
+    "full_ptq": {
+      "selected": 3,
+      "improved": 2,
+      "seconds": 1546.3,
+      "gpu_peak_gib": 18.384586811065674,
+      "layers": [
+        {
+          "layer": 0,
+          "kept": "ptq",
+          "kept_per_group": [
+            "best",
+            "best",
+            "best",
+            "ptq"
+          ],
+          "val_before": 0.00345361209474504,
+          "val_after": 0.0034279671672265977,
+          "delta_pct": -0.7425537904926607,
+          "seconds": 469.7,
+          "gpu_peak_gib": 18.119343280792236
+        },
+        {
+          "layer": 12,
+          "kept": "trained",
+          "kept_per_group": [
+            "best",
+            "trained",
+            "ptq",
+            "trained"
+          ],
+          "val_before": 0.0030879441280073174,
+          "val_after": 0.003075524572826301,
+          "delta_pct": -0.40219494479748585,
+          "seconds": 597.1,
+          "gpu_peak_gib": 18.384586811065674
+        },
+        {
+          "layer": 18,
+          "kept": "ptq",
+          "kept_per_group": [
+            "ptq",
+            "ptq",
+            "ptq",
+            "ptq"
+          ],
+          "val_before": 0.003226243454264477,
+          "val_after": 0.003226243512472138,
+          "delta_pct": 1.8041930727988928e-06,
+          "seconds": 479.4,
+          "gpu_peak_gib": 18.185779094696045
+        }
+      ],
+      "wall_seconds": 1761.9
+    }
+  }
+}
