@@ -33,6 +33,7 @@ from .encode_v4 import (
     allocate_global_v4,
     encode_rows_v4,
     encode_rows_v4_gptq,
+    probe_sensitivity_v4,
     transform_sigma_v4,
 )
 from .format_v4 import (
@@ -211,6 +212,11 @@ def _copy_auxiliary_files(src: Path, dst: Path) -> None:
             shutil.copy2(item, target, follow_symlinks=True)
 
 
+def default_bits_v4(target_bpw: float) -> tuple[int, ...]:
+    """HI2 v4.1 default bit candidates: ``(3, 4)`` at ``>= 3.2 bpw``, else ``(2, 3, 4)``."""
+    return (3, 4) if float(target_bpw) >= 3.2 else (2, 3, 4)
+
+
 def quantize_and_export_v4(
     src: Path,
     dst: Path,
@@ -219,18 +225,23 @@ def quantize_and_export_v4(
     calib_seqs: int = 16,
     seq_len: int = 512,
     codebook: str = "gauss_lm",
-    bits: tuple[int, ...] = (2, 3, 4),
+    bits: tuple[int, ...] | None = None,
     smooth: float = 0.0,
     damp: float = 0.01,
+    act_order: bool = True,
+    refine_passes: int = 2,
+    use_sensitivity: bool = False,
     eval_path: Path | None = None,
     eval_seqs: int = 8,
     prompts: tuple[str, ...] = DEFAULT_PROMPTS,
 ) -> dict:
-    """Quantise ``src`` into an HI2 v4.0 safetensors checkpoint at ``dst`` and verify it."""
+    """Quantise ``src`` into an HI2 v4.0/v4.1 safetensors checkpoint at ``dst`` and verify it."""
     t0 = time.time()
     src = Path(src)
     dst = Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
+    if bits is None:
+        bits = default_bits_v4(target_bpw)
 
     tok = AutoTokenizer.from_pretrained(src)
     model = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32)
@@ -255,6 +266,7 @@ def quantize_and_export_v4(
             raise ValueError(f"{mod_name}: could not resolve weight key in {src}")
         mod_to_ckpt[mod_name] = ck
 
+    calib_ids: torch.Tensor | None = None
     hess_stats: dict[str, HessianStats] | None = None
     name_to_gid: dict[str, str] = {}
     calib_tokens = 0
@@ -265,9 +277,23 @@ def quantize_and_export_v4(
         hess_stats, name_to_gid = _collect_hessians(model, elig, calib_ids)
 
     use_gptq = hess_stats is not None
-    factors: dict[tuple[str, bytes | None], tuple[torch.Tensor, torch.Tensor | None]] = {}
+    factors: dict[
+        tuple[str, bytes | None],
+        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+    ] = {}
     tables: list[TensorTableV4] = []
-    prepared: dict[str, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]] = {}
+    diags: dict[str, torch.Tensor] = {}
+    prepared: dict[
+        str,
+        tuple[
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ],
+    ] = {}
 
     for mod_name, mod in elig:
         w = mod.weight.detach()
@@ -285,20 +311,27 @@ def quantize_and_export_v4(
             cs_key = None if cs16 is None else cs16.numpy().tobytes()
             fk = (gid, cs_key)
             if fk not in factors:
-                hs = transform_sigma_v4(hess_stats[mod_name].mean(), cs16)
-                d = hs.diagonal().clone()
-                u = inverse_factor(hs, damp=damp)
-                factors[fk] = (d, u)
-            d, u = factors[fk]
+                hs_orig = transform_sigma_v4(hess_stats[mod_name].mean(), cs16)
+                d = hs_orig.diagonal().clone()
+                perm = torch.argsort(d, descending=True) if act_order else None
+                hs_perm = hs_orig[perm][:, perm] if perm is not None else hs_orig
+                u = inverse_factor(hs_perm, damp=damp)
+                factors[fk] = (d, u, perm, hs_orig if refine_passes > 0 else None)
+                if hs_perm is not hs_orig:
+                    del hs_perm
+            d, u, perm, hs_ref = factors[fk]
             n_tok = hess_stats[mod_name].n
         else:
             d = torch.ones(k, dtype=torch.float32)
             u = None
+            perm = None
+            hs_ref = None
             n_tok = 0
 
-        prepared[mod_name] = (w_rot, cs16, d, u)
+        prepared[mod_name] = (w_rot, cs16, d, u, perm, hs_ref)
         sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in bits])
         energy = float((d * (w_rot ** 2)).sum())
+        diags[f"{mod_name}.weight"] = d
         tables.append(
             TensorTableV4(
                 name=mod_name,
@@ -312,7 +345,33 @@ def quantize_and_export_v4(
             )
         )
 
-    alloc = allocate_global_v4(tables, target_bpw=target_bpw)
+    sens = None
+    if use_sensitivity and calib_ids is not None and len(bits) > 1:
+        sens_tables = {
+            f"{t.name}.weight": TensorTableV4(
+                name=f"{t.name}.weight",
+                shape=t.shape,
+                sse=t.sse,
+                candidates=t.candidates,
+                energy=t.energy,
+                n_tokens=t.n_tokens,
+                codebook=t.codebook,
+                col_scale=t.col_scale,
+            )
+            for t in tables
+        }
+        sens_raw = probe_sensitivity_v4(
+            model,
+            sens_tables,
+            diags,
+            calib_ids[: min(8, calib_ids.shape[0])],
+            torch.device("cpu"),
+            ref_nbits=bits[0],
+            batch=2,
+        )
+        sens = {k.removesuffix(".weight"): v for k, v in sens_raw.items()}
+
+    alloc = allocate_global_v4(tables, target_bpw=target_bpw, sensitivity=sens)
     quant_by_ckpt: dict[str, HI2V4Tensor] = {}
     nb_counts = {b: 0 for b in bits}
     tot_rows = 0
@@ -321,7 +380,7 @@ def quantize_and_export_v4(
     modeled_sum = 0.0
 
     for mod_name, _mod in elig:
-        w_rot, cs16, d, u = prepared[mod_name]
+        w_rot, cs16, d, u, perm, hs_ref = prepared[mod_name]
         r, k = w_rot.shape
         picks = alloc.picks[mod_name]
         row_nbits = torch.tensor([bits[i] for i in picks.tolist()], dtype=torch.uint8)
@@ -331,7 +390,16 @@ def quantize_and_export_v4(
             if rows.numel() == 0:
                 continue
             enc = (
-                encode_rows_v4_gptq(w_rot[rows], d, u, nb, codebook)
+                encode_rows_v4_gptq(
+                    w_rot[rows],
+                    d,
+                    u,
+                    nb,
+                    codebook,
+                    perm=perm,
+                    refine_passes=refine_passes,
+                    hs=hs_ref,
+                )
                 if use_gptq
                 else encode_rows_v4(w_rot[rows], d, nb, codebook)
             )
@@ -379,6 +447,9 @@ def quantize_and_export_v4(
         "tile": TILE,
         "bits": list(bits),
         "smooth": smooth,
+        "act_order": act_order,
+        "refine_passes": refine_passes,
+        "use_sensitivity": use_sensitivity,
         "target_bpw": target_bpw,
         "rounding": "gptq" if use_gptq else "nearest",
     }

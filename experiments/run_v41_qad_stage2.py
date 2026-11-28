@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -105,6 +106,13 @@ def main() -> None:
     ap.add_argument("--qad-batch", type=int, default=4)
     ap.add_argument("--final-kl", type=int, default=200)
     ap.add_argument("--final-batch", type=int, default=2)
+    ap.add_argument("--kl-layers", type=int, default=0)
+    ap.add_argument("--final-lr-p", type=float, default=1e-3)
+    ap.add_argument("--final-lr-cb", type=float, default=1e-3)
+    ap.add_argument("--final-lr-cs", type=float, default=5e-4)
+    ap.add_argument("--final-code-flips", action="store_true")
+    ap.add_argument("--fp-tag", default="v41_stage2")
+    ap.add_argument("--reuse-prefix-dir", type=Path, default=None)
     ap.add_argument("--text-batch-size", type=int, default=2)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -161,24 +169,24 @@ def main() -> None:
         dtype="float32",
         train_norms=True,
         lr_norm=1e-4,
-        kl_layers=2,
+        kl_layers=args.kl_layers,
         kl_weight=1.0,
         kl_tokens=256,
         final_kl=args.final_kl,
         final_batch=args.final_batch,
-        final_lr_p=2e-3,
+        final_lr_p=args.final_lr_p,
         final_lr_norm=5e-5,
         seed=args.seed,
     )
     v4_opts = V4QadOptions(
         train_codebook=True,
         lr_cb=5e-3,
-        final_lr_cb=5e-3,
+        final_lr_cb=args.final_lr_cb,
         train_col_scale=True,
         lr_cs=1e-3,
-        final_lr_cs=1e-3,
-        final_code_flips=True,
-        final_lr_code=2e-3,
+        final_lr_cs=args.final_lr_cs,
+        final_code_flips=bool(args.final_code_flips),
+        final_lr_code=2e-4,
         final_code_wd=1e-2,
         final_max_shift=1.5,
     )
@@ -187,7 +195,18 @@ def main() -> None:
     model.eval()
     args.workdir.mkdir(parents=True, exist_ok=True)
     qad_work = args.workdir / "qad_lw_workdir"
-    qad_work.mkdir(parents=True, exist_ok=True)
+    qad_dir = qad_work / "qad"
+    qad_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.reuse_prefix_dir and args.reuse_prefix_dir.is_dir():
+        copied = 0
+        for li in range(22):
+            src_f = args.reuse_prefix_dir / f"layer{li:03d}.pt"
+            dst_f = qad_dir / f"layer{li:03d}.pt"
+            if src_f.exists() and not dst_f.exists():
+                shutil.copy2(src_f, dst_f)
+                copied += 1
+        print(f"Reused {copied} prefix layer checkpoints from {args.reuse_prefix_dir}", flush=True)
 
     tq0 = time.time()
     q_res = qad_layerwise_v4(
@@ -200,9 +219,9 @@ def main() -> None:
         None,
         excl,
         lambda n: n,
-        "v41_stage2",
+        args.fp_tag,
         log=print,
-        qdir=qad_work / "qad",
+        qdir=qad_dir,
         v4_opts=v4_opts,
     )
     qad_lw_sec = round(time.time() - tq0, 2)

@@ -80,6 +80,22 @@ class V4QadOptions:
     final_max_shift: float = 1.5
 
 
+def v41_default_options() -> V4QadOptions:
+    """Verified HI2 v4.1 default QAD/Final-KL degrees of freedom."""
+    return V4QadOptions(
+        train_codebook=True,
+        lr_cb=5e-3,
+        final_lr_cb=1e-3,
+        train_col_scale=True,
+        lr_cs=1e-3,
+        final_lr_cs=5e-4,
+        final_code_flips=False,
+        final_lr_code=2e-4,
+        final_code_wd=1e-2,
+        final_max_shift=1.5,
+    )
+
+
 def _unrot_1d_fast(
     w_rot: torch.Tensor, h128: torch.Tensor, dr: torch.Tensor
 ) -> torch.Tensor:
