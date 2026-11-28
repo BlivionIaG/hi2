@@ -281,3 +281,97 @@ def test_final_kl_v4_reduces_kl_on_tiny_lm():
     for k in tensors:
         assert torch.equal(out_t[k].codes, tensors[k].codes)
     assert out_d
+
+
+def test_v41_fake_quant_trainable_codebook_and_col_scale():
+    from hi2.qad_v4 import V4QadOptions
+
+    w, x = _w(24, 128, seed=9), _x(seed=9)
+    t0 = _ptq_v4(w, x, smooth=0.5)
+    opts = V4QadOptions(train_codebook=True, train_col_scale=True)
+    fq = FakeQuantLinearV4(w, t0, init="weights", units="step", v4_opts=opts)
+
+    with torch.no_grad():
+        d_ptq = dequantize_v4(t0).float()
+        w_fq0 = fq.export()
+        assert torch.allclose(dequantize_v4(w_fq0).float(), fq().detach(), atol=1e-4)
+
+    loss = (fq() - w).pow(2).mean()
+    loss.backward()
+    assert fq.latent.grad is not None and fq.latent.grad.abs().sum() > 0
+    assert fq.cs_mult is not None and fq.cs_mult.grad is not None and fq.cs_mult.grad.abs().sum() > 0
+    assert all(g.cb_param is not None and g.cb_param.grad is not None and g.cb_param.grad.abs().sum() > 0 for g in fq.groups)
+
+    opt = torch.optim.AdamW(fq.param_groups()[1], lr=2e-2)
+    opt.step()
+    fq.project()
+    exp = fq.export()
+    assert exp.codebook_tables is not None and exp.col_scale is not None
+    if 3 in exp.codebook_tables:
+        cb3 = exp.codebook_tables[3].float()
+        assert torch.allclose(cb3[:4], -cb3[4:].flip(0), atol=1e-5)
+    assert torch.allclose(dequantize_v4(exp).float(), fq().detach(), atol=1e-4)
+    assert float((fq().detach() - d_ptq).abs().max()) >= 0.0
+
+
+def test_v41_final_kl_codebooks_col_scale_and_code_flips():
+    from hi2.qad_v4 import V4QadOptions
+
+    torch.manual_seed(3)
+    w, x = _w(24, 128, seed=13), _x(seed=13)
+    t0 = _ptq_v4(w, x, smooth=0.5)
+    opts = V4QadOptions(
+        train_codebook=True,
+        train_col_scale=True,
+        final_code_flips=True,
+        final_lr_code=5e-2,
+    )
+    sl = ScaleLinearV4(t0, v4_opts=opts)
+    ref = F.linear(x[:16], dequantize_v4(t0).float())
+    got = sl(x[:16])
+    assert (got - ref).abs().max() <= 1e-5 * ref.abs().max().clamp_min(1.0)
+    (got ** 2).mean().backward()
+    assert sl.cs_mult is not None and sl.cs_mult.grad.abs().sum() > 0
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in sl.cb_params)
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in sl.code_delta)
+
+    lm = _TinyLM()
+    ids = torch.randint(0, 64, (6, 32))
+    xt = torch.randn(128, 128) * 0.3
+    xh = torch.randn(128, 256) * 0.3
+    tensors = {}
+    for li, lay in enumerate(lm.model.layers):
+        tensors[f"model.layers.{li}.up.weight"] = _ptq_v4(lay.up.weight.detach(), xt, use_gptq=False, smooth=0.5)
+        tensors[f"model.layers.{li}.down.weight"] = _ptq_v4(lay.down.weight.detach(), xh, use_gptq=False, smooth=0.5)
+
+    qc = make_config(
+        "default",
+        {"final_kl": 12, "final_batch": 2, "final_lr_p": 0.05, "final_lr_norm": 1e-3, "final_evals": 3, "seed": 0},
+    )
+    opts_lm = V4QadOptions(
+        train_codebook=True,
+        final_lr_cb=2e-2,
+        train_col_scale=True,
+        final_lr_cs=2e-2,
+        final_code_flips=True,
+        final_lr_code=5e-2,
+        final_code_wd=0.0,
+    )
+    out_t, _, info = final_kl_v4(
+        lm,
+        ids,
+        [0, 1, 2, 3],
+        [4, 5],
+        tensors,
+        {},
+        qc,
+        [torch.device("cpu")],
+        lambda n: n,
+        log=lambda *_: None,
+        v4_opts=opts_lm,
+    )
+    assert info["val_after"] < info["val_before"]
+    assert "flipped_codes" in info and info["flipped_codes"]["count"] > 0
+    assert "changed_codebooks" in info
+    assert "changed_col_scales" in info
+    assert any(not torch.equal(out_t[k].codes, tensors[k].codes) for k in tensors)

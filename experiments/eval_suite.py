@@ -456,13 +456,17 @@ def eval_text_sets(
     sets: dict[str, dict],
     dev: torch.device,
     teacher_cache: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]] | None = None,
+    batch_size: int = 1,
+    teacher_cache_fp16: bool = True,
 ) -> tuple[dict[str, dict], dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]]]:
     """Compute PPL / KLD / Top-1 across text domains; returns (metrics, teacher_cache)."""
     out: dict[str, dict] = {}
     cache_out: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]] = {}
     is_teacher = teacher_cache is None
+    bs = max(1, int(batch_size))
     for name, spec in sets.items():
         ids: torch.Tensor = spec["ids"]
+        n_seqs = int(ids.shape[0])
         nll_sum = 0.0
         kl_sum = 0.0
         agree_sum = 0
@@ -470,26 +474,50 @@ def eval_text_sets(
         t_lp: list[torch.Tensor] = []
         t_arg: list[torch.Tensor] = []
         ref_lp, ref_arg, ref_ppl = (None, None, None) if is_teacher else teacher_cache[name]
-        for bi in range(ids.shape[0]):
-            batch = ids[bi : bi + 1].to(dev)
-            logits = model(batch, use_cache=False).logits[:, :-1, :].float().cpu()
-            labels = ids[bi : bi + 1][:, 1:]
-            lp_s = F.log_softmax(logits, dim=-1)
-            nll_sum += float(-lp_s.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
+        for start in range(0, n_seqs, bs):
+            end = min(start + bs, n_seqs)
+            cur_bs = end - start
+            batch = ids[start:end].to(dev)
+            logits = model(batch, use_cache=False).logits[:, :-1, :]
+            labels = batch[:, 1:]
+            t_len = int(labels.shape[1])
             tok_count += int(labels.numel())
             if is_teacher:
-                t_lp.append(lp_s)
-                t_arg.append(logits.argmax(dim=-1))
-            else:
-                lp_t = ref_lp[bi]
-                kl_sum += float((lp_t.exp() * (lp_t - lp_s)).sum(dim=-1).sum())
-                agree_sum += int((logits.argmax(dim=-1) == ref_arg[bi]).sum())
+                seq_lp: list[list[torch.Tensor]] = [[] for _ in range(cur_bs)]
+                seq_arg: list[list[torch.Tensor]] = [[] for _ in range(cur_bs)]
+            for t0 in range(0, t_len, 256):
+                t1 = min(t0 + 256, t_len)
+                lg_c = logits[:, t0:t1, :].float()
+                lp_c = F.log_softmax(lg_c, dim=-1)
+                preds_c = lg_c.argmax(dim=-1)
+                del lg_c
+                lbl_c = labels[:, t0:t1]
+                nll_sum += float(-lp_c.gather(-1, lbl_c.unsqueeze(-1)).squeeze(-1).sum().item())
+                if is_teacher:
+                    lp_store = lp_c.half() if teacher_cache_fp16 else lp_c
+                    for bi in range(cur_bs):
+                        seq_lp[bi].append(lp_store[bi : bi + 1].cpu())
+                        seq_arg[bi].append(preds_c[bi : bi + 1].cpu())
+                else:
+                    lp_t = torch.cat([ref_lp[k][:, t0:t1, :] for k in range(start, end)], dim=0).to(
+                        dev, dtype=torch.float32
+                    )
+                    arg_t = torch.cat([ref_arg[k][:, t0:t1] for k in range(start, end)], dim=0).to(dev)
+                    kl_sum += float((lp_t.exp() * (lp_t - lp_c)).sum(dim=-1).sum().item())
+                    agree_sum += int((preds_c == arg_t).sum().item())
+                    del lp_t, arg_t
+                del lp_c, preds_c
+            del logits, batch, labels
+            if is_teacher:
+                for bi in range(cur_bs):
+                    t_lp.append(torch.cat(seq_lp[bi], dim=1))
+                    t_arg.append(torch.cat(seq_arg[bi], dim=1))
         ppl = math.exp(nll_sum / tok_count)
         if is_teacher:
             cache_out[name] = (t_lp, t_arg, ppl)
             out[name] = {
                 "sha256": spec["sha256"],
-                "n_seqs": int(ids.shape[0]),
+                "n_seqs": n_seqs,
                 "seq_len": int(ids.shape[1]),
                 "tokens": int(ids.numel()),
                 "fp32_ppl": ppl,
@@ -501,7 +529,7 @@ def eval_text_sets(
         else:
             out[name] = {
                 "sha256": spec["sha256"],
-                "n_seqs": int(ids.shape[0]),
+                "n_seqs": n_seqs,
                 "seq_len": int(ids.shape[1]),
                 "tokens": int(ids.numel()),
                 "fp32_ppl": ref_ppl,
@@ -523,6 +551,73 @@ def _format_chat_prompt(tokenizer, messages: list[dict]) -> str:
 
 
 @torch.no_grad()
+def _batched_generate(
+    model: torch.nn.Module,
+    tokenizer,
+    texts: list[str],
+    dev: torch.device,
+    max_new_tokens: int,
+    batch_size: int = 1,
+) -> list[tuple[str, int]]:
+    """Deterministic greedy generation, optionally batched with left-padding."""
+    if not texts:
+        return []
+    bs = max(1, int(batch_size))
+    pad_id = tokenizer.eos_token_id
+    if bs <= 1 or len(texts) <= 1:
+        out_rows: list[tuple[str, int]] = []
+        for text in texts:
+            enc = {k: v.to(dev) for k, v in tokenizer(text, return_tensors="pt").items()}
+            out = model.generate(
+                **enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=pad_id,
+            )
+            new_toks = out[0, enc["input_ids"].shape[1] :]
+            out_rows.append((tokenizer.decode(new_toks, skip_special_tokens=True), int(new_toks.numel())))
+        return out_rows
+
+    orig_side = getattr(tokenizer, "padding_side", "right")
+    orig_pad = getattr(tokenizer, "pad_token_id", None)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    results: list[tuple[str, int] | None] = [None] * len(texts)
+    try:
+        tokenizer.padding_side = "left"
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token_id = eos_id
+        lengths = [len(tokenizer.encode(t)) for t in texts]
+        order = sorted(range(len(texts)), key=lambda i: lengths[i], reverse=True)
+        for start in range(0, len(order), bs):
+            chunk = order[start : start + bs]
+            enc = {
+                k: v.to(dev)
+                for k, v in tokenizer([texts[i] for i in chunk], return_tensors="pt", padding=True).items()
+            }
+            in_len = enc["input_ids"].shape[1]
+            out = model.generate(
+                **enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+            for bi, idx in enumerate(chunk):
+                new_toks = out[bi, in_len:]
+                if eos_id is not None:
+                    eos_pos = (new_toks == eos_id).nonzero(as_tuple=False)
+                    if eos_pos.numel() > 0:
+                        new_toks = new_toks[: int(eos_pos[0].item()) + 1]
+                reply = tokenizer.decode(new_toks, skip_special_tokens=True)
+                results[idx] = (reply, int(new_toks.numel()))
+    finally:
+        tokenizer.padding_side = orig_side
+        tokenizer.pad_token_id = orig_pad
+    return [r for r in results if r is not None]
+
+
+@torch.no_grad()
 def eval_decision_fidelity(
     model: torch.nn.Module,
     tokenizer,
@@ -530,26 +625,17 @@ def eval_decision_fidelity(
     ref_rows: dict[str, dict] | None = None,
     limit: int = 0,
     max_new_tokens: int = 256,
+    batch_size: int = 1,
 ) -> dict:
     """Evaluate coding-agent tool-calling decision fidelity in-process."""
     prompts = json.loads(df.PROMPTS.read_text())
     if limit > 0:
         prompts = prompts[:limit]
+    texts = [_format_chat_prompt(tokenizer, p["messages"]) for p in prompts]
+    generated = _batched_generate(model, tokenizer, texts, dev, max_new_tokens, batch_size=batch_size)
     rows: list[dict] = []
-    pad_id = tokenizer.eos_token_id
-    for p in prompts:
-        text_in = _format_chat_prompt(tokenizer, p["messages"])
-        enc = tokenizer(text_in, return_tensors="pt").to(dev)
-        out = model.generate(
-            **enc,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            use_cache=True,
-            pad_token_id=pad_id,
-        )
-        new_toks = out[0, enc["input_ids"].shape[1] :]
-        reply = tokenizer.decode(new_toks, skip_special_tokens=True)
-        row = {"id": p["id"], "stage": p["stage"], "tokens": int(new_toks.numel()), "text": reply}
+    for p, (reply, tok_n) in zip(prompts, generated):
+        row = {"id": p["id"], "stage": p["stage"], "tokens": tok_n, "text": reply}
         row |= df.parse(reply) | {"garbage": df.garbage(reply)}
         rows.append(row)
 
@@ -662,22 +748,15 @@ def eval_code_tasks(
     dev: torch.device,
     limit: int = 0,
     max_new_tokens: int = 192,
+    batch_size: int = 1,
 ) -> dict:
     """Evaluate deterministic Python completion tasks."""
     tasks = CODE_TASKS[:limit] if limit > 0 else CODE_TASKS
-    pad_id = tokenizer.eos_token_id
+    generated = _batched_generate(
+        model, tokenizer, [t["prompt"] for t in tasks], dev, max_new_tokens, batch_size=batch_size
+    )
     results: list[dict] = []
-    for task in tasks:
-        enc = tokenizer(task["prompt"], return_tensors="pt").to(dev)
-        out = model.generate(
-            **enc,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            use_cache=True,
-            pad_token_id=pad_id,
-        )
-        new_toks = out[0, enc["input_ids"].shape[1] :]
-        comp = tokenizer.decode(new_toks, skip_special_tokens=True)
+    for task, (comp, _) in zip(tasks, generated):
         r = run_code_task(task["prompt"], task["fn_name"], comp, task["tests"])
         results.append({"id": task["id"], **{k: v for k, v in r.items()}})
     n = len(results)
@@ -802,6 +881,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "results": {},
     }
 
+    text_bs = args.text_batch_size if args.text_batch_size > 0 else (4 if dev.type == "cuda" else 1)
+    gen_bs = args.gen_batch_size if args.gen_batch_size > 0 else (8 if dev.type == "cuda" else 1)
+
     for cname, cpath in candidates:
         tc0 = time.time()
         model, meta = load_model_for_eval(args.ref, cpath, eval_dtype=eval_dtype)
@@ -810,7 +892,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if not args.skip_text and text_sets:
             text_res, got_cache = eval_text_sets(
-                model, text_sets, dev, teacher_cache=teacher_cache if cname != "stock" else None
+                model,
+                text_sets,
+                dev,
+                teacher_cache=teacher_cache if cname != "stock" else None,
+                batch_size=text_bs,
             )
             entry["text"] = text_res
             if cname == "stock":
@@ -821,14 +907,19 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if not args.skip_decision:
             dec = eval_decision_fidelity(
-                model, tok, dev, ref_rows=ref_decision_rows if cname != "stock" else None, limit=args.decision_limit
+                model,
+                tok,
+                dev,
+                ref_rows=ref_decision_rows if cname != "stock" else None,
+                limit=args.decision_limit,
+                batch_size=gen_bs,
             )
             if cname == "stock":
                 ref_decision_rows = {r["id"]: r for r in dec["rows"]}
             entry["decision"] = dec
 
         if not args.skip_code:
-            entry["code"] = eval_code_tasks(model, tok, dev, limit=args.code_limit)
+            entry["code"] = eval_code_tasks(model, tok, dev, limit=args.code_limit, batch_size=gen_bs)
 
         entry["eval_sec"] = round(time.time() - tc0, 2)
         report["results"][cname] = entry
@@ -870,6 +961,8 @@ def main() -> int:
     r.add_argument("--seq-len", type=int, default=1024)
     r.add_argument("--text-set", action="append", default=[], help="name=path:n_seqs")
     r.add_argument("--teacher-cache", type=Path, default=None)
+    r.add_argument("--text-batch-size", type=int, default=0)
+    r.add_argument("--gen-batch-size", type=int, default=0)
     r.add_argument("--decision-limit", type=int, default=0)
     r.add_argument("--code-limit", type=int, default=0)
     r.add_argument("--skip-text", action="store_true")

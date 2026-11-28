@@ -256,3 +256,76 @@ def test_qad_workdir_auto_detects_v32_and_v4_tensors(tmp_path: Path):
     t_map2, d_map2 = es.load_workdir_overlay(d_fk)
     assert isinstance(t_map2["model.layers.0.up.weight"], HI2Tensor)
     assert "model.norm.weight" in d_map2
+
+
+def test_eval_text_sets_batched_parity_and_batched_gen_order():
+    class _Out:
+        def __init__(self, logits):
+            self.logits = logits
+
+    class _DummyLM(torch.nn.Module):
+        def __init__(self, vocab: int = 32, dim: int = 16):
+            super().__init__()
+            torch.manual_seed(0)
+            self.emb = torch.nn.Embedding(vocab, dim)
+            self.head = torch.nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids, use_cache=False):
+            return _Out(self.head(self.emb(input_ids)))
+
+        def generate(self, input_ids, attention_mask=None, max_new_tokens=4, **kwargs):
+            last = input_ids[:, -1:]
+            ext = torch.cat([(last + k) % 32 for k in range(1, max_new_tokens + 1)], dim=1)
+            return torch.cat([input_ids, ext], dim=1)
+
+    class _DummyTok:
+        eos_token_id = 0
+        pad_token_id = None
+        padding_side = "right"
+
+        def encode(self, text: str):
+            return [1 + (ord(c) % 20) for c in text]
+
+        def __call__(self, texts, return_tensors="pt", padding=False):
+            if isinstance(texts, str):
+                ids = torch.tensor([self.encode(texts)], dtype=torch.long)
+                return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+            seqs = [self.encode(t) for t in texts]
+            mx = max(len(s) for s in seqs)
+            pad = self.pad_token_id if self.pad_token_id is not None else self.eos_token_id
+            out = []
+            mask = []
+            for s in seqs:
+                p = [pad] * (mx - len(s))
+                out.append(p + s if self.padding_side == "left" else s + p)
+                mask.append(([0] * len(p) + [1] * len(s)) if self.padding_side == "left" else ([1] * len(s) + [0] * len(p)))
+            return {"input_ids": torch.tensor(out, dtype=torch.long), "attention_mask": torch.tensor(mask, dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return ",".join(str(int(x)) for x in ids)
+
+    lm = _DummyLM()
+    sets = {
+        "d": {
+            "sha256": "abc",
+            "ids": torch.randint(1, 32, (4, 12)),
+        }
+    }
+    m1, cache1 = es.eval_text_sets(lm, sets, torch.device("cpu"), batch_size=1)
+    mb, cacheb = es.eval_text_sets(lm, sets, torch.device("cpu"), batch_size=2)
+    assert abs(m1["d"]["ppl"] - mb["d"]["ppl"]) < 1e-4
+
+    # Perturb model slightly and check batched KL matches unbatched KL
+    with torch.no_grad():
+        lm.head.weight.add_(0.05)
+    s1, _ = es.eval_text_sets(lm, sets, torch.device("cpu"), teacher_cache=cache1, batch_size=1)
+    sb, _ = es.eval_text_sets(lm, sets, torch.device("cpu"), teacher_cache=cacheb, batch_size=2)
+    assert abs(s1["d"]["kl_nats"] - sb["d"]["kl_nats"]) < 1e-4
+    assert s1["d"]["top1"] == sb["d"]["top1"]
+
+    tok = _DummyTok()
+    prompts = ["a", "much longer prompt", "bb", "xyz123"]
+    g1 = es._batched_generate(lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=1)
+    g2 = es._batched_generate(lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=2)
+    assert g1 == g2
+    assert tok.padding_side == "right" and tok.pad_token_id is None

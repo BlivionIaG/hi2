@@ -1,0 +1,491 @@
+{
+  "model": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+  "target_bpw": 3.5,
+  "calib_seqs": 128,
+  "seq_len": 1024,
+  "teacher": {
+    "wiki": {
+      "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+      "n_seqs": 8,
+      "seq_len": 1024,
+      "tokens": 8192,
+      "fp32_ppl": 15.744181839201529,
+      "ppl": 15.744181839201529,
+      "ppl_ratio": 1.0,
+      "kl_nats": 0.0,
+      "top1": 1.0
+    },
+    "mixed": {
+      "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+      "n_seqs": 16,
+      "seq_len": 1024,
+      "tokens": 16384,
+      "fp32_ppl": 7.483066608409175,
+      "ppl": 7.483066608409175,
+      "ppl_ratio": 1.0,
+      "kl_nats": 0.0,
+      "top1": 1.0
+    },
+    "pydocs": {
+      "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+      "n_seqs": 8,
+      "seq_len": 1024,
+      "tokens": 8192,
+      "fp32_ppl": 6.580679899205812,
+      "ppl": 6.580679899205812,
+      "ppl_ratio": 1.0,
+      "kl_nats": 0.0,
+      "top1": 1.0
+    }
+  },
+  "arms": {
+    "v40_base": {
+      "arm": "v40_base",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": false,
+        "refine_passes": 0,
+        "use_sensitivity": false,
+        "bits": [
+          2,
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 194.57,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.499765408929277,
+        "actual_bytes": 219606888,
+        "actual_bpw": 3.5305520143964837,
+        "body_mib": 209.4334487915039,
+        "frac_by_bits": {
+          "2": 0.06282005120819331,
+          "3": 0.4409730556889102,
+          "4": 0.49620689310289645
+        }
+      },
+      "mean_kl": 0.12821254189529493,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.91115716087693,
+          "ppl_ratio": 1.2646676317787453,
+          "kl_nats": 0.16440269231563207,
+          "top1": 0.7961876832844574
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.217472780478134,
+          "ppl_ratio": 1.098142407451467,
+          "kl_nats": 0.09275869843081179,
+          "top1": 0.8754276637341154
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.623199770691596,
+          "ppl_ratio": 1.1584213010591202,
+          "kl_nats": 0.12747623493944096,
+          "top1": 0.8454301075268817
+        }
+      }
+    },
+    "v41_smooth05": {
+      "arm": "v41_smooth05",
+      "config": {
+        "smooth_alpha": 0.5,
+        "act_order": false,
+        "refine_passes": 0,
+        "use_sensitivity": false,
+        "bits": [
+          2,
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 196.44,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.4997746691031213,
+        "actual_bytes": 219606504,
+        "actual_bpw": 3.530545840947254,
+        "body_mib": 209.4330825805664,
+        "frac_by_bits": {
+          "2": 0.07073631781084974,
+          "3": 0.4328942630820931,
+          "4": 0.4963694191070571
+        }
+      },
+      "mean_kl": 0.14082020596907868,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.606819717242686,
+          "ppl_ratio": 1.2453374787900096,
+          "kl_nats": 0.18395352759785433,
+          "top1": 0.7860459433040078
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.289930963505673,
+          "ppl_ratio": 1.1078253605533561,
+          "kl_nats": 0.10082318088292842,
+          "top1": 0.8663245356793744
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.633725534991895,
+          "ppl_ratio": 1.1600207960142797,
+          "kl_nats": 0.13768390942645328,
+          "top1": 0.8464076246334311
+        }
+      }
+    },
+    "v41_act_order": {
+      "arm": "v41_act_order",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": true,
+        "refine_passes": 0,
+        "use_sensitivity": false,
+        "bits": [
+          2,
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 193.77,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.499765408929277,
+        "actual_bytes": 219606888,
+        "actual_bpw": 3.5305520143964837,
+        "body_mib": 209.4334487915039,
+        "frac_by_bits": {
+          "2": 0.06282005120819331,
+          "3": 0.4409730556889102,
+          "4": 0.49620689310289645
+        }
+      },
+      "mean_kl": 0.12621742554929055,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.84596150910787,
+          "ppl_ratio": 1.2605266956262724,
+          "kl_nats": 0.16050797496955999,
+          "top1": 0.8015640273704789
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.161433364965529,
+          "ppl_ratio": 1.090653577210449,
+          "kl_nats": 0.09052914631564829,
+          "top1": 0.8760386119257088
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.587884089363764,
+          "ppl_ratio": 1.1530547307550252,
+          "kl_nats": 0.12761515536266338,
+          "top1": 0.8500733137829912
+        }
+      }
+    },
+    "v41_refine2": {
+      "arm": "v41_refine2",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": false,
+        "refine_passes": 2,
+        "use_sensitivity": false,
+        "bits": [
+          2,
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 429.45,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.499765408929277,
+        "actual_bytes": 219606888,
+        "actual_bpw": 3.5305520143964837,
+        "body_mib": 209.4334487915039,
+        "frac_by_bits": {
+          "2": 0.06282005120819331,
+          "3": 0.4409730556889102,
+          "4": 0.49620689310289645
+        }
+      },
+      "mean_kl": 0.12622134197647775,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.675696279383367,
+          "ppl_ratio": 1.2497122099030091,
+          "kl_nats": 0.16077275243555927,
+          "top1": 0.8029081133919843
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.209599130442488,
+          "ppl_ratio": 1.0970902118146142,
+          "kl_nats": 0.09047748744196439,
+          "top1": 0.8756109481915934
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.606893720288667,
+          "ppl_ratio": 1.155943433930999,
+          "kl_nats": 0.1274137860519096,
+          "top1": 0.8466520039100685
+        }
+      }
+    },
+    "v41_sens": {
+      "arm": "v41_sens",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": false,
+        "refine_passes": 0,
+        "use_sensitivity": true,
+        "bits": [
+          2,
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 448.94,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.4996923564467273,
+        "actual_bytes": 219606824,
+        "actual_bpw": 3.530550985488279,
+        "body_mib": 209.43338775634766,
+        "frac_by_bits": {
+          "2": 0.09636541846695472,
+          "3": 0.3805408865418467,
+          "4": 0.5230936949911986
+        }
+      },
+      "mean_kl": 0.11294283789973104,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.846299267322568,
+          "ppl_ratio": 1.2605481485171337,
+          "kl_nats": 0.14949429606179454,
+          "top1": 0.8043743890518084
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.09807957326181,
+          "ppl_ratio": 1.0821872899222236,
+          "kl_nats": 0.07834426573644286,
+          "top1": 0.8836754643206256
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.452531507664747,
+          "ppl_ratio": 1.1324865548564602,
+          "kl_nats": 0.11098995190095576,
+          "top1": 0.8572825024437928
+        }
+      }
+    },
+    "v41_bits34": {
+      "arm": "v41_bits34",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": false,
+        "refine_passes": 0,
+        "use_sensitivity": false,
+        "bits": [
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 164.61,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.4999845663769262,
+        "actual_bytes": 219656808,
+        "actual_bpw": 3.5313545627963254,
+        "body_mib": 209.4810562133789,
+        "frac_by_bits": {
+          "3": 0.5636926908305329,
+          "4": 0.43630730916946714
+        }
+      },
+      "mean_kl": 0.11398461720344492,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 19.479385584344197,
+          "ppl_ratio": 1.2372434327354098,
+          "kl_nats": 0.14926469500812967,
+          "top1": 0.8029081133919843
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 8.183412744567526,
+          "ppl_ratio": 1.0935907927601942,
+          "kl_nats": 0.08330435137594899,
+          "top1": 0.8819037145650049
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.478747224104696,
+          "ppl_ratio": 1.1364702946586518,
+          "kl_nats": 0.10938480522625607,
+          "top1": 0.8593597262952102
+        }
+      }
+    },
+    "v41_ptq_combo": {
+      "arm": "v41_ptq_combo",
+      "config": {
+        "smooth_alpha": 0.0,
+        "act_order": true,
+        "refine_passes": 2,
+        "use_sensitivity": true,
+        "bits": [
+          3,
+          4
+        ]
+      },
+      "elapsed_sec": 597.28,
+      "size": {
+        "tensors": 186,
+        "modeled_bpw": 3.4999526702225734,
+        "actual_bytes": 219656552,
+        "actual_bpw": 3.531350447163506,
+        "body_mib": 209.4808120727539,
+        "frac_by_bits": {
+          "3": 0.567125740118419,
+          "4": 0.43287425988158107
+        }
+      },
+      "mean_kl": 0.09477371530915052,
+      "text": {
+        "wiki": {
+          "sha256": "7ff2f3a27423f0b0c9b485a8de3aecb7ce8ed86a4afee776c2c61223c382a911",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 15.744181839201529,
+          "ppl": 18.866009812911482,
+          "ppl_ratio": 1.1982845476248818,
+          "kl_nats": 0.11830207492832098,
+          "top1": 0.8288123167155426
+        },
+        "mixed": {
+          "sha256": "a543c14ed4416d7ab61f93c9479174536d161af83d30a4303b02e355517722c6",
+          "n_seqs": 16,
+          "seq_len": 1024,
+          "tokens": 16384,
+          "fp32_ppl": 7.483066608409175,
+          "ppl": 7.984768606044309,
+          "ppl_ratio": 1.067044972855292,
+          "kl_nats": 0.06860455925979689,
+          "top1": 0.8902126099706745
+        },
+        "pydocs": {
+          "sha256": "f27338f0084e16b9c6c0ac315325ed62eea999294ca2b5d665572d6227e95b7d",
+          "n_seqs": 8,
+          "seq_len": 1024,
+          "tokens": 8192,
+          "fp32_ppl": 6.580679899205812,
+          "ppl": 7.34778071447055,
+          "ppl_ratio": 1.116568626192761,
+          "kl_nats": 0.0974145117393337,
+          "top1": 0.8669354838709677
+        }
+      }
+    }
+  },
+  "selected_combo": {
+    "smooth_alpha": 0.0,
+    "act_order": true,
+    "refine_passes": 2,
+    "use_sensitivity": true,
+    "bits": [
+      3,
+      4
+    ]
+  },
+  "total_sec": 2297.08
+}

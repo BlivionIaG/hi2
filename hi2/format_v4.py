@@ -59,6 +59,16 @@ def codebook_mag_fp16(
     return codebook_fp16(nbits, kind=kind, device=device)[1 << (nbits - 1) :]
 
 
+def effective_codebook_fp16(
+    t: "HI2V4Tensor", nbits: int, device: torch.device | str | None = None
+) -> torch.Tensor:
+    """Return per-tensor ``fp16`` codebook if overridden on ``t``, else the global preset."""
+    if t.codebook_tables is not None and int(nbits) in t.codebook_tables:
+        cb = t.codebook_tables[int(nbits)].to(dtype=torch.float16)
+        return cb.to(device) if device is not None else cb
+    return codebook_fp16(nbits, kind=t.codebook, device=device or "cpu")
+
+
 def row_words_v4(k: int, nbits: int) -> int:
     """Number of ``int32`` words required for one row of length ``k`` at ``nbits``."""
     if nbits not in SUPPORTED_NBITS:
@@ -131,6 +141,23 @@ class HI2V4Tensor:
     col_seed: int = SEED_COL
     col_off: int = 0
     col_scale: torch.Tensor | None = None  # optional fp16 [K] smoothing vector
+    codebook_tables: dict[int, torch.Tensor] | None = None  # optional per-tensor fp16[2**nbits]
+
+
+def _normalize_codebook_tables(
+    codebook_tables: dict[int, torch.Tensor] | None,
+) -> dict[int, torch.Tensor] | None:
+    if not codebook_tables:
+        return None
+    out: dict[int, torch.Tensor] = {}
+    for nb, cb in codebook_tables.items():
+        nbi = int(nb)
+        if nbi not in SUPPORTED_NBITS:
+            raise ValueError(f"codebook_tables key {nbi} must be in {SUPPORTED_NBITS}")
+        if cb.shape != (1 << nbi,):
+            raise ValueError(f"codebook_tables[{nbi}] shape {tuple(cb.shape)} != ({1 << nbi},)")
+        out[nbi] = cb.detach().to(torch.float16).cpu().clone()
+    return out or None
 
 
 def assemble_v4(
@@ -142,6 +169,7 @@ def assemble_v4(
     col_seed: int = SEED_COL,
     col_off: int = 0,
     stager=None,
+    codebook_tables: dict[int, torch.Tensor] | None = None,
 ) -> HI2V4Tensor:
     """Build flat HI2 v4.0 buffers from ``(rows, codes[r, K] uint8, row_scale[r] fp16)`` pieces."""
     if k % TILE:
@@ -181,6 +209,7 @@ def assemble_v4(
         col_seed=col_seed,
         col_off=col_off,
         col_scale=cs,
+        codebook_tables=_normalize_codebook_tables(codebook_tables),
     )
 
 
@@ -189,6 +218,11 @@ def _on_v4(t: HI2V4Tensor, device) -> HI2V4Tensor:
         return t
     fields = {f: getattr(t, f).to(device) for f in FIELDS_V4}
     cs = None if t.col_scale is None else t.col_scale.to(device)
+    cbt = (
+        None
+        if t.codebook_tables is None
+        else {nb: cb.to(device) for nb, cb in t.codebook_tables.items()}
+    )
     return HI2V4Tensor(
         **fields,
         shape=t.shape,
@@ -196,6 +230,7 @@ def _on_v4(t: HI2V4Tensor, device) -> HI2V4Tensor:
         col_seed=t.col_seed,
         col_off=t.col_off,
         col_scale=cs,
+        codebook_tables=cbt,
     )
 
 
@@ -213,7 +248,7 @@ def dequantize_stored_v4(t: HI2V4Tensor, device=None) -> torch.Tensor:
         wr = row_words_v4(k, nbits)
         widx = t.code_off[rows].to(torch.int64).unsqueeze(1) + torch.arange(wr, device=dev)
         codes = unpack_codes_v4(t.codes[widx], nbits)
-        cb = codebook_fp16(nbits, t.codebook, dev).float()
+        cb = effective_codebook_fp16(t, nbits, dev).float()
         sc = t.row_scale[rows].float().unsqueeze(-1)
         vals = (sc * cb[codes]).to(torch.float16).double()
         out[rows] = vals
@@ -242,6 +277,9 @@ def to_tensors_v4(t: HI2V4Tensor, base: str) -> dict[str, torch.Tensor]:
     out = {f"{base}.{TENSOR_PREFIX_V4}{f}": getattr(t, f) for f in FIELDS_V4}
     if t.col_scale is not None:
         out[f"{base}.{TENSOR_PREFIX_V4}col_scale"] = t.col_scale
+    if t.codebook_tables:
+        for nb, cb in sorted(t.codebook_tables.items()):
+            out[f"{base}.{TENSOR_PREFIX_V4}cb{int(nb)}"] = cb.to(torch.float16)
     return out
 
 
@@ -270,6 +308,11 @@ def from_tensors_v4(
     for row_i, (dw, nb_i) in enumerate(zip(diffs, nbs)):
         if dw != row_words_v4(k, nb_i):
             raise ValueError(f"{base}: row {row_i} code_off stride {dw} != {row_words_v4(k, nb_i)}")
+    cbt: dict[int, torch.Tensor] = {}
+    for nb_c in SUPPORTED_NBITS:
+        key = f"{base}.{TENSOR_PREFIX_V4}cb{nb_c}"
+        if key in d:
+            cbt[nb_c] = d[key].to(torch.float16)
     return HI2V4Tensor(
         **g,
         shape=(r, k),
@@ -277,6 +320,7 @@ def from_tensors_v4(
         col_seed=col_seed,
         col_off=col_off,
         col_scale=d.get(f"{base}.{TENSOR_PREFIX_V4}col_scale"),
+        codebook_tables=cbt or None,
     )
 
 
@@ -386,6 +430,8 @@ def tensor_bpw_v4(t: HI2V4Tensor) -> float:
     row_bits = (nb * k + 16.0).sum().item()
     meta = metadata_bits_v4(t.row_nbits)
     extra = 16 * k if t.col_scale is not None else 0
+    if t.codebook_tables:
+        extra += sum(16 * int(cb.numel()) for cb in t.codebook_tables.values())
     return (row_bits + meta + extra) / (r * k)
 
 
@@ -394,4 +440,6 @@ def tensor_nbytes_v4(t: HI2V4Tensor) -> int:
     total = sum(getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V4)
     if t.col_scale is not None:
         total += t.col_scale.numel() * t.col_scale.element_size()
+    if t.codebook_tables:
+        total += sum(cb.numel() * cb.element_size() for cb in t.codebook_tables.values())
     return int(total)

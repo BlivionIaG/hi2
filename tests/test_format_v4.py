@@ -260,3 +260,54 @@ def test_export_and_verify_v4_safetensors_round_trip(tmp_path):
     x = torch.randn(3, 128, dtype=torch.float64, generator=g)
     assert torch.allclose(reference_linear_v4(x, qt2), x @ dequantize_v4(qt2).T, atol=1e-9)
     assert torch.equal(qt2.codes, qt.codes)
+
+
+def test_codebook_tables_roundtrip_and_gptq_refine():
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from hi2.format_v4 import codebook_fp16, tensor_nbytes_v4
+
+    g = torch.Generator().manual_seed(701)
+    r, k = 16, 128
+    z = torch.randn(256, k, generator=g)
+    mix = torch.tril(torch.randn(k, k, generator=g) * 0.2 + torch.eye(k))
+    x = z @ mix.T
+    sigma = (x.T @ x) / x.shape[0]
+    w = torch.randn(r, k, generator=g)
+
+    qt0 = quantize_linear_v4(w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=0)
+    qt2 = quantize_linear_v4(w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=2)
+    e0 = float(((x.double() @ dequantize_v4(qt0).T) - (x.double() @ w.double().T)).pow(2).sum())
+    e2 = float(((x.double() @ dequantize_v4(qt2).T) - (x.double() @ w.double().T)).pow(2).sum())
+    assert e2 <= e0 + 1e-6
+
+    cb2 = codebook_fp16(2, "gauss_lm") * 1.07
+    cb3_pos = torch.tensor([0.22, 0.72, 1.31, 2.11], dtype=torch.float16)
+    cb3 = torch.cat([-cb3_pos.flip(0), cb3_pos])
+    cbt = {2: cb2, 3: cb3}
+    qt_custom = assemble_v4(
+        [
+            (torch.arange(0, 8), torch.zeros(8, k, dtype=torch.uint8), torch.ones(8, dtype=torch.float16)),
+            (torch.arange(8, 16), torch.ones(8, k, dtype=torch.uint8) * 5, torch.ones(8, dtype=torch.float16) * 0.5),
+        ],
+        row_nbits=torch.tensor([2] * 8 + [3] * 8, dtype=torch.uint8),
+        k=k,
+        codebook_tables=cbt,
+    )
+    assert tensor_nbytes_v4(qt_custom) > tensor_nbytes_v4(
+        assemble_v4(
+            [
+                (torch.arange(0, 8), torch.zeros(8, k, dtype=torch.uint8), torch.ones(8, dtype=torch.float16)),
+                (torch.arange(8, 16), torch.ones(8, k, dtype=torch.uint8) * 5, torch.ones(8, dtype=torch.float16) * 0.5),
+            ],
+            row_nbits=torch.tensor([2] * 8 + [3] * 8, dtype=torch.uint8),
+            k=k,
+        )
+    )
+    d = to_tensors_v4(qt_custom, "m.layers.0.proj")
+    assert "m.layers.0.proj.hi2v4_cb2" in d and "m.layers.0.proj.hi2v4_cb3" in d
+    qt_rt = from_tensors_v4(d, "m.layers.0.proj")
+    assert qt_rt.codebook_tables is not None
+    assert torch.equal(qt_rt.codebook_tables[2], cb2)
+    assert torch.equal(qt_rt.codebook_tables[3], cb3)
+    assert torch.allclose(dequantize_v4(qt_rt), dequantize_v4(qt_custom), atol=1e-12)

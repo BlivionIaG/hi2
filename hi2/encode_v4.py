@@ -114,31 +114,20 @@ def encode_rows_v4(
     return EncodedV4(codes=codes.to(torch.uint8), row_scale=row_scale, sse=sse)
 
 
-@torch.no_grad()
-def encode_rows_v4_gptq(
-    w_rot: torch.Tensor,
-    d: torch.Tensor,
-    u: torch.Tensor,
-    nbits: int,
-    codebook: str = "gauss_lm",
-    ls_steps: int = 2,
-    perm: torch.Tensor | None = None,
-) -> EncodedV4:
-    """Lazy-block GPTQ rounding in the ``1D FWHT-128`` domain with fixed ``fp16`` ``row_scale``."""
-    wb = w_rot.float()
+def _gptq_pass(
+    wb: torch.Tensor,
+    sc: torch.Tensor,
+    cb: torch.Tensor,
+    bounds: torch.Tensor,
+    u_dev: torch.Tensor,
+    perm: torch.Tensor | None,
+) -> torch.Tensor:
     k = wb.shape[1]
-    df = d.to(wb.device, dtype=torch.float32)
-    row_scale = fit_row_scale_v4(wb, df, nbits, codebook, ls_steps)
-    sc = row_scale.float()
     safe_sc = sc.clamp_min(1e-30)
     zero_mask = sc == 0
-    cb = codebook_fp16(nbits, codebook, wb.device).float()
-    bounds = 0.5 * (cb[:-1] + cb[1:])
-
     wc = wb.clone()
     if perm is not None:
         wc = wc[:, perm]
-    u_dev = u.to(wb.device, dtype=torch.float32)
     codes_work = torch.zeros_like(wc, dtype=torch.int64)
     for i1 in range(0, k, BLOCK_COLUMNS):
         i2 = min(i1 + BLOCK_COLUMNS, k)
@@ -160,11 +149,77 @@ def encode_rows_v4_gptq(
     if perm is not None:
         codes = torch.zeros_like(codes_work)
         codes[:, perm] = codes_work
-    else:
-        codes = codes_work
-    rec = (sc.unsqueeze(-1) * cb[codes]).to(torch.float16).float()
-    sse = (df * (rec - wb) ** 2).sum(-1)
-    return EncodedV4(codes=codes.to(torch.uint8), row_scale=row_scale, sse=sse)
+        return codes
+    return codes_work
+
+
+def _row_err(
+    rec: torch.Tensor, wb: torch.Tensor, df: torch.Tensor, hs_dev: torch.Tensor | None
+) -> torch.Tensor:
+    diff = rec - wb
+    if hs_dev is not None:
+        return ((diff @ hs_dev) * diff).sum(-1)
+    return (df * diff * diff).sum(-1)
+
+
+def _fit_scale_from_codes(
+    wb: torch.Tensor, df: torch.Tensor, c: torch.Tensor, prev_sc: torch.Tensor
+) -> torch.Tensor:
+    den = (df * c * c).sum(-1)
+    sc = torch.where(
+        den > 1e-30, (df * wb * c).sum(-1) / den.clamp_min(1e-30), prev_sc.float()
+    )
+    return sc.clamp(0.0, 65504.0).to(torch.float16)
+
+
+@torch.no_grad()
+def encode_rows_v4_gptq(
+    w_rot: torch.Tensor,
+    d: torch.Tensor,
+    u: torch.Tensor,
+    nbits: int,
+    codebook: str = "gauss_lm",
+    ls_steps: int = 2,
+    perm: torch.Tensor | None = None,
+    refine_passes: int = 0,
+    hs: torch.Tensor | None = None,
+) -> EncodedV4:
+    """Lazy-block GPTQ rounding in the ``1D FWHT-128`` domain with optional scale+GPTQ refinement."""
+    wb = w_rot.float()
+    df = d.to(wb.device, dtype=torch.float32)
+    if df.dim() == 1:
+        df = df.unsqueeze(0)
+    u_dev = u.to(wb.device, dtype=torch.float32)
+    hs_dev = hs.to(wb.device, dtype=torch.float32) if hs is not None else None
+    cb = codebook_fp16(nbits, codebook, wb.device).float()
+    bounds = 0.5 * (cb[:-1] + cb[1:])
+
+    best_sc = fit_row_scale_v4(wb, df, nbits, codebook, ls_steps)
+    best_codes = _gptq_pass(wb, best_sc.float(), cb, bounds, u_dev, perm)
+    best_rec = (best_sc.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+
+    if refine_passes > 0:
+        best_err = _row_err(best_rec, wb, df, hs_dev)
+        for _ in range(refine_passes):
+            sc_new = _fit_scale_from_codes(wb, df, cb[best_codes], best_sc)
+            codes_new = _gptq_pass(wb, sc_new.float(), cb, bounds, u_dev, perm)
+            rec_new = (sc_new.float().unsqueeze(-1) * cb[codes_new]).to(torch.float16).float()
+            err_new = _row_err(rec_new, wb, df, hs_dev)
+            keep = (sc_new > 0) & (err_new < best_err)
+            best_sc = torch.where(keep, sc_new, best_sc)
+            best_codes = torch.where(keep.unsqueeze(-1), codes_new, best_codes)
+            best_rec = torch.where(keep.unsqueeze(-1), rec_new, best_rec)
+            best_err = torch.where(keep, err_new, best_err)
+
+        sc_pol = _fit_scale_from_codes(wb, df, cb[best_codes], best_sc)
+        rec_pol = (sc_pol.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+        err_pol = _row_err(rec_pol, wb, df, hs_dev)
+        keep_p = (sc_pol > 0) & (err_pol < best_err)
+        best_sc = torch.where(keep_p, sc_pol, best_sc)
+        best_rec = torch.where(keep_p.unsqueeze(-1), rec_pol, best_rec)
+
+    sse = (df * (best_rec - wb) ** 2).sum(-1)
+    return EncodedV4(codes=best_codes.to(torch.uint8), row_scale=best_sc, sse=sse)
 
 
 @dataclass
@@ -280,6 +335,7 @@ def quantize_linear_v4(
     col_seed: int = SEED_COL,
     col_off: int = 0,
     ls_steps: int = 2,
+    refine_passes: int = 0,
 ) -> HI2V4Tensor:
     """Quantise a 2-D linear weight ``w[R, K]`` into an :class:`HI2V4Tensor`."""
     r, k = w.shape
@@ -297,16 +353,19 @@ def quantize_linear_v4(
     w_rot = rot_1d(wf, col_seed=col_seed, col_off=col_off)
 
     if sigma is not None:
-        hs = transform_sigma_v4(sigma.to(wf.device), cs16, col_seed=col_seed, col_off=col_off)
-        d = hs.diagonal().clone()
+        hs_orig = transform_sigma_v4(sigma.to(wf.device), cs16, col_seed=col_seed, col_off=col_off)
+        d = hs_orig.diagonal().clone()
         perm = torch.argsort(d, descending=True) if act_order else None
-        if perm is not None:
-            hs = hs[perm][:, perm]
-        u = inverse_factor(hs, damp)
+        hs_perm = hs_orig[perm][:, perm] if perm is not None else hs_orig
+        u = inverse_factor(hs_perm, damp)
+        hs_for_refine = hs_orig if refine_passes > 0 else None
+        if hs_for_refine is not hs_perm:
+            del hs_perm
     else:
         d = torch.ones(k, dtype=torch.float32, device=wf.device)
         u = None
         perm = None
+        hs_for_refine = None
 
     nb = row_nbits.to(torch.int64).cpu()
     pieces = []
@@ -314,7 +373,17 @@ def quantize_linear_v4(
         rows = (nb == nbits).nonzero().flatten()
         wr = w_rot[rows.to(w_rot.device)]
         if u is not None:
-            enc = encode_rows_v4_gptq(wr, d, u, nbits, codebook, ls_steps, perm=perm)
+            enc = encode_rows_v4_gptq(
+                wr,
+                d,
+                u,
+                nbits,
+                codebook,
+                ls_steps,
+                perm=perm,
+                refine_passes=refine_passes,
+                hs=hs_for_refine,
+            )
         else:
             enc = encode_rows_v4(wr, d, nbits, codebook, ls_steps)
         pieces.append((rows, enc.codes, enc.row_scale))
@@ -327,3 +396,124 @@ def quantize_linear_v4(
         col_seed=col_seed,
         col_off=col_off,
     )
+
+
+def smoothing_scale_v4(diag: torch.Tensor, alpha: float) -> torch.Tensor | None:
+    """``s_j = (E[x_j^2] / geomean(E[x^2]))**(alpha / 2)`` clamped to ``[0.05, 20.0]`` as ``fp16``."""
+    if alpha <= 0:
+        return None
+    d = diag.float().clamp_min(1e-12)
+    s = (d / d.log().mean().exp()).pow(alpha / 2.0).clamp(0.05, 20.0)
+    return s.to(torch.float16).cpu()
+
+
+@torch.no_grad()
+def probe_sensitivity_v4(
+    model: torch.nn.Module,
+    tables: dict[str, TensorTableV4],
+    diags: dict[str, torch.Tensor],
+    ids: torch.Tensor,
+    dev: torch.device,
+    ref_nbits: int = 2,
+    floor: float = 0.05,
+    batch: int = 2,
+    skip_prefix: bool = True,
+    log=print,
+) -> dict[str, float]:
+    """Single-tensor perturbation KL sensitivity probe for HI2 v4.0 (normalised to median 1)."""
+    from .format_v4 import dequantize_v4
+    from .layerwise import find_layers
+    from .sensitivity import _layer_index, _Replay
+
+    model.to(dev)
+    model.eval()
+    params = {f"{n}.weight": m.weight for n, m in model.named_modules() if hasattr(m, "weight") and f"{n}.weight" in tables}
+    ids_d = ids.to(dev)
+    chunks = [ids_d[i : i + batch] for i in range(0, ids_d.shape[0], batch)]
+    try:
+        layers = find_layers(model)[1]
+    except ValueError:
+        layers = None
+
+    replay: list[dict[int, object]] = [dict() for _ in chunks]
+    hooks = []
+    calls = [0] * (len(layers) if layers is not None else 0)
+    current = [0]
+    if skip_prefix and layers is not None:
+        for li, layer in enumerate(layers):
+
+            def keep(_m, _a, out, li=li):
+                replay[current[0]][li] = out
+                calls[li] += 1
+
+            hooks.append(layer.register_forward_hook(keep))
+
+    ref = []
+    for ci, c in enumerate(chunks):
+        current[0] = ci
+        lg = model(c, use_cache=False).logits.float()
+        ref.append(torch.log_softmax(lg, -1).half())
+        del lg
+    for h in hooks:
+        h.remove()
+    replaying = bool(hooks) and (max(calls) <= len(chunks))
+
+    def kl(first_layer: int) -> float:
+        total, n = 0.0, 0
+        start = first_layer if replaying else 0
+        saved = []
+        for ci, c in enumerate(chunks):
+            for li in range(start):
+                if ci == 0:
+                    saved.append(layers[li])
+                layers[li] = _Replay(saved[li], replay[ci][li])
+            lq = torch.log_softmax(model(c, use_cache=False).logits.float(), -1)
+            lr = ref[ci].float()
+            total += float((lr.exp() * (lr - lq)).sum().item())
+            n += lr.shape[0] * lr.shape[1]
+        for li, layer in enumerate(saved):
+            layers[li] = layer
+        return total / max(n, 1)
+
+    raw: list[tuple[str, float, float]] = []
+    t_names = [n for n in tables if n in params]
+    for k_i, name in enumerate(t_names):
+        tbl = tables[name]
+        p = params[name]
+        orig = p.data.clone()
+        ci = tbl.candidates.index(ref_nbits) if ref_nbits in tbl.candidates else 0
+        nb = tbl.candidates[ci]
+        wf = orig.float()
+        if tbl.col_scale is not None:
+            wf = wf * tbl.col_scale.to(dev, dtype=torch.float32)
+        w_rot = rot_1d(wf)
+        d = diags[name].to(dev)
+        enc = encode_rows_v4(w_rot, d, nb, tbl.codebook)
+        r = orig.shape[0]
+        rows = torch.arange(r, device=dev)
+        rn = torch.full((r,), nb, dtype=torch.uint8)
+        qt = assemble_v4(
+            [(rows, enc.codes, enc.row_scale)],
+            row_nbits=rn,
+            k=orig.shape[1],
+            codebook=tbl.codebook,
+            col_scale=tbl.col_scale,
+        )
+        p.data.copy_(dequantize_v4(qt, dev).to(orig.dtype))
+        dkl = max(kl(_layer_index(name)), 0.0)
+        p.data.copy_(orig)
+        rel = float(tbl.sse[ci].sum().item()) / max(tbl.energy, 1e-30)
+        raw.append((name, dkl, rel))
+        if (k_i + 1) % 40 == 0 or k_i + 1 == len(t_names):
+            log(f"sensitivity v4 {k_i + 1}/{len(t_names)}: {name} dKL={dkl:.2e} rel_err={rel:.3f}")
+
+    s_raw = [dkl / max(rel, 1e-12) for _, dkl, rel in raw]
+    vals = sorted(v for v in s_raw if v > 0)
+    med = vals[len(vals) // 2] if vals else 1.0
+    model.cpu()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    return {
+        name: max(sv / med, floor) if med > 0 else 1.0
+        for (name, _, _), sv in zip(raw, s_raw)
+    }

@@ -24,6 +24,7 @@ import contextlib
 import gc
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -34,8 +35,8 @@ from torch.utils.checkpoint import checkpoint
 from .format_v4 import (
     HI2V4Tensor,
     assemble_v4,
-    codebook_fp16,
     dequantize_v4,
+    effective_codebook_fp16,
     unpack_codes_v4,
 )
 from .pinned import PinnedWindow, module_to_device, module_to_host
@@ -58,6 +59,25 @@ from .transform import TILE, _col_signs, hadamard, rot_1d
 
 FP16_MAX = 65504.0
 SCALE_MULT_MAX = 100.0
+CODEBOOK_MAX = 16.0
+COL_SCALE_MIN = 0.05
+COL_SCALE_MAX = 20.0
+
+
+@dataclass
+class V4QadOptions:
+    """Optional HI2 v4.1 trainable degrees of freedom for QAD and Final-KL."""
+
+    train_codebook: bool = False
+    lr_cb: float = 5e-3
+    final_lr_cb: float = 5e-3
+    train_col_scale: bool = False
+    lr_cs: float = 1e-3
+    final_lr_cs: float = 1e-3
+    final_code_flips: bool = False
+    final_lr_code: float = 2e-3
+    final_code_wd: float = 1e-2
+    final_max_shift: float = 1.5
 
 
 def _unrot_1d_fast(
@@ -78,25 +98,42 @@ def _max_scale_mult(base_scale: torch.Tensor) -> torch.Tensor:
 
 
 class _GroupV4(nn.Module):
-    """Rows sharing one ``nbits``: trainable per-row ``fp16`` scale multipliers."""
+    """Rows sharing one ``nbits``: trainable row scale multipliers and optional fp16 codebook."""
 
     def __init__(
         self,
         rows: torch.Tensor,
         nbits: int,
-        codebook: str,
+        cb_init: torch.Tensor,
         base_scale: torch.Tensor,
+        train_codebook: bool = False,
     ):
         super().__init__()
         self.nbits = int(nbits)
-        cb = codebook_fp16(self.nbits, codebook).float()
+        cb_f = cb_init.float()
         self.register_buffer("rows", rows.to(torch.int64))
-        self.register_buffer("cb", cb)
-        self.register_buffer("bounds", 0.5 * (cb[:-1] + cb[1:]))
+        self.register_buffer("cb", cb_f)
         self.register_buffer("base_scale", base_scale.float())
         self.scale_mult = nn.Parameter(
             torch.ones(rows.numel(), dtype=torch.float32)
         )
+        if train_codebook:
+            init_p = cb_f[4:].clone() if self.nbits == 3 else cb_f.clone()
+            self.cb_param: nn.Parameter | None = nn.Parameter(init_p)
+        else:
+            self.cb_param = None
+
+    def codebook_fp16_and_ste(self, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.cb_param is None:
+            return self.cb, self.cb
+        if self.nbits == 3:
+            pos = self.cb_param.clamp(1e-4, CODEBOOK_MAX)
+            cb_c = torch.cat([-pos.flip(0), pos])
+        else:
+            cb_c = self.cb_param.clamp(-CODEBOOK_MAX, CODEBOOK_MAX)
+        cb_q = cb_c.detach().to(torch.float16).float()
+        cb_h = _ste(cb_q, cb_c) if grad else cb_q
+        return cb_q, cb_h
 
     def scale_fp16_and_ste(self, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
         sc_c = (self.base_scale * self.scale_mult).clamp(0.0, FP16_MAX)
@@ -108,11 +145,17 @@ class _GroupV4(nn.Module):
     def project(self) -> None:
         max_mult = _max_scale_mult(self.base_scale)
         self.scale_mult.clamp_(torch.zeros_like(max_mult), max_mult)
+        if self.cb_param is not None:
+            if self.nbits == 3:
+                self.cb_param.clamp_(1e-4, CODEBOOK_MAX)
+            else:
+                self.cb_param.clamp_(-CODEBOOK_MAX, CODEBOOK_MAX)
+            self.cb_param.copy_(self.cb_param.sort().values)
 
 
 class FakeQuantLinearV4(nn.Module):
-    """Exact HI2 v4.0 decode as a differentiable function of float32 latents
-    (stored ``1D FWHT-128`` basis) and per-row ``fp16`` scale multipliers.
+    """Exact HI2 v4.0/v4.1 decode as a differentiable function of float32 latents,
+    per-row ``fp16`` scale multipliers, and optional trainable codebooks / ``col_scale``.
 
     Duck-type compatible with :func:`hi2.qad.train_layer`.
     """
@@ -123,12 +166,14 @@ class FakeQuantLinearV4(nn.Module):
         t0: HI2V4Tensor,
         init: str = "weights",
         units: str = "step",
+        v4_opts: V4QadOptions | None = None,
     ):
         super().__init__()
         if init not in ("ptq", "weights"):
             raise ValueError(f"init must be 'ptq' or 'weights', got {init!r}")
         if units not in ("abs", "step"):
             raise ValueError(f"units must be 'abs' or 'step', got {units!r}")
+        opts = v4_opts or V4QadOptions()
         r, k = t0.shape
         if k % TILE:
             raise ValueError(f"K={k} must be a multiple of {TILE}")
@@ -136,13 +181,22 @@ class FakeQuantLinearV4(nn.Module):
         self.codebook = t0.codebook
         self.col_seed = int(t0.col_seed)
         self.col_off = int(t0.col_off)
+        self.train_codebook = bool(opts.train_codebook)
+        self.train_col_scale = bool(opts.train_col_scale)
+        self._has_init_cbt = t0.codebook_tables is not None
+
         cs = t0.col_scale
-        self.has_scale = cs is not None
-        self.register_buffer("row_nbits", t0.row_nbits.clone())
-        self.register_buffer(
-            "col_scale",
-            cs.clone() if cs is not None else torch.ones(0, dtype=torch.float16),
-        )
+        self.has_scale = (cs is not None) or self.train_col_scale
+        if self.has_scale:
+            base_cs = cs.clone().to(torch.float16) if cs is not None else torch.ones(k, dtype=torch.float16)
+            self.register_buffer("col_scale", base_cs)
+            self.cs_mult: nn.Parameter | None = (
+                nn.Parameter(torch.ones(k, dtype=torch.float32)) if self.train_col_scale else None
+            )
+        else:
+            self.register_buffer("col_scale", torch.ones(0, dtype=torch.float16))
+            self.cs_mult = None
+
         self.register_buffer("h128", hadamard(TILE, dtype=torch.float32))
         self.register_buffer(
             "dr",
@@ -152,13 +206,21 @@ class FakeQuantLinearV4(nn.Module):
         )
 
         nb = t0.row_nbits.to(torch.int64)
+        self.register_buffer("row_nbits", t0.row_nbits.clone())
         groups: list[_GroupV4] = []
         v = torch.zeros(r, k, dtype=torch.float32) if init == "ptq" else None
         for nbits in sorted(set(nb.tolist())):
             rows = (nb == nbits).nonzero().flatten()
             if rows.numel() == 0:
                 continue
-            grp = _GroupV4(rows, nbits, self.codebook, t0.row_scale[rows])
+            cb_init = effective_codebook_fp16(t0, nbits)
+            grp = _GroupV4(
+                rows,
+                nbits,
+                cb_init,
+                t0.row_scale[rows],
+                train_codebook=self.train_codebook,
+            )
             groups.append(grp)
             if v is not None:
                 wr = (k * nbits) // 32
@@ -189,17 +251,37 @@ class FakeQuantLinearV4(nn.Module):
             self.latent = nn.Parameter(v.clone().contiguous())
 
     def param_groups(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-        return [self.latent], [g.scale_mult for g in self.groups]
+        aux = [g.scale_mult for g in self.groups]
+        for g in self.groups:
+            if g.cb_param is not None:
+                aux.append(g.cb_param)
+        if self.cs_mult is not None:
+            aux.append(self.cs_mult)
+        return [self.latent], aux
+
+    def _col_scale_fp16_and_ste(self, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        base = self.col_scale.float()
+        if self.cs_mult is None:
+            return base, base
+        cs_c = (base * self.cs_mult).clamp(COL_SCALE_MIN, COL_SCALE_MAX)
+        cs_q = cs_c.detach().to(torch.float16).float()
+        cs_h = _ste(cs_q, cs_c) if grad else cs_q
+        return cs_q, cs_h
 
     @torch.no_grad()
     def project(self) -> None:
         for g in self.groups:
             g.project()
+        if self.cs_mult is not None:
+            base = self.col_scale.float().clamp_min(1e-12)
+            self.cs_mult.clamp_(COL_SCALE_MIN / base, COL_SCALE_MAX / base)
 
     def _group(
         self, g: _GroupV4, grad: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         sc_q, sc_h = g.scale_fp16_and_ste(grad)
+        cb_q, cb_h = g.codebook_fp16_and_ste(grad)
+        bounds = 0.5 * (cb_q[:-1] + cb_q[1:])
         v = self.latent[g.rows]
         if self.step_units:
             v = v * self.unit[g.rows]
@@ -209,15 +291,15 @@ class FakeQuantLinearV4(nn.Module):
         safe_sc = torch.where(zero, torch.ones_like(sc_h), sc_h)
         z = v / safe_sc.unsqueeze(-1)
         with torch.no_grad():
-            q = torch.bucketize(z.detach(), g.bounds)
+            q = torch.bucketize(z.detach(), bounds)
             q = torch.where(zero.unsqueeze(-1), torch.zeros_like(q), q)
-            cb_q = g.cb[q]
-            val = (sc_q.unsqueeze(-1) * cb_q).to(torch.float16).float()
+            val = (sc_q.unsqueeze(-1) * cb_q[q]).to(torch.float16).float()
         if grad:
-            zc = z.clamp(float(g.cb[0]), float(g.cb[-1]))
-            y = sc_h.unsqueeze(-1) * _ste(cb_q, zc)
+            zc = z.clamp(float(cb_q[0]), float(cb_q[-1]))
+            cb_ste = cb_h[q] + (zc - zc.detach())
+            y = sc_h.unsqueeze(-1) * cb_ste
             val = _ste(val, y)
-        return val, q, sc_q.to(torch.float16)
+        return val, q, sc_q.to(torch.float16), cb_q.to(torch.float16)
 
     def stored(self, grad: bool = True) -> torch.Tensor:
         parts = [self._group(g, grad)[0] for g in self.groups]
@@ -226,7 +308,8 @@ class FakeQuantLinearV4(nn.Module):
     def forward(self) -> torch.Tensor:
         w = _unrot_1d_fast(self.stored(True), self.h128, self.dr)
         if self.has_scale:
-            w = w / self.col_scale.float()
+            _, cs_h = self._col_scale_fp16_and_ste(True)
+            w = w / cs_h
         return w
 
     @torch.no_grad()
@@ -235,27 +318,43 @@ class FakeQuantLinearV4(nn.Module):
             (lambda t: stager.to_host(t)) if stager is not None else (lambda t: t.cpu())
         )
         pieces = []
+        cbt: dict[int, torch.Tensor] = {}
+        keep_cbt = self.train_codebook or self._has_init_cbt
         for g in self.groups:
-            _, q, sc16 = self._group(g, False)
+            _, q, sc16, cb16 = self._group(g, False)
             pieces.append(
                 (to_host(g.rows), to_host(q.to(torch.uint8)), to_host(sc16))
             )
+            if keep_cbt:
+                cbt[g.nbits] = to_host(cb16)
+        cs_out = None
+        if self.has_scale:
+            cs_q, _ = self._col_scale_fp16_and_ste(False)
+            cs_out = to_host(cs_q.to(torch.float16))
         return assemble_v4(
             pieces,
             row_nbits=to_host(self.row_nbits),
             k=self.shape[1],
             codebook=self.codebook,
-            col_scale=to_host(self.col_scale) if self.has_scale else None,
+            col_scale=cs_out,
             col_seed=self.col_seed,
             col_off=self.col_off,
+            codebook_tables=cbt or None,
         )
 
 
 class ScaleLinearV4(nn.Module):
-    """Quantized HI2 v4.0 Linear with frozen packed codes and trainable row scales."""
+    """Quantized HI2 v4.0/v4.1 Linear for Final-KL with trainable scales and optional
+    trainable codebooks, trainable ``col_scale``, and sparse STE code flips."""
 
-    def __init__(self, t: HI2V4Tensor, bias: torch.Tensor | None = None):
+    def __init__(
+        self,
+        t: HI2V4Tensor,
+        bias: torch.Tensor | None = None,
+        v4_opts: V4QadOptions | None = None,
+    ):
         super().__init__()
+        opts = v4_opts or V4QadOptions()
         r, k = t.shape
         if k % TILE:
             raise ValueError(f"K={k} must be a multiple of {TILE}")
@@ -263,12 +362,27 @@ class ScaleLinearV4(nn.Module):
         self.codebook = t.codebook
         self.col_seed = int(t.col_seed)
         self.col_off = int(t.col_off)
-        self.has_scale = t.col_scale is not None
-        self.register_buffer("row_nbits", t.row_nbits.clone())
-        self.register_buffer(
-            "col_scale",
-            t.col_scale.float() if self.has_scale else torch.ones(0, dtype=torch.float32),
-        )
+        self.train_codebook = bool(opts.train_codebook)
+        self.train_col_scale = bool(opts.train_col_scale)
+        self.final_code_flips = bool(opts.final_code_flips)
+        self.max_shift = float(opts.final_max_shift)
+        self._has_init_cbt = t.codebook_tables is not None
+
+        self.has_scale = (t.col_scale is not None) or self.train_col_scale
+        if self.has_scale:
+            base_cs = (
+                t.col_scale.float()
+                if t.col_scale is not None
+                else torch.ones(k, dtype=torch.float32)
+            )
+            self.register_buffer("col_scale", base_cs)
+            self.cs_mult: nn.Parameter | None = (
+                nn.Parameter(torch.ones(k, dtype=torch.float32)) if self.train_col_scale else None
+            )
+        else:
+            self.register_buffer("col_scale", torch.ones(0, dtype=torch.float32))
+            self.cs_mult = None
+
         self.register_buffer("h128", hadamard(TILE, dtype=torch.float32))
         self.register_buffer(
             "dr",
@@ -278,8 +392,11 @@ class ScaleLinearV4(nn.Module):
         )
 
         nb = t.row_nbits.to(torch.int64)
+        self.register_buffer("row_nbits", t.row_nbits.clone())
         self.cfgs: list[int] = []
         mults: list[nn.Parameter] = []
+        cb_params: list[nn.Parameter | None] = []
+        code_deltas: list[nn.Parameter] = []
         rows_all: list[torch.Tensor] = []
         for i, nbits in enumerate(sorted(set(nb.tolist()))):
             rows = (nb == nbits).nonzero().flatten()
@@ -289,12 +406,33 @@ class ScaleLinearV4(nn.Module):
             widx = t.code_off[rows].to(torch.int64).unsqueeze(1) + torch.arange(wr)
             self.register_buffer(f"codes{i}", t.codes[widx].contiguous())
             self.register_buffer(f"rows{i}", rows.to(torch.int64))
-            self.register_buffer(f"cb{i}", codebook_fp16(nbits, self.codebook).float())
+            cb_init = effective_codebook_fp16(t, nbits).float()
+            self.register_buffer(f"cb{i}", cb_init)
+            self.register_buffer(
+                f"mean_step{i}", (cb_init[1:] - cb_init[:-1]).mean()
+            )
             self.register_buffer(f"base_scale{i}", t.row_scale[rows].float())
             mults.append(nn.Parameter(torch.ones(rows.numel(), dtype=torch.float32)))
+            if self.train_codebook:
+                init_p = cb_init[4:].clone() if nbits == 3 else cb_init.clone()
+                cb_params.append(nn.Parameter(init_p))
+            else:
+                cb_params.append(None)
+            if self.final_code_flips:
+                code_deltas.append(
+                    nn.Parameter(torch.zeros(rows.numel(), k, dtype=torch.float32))
+                )
             rows_all.append(rows)
             self.cfgs.append(int(nbits))
         self.scale_mult = nn.ParameterList(mults)
+        self.cb_params = nn.ParameterList([p for p in cb_params if p is not None])
+        self._cb_param_idx: dict[int, int] = {}
+        idx_c = 0
+        for gi, p in enumerate(cb_params):
+            if p is not None:
+                self._cb_param_idx[gi] = idx_c
+                idx_c += 1
+        self.code_delta = nn.ParameterList(code_deltas)
         self.register_buffer("inv_perm", torch.argsort(torch.cat(rows_all)))
         self.bias = None if bias is None else nn.Parameter(bias, requires_grad=False)
 
@@ -307,30 +445,94 @@ class ScaleLinearV4(nn.Module):
         sc_q = sc_c.detach().to(torch.float16).float()
         return sc_q, _ste(sc_q, sc_c)
 
+    def _codebook(self, i: int, grad: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        if i not in self._cb_param_idx:
+            cb = getattr(self, f"cb{i}")
+            return cb, cb
+        p = self.cb_params[self._cb_param_idx[i]]
+        if self.cfgs[i] == 3:
+            pos = p.clamp(1e-4, CODEBOOK_MAX)
+            cb_c = torch.cat([-pos.flip(0), pos])
+        else:
+            cb_c = p.clamp(-CODEBOOK_MAX, CODEBOOK_MAX)
+        cb_q = cb_c.detach().to(torch.float16).float()
+        return cb_q, (_ste(cb_q, cb_c) if grad else cb_q)
+
+    def _col_scale(self, grad: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        base = self.col_scale.float()
+        if self.cs_mult is None:
+            return base, base
+        cs_c = (base * self.cs_mult).clamp(COL_SCALE_MIN, COL_SCALE_MAX)
+        cs_q = cs_c.detach().to(torch.float16).float()
+        return cs_q, (_ste(cs_q, cs_c) if grad else cs_q)
+
     @torch.no_grad()
     def project(self) -> None:
         for i in range(len(self.cfgs)):
             base = getattr(self, f"base_scale{i}")
             max_mult = _max_scale_mult(base)
             self.scale_mult[i].clamp_(torch.zeros_like(max_mult), max_mult)
+            if i in self._cb_param_idx:
+                p = self.cb_params[self._cb_param_idx[i]]
+                if self.cfgs[i] == 3:
+                    p.clamp_(1e-4, CODEBOOK_MAX)
+                else:
+                    p.clamp_(-CODEBOOK_MAX, CODEBOOK_MAX)
+                p.copy_(p.sort().values)
+            if self.final_code_flips:
+                self.code_delta[i].clamp_(-self.max_shift, self.max_shift)
+        if self.cs_mult is not None:
+            base = self.col_scale.float().clamp_min(1e-12)
+            self.cs_mult.clamp_(COL_SCALE_MIN / base, COL_SCALE_MAX / base)
+
+    def _group_codes(self, i: int, cb_q: torch.Tensor, cb_h: torch.Tensor, grad: bool):
+        q0 = self.codes_u8(i).to(torch.int64)
+        if not self.final_code_flips:
+            return q0, q0, None
+        step = getattr(self, f"mean_step{i}")
+        delta = self.code_delta[i] if grad else self.code_delta[i].detach()
+        z_cont = cb_h[q0] + delta * step
+        bounds = 0.5 * (cb_q[:-1] + cb_q[1:])
+        with torch.no_grad():
+            q = torch.bucketize(z_cont.detach(), bounds)
+        return q, q0, z_cont
+
+    @torch.no_grad()
+    def flipped_codes(self) -> tuple[int, int]:
+        if not self.final_code_flips:
+            tot = sum(int(self.shape[1]) * getattr(self, f"rows{i}").numel() for i in range(len(self.cfgs)))
+            return 0, tot
+        changed = 0
+        total = 0
+        for i in range(len(self.cfgs)):
+            cb_q, cb_h = self._codebook(i, grad=False)
+            q, q0, _ = self._group_codes(i, cb_q, cb_h, grad=False)
+            changed += int((q != q0).sum())
+            total += q0.numel()
+        return changed, total
 
     def stored(self) -> torch.Tensor:
         parts = []
         for i in range(len(self.cfgs)):
-            cb = getattr(self, f"cb{i}")
-            q = self.codes_u8(i).to(torch.int64)
+            cb_q, cb_h = self._codebook(i, grad=True)
             sc_q, sc_h = self._scales(i)
-            cb_q = cb[q]
+            q, _, z_cont = self._group_codes(i, cb_q, cb_h, grad=True)
             with torch.no_grad():
-                val = (sc_q.unsqueeze(-1) * cb_q).to(torch.float16).float()
-            y = sc_h.unsqueeze(-1) * cb_q
+                val = (sc_q.unsqueeze(-1) * cb_q[q]).to(torch.float16).float()
+            if z_cont is not None:
+                zc = z_cont.clamp(float(cb_q[0]), float(cb_q[-1]))
+                cb_ste = cb_h[q] + (zc - zc.detach())
+            else:
+                cb_ste = cb_h[q]
+            y = sc_h.unsqueeze(-1) * cb_ste
             parts.append(_ste(val, y))
         return torch.cat(parts)[self.inv_perm]
 
     def weight(self) -> torch.Tensor:
         w = _unrot_1d_fast(self.stored(), self.h128, self.dr)
         if self.has_scale:
-            w = w / self.col_scale
+            _, cs_h = self._col_scale(grad=True)
+            w = w / cs_h
         return w
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -343,25 +545,34 @@ class ScaleLinearV4(nn.Module):
             (lambda t: stager.to_host(t)) if stager is not None else (lambda t: t.cpu())
         )
         pieces = []
-        for i in range(len(self.cfgs)):
+        cbt: dict[int, torch.Tensor] = {}
+        keep_cbt = self.train_codebook or self._has_init_cbt
+        for i, nbits in enumerate(self.cfgs):
             sc_q, _ = self._scales(i)
+            cb_q, cb_h = self._codebook(i, grad=False)
+            q, _, _ = self._group_codes(i, cb_q, cb_h, grad=False)
             pieces.append(
                 (
                     to_host(getattr(self, f"rows{i}")),
-                    to_host(self.codes_u8(i)),
+                    to_host(q.to(torch.uint8)),
                     to_host(sc_q.to(torch.float16)),
                 )
             )
+            if keep_cbt:
+                cbt[nbits] = to_host(cb_q.to(torch.float16))
+        cs_out = None
+        if self.has_scale:
+            cs_q, _ = self._col_scale(grad=False)
+            cs_out = to_host(cs_q.to(torch.float16))
         return assemble_v4(
             pieces,
             row_nbits=to_host(self.row_nbits),
             k=self.shape[1],
             codebook=self.codebook,
-            col_scale=to_host(self.col_scale.to(torch.float16))
-            if self.has_scale
-            else None,
+            col_scale=cs_out,
             col_seed=self.col_seed,
             col_off=self.col_off,
+            codebook_tables=cbt or None,
         )
 
 
@@ -389,6 +600,7 @@ def fake_quants_v4(
     inits: dict[str, HI2V4Tensor],
     qc: QadConfig,
     wstager: PinnedWindow,
+    v4_opts: V4QadOptions | None = None,
 ) -> tuple[dict[str, FakeQuantLinearV4], dict[str, FakeQuantLinearV4] | None]:
     """Create training ``FakeQuantLinearV4`` modules and optional PTQ fallbacks."""
 
@@ -396,7 +608,9 @@ def fake_quants_v4(
         return wstager.to_host(layer.get_submodule(name).weight.detach().float())
 
     fq = {
-        name: FakeQuantLinearV4(weight(name), inits[name], qc.init, qc.latent_units)
+        name: FakeQuantLinearV4(
+            weight(name), inits[name], qc.init, qc.latent_units, v4_opts=v4_opts
+        )
         for name in names
     }
     fb = None
@@ -424,6 +638,7 @@ def qad_layerwise_v4(
     limit_layers: int | None = None,
     log=print,
     qdir: Path | None = None,
+    v4_opts: V4QadOptions | None = None,
 ) -> QadResult:
     """Layer-wise QAD for HI2 v4.0 tensors, mirroring :func:`hi2.qad.qad_layerwise`."""
     from .checkpoint import is_eligible
@@ -491,7 +706,9 @@ def qad_layerwise_v4(
             tl = time.time()
             layer_inits = {nm: inits[ckpt] for nm, ckpt in linears.items()}
             if li in train_set and linears:
-                fq, fb = fake_quants_v4(layer, list(linears), layer_inits, qc, wstager)
+                fq, fb = fake_quants_v4(
+                    layer, list(linears), layer_inits, qc, wstager, v4_opts=v4_opts
+                )
                 info = train_layer(
                     layer,
                     fq,
@@ -584,12 +801,14 @@ def final_kl_v4(
     resolve,
     log=print,
     head_inputs: torch.Tensor | None = None,
+    v4_opts: V4QadOptions | None = None,
 ) -> tuple[dict[str, HI2V4Tensor], dict[str, torch.Tensor], dict]:
-    """Whole-network logit-KL distillation over HI2 v4.0 row scales and norms."""
+    """Whole-network logit-KL distillation over HI2 v4.0/v4.1 scales, codebooks, smoothing, and code flips."""
     from .finalkl import _checkpointed, _head_input, _kl_loss, _logits_fn
     from .layerwise import find_layers
     from .sensitivity import shard_layers
 
+    opts = v4_opts or V4QadOptions()
     devs = [devs] if isinstance(devs, torch.device) else list(devs)
     dev, last = devs[0], devs[-1]
 
@@ -630,7 +849,7 @@ def final_kl_v4(
             ckpt = resolve(f"{name}.weight")
             if ckpt in tensors:
                 b = mod.bias.detach().float() if mod.bias is not None else None
-                sl = ScaleLinearV4(tensors[ckpt], b)
+                sl = ScaleLinearV4(tensors[ckpt], b, v4_opts=opts)
                 model.set_submodule(name, sl)
                 mods[ckpt] = sl
 
@@ -656,6 +875,42 @@ def final_kl_v4(
                 scale_pairs.append((base, mult))
                 scale_p.append(mult)
         groups.append({"params": scale_p, "lr": qc.final_lr_p})
+    cb_p: list[nn.Parameter] = []
+    cb_init_ref: list[tuple[ScaleLinearV4, int, torch.Tensor]] = []
+    if opts.train_codebook:
+        for m in mods.values():
+            for i in range(len(m.cfgs)):
+                if i in m._cb_param_idx:
+                    p = m.cb_params[m._cb_param_idx[i]]
+                    p.requires_grad_(True)
+                    cb_p.append(p)
+                    cb_init_ref.append((m, i, getattr(m, f"cb{i}").to(torch.float16).cpu().clone()))
+        if cb_p:
+            groups.append({"params": cb_p, "lr": opts.final_lr_cb})
+    cs_p: list[nn.Parameter] = []
+    cs_init_ref: list[tuple[ScaleLinearV4, torch.Tensor]] = []
+    if opts.train_col_scale:
+        for m in mods.values():
+            if m.cs_mult is not None:
+                m.cs_mult.requires_grad_(True)
+                cs_p.append(m.cs_mult)
+                cs_init_ref.append((m, m.col_scale.to(torch.float16).cpu().clone()))
+        if cs_p:
+            groups.append({"params": cs_p, "lr": opts.final_lr_cs})
+    code_p: list[nn.Parameter] = []
+    if opts.final_code_flips:
+        for m in mods.values():
+            for d_p in m.code_delta:
+                d_p.requires_grad_(True)
+                code_p.append(d_p)
+        if code_p:
+            groups.append(
+                {
+                    "params": code_p,
+                    "lr": opts.final_lr_code,
+                    "weight_decay": opts.final_code_wd,
+                }
+            )
     if qc.final_norms and norms:
         for p in norms.values():
             p.data = p.data.float()
@@ -807,6 +1062,28 @@ def final_kl_v4(
                 out_d[ckpt] = p.detach().to(torch.float16).cpu()
     note_peaks()
     kept_sc = sc_stats()
+    flipped_info = None
+    if opts.final_code_flips:
+        ch_c = sum(m.flipped_codes()[0] for m in mods.values())
+        tot_c = sum(m.flipped_codes()[1] for m in mods.values())
+        flipped_info = {"count": ch_c, "values": tot_c, "share": ch_c / tot_c if tot_c else 0.0}
+    changed_cb = None
+    if opts.train_codebook and cb_init_ref:
+        ch_cb, tot_cb = 0, 0
+        for m, gi, init_cb in cb_init_ref:
+            cur_cb = m._codebook(gi, grad=False)[0].to(torch.float16).cpu()
+            ch_cb += int((cur_cb != init_cb).sum())
+            tot_cb += cur_cb.numel()
+        changed_cb = {"count": ch_cb, "values": tot_cb, "share": ch_cb / tot_cb if tot_cb else 0.0}
+    changed_cs = None
+    if opts.train_col_scale and cs_init_ref:
+        ch_cs, tot_cs = 0, 0
+        for m, init_cs in cs_init_ref:
+            cur_cs = m._col_scale(grad=False)[0].to(torch.float16).cpu()
+            ch_cs += int((cur_cs != init_cs).sum())
+            tot_cs += cur_cs.numel()
+        changed_cs = {"count": ch_cs, "values": tot_cs, "share": ch_cs / tot_cs if tot_cs else 0.0}
+
     info = {
         "val_before": v0,
         "val_after": best,
@@ -818,13 +1095,23 @@ def final_kl_v4(
         "gpu_peak_gib": max(peak) if on_gpu else None,
         "gpu_peak_gib_per_device": [round(x, 2) for x in peak] if on_gpu else None,
         "changed_scales": kept_sc,
+        **({"flipped_codes": flipped_info} if flipped_info is not None else {}),
+        **({"changed_codebooks": changed_cb} if changed_cb is not None else {}),
+        **({"changed_col_scales": changed_cs} if changed_cs is not None else {}),
         "trace": trace,
         "evals": evals,
         "steps_log": steps_log,
     }
+    extra_log = ""
+    if flipped_info is not None:
+        extra_log += f", codes flipped {flipped_info['count']:,}/{flipped_info['values']:,}"
+    if changed_cb is not None:
+        extra_log += f", cb changed {changed_cb['count']:,}/{changed_cb['values']:,}"
+    if changed_cs is not None:
+        extra_log += f", cs changed {changed_cs['count']:,}/{changed_cs['values']:,}"
     log(
         f"final KL v4: held-out KL {v0:.4f} -> {best:.4f} ({100 * (best / max(v0, 1e-30) - 1):+.1f}%), "
-        f"kept {info['kept']} (step {best_step}), scales changed {kept_sc['count']:,}/{kept_sc['values']:,}, "
-        f"{info['seconds'] / 60:.1f} min"
+        f"kept {info['kept']} (step {best_step}), scales changed {kept_sc['count']:,}/{kept_sc['values']:,}"
+        f"{extra_log}, {info['seconds'] / 60:.1f} min"
     )
     return out_t, out_d, info
