@@ -365,6 +365,11 @@ def build_stack_v4(experts: list[list[HI2V4Tensor]]) -> dict[str, torch.Tensor]:
     }
     if first_cs:
         out["col_scale"] = torch.stack([parts[0].col_scale.reshape(-1) for parts in experts])
+    cb_bits = sorted({int(nb) for p in pieces if p.codebook_tables for nb in p.codebook_tables})
+    for nb in cb_bits:
+        out[f"cb{nb}"] = torch.stack(
+            [effective_codebook_fp16(p, nb, device="cpu").to(torch.float16) for p in pieces]
+        )
     return out
 
 
@@ -384,6 +389,7 @@ def split_stack_v4(
     nb0 = int(d["row_nbits"][0])
     k = (int(co[1] - co[0]) * 32) // nb0
     has_cs = "col_scale" in d
+    cb_bits = [nb for nb in SUPPORTED_NBITS if f"cb{nb}" in d]
     out: list[list[HI2V4Tensor]] = []
     idx = 0
     for e in range(e_count):
@@ -391,6 +397,11 @@ def split_stack_v4(
         cs = d["col_scale"][e].clone() if has_cs else None
         for _ in range(nparts):
             r0, r1 = int(po[idx]), int(po[idx + 1])
+            cbt = (
+                {nb: d[f"cb{nb}"][idx].to(torch.float16).clone() for nb in cb_bits}
+                if cb_bits
+                else None
+            )
             idx += 1
             c0, c1 = int(co[r0]), int(co[r1])
             parts.append(
@@ -404,6 +415,7 @@ def split_stack_v4(
                     col_seed=col_seed,
                     col_off=col_off,
                     col_scale=None if cs is None else cs.clone(),
+                    codebook_tables=cbt,
                 )
             )
         out.append(parts)

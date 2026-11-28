@@ -222,6 +222,328 @@ def encode_rows_v4_gptq(
     return EncodedV4(codes=best_codes.to(torch.uint8), row_scale=best_sc, sse=sse)
 
 
+def _gptq_pass_mixed(
+    wb: torch.Tensor,
+    sc: torch.Tensor,
+    groups: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]],
+    u_dev: torch.Tensor,
+    perm: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-matrix GPTQ pass supporting heterogeneous per-row bit widths."""
+    k = wb.shape[1]
+    safe_sc = sc.clamp_min(1e-30)
+    zero_mask = sc == 0
+    wc = wb.clone()
+    if perm is not None:
+        wc = wc[:, perm]
+    codes_work = torch.zeros_like(wc, dtype=torch.int64)
+    q_col = torch.empty(wb.shape[0], dtype=torch.int64, device=wb.device)
+    wq_col = torch.empty(wb.shape[0], dtype=torch.float32, device=wb.device)
+    for i1 in range(0, k, BLOCK_COLUMNS):
+        i2 = min(i1 + BLOCK_COLUMNS, k)
+        w1 = wc[:, i1:i2].clone()
+        err1 = torch.zeros_like(w1)
+        u1 = u_dev[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            j = i1 + i
+            col = w1[:, i]
+            for _, idx, cb, bounds in groups:
+                qm = torch.bucketize(col[idx] / safe_sc[idx], bounds)
+                qm = torch.where(zero_mask[idx], torch.zeros_like(qm), qm)
+                q_col[idx] = qm
+                wq_col[idx] = (sc[idx] * cb[qm]).to(torch.float16).float()
+            codes_work[:, j] = q_col
+            e = (col - wq_col) / u1[i, i]
+            w1[:, i:] -= e[:, None] * u1[i, i:][None, :]
+            err1[:, i] = e
+        wc[:, i2:] -= err1 @ u_dev[i1:i2, i2:]
+
+    if perm is not None:
+        codes = torch.zeros_like(codes_work)
+        codes[:, perm] = codes_work
+    else:
+        codes = codes_work
+    c_vals = torch.empty_like(wb)
+    for _, idx, cb, _ in groups:
+        c_vals[idx] = cb[codes[idx]]
+    return codes, c_vals
+
+
+@torch.no_grad()
+def encode_rows_v4_gptq_mixed(
+    w_rot: torch.Tensor,
+    d: torch.Tensor,
+    u: torch.Tensor,
+    row_nbits: torch.Tensor,
+    codebook: str = "gauss_lm",
+    ls_steps: int = 2,
+    perm: torch.Tensor | None = None,
+    refine_passes: int = 0,
+    hs: torch.Tensor | None = None,
+) -> EncodedV4:
+    """Lazy-block GPTQ rounding across rows with mixed bit widths in a single K-loop."""
+    wb = w_rot.float()
+    if row_nbits.numel() != wb.shape[0]:
+        raise ValueError(f"row_nbits has {row_nbits.numel()} entries, expected {wb.shape[0]}")
+    widths = sorted(set(int(x) for x in row_nbits.tolist()))
+    if len(widths) == 1:
+        return encode_rows_v4_gptq(
+            wb, d, u, widths[0], codebook=codebook, ls_steps=ls_steps, perm=perm, refine_passes=refine_passes, hs=hs
+        )
+
+    df = d.to(wb.device, dtype=torch.float32)
+    if df.dim() == 1:
+        df = df.unsqueeze(0)
+    u_dev = u.to(wb.device, dtype=torch.float32)
+    hs_dev = hs.to(wb.device, dtype=torch.float32) if hs is not None else None
+    nb_dev = row_nbits.to(wb.device, dtype=torch.int64)
+
+    groups: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    best_sc = torch.empty(wb.shape[0], dtype=torch.float16, device=wb.device)
+    for nb in widths:
+        idx = (nb_dev == nb).nonzero().flatten()
+        cb = codebook_fp16(nb, codebook, wb.device).float()
+        bounds = 0.5 * (cb[:-1] + cb[1:])
+        groups.append((nb, idx, cb, bounds))
+        best_sc[idx] = fit_row_scale_v4(wb[idx], df, nb, codebook, ls_steps)
+
+    best_codes, c_best = _gptq_pass_mixed(wb, best_sc.float(), groups, u_dev, perm)
+    best_rec = (best_sc.float().unsqueeze(-1) * c_best).to(torch.float16).float()
+
+    if refine_passes > 0:
+        best_err = _row_err(best_rec, wb, df, hs_dev)
+        for _ in range(refine_passes):
+            sc_new = _fit_scale_from_codes(wb, df, c_best, best_sc)
+            codes_new, c_new = _gptq_pass_mixed(wb, sc_new.float(), groups, u_dev, perm)
+            rec_new = (sc_new.float().unsqueeze(-1) * c_new).to(torch.float16).float()
+            err_new = _row_err(rec_new, wb, df, hs_dev)
+            keep = (sc_new > 0) & (err_new < best_err)
+            best_sc = torch.where(keep, sc_new, best_sc)
+            best_codes = torch.where(keep.unsqueeze(-1), codes_new, best_codes)
+            c_best = torch.where(keep.unsqueeze(-1), c_new, c_best)
+            best_rec = torch.where(keep.unsqueeze(-1), rec_new, best_rec)
+            best_err = torch.where(keep, err_new, best_err)
+
+        sc_pol = _fit_scale_from_codes(wb, df, c_best, best_sc)
+        rec_pol = (sc_pol.float().unsqueeze(-1) * c_best).to(torch.float16).float()
+        err_pol = _row_err(rec_pol, wb, df, hs_dev)
+        keep_p = (sc_pol > 0) & (err_pol < best_err)
+        best_sc = torch.where(keep_p, sc_pol, best_sc)
+        best_rec = torch.where(keep_p.unsqueeze(-1), rec_pol, best_rec)
+
+    sse = (df * (best_rec - wb) ** 2).sum(-1)
+    return EncodedV4(codes=best_codes.to(torch.uint8), row_scale=best_sc, sse=sse)
+
+
+def _lookup_cb_batched(
+    codes_or_v: torch.Tensor,
+    nb_dev: torch.Tensor,
+    widths: list[int],
+    cbs: dict[int, torch.Tensor],
+    bounds_map: dict[int, torch.Tensor] | None = None,
+    zero_mask: torch.Tensor | None = None,
+    *,
+    is_values: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Return ``(q_or_None, codebook_values)`` without boolean-mask indexing in the hot loop."""
+    if len(widths) == 1:
+        nb = widths[0]
+        if is_values:
+            q = torch.bucketize(codes_or_v, bounds_map[nb])
+            if zero_mask is not None:
+                q = torch.where(zero_mask, torch.zeros_like(q), q)
+            return q, cbs[nb][q]
+        return None, cbs[nb][codes_or_v.to(torch.int64)]
+
+    if len(widths) == 2:
+        nb0, nb1 = widths
+        is1 = nb_dev == nb1
+        if is_values:
+            q0 = torch.bucketize(codes_or_v, bounds_map[nb0])
+            q1 = torch.bucketize(codes_or_v, bounds_map[nb1])
+            q = torch.where(is1, q1, q0)
+            if zero_mask is not None:
+                q = torch.where(zero_mask, torch.zeros_like(q), q)
+            c = torch.where(is1, cbs[nb1][q1], cbs[nb0][q0])
+            if zero_mask is not None:
+                c = torch.where(zero_mask, cbs[nb0][0], c)
+                # zero_mask forces q=0; keep exact cb[0] matching each row's bit width
+                c = torch.where(zero_mask & is1, cbs[nb1][0], c)
+            return q, c
+        ci = codes_or_v.to(torch.int64)
+        return None, torch.where(is1, cbs[nb1][ci.clamp_max(cbs[nb1].numel() - 1)], cbs[nb0][ci.clamp_max(cbs[nb0].numel() - 1)])
+
+    # General >= 3 widths fallback
+    nb0 = widths[0]
+    if is_values:
+        q = torch.bucketize(codes_or_v, bounds_map[nb0])
+        c = cbs[nb0][q]
+        for nb in widths[1:]:
+            m = nb_dev == nb
+            qn = torch.bucketize(codes_or_v, bounds_map[nb])
+            q = torch.where(m, qn, q)
+            c = torch.where(m, cbs[nb][qn], c)
+        if zero_mask is not None:
+            q = torch.where(zero_mask, torch.zeros_like(q), q)
+            c0 = cbs[nb0][0].expand_as(c)
+            for nb in widths[1:]:
+                c0 = torch.where(nb_dev == nb, cbs[nb][0], c0)
+            c = torch.where(zero_mask, c0, c)
+        return q, c
+
+    ci = codes_or_v.to(torch.int64)
+    c = cbs[nb0][ci.clamp_max(cbs[nb0].numel() - 1)]
+    for nb in widths[1:]:
+        m = nb_dev == nb
+        c = torch.where(m, cbs[nb][ci.clamp_max(cbs[nb].numel() - 1)], c)
+    return None, c
+
+
+def _gptq_pass_batched(
+    wb: torch.Tensor,
+    sc: torch.Tensor,
+    nb_dev: torch.Tensor,
+    widths: list[int],
+    cbs: dict[int, torch.Tensor],
+    bounds_map: dict[int, torch.Tensor],
+    u_dev: torch.Tensor,
+    perm: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched ``[B, R, K]`` lazy-block GPTQ pass across ``B`` independent experts."""
+    bsz, r, k = wb.shape
+    safe_sc = sc.clamp_min(1e-30)
+    zero_mask = sc == 0
+    if perm is not None:
+        p_idx = perm.unsqueeze(1).expand(bsz, r, k)
+        wc = wb.gather(2, p_idx)
+    else:
+        p_idx = None
+        wc = wb.clone()
+
+    codes_work = torch.empty((bsz, r, k), dtype=torch.uint8, device=wb.device)
+    nb_expand = nb_dev.unsqueeze(-1)
+    for i1 in range(0, k, BLOCK_COLUMNS):
+        i2 = min(i1 + BLOCK_COLUMNS, k)
+        w1 = wc[:, :, i1:i2].clone()
+        err1 = torch.empty_like(w1)
+        u1 = u_dev[:, i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            col = w1[:, :, i]
+            v = col / safe_sc
+            q, c = _lookup_cb_batched(v, nb_dev, widths, cbs, bounds_map, zero_mask, is_values=True)
+            wq = (sc * c).to(torch.float16).float()
+            codes_work[:, :, i1 + i] = q.to(torch.uint8)
+            e = (col - wq) / u1[:, i, i].unsqueeze(1)
+            w1[:, :, i:].baddbmm_(e.unsqueeze(2), u1[:, i, i:].unsqueeze(1), alpha=-1.0)
+            err1[:, :, i] = e
+        if i2 < k:
+            wc[:, :, i2:].baddbmm_(err1, u_dev[:, i1:i2, i2:], alpha=-1.0)
+
+    del wc
+    if p_idx is not None:
+        codes = torch.empty_like(codes_work)
+        codes.scatter_(2, p_idx, codes_work)
+    else:
+        codes = codes_work
+    _, c_vals = _lookup_cb_batched(codes, nb_expand, widths, cbs, is_values=False)
+    return codes, c_vals
+
+
+def _row_err_batched(
+    rec: torch.Tensor, wb: torch.Tensor, d_exp: torch.Tensor, hs_dev: torch.Tensor | None
+) -> torch.Tensor:
+    diff = rec - wb
+    if hs_dev is not None:
+        return (torch.bmm(diff, hs_dev) * diff).sum(-1)
+    return (d_exp * diff * diff).sum(-1)
+
+
+def _fit_scale_from_codes_batched(
+    wb: torch.Tensor, d_exp: torch.Tensor, c: torch.Tensor, prev_sc: torch.Tensor
+) -> torch.Tensor:
+    den = (d_exp * c * c).sum(-1)
+    sc = torch.where(
+        den > 1e-30, (d_exp * wb * c).sum(-1) / den.clamp_min(1e-30), prev_sc.float()
+    )
+    return sc.clamp(0.0, 65504.0).to(torch.float16)
+
+
+@torch.no_grad()
+def encode_rows_v4_gptq_batched(
+    w_rot: torch.Tensor,
+    d: torch.Tensor,
+    u: torch.Tensor,
+    row_nbits: torch.Tensor,
+    codebook: str = "gauss_lm",
+    ls_steps: int = 2,
+    perm: torch.Tensor | None = None,
+    refine_passes: int = 0,
+    hs: torch.Tensor | None = None,
+) -> EncodedV4:
+    """Batched ``[B, R, K]`` mixed-width GPTQ encoder bit-identical to per-expert calls."""
+    if w_rot.dim() != 3:
+        raise ValueError(f"expected 3-D w_rot [B, R, K], got {tuple(w_rot.shape)}")
+    bsz, r, k = w_rot.shape
+    if tuple(row_nbits.shape) != (bsz, r):
+        raise ValueError(f"row_nbits shape {tuple(row_nbits.shape)} != {(bsz, r)}")
+
+    wb = w_rot.float()
+    d_dev = d.to(wb.device, dtype=torch.float32)
+    if d_dev.dim() == 1:
+        d_dev = d_dev.unsqueeze(0).expand(bsz, k)
+    d_exp = d_dev.unsqueeze(1)
+    u_dev = u.to(wb.device, dtype=torch.float32)
+    hs_dev = hs.to(wb.device, dtype=torch.float32) if hs is not None else None
+    perm_dev = perm.to(wb.device, dtype=torch.int64) if perm is not None else None
+    nb_dev = row_nbits.to(wb.device, dtype=torch.int64)
+
+    widths = sorted(set(int(x) for x in nb_dev.reshape(-1).tolist()))
+    cbs = {nb: codebook_fp16(nb, codebook, wb.device).float() for nb in widths}
+    bounds_map = {nb: 0.5 * (cbs[nb][:-1] + cbs[nb][1:]) for nb in widths}
+
+    wb_flat = wb.reshape(bsz * r, k)
+    d_flat = d_exp.expand(bsz, r, k).reshape(bsz * r, k)
+    nb_flat = nb_dev.reshape(-1)
+    best_sc_flat = torch.empty(bsz * r, dtype=torch.float16, device=wb.device)
+    for nb in widths:
+        mask = nb_flat == nb
+        best_sc_flat[mask] = fit_row_scale_v4(wb_flat[mask], d_flat[mask], nb, codebook, ls_steps)
+    best_sc = best_sc_flat.reshape(bsz, r)
+
+    best_codes, c_best = _gptq_pass_batched(
+        wb, best_sc.float(), nb_dev, widths, cbs, bounds_map, u_dev, perm_dev
+    )
+
+    if refine_passes > 0:
+        best_rec = (best_sc.float().unsqueeze(-1) * c_best).to(torch.float16).float()
+        best_err = _row_err_batched(best_rec, wb, d_exp, hs_dev)
+        del best_rec
+        for _ in range(refine_passes):
+            sc_new = _fit_scale_from_codes_batched(wb, d_exp, c_best, best_sc)
+            codes_new, c_new = _gptq_pass_batched(
+                wb, sc_new.float(), nb_dev, widths, cbs, bounds_map, u_dev, perm_dev
+            )
+            rec_new = (sc_new.float().unsqueeze(-1) * c_new).to(torch.float16).float()
+            err_new = _row_err_batched(rec_new, wb, d_exp, hs_dev)
+            del rec_new
+            keep = (sc_new > 0) & (err_new < best_err)
+            best_sc = torch.where(keep, sc_new, best_sc)
+            best_codes = torch.where(keep.unsqueeze(-1), codes_new, best_codes)
+            c_best = torch.where(keep.unsqueeze(-1), c_new, c_best)
+            best_err = torch.where(keep, err_new, best_err)
+
+        sc_pol = _fit_scale_from_codes_batched(wb, d_exp, c_best, best_sc)
+        rec_pol = (sc_pol.float().unsqueeze(-1) * c_best).to(torch.float16).float()
+        err_pol = _row_err_batched(rec_pol, wb, d_exp, hs_dev)
+        del rec_pol
+        keep_p = (sc_pol > 0) & (err_pol < best_err)
+        best_sc = torch.where(keep_p, sc_pol, best_sc)
+
+    final_rec = (best_sc.float().unsqueeze(-1) * c_best).to(torch.float16).float()
+    sse = (d_exp * (final_rec - wb) ** 2).sum(-1)
+    return EncodedV4(codes=best_codes, row_scale=best_sc, sse=sse)
+
+
 @dataclass
 class TensorTableV4:
     name: str
@@ -368,25 +690,43 @@ def quantize_linear_v4(
         hs_for_refine = None
 
     nb = row_nbits.to(torch.int64).cpu()
+    widths = sorted(set(nb.tolist()))
     pieces = []
-    for nbits in sorted(set(nb.tolist())):
-        rows = (nb == nbits).nonzero().flatten()
-        wr = w_rot[rows.to(w_rot.device)]
-        if u is not None:
-            enc = encode_rows_v4_gptq(
-                wr,
-                d,
-                u,
-                nbits,
-                codebook,
-                ls_steps,
-                perm=perm,
-                refine_passes=refine_passes,
-                hs=hs_for_refine,
-            )
-        else:
-            enc = encode_rows_v4(wr, d, nbits, codebook, ls_steps)
-        pieces.append((rows, enc.codes, enc.row_scale))
+    if u is not None and len(widths) > 1:
+        enc_all = encode_rows_v4_gptq_mixed(
+            w_rot,
+            d,
+            u,
+            nb,
+            codebook=codebook,
+            ls_steps=ls_steps,
+            perm=perm,
+            refine_passes=refine_passes,
+            hs=hs_for_refine,
+        )
+        for nbits in widths:
+            rows = (nb == nbits).nonzero().flatten()
+            rows_d = rows.to(w_rot.device)
+            pieces.append((rows, enc_all.codes[rows_d], enc_all.row_scale[rows_d]))
+    else:
+        for nbits in widths:
+            rows = (nb == nbits).nonzero().flatten()
+            wr = w_rot[rows.to(w_rot.device)]
+            if u is not None:
+                enc = encode_rows_v4_gptq(
+                    wr,
+                    d,
+                    u,
+                    nbits,
+                    codebook,
+                    ls_steps,
+                    perm=perm,
+                    refine_passes=refine_passes,
+                    hs=hs_for_refine,
+                )
+            else:
+                enc = encode_rows_v4(wr, d, nbits, codebook, ls_steps)
+            pieces.append((rows, enc.codes, enc.row_scale))
     return assemble_v4(
         pieces,
         row_nbits=row_nbits,
