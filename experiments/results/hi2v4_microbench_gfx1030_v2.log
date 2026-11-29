@@ -1,0 +1,20 @@
+Parity v4_i2_lds          max_abs_err=7.406e-06
+Parity v4_i3_str3         max_abs_err=7.443e-06
+Parity v4_i3_soa_lds      max_abs_err=7.443e-06
+Parity v4_i3_soa_lut64    max_abs_err=7.443e-06
+Parity v4_i4_lm_lds       max_abs_err=3.019e-05
+Parity v4_i4_unif         max_abs_err=2.948e-05
+Parity v4_mix_lm_lds      max_abs_err=1.271e-05
+Parity v32_i4b32_r2       max_abs_err=0.000e+00
+
+=== Section A: Cache-Hot (1-slot) Decode Sweep ===
+HOT  4096x 4096 | fwht=4.7us | i2_lds=8.7us(482) i3_soa=13.0us(484) i3_l64=12.1us(519) i4_lm=24.8us(339) i4_unif=24.8us(339) | mix_rag=14.6us(496) mix_bkt=14.5us(500) mix_hyb=14.0us(517) | v32=24.8us(382) v32_r2=27.5us(345)
+HOT 11008x 4096 | fwht=4.6us | i2_lds=24.8us(456) i3_soa=27.4us(619) i3_l64=26.7us(635) i4_lm=35.9us(628) i4_unif=35.9us(629) | mix_rag=30.5us(639) mix_bkt=31.7us(614) mix_hyb=30.3us(643) | v32=38.1us(667) v32_r2=43.6us(583)
+HOT  4096x11008 | fwht=3.8us | i2_lds=14.6us(773) i3_soa=30.4us(556) i3_l64=28.3us(598) i4_lm=24.8us(909) i4_unif=25.5us(884) | mix_rag=32.5us(597) mix_bkt=29.2us(666) mix_hyb=29.6us(655) | v32=42.6us(596) v32_r2=44.4us(571)
+HOT  3584x 1024 | fwht=4.0us | i2_lds=5.7us(162) i3_soa=6.8us(205) i3_l64=6.5us(213) i4_lm=6.0us(309) i4_unif=5.9us(310) | mix_rag=7.2us(222) mix_bkt=6.8us(235) mix_hyb=6.5us(248) | v32=7.0us(299) v32_r2=7.0us(298)
+HOT  1024x 3584 | fwht=3.9us | i2_lds=5.5us(167) i3_soa=6.8us(204) i3_l64=7.1us(193) i4_lm=6.6us(279) i4_unif=6.2us(297) | mix_rag=6.9us(228) mix_bkt=6.7us(235) mix_hyb=6.5us(245) | v32=6.9us(301) v32_r2=7.3us(283)
+
+=== Section B: Cold-HBM Ring (>= 256 MiB, bypasses 128 MiB Infinity Cache) ===
+COLD  4096x 4096 (slots i2=64 i3=43 i4=32 mix=38 v32=29) | i2_lds=38.9us(108) i3_soa=46.2us(137) i4_lm=72.6us(116) i4_unif=57.7us(145) | mix_bkt=38.7us(187) mix_hyb=36.3us(199) | v32=63.9us(148) v32_r2=87.1us(109)
+COLD 11008x 4096 (slots i2=24 i3=16 i4=12 mix=14 v32=11) | i2_lds=69.1us(163) i3_soa=76.7us(221) i4_lm=120.5us(187) i4_unif=111.2us(203) | mix_bkt=78.1us(249) mix_hyb=77.7us(251) | v32=103.5us(246) v32_r2=131.9us(193)
+COLD  4096x11008 (slots i2=24 i3=16 i4=12 mix=14 v32=11) | i2_lds=43.4us(260) i3_soa=60.3us(280) i4_lm=69.4us(325) i4_unif=63.9us(353) | mix_bkt=57.8us(336) mix_hyb=57.9us(335) | v32=77.3us(328) v32_r2=74.2us(342)

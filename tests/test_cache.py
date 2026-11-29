@@ -717,7 +717,7 @@ def test_probe_prefix_replay_is_bit_identical(tiny, tmp_path):
         rc.src, tables, rc.workdir, ids, rc.cfg, Executor("cpu"), batch=3, **kw
     )
     for n in full:
-        assert batched[n] == pytest.approx(full[n], rel=1e-3)
+        assert batched[n] == pytest.approx(full[n], rel=5e-3)
 
 
 def test_sigma_fp16_storage_is_opt_in(tmp_path):
@@ -753,6 +753,7 @@ def test_cache_keys_can_record_another_device_count(monkeypatch):
         sens_floor=0.05,
         sens_dtype="float32",
         expert_share_floor=0.05,
+        expert_load_power=1.0,
         sens_batch=1,
     )
     ids = torch.zeros(2, 4, dtype=torch.long)

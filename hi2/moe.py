@@ -14,11 +14,13 @@ and sees only the tokens routed to it; gate and up receive the very same tensor,
 they share one statistics accumulator and one Hessian.
 """
 
+import inspect
 import statistics
 
 import regex as re
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 # ``<prefix>experts.<E>.<proj>`` (module path or checkpoint name, with or without .weight)
 EXPERT_RE = re.compile(
@@ -50,6 +52,22 @@ def sibling_leader(name: str) -> str | None:
     return f"{p[0]}.{p[1]}.{SHARED_INPUT[p[2]]}"
 
 
+def is_gated_activation(act) -> bool:
+    """True for a two-argument ``act(gate, up)`` (Inkling-2's soft-capped SwiGLU), False for
+    the one-argument ``act(gate)`` of every other model (``nn.SiLU``, ``F.silu``, a lambda,
+    a builtin without a signature)."""
+    fn = act.forward if isinstance(act, nn.Module) else act
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    return sum(p.kind in positional and p.default is p.empty for p in params) == 2
+
+
 def _view_linear(w: torch.Tensor) -> nn.Linear:
     lin = nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta")
     lin.weight = nn.Parameter(w, requires_grad=False)
@@ -66,7 +84,14 @@ class ExpertMLP(nn.Module):
 
 class UnfusedExperts(nn.ModuleList):
     """Per-expert Linear view of fused 3-D experts, same forward as transformers'
-    ``*Experts(hidden_states, top_k_index, top_k_weights)``."""
+    ``*Experts(hidden_states, top_k_index, top_k_weights)``.
+
+    The forward of every model supported so far is ``down(act_fn(gate) * up)`` with the
+    top-k outputs added in the hidden dtype. Inkling-2's ``act_fn`` takes both projections,
+    ``act_fn(gate, up)`` (a soft-capped SwiGLU that computes in float32), and its experts add
+    the top-k outputs in float32, as the original does; a two-argument ``act_fn``
+    (:func:`is_gated_activation`) selects that forward and any other keeps the first one
+    bit for bit."""
 
     def __init__(self, fused: nn.Module):
         gu = fused.gate_up_proj.data
@@ -79,9 +104,22 @@ class UnfusedExperts(nn.ModuleList):
             )
         super().__init__(ExpertMLP(gu[x, :i], gu[x, i:], down[x]) for x in range(e))
         self.act_fn = fused.act_fn
+        self.gated = is_gated_activation(self.act_fn)
+        # The final logit-KL phase sets this on a model whose experts it trains: the
+        # weight of every expert Linear is then rebuilt from its ladder in the backward
+        # instead of being kept (128 experts of a layer hold gigabytes of it).
+        self.checkpoint_experts = False
+
+    def _expert(self, mlp, x):
+        if self.gated:
+            h = self.act_fn(mlp.gate_proj(x), mlp.up_proj(x))
+        else:
+            h = self.act_fn(mlp.gate_proj(x)) * mlp.up_proj(x)
+        return mlp.down_proj(h)
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        out = torch.zeros_like(hidden_states)
+        acc = torch.float32 if self.gated else hidden_states.dtype
+        out = torch.zeros_like(hidden_states, dtype=acc)
         k = top_k_index.shape[-1]
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)  # token order kept inside an expert
@@ -94,10 +132,13 @@ class UnfusedExperts(nn.ModuleList):
                 continue
             tok, pos = sel // k, sel % k
             x = hidden_states[tok]  # one tensor for gate and up: shared statistics
-            y = mlp.down_proj(self.act_fn(mlp.gate_proj(x)) * mlp.up_proj(x))
+            if self.checkpoint_experts and torch.is_grad_enabled():
+                y = checkpoint(self._expert, mlp, x, use_reentrant=False)
+            else:
+                y = self._expert(mlp, x)
             y = y * top_k_weights[tok, pos, None]
             out.index_add_(0, tok, y.to(out.dtype))
-        return out
+        return out.to(hidden_states.dtype)
 
 
 def is_fused_experts(mod: nn.Module) -> bool:
@@ -121,14 +162,33 @@ def unfuse_experts(model: nn.Module) -> int:
     return len(targets)
 
 
+def _within_ulps(ref: torch.Tensor, got: torch.Tensor, ulps: int) -> bool:
+    """``ref`` equals ``got`` bit for bit (``ulps`` 0), or differs by at most ``ulps`` units
+    in the last place of ``got``'s dtype (``ulps * eps * |ref|``, and one subnormal step)."""
+    if not ulps:
+        return torch.equal(ref, got)
+    fi = torch.finfo(got.dtype)
+    ref, got = ref.double(), got.double()
+    return bool(((ref - got).abs() <= ulps * fi.eps * (ref.abs() + fi.tiny)).all())
+
+
 def check_unfused(model: nn.Module, src, resolve, log=print) -> None:
     """Compare the first expert Linear views with the checkpoint tensors they claim to
-    be, so a wrong split (e.g. up before gate) fails loudly instead of silently."""
-    from safetensors import safe_open
+    be, so a wrong split (e.g. up before gate) fails loudly instead of silently.
 
-    from .checkpoint import weight_map
+    The tensors are read through :func:`hi2.checkpoint.open_source`. For a stock
+    Inkling-2 directory (decoded on the fly) the model's own loader is the other side, a
+    second implementation of the NVFP4 and MXFP8 formats: it multiplies the block scale,
+    the code and the per-expert factor in another order than the reader (float32: one unit
+    in the last place, in about a tenth of the elements of an NVFP4 layer) and casts the
+    NVFP4 ``amax`` to the model's dtype first (float16 and bfloat16: up to two units, in
+    about a fifth of them). The comparison allows two units there; every other model must
+    match exactly."""
+    from .checkpoint import open_source, source_map
+    from .inkling_source import stock_view
 
-    wmap = weight_map(src)
+    wmap = source_map(src)
+    stock = stock_view(src) is not None
     checked = 0
     for name, p in model.named_parameters():
         if expert_parts(name) is None or expert_parts(name)[1] != 0:
@@ -136,9 +196,10 @@ def check_unfused(model: nn.Module, src, resolve, log=print) -> None:
         ckpt = resolve(name)
         if ckpt is None:
             raise SystemExit(f"{name}: no checkpoint tensor (fused experts on disk?)")
-        with safe_open(src / wmap[ckpt], "pt") as f:
+        with open_source(src, wmap[ckpt]) as f:
             ref = f.get_tensor(ckpt).to(p.dtype)
-        if ref.shape != p.shape or not torch.equal(ref, p.data.cpu()):
+        ulps = 2 if stock else 0
+        if ref.shape != p.shape or not _within_ulps(ref, p.data.cpu(), ulps):
             raise SystemExit(f"{name}: unfused expert view differs from {ckpt}")
         checked += 1
         if checked >= 3:
@@ -185,14 +246,21 @@ def coverage(counts: dict[str, int], fallback) -> dict:
 # ---------------------------------------------------------------- allocation
 
 
-def expert_weights(tables: dict, share_floor: float = 0.05) -> dict[str, float]:
+def expert_weights(
+    tables: dict, share_floor: float = 0.05, power: float = 1.0
+) -> dict[str, float]:
     """Allocation multiplier per tensor: 1 for dense tensors, ``share_e / E`` for the
     E experts of one layer and projection, with ``share_e = n_e / mean(n)`` (routed
     tokens relative to a uniform router, floored at ``share_floor``).
 
     All experts of a group together weigh as much as one dense projection (each token
     sees a router-weighted average of its experts' errors), and inside the group an
-    expert counts in proportion to the tokens it serves."""
+    expert counts in proportion to the tokens it serves.
+
+    ``power`` p flattens (p < 1) or sharpens (p > 1) that dependence on the load: an
+    expert counts as ``share_e ** p`` and the group still weighs 1 (``share_e ** p``
+    over the sum of the group's). p = 0 weighs every expert alike whatever it serves,
+    p = 1 (the default) is the weight above to the bit."""
     groups: dict[str, list[str]] = {}
     for name in tables:
         if expert_parts(name) is not None:
@@ -201,9 +269,13 @@ def expert_weights(tables: dict, share_floor: float = 0.05) -> dict[str, float]:
     for names in groups.values():
         ns = [tables[n].n_tokens for n in names]
         mean = sum(ns) / len(ns)
-        for n, c in zip(names, ns):
-            share = c / mean if mean > 0 else 1.0
-            out[n] = max(share, share_floor) / len(names)
+        shares = [max(c / mean if mean > 0 else 1.0, share_floor) for c in ns]
+        total: float = len(names)
+        if power != 1.0:
+            shares = [s**power for s in shares]
+            total = sum(shares)
+        for n, s in zip(names, shares):
+            out[n] = s / total
     return out
 
 

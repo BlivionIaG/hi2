@@ -1,0 +1,57 @@
+{
+  "source": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+  "destination": "/home/chenco_adm/w4a8_runs/inkling-hi2/v4_exports/Qwen3.5-0.8B-HI2v4-3.5bpw",
+  "format_version": "4.0",
+  "quantization_config": {
+    "quant_method": "rdna_hint_flex_v4",
+    "format_version": "4.0",
+    "codebook": "gauss_lm",
+    "transform": "fwht128_1d",
+    "col_seed": 305419896,
+    "tile": 128,
+    "bits": [
+      2,
+      3,
+      4
+    ],
+    "smooth": 0.0,
+    "target_bpw": 3.5,
+    "rounding": "gptq"
+  },
+  "quantized_layers": 186,
+  "non_quantized_tensors": 302,
+  "total_linear_weights": 497614848,
+  "calib_tokens": 8192,
+  "modeled_bpw": 3.499764380021072,
+  "actual_quant_bytes": 219606824,
+  "actual_quant_bpw": 3.530550985488279,
+  "frac_by_bits": {
+    "2": 0.06266502640422468,
+    "3": 0.44091054568731,
+    "4": 0.49642442790846536
+  },
+  "src_safetensors_bytes": 1746942600,
+  "dst_safetensors_bytes": 971393464,
+  "model_safetensors_sha256": "6d9f92d11170f1f00d02b4c0985ddda4061a12853d6d546e105e8369c47691e4",
+  "export_sec": 275.85,
+  "verification": {
+    "reloaded_v4_tensors": 186,
+    "swapped_modules": 186,
+    "non_quantized_bit_exact": 302,
+    "verify_sec": 70.18,
+    "teacher_generations": {
+      "The capital of France is": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+      "def fibonacci(n):": "\n    if n <= 0:\n        return 0\n    elif n == 1:\n        return"
+    },
+    "student_generations": {
+      "The capital of France is": " the capital of the country.\nThe capital of France is the capital of the country.\nThe capital of France is",
+      "def fibonacci(n):": "\n    if n < 0:\n        raise ValueError(\"Input must be a positive integer\")\n    if n"
+    },
+    "fp32_ppl": 17.520086424474773,
+    "ppl": 23.182879272852784,
+    "ppl_ratio": 1.3232171754853528,
+    "kl_nats": 0.22107694293654828,
+    "top1": 0.7676125244618396,
+    "eval_tokens": 4096
+  }
+}

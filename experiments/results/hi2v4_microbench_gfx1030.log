@@ -1,0 +1,6 @@
+Parity INT3 2+1 max_abs_err=7.478e-06
+Shape  4096x 4096 | act fwht128=4.1us h16=4.0us | v4_i2=14.5us(290GB/s) v4_i3=24.0us(262GB/s) v4_i4=36.9us(228GB/s) v4_mix=32.5us(223GB/s) v32_i4b32=24.8us(382GB/s)
+Shape 11008x 4096 | act fwht128=3.8us h16=5.0us | v4_i2=35.2us(321GB/s) v4_i3=46.1us(368GB/s) v4_i4=80.1us(282GB/s) v4_mix=65.6us(297GB/s) v32_i4b32=38.1us(668GB/s)
+Shape  4096x11008 | act fwht128=3.8us h16=4.0us | v4_i2=36.5us(309GB/s) v4_i3=49.5us(342GB/s) v4_i4=85.1us(265GB/s) v4_mix=75.9us(256GB/s) v32_i4b32=40.1us(632GB/s)
+Shape  3584x 1024 | act fwht128=4.0us h16=4.0us | v4_i2=6.8us(136GB/s) v4_i3=7.7us(179GB/s) v4_i4=10.6us(174GB/s) v4_mix=9.8us(164GB/s) v32_i4b32=7.0us(298GB/s)
+Shape  1024x 3584 | act fwht128=3.9us h16=4.1us | v4_i2=6.6us(139GB/s) v4_i3=8.6us(161GB/s) v4_i4=11.1us(165GB/s) v4_mix=11.1us(143GB/s) v32_i4b32=6.9us(300GB/s)

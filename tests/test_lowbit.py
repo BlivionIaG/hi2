@@ -51,6 +51,10 @@ def test_new_qad_fields_leave_default_config_and_fingerprint_unchanged():
             "kl_weight",
             "kl_tokens",
             "data_parallel",
+            "expert_groups",
+            "accum",
+            "clip",
+            "init_from",
         )
     }
     assert set(qad_meta(qc)) == old

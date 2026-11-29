@@ -36,6 +36,10 @@ FIELD_GROUP = {
     "codes": "codes",
     "blk_params": "block parameters",
     "row_consts": "row constants",
+    "row_scale": "row constants",
+    "cb2": "row constants",
+    "cb3": "row constants",
+    "cb4": "row constants",
     "col_scale": "smoothing vector",
     "code_off": "row index",
     "param_off": "row index",
@@ -46,7 +50,7 @@ FIELD_GROUP = {
 }
 GROUPS = ("codes", "block parameters", "row constants", "smoothing vector", "row index")
 
-_HI2 = re.compile(r"^(?P<base>.+)\.hi2_(?P<field>[a-z0-9_]+)$")
+_HI2 = re.compile(r"^(?P<base>.+)\.hi2(?:v4)?_(?P<field>[a-z0-9_]+)$")
 _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
@@ -101,6 +105,16 @@ def _precision_weights(path: Path, name: str, k: int) -> dict[int, int]:
     return {int(b): int((nb == b).sum()) * k for b in nb.unique().tolist()}
 
 
+def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
+    from safetensors import safe_open
+
+    with safe_open(code_off_at[0], "pt") as f:
+        co = f.get_slice(code_off_at[1])[0:2]
+    with safe_open(nbits_at[0], "pt") as f:
+        nb0 = int(f.get_slice(nbits_at[1])[0:1].item())
+    return (int(co[1].item() - co[0].item()) * 32) // nb0
+
+
 def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
     """Byte accounting of the checkpoint ``ckpt``; with ``src``, the compression
     against the source checkpoint's tensors."""
@@ -127,11 +141,17 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
         if field == "row_nbits":
             b["rows"] = shape[0]
             b["nbits_at"] = (path, name)
+        elif field == "code_off":
+            b["code_off_at"] = (path, name)
         elif field == "had":
             b["k"] = shape[-1] * 16
+        elif field == "col_scale" and b["k"] == 0:
+            b["k"] = shape[-1]
         elif field == "part_off":
             b["stacked"] = True
     for b in bases.values():
+        if b["k"] == 0 and "code_off_at" in b:
+            b["k"] = _v4_k(b["code_off_at"], b["nbits_at"])
         b["prec"] = _precision_weights(*b["nbits_at"], b["k"])
         b["weights"] = b["rows"] * b["k"]
 

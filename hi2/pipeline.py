@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import regex as re
@@ -20,7 +20,8 @@ from .checkpoint import (
     Output,
     is_eligible,
     make_resolver,
-    weight_map,
+    open_source,
+    source_map,
     write_checkpoints,
 )
 from .executor import Executor
@@ -70,6 +71,9 @@ class RunConfig:
     # MoE: lower bound of an expert's routed-token share (relative to uniform routing)
     # in its allocation weight
     expert_share_floor: float = 0.05
+    # MoE: exponent of that share in the weight (1 = proportional to the load, 0 = every
+    # expert of a layer and projection weighs the same, hi2.moe.expert_weights)
+    expert_load_power: float = 1.0
     # persistent cache of statistics, tables and probe results (hi2.cache); None keeps
     # everything in the workdir as before
     cache_dir: Path | None = None
@@ -96,9 +100,15 @@ def read_calibration_text(path) -> str:
     parts = []
     for p in calib_paths(path):
         if p.suffix == ".jsonl":
+            # JSONL records end at LF, not at every character str.splitlines()
+            # considers a line boundary: a U+0085 or U+2028 inside a JSON string is
+            # legal and appeared in the stage-4 v2 code source, where splitlines()
+            # split a valid record and the QAD sampling failed on its first fragment.
             parts.append(
                 "\n\n".join(
-                    json.loads(ln)["text"] for ln in p.read_text().splitlines() if ln
+                    json.loads(ln)["text"]
+                    for ln in p.read_text().split("\n")
+                    if ln.strip()
                 )
             )
         else:
@@ -258,8 +268,10 @@ def _load_model(rc: RunConfig, log=print):
     """The HF model in RAM, with fused 3-D experts replaced by per-expert Linears."""
     from transformers import AutoModelForCausalLM
 
+    from .inkling_source import register_auto_class
     from .moe import check_unfused, unfuse_experts
 
+    register_auto_class(rc.src)  # Inkling-2 only: transformers has no auto class for it
     if os.environ.get("HI2_NGRAM_MMAP"):
         _shrink_ngram_embedding(log)
     model = AutoModelForCausalLM.from_pretrained(
@@ -271,7 +283,7 @@ def _load_model(rc: RunConfig, log=print):
     ).eval()
     _attach_mmap_ngram(model, log)
     if unfuse_experts(model):
-        check_unfused(model, rc.src, make_resolver(weight_map(rc.src)), log)
+        check_unfused(model, rc.src, make_resolver(source_map(rc.src)), log)
     return model
 
 
@@ -317,7 +329,7 @@ def phase1_tables(rc: RunConfig, ex: Executor, log=print) -> dict[str, TensorTab
 
     ids = _calib_ids(rc)
     model = _load_model(rc, log)
-    wmap = weight_map(rc.src)
+    wmap = source_map(rc.src)
     tables = calibrate_layerwise(
         model,
         ids,
@@ -364,7 +376,7 @@ def _phase1_cached(
                 sent.begin()
                 try:
                     model = _load_model(rc, log)
-                    wmap = weight_map(rc.src)
+                    wmap = source_map(rc.src)
                     sink = CacheSink(sent.work, rc.sigma_fp16_above)
                     tables = calibrate_layerwise(
                         model,
@@ -425,12 +437,10 @@ def _phase1_cached(
 
 def _tabulate_streaming(rc, ex, inc, exc, tdir, log) -> dict[str, TensorTable]:
     """Data-free: stream tensors from the checkpoint (resumable per tensor)."""
-    from safetensors import safe_open
-
-    wmap = weight_map(rc.src)
+    wmap = source_map(rc.src)
     tables: dict[str, TensorTable] = {}
     for shard in sorted(set(wmap.values())):
-        with safe_open(rc.src / shard, "pt") as f:
+        with open_source(rc.src, shard) as f:
             for name in [n for n, s in wmap.items() if s == shard]:
                 if rc.limit_layers is not None:
                     layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
@@ -495,7 +505,7 @@ def _sequential_encode(rc, ex, tables, picks, log) -> dict:
         re.compile(rc.exclude),
         rc.limit_layers,
         log,
-        make_resolver(weight_map(rc.src)),
+        make_resolver(source_map(rc.src)),
     )
 
 
@@ -553,28 +563,53 @@ def _qad_encode(
         }
     )
     inc = re.compile(rc.include) if rc.include else None
-    out = qad_layerwise(
-        model,
-        ids,
-        tables,
-        picks,
-        rc.cfg,
-        qc,
-        ex,
-        rc.workdir,
-        inc,
-        re.compile(rc.exclude),
-        make_resolver(weight_map(rc.src)),
-        fp,
-        rc.limit_layers,
-        log,
-        qdir=rc.workdir / f"qad{tag}",
-    )
+    from .looped import is_looped
+
+    if is_looped(model):
+        from .qad_looped import qad_looped
+
+        out = qad_looped(
+            model,
+            ids,
+            tables,
+            picks,
+            rc.cfg,
+            qc,
+            ex,
+            rc.workdir,
+            inc,
+            re.compile(rc.exclude),
+            make_resolver(source_map(rc.src)),
+            fp,
+            rc.limit_layers,
+            log,
+            qdir=rc.workdir / f"qad{tag}",
+        )
+    else:
+        out = qad_layerwise(
+            model,
+            ids,
+            tables,
+            picks,
+            rc.cfg,
+            qc,
+            ex,
+            rc.workdir,
+            inc,
+            re.compile(rc.exclude),
+            make_resolver(source_map(rc.src)),
+            fp,
+            rc.limit_layers,
+            log,
+            qdir=rc.workdir / f"qad{tag}",
+        )
     atomic_json(rc.workdir / f"qad_report{tag}.json", out.layers)
     tensors, dense = out.tensors, out.dense
     head = _saved_head_inputs(rc, tag, fp)
     if qc.final_kl > 0:
-        if _final_kl_fits(rc, ex, model, tensors, head is not None, log):
+        if head is None and is_looped(model):
+            head = _teacher_head_inputs(rc, ex, model, ids, log)
+        if _final_kl_fits(rc, ex, model, tensors, head is not None, log, ids.shape[1]):
             log.event("final_kl", "running", epochs=qc.final_kl)
             tensors, dense = _final_kl(
                 rc, ex, model, ids, tensors, dense, fp, log, tag, head
@@ -605,15 +640,93 @@ def _saved_head_inputs(rc, tag, fp):
     return hs
 
 
-def _final_kl_fits(rc, ex, model, tensors, have_head_inputs, log) -> bool:
+def _teacher_head_inputs(rc, ex, model, ids, log) -> torch.Tensor:
+    """The unquantized looped model's head inputs on ``ids`` (``[n, T, H]``), from the
+    layer program (:func:`hi2.looped.teacher_head_inputs`: one layer on the devices at a
+    time, so the fp16 teacher never has to fit them), kept in the workdir for every
+    allocation that trains on the same windows."""
+    import hashlib
+
+    from .looped import teacher_head_inputs
+    from .qad import fingerprint
+
+    key = fingerprint(
+        {
+            "src": str(rc.src),
+            "dtype": rc.compute_dtype,
+            "ids": hashlib.sha1(ids.contiguous().numpy().tobytes()).hexdigest(),
+        }
+    )
+    path = rc.workdir / "teacher_head_inputs.pt"
+    if path.exists():
+        try:
+            rec = torch.load(path, weights_only=False, mmap=True)
+        except Exception:
+            rec = {}
+        if rec.get("fingerprint") == key:
+            log(f"final KL: reusing the teacher's head inputs ({path.name})")
+            return rec["head_inputs"]
+    log("final KL: the teacher's head inputs (layer program, unquantized model)")
+    out = teacher_head_inputs(model, ids, ex, log)
+    atomic_torch_save({"fingerprint": key, "head_inputs": out}, path)
+    return out
+
+
+# Of a device's memory the final-KL student may take, by the formula of
+# ``finalkl.student_footprint``. Measured on the real Inkling model (two V620 of 29.98 GiB,
+# every value with a gradient): a student the formula puts at 22.9 GiB had a peak of 22.9
+# allocated, 27.1 reserved (the allocator's reserve, 1.7-1.9 GiB of it free bytes split off
+# inside segments in use) and 27.8 GiB used on the card (the context): 5 GiB over the formula.
+FINAL_KL_FIT = 0.80
+
+
+def _looped_fits(rc, ex, model, tensors, seq_len, log) -> bool:
+    """:func:`_final_kl_fits` for a looped model, from the real component sizes
+    (:func:`hi2.finalkl.student_footprint`): the packed student split layer-wise over the
+    devices; the teacher is never placed (its head inputs come from the layer program)."""
+    from .finalkl import student_footprint
+
+    devs = ex.devices
+    foot = student_footprint(
+        model,
+        tensors,
+        make_resolver(source_map(rc.src)),
+        rc.qad,
+        seq_len,
+        len(devs),
+    )
+    need = max(foot["devices"]) / 2**30
+    have = min(torch.cuda.get_device_properties(d).total_memory for d in devs) / 2**30
+    gib = [f"{s / 2**30:.1f}" for s in foot["static"]]
+    act = [f"{a / 2**30:.1f}" for a in foot["activations"]]
+    log(
+        f"final KL: the student needs about {need:.1f} GiB on the busiest of "
+        f"{len(devs)} device(s) of {have:.1f} GiB (static {gib}, saved layer inputs "
+        f"{act}, transient {foot['transient'] / 2**30:.1f} GiB per device)"
+    )
+    if need <= FINAL_KL_FIT * have:
+        return True
+    log(
+        f"final KL: skipped, over {FINAL_KL_FIT:.0%} of the device memory (more devices, "
+        "a shorter --seq-len or --qad-final-kl 0 silences this)"
+    )
+    return False
+
+
+def _final_kl_fits(rc, ex, model, tensors, have_head_inputs, log, seq_len=None) -> bool:
     """The final-KL phase splits the student (codes at 1 byte per weight plus the dense
     parameters) and the teacher (the model's own weights) layer-wise over the executor's
     devices; skip it, with a note, when even that does not fit. With the saved head
-    inputs the teacher is not placed, so only the student has to fit."""
+    inputs the teacher is not placed, so only the student has to fit. A looped model has
+    its own accounting (:func:`_looped_fits`)."""
+    from .looped import is_looped
+
     devs = ex.devices
     if devs[0].type != "cuda":
         return True
-    resolve = make_resolver(weight_map(rc.src))
+    if is_looped(model):
+        return _looped_fits(rc, ex, model, tensors, seq_len, log)
+    resolve = make_resolver(source_map(rc.src))
     quant, rest, teacher = 0, 0, 0
     for name, p in model.named_parameters():
         teacher += p.numel() * p.element_size()
@@ -671,7 +784,7 @@ def _final_kl(rc, ex, model, ids, tensors, dense, fp, log, tag="", head_inputs=N
         dense,
         qc,
         ex.devices,
-        make_resolver(weight_map(rc.src)),
+        make_resolver(source_map(rc.src)),
         log,
         head_inputs=head_inputs,
     )
@@ -685,6 +798,43 @@ def _text_config(src: Path) -> dict:
     return cfg.get("text_config", cfg)
 
 
+def _check_looped(rc: RunConfig, log) -> None:
+    """A looped model (Inkling-2) goes through :mod:`hi2.looped`: statistics from the
+    layer program, layer-wise QAD per layer call (:mod:`hi2.qad_looped`), then the final
+    logit-KL phase. What is not implemented is refused before any work is done."""
+    if rc.cfg.sequential:
+        raise SystemExit(
+            "--sequential is not supported for a looped model: it feeds every layer "
+            "the quantized prefix one call at a time, and the loop layers run three "
+            "times (the default rounding pools the Hessians of every call)"
+        )
+    if rc.qad is not None:
+        if rc.qad.kl_layers > 0:
+            raise SystemExit(
+                "--qad-kl-layers is not supported for a looped model: a layer's output "
+                "is not the LM head's input (block residuals and the loop span); omit "
+                "it, the final logit-KL phase covers the whole network"
+            )
+        if rc.qad.layers is None or rc.qad.layers == "":
+            # a final-KL-only run is the `--qad` default on a looped model: layer-wise
+            # QAD is opt-in (`--qad-layers 0-5`, or `all`), never the silent default
+            log(
+                "looped model: no layer is trained layer-wise (PTQ per layer, then the "
+                "final logit-KL phase; --qad-layers selects layers for QAD)"
+            )
+            rc.qad = replace(rc.qad, layers="none")
+        elif rc.qad.layers == "none":
+            log(
+                "looped model: no layer is trained layer-wise (PTQ per layer, then the "
+                "final logit-KL phase)"
+            )
+        else:
+            log(
+                "looped model: layer-wise QAD teacher-forced from the layer program "
+                "(hi2.qad_looped); the loop span's passes train together"
+            )
+
+
 def check_inputs(rc: RunConfig, log=print) -> dict:
     """Fail early (before hours of work) on a missing model, too little calibration
     text, or an impossible QAD setting; returns the facts the plan prints."""
@@ -692,6 +842,10 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
         raise SystemExit(
             f"{rc.src} is not a Hugging Face model directory (no config.json)"
         )
+    from .looped import is_looped_source
+
+    if is_looped_source(rc.src):
+        _check_looped(rc, log)
     calibrated = rc.calib is not None or rc.calib_ids is not None
     if rc.qad is not None and not calibrated:
         log(
@@ -923,6 +1077,7 @@ def _probe(rc: RunConfig, ex: Executor, tables, weights, log) -> dict | None:
         "floor": rc.sens_floor,
         "dtype": rc.sens_dtype,
         "share_floor": rc.expert_share_floor,
+        **({"load_power": rc.expert_load_power} if rc.expert_load_power != 1.0 else {}),
         **({"batch": rc.sens_batch} if rc.sens_batch != 1 else {}),
     }
     spath, kpath = rc.workdir / "sensitivity.json", rc.workdir / "sensitivity.key.json"
@@ -1116,7 +1271,7 @@ def _run_resolved(rc: RunConfig, log) -> dict:
     t_phase1 = time.time()
     # MoE: all experts of a layer and projection weigh as one dense tensor, split by
     # routed-token share (empty for dense models)
-    weights = expert_weights(tables, rc.expert_share_floor)
+    weights = expert_weights(tables, rc.expert_share_floor, rc.expert_load_power)
     if weights:
         log(
             f"MoE: {len(weights)} expert tensors in "
