@@ -10,7 +10,6 @@ from hi2.encode_v4 import (
     quantize_linear_v4,
     transform_sigma_v4,
 )
-from hi2.format import unpack_codes
 from hi2.format_v4 import (
     SEED_COL,
     TILE,
@@ -26,6 +25,7 @@ from hi2.format_v4 import (
     tensor_bpw_v4,
     tensor_nbytes_v4,
     to_tensors_v4,
+    unpack_codes,
     unpack_codes_v4,
 )
 from hi2.transform import hadamard, rademacher

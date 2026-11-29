@@ -1,18 +1,21 @@
 # HI2 quantization-aware distillation (QAD)
 
-Tool-side extension of the HI2 v3.2 format (`format-spec.md`, section 13).
-QAD changes which codes and block parameters are stored, never the format: a QAD
-checkpoint is a normal `rdna_hint_flex` v3.2 checkpoint that `hi2 eval`,
-`hi2 export-dense` and the fork's loader read unchanged.
+Tool-side distillation stage for **HI2 v4.1** ([`format-spec-v4.md`](format-spec-v4.md),
+implemented in [`hi2/qad_v4.py`](../hi2/qad_v4.py) and
+[`hi2/qad_looped_v4.py`](../hi2/qad_looped_v4.py)).
+QAD refines the stored `2/3/4`-bit codes, `fp16` `row_scale` values, optional
+per-tensor `hi2v4_cb{2,3,4}` codebooks, and optional `col_scale` factors while
+keeping the wire format compatible with the `quant_method: "hi2"` loader in
+`vllm-rdna` (`PR #240`, `PR #242`).
 
 ## Quick start
 
-QAD is **on by default** whenever calibration text is given:
+QAD is **on by default** whenever calibration text is given (`--calib`):
 
 ```bash
 cd .
-# HF model -> QAD checkpoint (quality allocation, sensitivity probe, PTQ, then QAD)
-python -m hi2 quantize <hf_model_dir> <out_dir> --calib calib.txt --max-error-ratio 6
+# HF model -> HI2 v4.1 QAD checkpoint (1D FWHT-128 + sensitivity + GPTQ + QAD)
+python -m hi2 quantize <hf_model_dir> <out_dir> --calib calib.txt --target-bpw 3.5
 # PTQ only
 python -m hi2 quantize <hf_model_dir> <out_dir> --calib calib.txt --no-qad
 # inspect inputs/settings and resource estimates; this is not a model execution
@@ -22,6 +25,8 @@ python -m hi2 eval <hf_model_dir> <out_dir> --text heldout.txt --device cuda:0
 # dense fp16 Hugging Face copy (llama.cpp requires a separate compatible GGUF conversion)
 python -m hi2 export-dense <hf_model_dir> <out_dir> <dense_dir>
 ```
+
+> **Historical note:** Sections below describing `(lo_u8, step_u8)` affine ladders, `--max-error-ratio`, and early Qwen2.5/Qwen3.5 tables record the earlier v3.2 QAD development that preceded HI2 v4.1 (`format-spec-v4.md`). For current v4.1 CLI options and QAD settings, see [usage.md](usage.md) and [`hi2/qad_v4.py`](../hi2/qad_v4.py).
 
 At the start the run logs that QAD is on and a rough estimate of layer-wise training
 time on the chosen device. That estimate is not total runtime: final-KL, probing,
@@ -632,7 +637,7 @@ on 4B exactly (6.2 was run) and PTQ at ratio 4 on 4B with this calibration.
   available. A model-fit check can skip the phase with a note. A final phase
   that trains *all* model weights is not implemented.
 * Layer-wise norm training (`train_norms`) is implemented but off by default;
-  it was within seed noise in the [low-bit study](lowbit.md).
+  it was within seed noise in historical ablation runs.
 * Data-parallel layer training is implemented with the configuration exceptions
   in "Devices" above. It is distinct from layer-sharded final-KL training.
 * Decision-fidelity and serving results now exist for specific QAD checkpoints

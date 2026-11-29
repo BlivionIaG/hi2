@@ -1,7 +1,7 @@
 {
   "suite_version": "1.0",
   "git_sha": "unknown",
-  "ref_model": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+  "ref_model": "Qwen/Qwen3.5-0.8B",
   "device": "cuda:0",
   "eval_dtype": "float32",
   "seq_len": 1024,
@@ -15,7 +15,7 @@
   "results": {
     "stock": {
       "format": "stock",
-      "path": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+      "path": "Qwen/Qwen3.5-0.8B",
       "size": null,
       "text": {
         "wiki": {
@@ -856,7 +856,7 @@
     },
     "v41_qad_lw": {
       "format": "workdir_v4",
-      "path": "/home/chenco_adm/w4a8_runs/inkling-hi2/v41_stage2b_c2/qad_lw_workdir",
+      "path": "<runs>/v41_stage2b_c2/qad_lw_workdir",
       "size": {
         "tensors": 186,
         "modeled_bpw": 3.508972851228105,
@@ -1715,7 +1715,7 @@
     },
     "v41_final_kl": {
       "format": "workdir_v4",
-      "path": "/home/chenco_adm/w4a8_runs/inkling-hi2/v41_stage2b_c2/final_kl_workdir",
+      "path": "<runs>/v41_stage2b_c2/final_kl_workdir",
       "size": {
         "tensors": 186,
         "modeled_bpw": 3.508972851228105,

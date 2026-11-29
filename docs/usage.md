@@ -14,27 +14,28 @@ quantized token distributions. **bpw** means bits per weight.
 ## The simplest run
 
 ```bash
-hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.0
+hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5
 ```
 
-The command requests three stages:
+The command runs the HI2 v4.1 pipeline (`quant_method: "hi2"`, tensor prefix `hi2v4_*`):
 
-1. PTQ initialization.
-2. QAD with the `default` preset: 300 steps per layer and 256 training sequences.
-3. A 200-step final logit-KL training phase. The fit check can skip this phase.
+1. `1D FWHT-128` transform and activation Hessian collection over `--calib` tokens.
+2. Row-wise mixed-bit allocation (`bits=(3, 4)` at `>= 3.2 bpw`, else `(2, 3, 4)`)
+   + Gaussian Lloyd–Max (`gauss_lm`) GPTQ encoding + post-GPTQ refinement passes.
+3. Layer-wise v4.1 QAD (training fp32 latents, per-tensor codebooks `cb{2,3,4}`, and `col_scale`).
 
-This is the historical 27B recipe in [qad.md](qad.md), not a guarantee of final
-quality. The other defaults are `--devices auto` (every visible GPU),
-`--workdir OUT.work`, sensitivity probing with `--sens-dtype auto` (float32,
-or float16 when float32 does not fit), smoothing 0.5, and rotation.
-Omit `--target-bpw` to select the bit rate with `--max-error-ratio 6`.
-Use `--no-qad` for PTQ only. Add `--dry-run` to inspect the plan before execution.
+Defaults: `--target-bpw 3.5`, `--codebook gauss_lm`, `--devices auto` (every visible
+GPU, else CPU), `--workdir OUT.work`, `--calib-seqs 16`, `--seq-len 512`,
+`--act-order`, `--refine-passes 2`, `--sensitivity`, `--qad`, `--qad-steps 200`,
+and `--verify`. Use `--no-qad` for PTQ only, or omit `--calib` for data-free
+nearest PTQ. Add `--dry-run` to inspect the resolved plan before execution.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `quantize SRC DST` | Convert a Hugging Face checkpoint to a rdna_hint_flex checkpoint. |
+| `quantize SRC DST` | Convert a Hugging Face checkpoint (`K % 128 == 0`) to a shipped **HI2 v4.1** (`hi2v4_*`, `quant_method: "hi2"`) checkpoint using `1D FWHT-128`, `gauss_lm` codebooks, `2+1` INT3 + `(3, 4)` allocation (`>= 3.2 bpw`), GPTQ, and optional QAD. |
+| `quantize-v4 SRC DST` | Compatible alias for `quantize` (also accepts `--device` as an alias for `--devices`). |
 | `verify SRC DST` | Sample numerical weight comparisons; report checked/expected coverage. Not complete structural or native-runtime qualification. |
 | `validate DST` | Scan all indexed shards, logical tensors, representation fields and report coverage. |
 | `eval SRC DST --text T --skip-tokens N` | Measure dense-model PPL, KLD, top-1 agreement and EAR on the selected corpus. EAR is distribution overlap, not measured decode throughput; `lossless` means only KLD < 0.01 on those tokens. |
@@ -124,101 +125,54 @@ Sensitivity probing, final-KL training and evaluation have different placement
 requirements. See the [phase resource map](operations.md#phase-resource-map)
 before running a model larger than device memory.
 
-## Choosing the quality target
+## Choosing the bit rate and candidates
 
-Choose an allocation-error budget, a tuning KLD target, or an allocation bit rate.
-None guarantees the final checkpoint's quality.
+Choose a model-wide `--target-bpw` (and optionally `--bits`). An allocation target
+is not a guarantee of final checkpoint quality; always verify independently with
+`hi2 eval` or `hi2 quality`.
 
-* `--max-error-ratio R` (the default when you set neither option: 6 with QAD, 4 with PTQ
-  only; the reasons are in [results.md](results.md#the-default-quality-target)): the
-  sum of sensitivity-weighted row errors must stay within R times the sum of each
-  row's best candidate error. The allocator spends the fewest bits within that global
-  budget. This is not a per-row bound, a KLD target, or a task-quality guarantee.
-  Rule of thumb from the measurements: ratio 8 saves about 0.2 bpw and costs about 30 %
-  more KLD; ratio 4 costs about 0.27 bpw more and removes about a third of the KLD.
-* `--target-kld K` (with `--calib` and `--eval-text`): state the fidelity you need and let the
-  tool find the ratio. It quantizes PTQ checkpoints at a few ratios (default 2, 4, 8, 16, one
-  shared phase 1, probe and encode pass per round), measures KL(original to quantized) of each
-  on the tuning text, fits log KLD against log ratio, and runs with the largest ratio whose
-  predicted KLD is within K. If K lies outside the measured range it measures more ratios
-  (up to four extensions). `lossless` is only the corpus-specific KLD < 0.01 check;
-  historical Qwen3.5-4B measurements were 0.061 at 3.0 bpw with QAD and 0.034 at
-  4.0 bpw PTQ. QAD can improve or worsen final KLD; interpolation does not guarantee
-  the chosen artifact meets K. Measure it independently with `quality` and an explicit
-  gate. Measured tuning points are written to `<dst>.tune.json`.
-* `--target-bpw B`: target the allocator's modeled bit rate. The tool spends the bits
-  where they help most. This is not the complete serialized checkpoint size; use
-  `hi2 size` to measure the written artifact.
-* `--max-error-ratio a,b,c`: write one checkpoint per ratio to `<out>-r<ratio>`. The tool
-  shares phase 1, the probe, and the encode pass between them.
-* `--bits 2,4,8`: allow INT8 rows. They are off by default because they did not help at
-  3.0-3.5 bpw ([lowbit.md](lowbit.md)).
-* `--bits` and `--blocks` also restrict the candidates. For example, `--bits 4 --blocks 64`
-  gives a uniform INT4 reference.
+* `--target-bpw B` (default `3.5`): solves a global bit allocation over eligible rows
+  so the modeled bit rate averages `B` bpw across all quantized linears. Use `hi2 size`
+  to inspect the actual serialized checkpoint byte breakdown.
+* `--bits ...`: allowed bit widths from `{2, 3, 4}`. When omitted, HI2 v4.1 defaults
+  to `3 4` for `--target-bpw >= 3.2`, and `2 3 4` for lower bit budgets (`< 3.2 bpw`).
+* `--codebook gauss_lm|uniform_sym` (default `gauss_lm`): Gaussian Lloyd–Max codebook
+  tables (`cb2`/`cb3`/`cb4`) or zero-LUT symmetric uniform scalar centroids.
 
-## Rounding and transforms
+## Rounding, transforms, and QAD
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `--rounding gptq` | on with `--calib` | Hessian-aware rounding. On Qwen3.5-0.8B at 3.0 bpw it takes the perplexity ratio from 1.92 to 1.32. It changes the chosen codes only, never the format. |
-| `--rotation on --smooth 0.5` | on | Smooth the activation channels, then rotate. This was the best transform at every bit width. Without `--calib`, smoothing is skipped. |
-| `--smooth-search a,b,c` | off | Per-tensor smoothing exponent (spec 8.5): try these values and `--smooth` for every tensor or shared input and keep the lowest INT2/B32 error. Measured worse than the single exponent in all runs ([format-spec.md](format-spec.md), 8.5); keep it off. |
-| `--refine-passes N` | 2 without QAD, 0 with QAD | Local code refinement after GPTQ (spec 8.9): N sweeps that move a code one level when the Hessian error falls. Two sweeps lower the KLD of a PTQ model by 3-13 % for about 10 % more encode time (a fused HIP kernel on gfx10/gfx11). QAD retrains the codes, so it is off with QAD. See [format-spec.md](format-spec.md), 8.9. |
-| `--sequential` | off | Encode on the quantized prefix. It gave no measurable gain. |
-| `--act-order` | off | GPTQ column order by activation size. Not adopted. |
-| `--effort fast\|normal\|max` | normal | More effort did not improve quality in our runs. |
-
-The smoothing vector costs `16/R` bits per weight per tensor. The allocation counts it.
-
-On gfx10 and gfx11 the GPTQ column loop and the refinement sweep run as fused HIP kernels.
-They give the same result as the torch loops. `HI2_GPTQ_BACKEND=torch` and
-`HI2_REFINE_BACKEND=torch` force the torch loops. The kernels build on first use (about 40 s
-each) into `~/.cache/hi2/kernels` (`HI2_KERNEL_DIR`).
-
-## Quantization-aware distillation (QAD)
-
-With calibration text, `quantize` distills every decoder layer after PTQ. QAD is on by
-default. The checkpoint stays a normal v3.2 checkpoint.
+| `--calib` / `--calib-seqs` / `--seq-len` | `None` / `16` / `512` | Calibration text (comma-separated for multiple files), sequence count, and sequence length. Omitting `--calib` selects data-free nearest rounding. |
+| `--smooth` / `--damp` | `0.0` / `0.01` | Optional channel smoothing exponent (`0 = off`) and GPTQ Hessian damping. |
+| `--act-order` / `--no-act-order` | `True` | Round columns in descending Hessian-diagonal order. |
+| `--refine-passes N` | `2` | Post-GPTQ coordinate refinement sweeps over quantized codes. |
+| `--sensitivity` / `--no-sensitivity` | `True` | Weight row MSE tables by Hessian diagonal sensitivity during global allocation. |
+| `--qad` / `--no-qad` | `True` | Distill layers after PTQ (`row_scale`, `cb{2,3,4}`, `col_scale`). `--no-qad` selects PTQ only. |
+| `--qad-steps N` / `--qad-batch N` / `--qad-val N` | `200` / `4` / `8` | Optimizer steps per layer, micro-batch size, and held-out validation windows. |
+| `--qad-lr-w` / `--qad-lr-p` | `2e-3` / `1e-3` | Latent weight and codebook/scale learning rates. |
+| `--qad-train-norms` / `--qad-kl-layers N` | `False` / `0` | Optional norm training and tail-layer logit-KL term. |
+| `--final-kl STEPS` / `--final-batch N` | `0` / `2` | Optional whole-network final logit-KL pass (`0` disables). |
+| `--eval PATH` / `--eval-seqs N` | `None` / `8` | Optional held-out text for inline KLD/PPL scoring during export. |
+| `--verify` / `--no-verify` | `True` | Verify exported checkpoint structure and sampled dequantized error. |
 
 ```bash
-hi2 quantize <model> <out> --calib calib.txt --max-error-ratio 6     # PTQ + QAD
-hi2 quantize <model> <out> --calib calib.txt --dry-run               # plan only
-hi2 quantize <model> <out> --calib calib.txt --no-qad                # PTQ only
+hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5 --devices cuda:0          # PTQ + QAD
+hi2 quantize MODEL OUT --calib calib.txt --dry-run                                  # plan only
+hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0                  # PTQ only
+hi2 quantize MODEL OUT --target-bpw 3.5 --devices cpu                               # data-free PTQ
 ```
 
-| Option | Meaning |
-| --- | --- |
-| `--qad-preset fast\|default\|thorough` | Training length. |
-| `--qad-budget F` | Fraction of the preset's steps. The tool spends steps where layers still gain, with per-layer early stopping. |
-| `--qad-samples N`, `--qad-layers A-B` | Training sequences, layer range. |
-| `--qad-final-kl STEPS` | Final logit-KL phase: 200 steps with `default` and `thorough`, 0 with `fast`; 0 turns it off. Split layer-wise over the devices when it does not fit one GPU; skipped with a note if it still does not fit. See [lowbit.md](lowbit.md). |
-| `--qad-config file.json` | All settings in a file. |
-
-“Final” in `--qad-final-kl` means the last **training** phase, not final quality
+“Final” in `--final-kl` means the last **training** phase, not final quality
 evaluation. Internal validation selects training states. After training, run
 `quality` on independent final-test text to accept or reject the published
-checkpoint. QAD can improve or worsen that result.
-
-With several `--devices`, QAD can split each training step's sequences across replicas
-of the layer. `"data_parallel": false` disables this; norm training and layerwise
-logit-KL use the primary-device path. Gradient summation order can change results.
-Historical Qwen3.5-0.8B measurements on three GPUs: 0.09 s/step versus 0.16 s, and
-1006 s versus 1117 s for the phase; setup and held-out evaluation remained serial.
-These measurements do not guarantee speedup or bitwise equality on another recipe.
-
-Runtimes on one V620 (QAD part, `default` and `fast`): Qwen3.5-0.8B 41 and 17 minutes;
-Qwen3.5-4B about 3.1 hours and 1.3 hours. PTQ adds 10-50 minutes. The run prints its
-expected time first. It is resumable per layer: run the same command again. Details are in
-[qad.md](qad.md).
+checkpoint. QAD can improve or worsen that result. Details are in [qad.md](qad.md).
 
 ## Mixture-of-experts models
 
-For supported per-expert 2-D source checkpoints, the adapter splits experts fused
-in memory by Transformers. Fused 3-D expert tensors on disk are unsupported.
-The tool shares gate and up smoothing and counts routed tokens per expert.
-The default layout is `stacked`: one tensor group per layer. It loads
-about 9 times faster in the vLLM fork. Use `--moe-layout per-expert` for one tensor per
-expert. Details: [moe.md](moe.md).
+Expert matrices are normalized during export into individual 2-D `hi2v4_*` linear
+containers (`per-expert`), or packed into `.hi2v4_*` stack containers via `hi2 restack`
+when a downstream loader requests stacked tensors. Details: [moe.md](moe.md).
 
 ## Cache and work directory
 
@@ -298,8 +252,8 @@ Compare model-level bytes separately and use equivalent tensor/file scopes acros
 ## Examples
 
 ```bash
-# 4B model, one GPU, quality target 6, held-out check
-hi2 quantize Qwen3.5-4B out/q4b --calib calib.txt --max-error-ratio 6 --devices cuda:0
+# 4B model, 3.5 bpw v4.1 PTQ+QAD, held-out check
+hi2 quantize Qwen3.5-4B out/q4b --calib calib.txt --target-bpw 3.5 --devices cuda:0
 hi2 eval     Qwen3.5-4B out/q4b --text heldout.txt --skip-tokens 0 --device cuda:0
 
 # Dense fp16 Hugging Face copy; convert separately if the consumer requires GGUF
@@ -349,19 +303,17 @@ are rejected. `config` uses shared service fields, not CLI flag names:
 | --- | --- |
 | Source/output/work paths | `src`, `dst`, `workdir` (required by CLI recipe replay/jobs); optional `cache_dir` |
 | Devices | `devices: ["cpu"]` or a list such as `["cuda:0", "cuda:1"]`, not `"auto"` or a comma-separated string |
-| Calibration | `calib`: one file path or a list of file paths |
-| Encoding | Nested `cfg`, for example `{"effort": "fast", "rounding": "nearest"}` |
-| Distillation | `qad: null` disables QAD; a `qad` object contains resolved distillation settings, not a preset name |
-| Allocation | `target_bpw`, `max_error_ratio`, or `max_error_ratios`; choose a bit target or error-ratio mode, not both |
+| Calibration | `calib`: one file path or a list of file paths; optional `eval_path` |
+| Format & Encoding | `format_version` (`"4.1"`), `codebook` (`"gauss_lm"` or `"uniform_sym"`), `target_bpw`, `bits` (`[3, 4]` etc.), `smooth`, `damp`, `act_order`, `refine_passes`, `use_sensitivity` |
+| Distillation | `qad: true\|false`, plus flat `qad_steps`, `qad_batch`, `qad_val`, `qad_lr_w`, `qad_lr_p`, `qad_train_norms`, `qad_kl_layers`, `final_kl`, `final_batch` |
 
-Explicit `--set FIELD=JSON` values win; dotted fields such as `cfg.effort` update one
-nested setting. Relative paths resolve from the invocation's working directory,
+Explicit `--set FIELD=JSON` values win (for example `--set target_bpw=3.0` or
+`--set qad=false`). Relative paths resolve from the invocation's working directory,
 not from the recipe file's directory; saved resolved plans use absolute paths.
-In-memory calibration IDs cannot be exported as replayable recipes. Prefer saving
-a CLI dry-run plan: hand-written service recipes do not inherit the CLI's automatic
-device selection, QAD preset, sensitivity or cache defaults. CLI `--target-kld`
-tuning is not a recipe field. The [MCP recipe schema](mcp.md#tool-contracts) shares
-these settings but forbids caller-supplied work/cache paths and assigns them privately.
+Prefer saving a CLI dry-run plan: hand-written service recipes do not inherit the
+CLI's automatic device selection (`--devices auto`) or cache directory. The
+[MCP recipe schema](mcp.md#tool-contracts) shares these `RunConfig` settings but
+forbids caller-supplied `workdir` and `cache_dir` and assigns them privately.
 
 ## Durable local jobs
 

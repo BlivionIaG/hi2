@@ -8,8 +8,7 @@ import json
 
 import pytest
 
-from hi2.calib import build_mix, parse_source, read_documents
-from hi2.pipeline import read_calibration_text
+from hi2.calib import build_mix, parse_source, read_calibration_text, read_documents
 
 
 @pytest.fixture

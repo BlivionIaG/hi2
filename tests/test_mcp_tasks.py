@@ -205,29 +205,22 @@ async def test_production_quantize_opt_in_same_job_completion_and_reconnect(
     tmp_path, jobs
 ):
     import torch
-    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
 
     source = tmp_path / "models" / "tiny"
-    source.mkdir(parents=True)
-    (source / "config.json").write_text(
-        json.dumps(
-            {
-                "model_type": "qwen2",
-                "hidden_size": 64,
-                "num_hidden_layers": 1,
-            }
-        )
+    config = LlamaConfig(
+        vocab_size=16,
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        tie_word_embeddings=False,
     )
-    save_file(
-        {
-            "model.layers.0.mlp.up_proj.weight": torch.randn(
-                64,
-                64,
-                generator=torch.Generator().manual_seed(17),
-            )
-        },
-        source / "model.safetensors",
-    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        LlamaForCausalLM(config).eval().save_pretrained(source, safe_serialization=True)
     outputs = tmp_path / "outputs"
     outputs.mkdir()
     policy = WorkspacePolicy(
@@ -243,13 +236,10 @@ async def test_production_quantize_opt_in_same_job_completion_and_reconnect(
                 "src": str(source),
                 "dst": str(outputs / "quantized"),
                 "devices": ["cpu"],
-                "cfg": {
-                    "effort": "fast",
-                    "rotation": "off",
-                    "rounding": "nearest",
-                    "candidates": [[2, 32], [4, 32]],
-                },
-                "moe_layout": "per-expert",
+                "include": r"model\.layers\.0\.mlp\.up_proj\.weight$",
+                "qad": False,
+                "use_sensitivity": False,
+                "verify": False,
             },
         },
         "idempotency_key": "same-work-with-or-without-tasks",
@@ -295,7 +285,7 @@ async def test_production_quantize_opt_in_same_job_completion_and_reconnect(
     record = await _terminal(jobs, job_id)
     assert record["state"] == "succeeded", record["error"]
     assert record["result"] is not None
-    assert (outputs / "quantized" / "hi2_report.json").is_file()
+    assert (outputs / "quantized" / "hi2v4_report.json").is_file()
     restored = JobStore(jobs.root)
     async with wire(create_server(policy, restored, enable_tasks=True)) as client:
         completed = await client.request("tasks/get", {"taskId": job_id}, tasks=True)
@@ -359,7 +349,10 @@ async def test_failed_worker_returns_persisted_tool_error_not_protocol_failure(
     record = await _terminal(jobs, job_id)
     assert record["state"] == "failed"
     assert record["error"]["type"] == "ValueError"
-    assert "quantization config" in record["error"]["message"]
+    assert (
+        "hi2v4_report" in record["error"]["message"]
+        or "quantization config" in record["error"]["message"]
+    )
 
     async with wire(_validator_server(JobStore(jobs.root))) as client:
         terminal = await client.request("tasks/get", {"taskId": job_id}, tasks=True)

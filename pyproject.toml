@@ -1,7 +1,7 @@
 [project]
 name = "hi2"
 version = "0.1.0"
-description = "Quantizer for the rdna_hint_flex weight format: variable INT2/INT4 (opt-in INT8) rows, Hadamard + hierarchical block params, GPTQ rounding and layer-wise QAD"
+description = "Quantizer for HI2 v4.1 weights: per-row INT2/INT3/INT4 over 1D FWHT-128 tiles, Levenberg-Marquardt Gaussian codebooks, GPTQ rounding, and layer-wise QAD"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

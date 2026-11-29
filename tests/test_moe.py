@@ -3,26 +3,20 @@
 """MoE support (CPU): routed-token statistics, the token floor, shared gate/up (and
 q/k/v) transforms, checkpoint name layout and the export round trip."""
 
-import json
-
 import pytest
 import torch
 from torch import nn
 
 pytest.importorskip("safetensors")
 
-from hi2.calibrate import Config  # noqa: E402
-from hi2.checkpoint import table_hessian_path, table_stats_path  # noqa: E402
-from hi2.executor import Executor  # noqa: E402
-from hi2.layerwise import calibrate_layerwise  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
 from hi2.moe import (  # noqa: E402
     UnfusedExperts,
     expert_parts,
     expert_weights,
     is_gated_activation,
-    unfuse_experts,
 )
-from hi2.stats import ColumnStats  # noqa: E402
 
 H, INTER, E, TOPK, V = 128, 64, 4, 2, 64
 RARE = E - 1  # only token V-1 is routed to it
@@ -149,23 +143,23 @@ def _ids():
     return ids
 
 
-def _calibrate(tmp_path, **cfg_kw):
-    torch.manual_seed(0)
-    model = Toy().eval()
-    assert unfuse_experts(model) == 2
-    cfg = Config(effort="fast", **cfg_kw)
-    tables = calibrate_layerwise(
-        model, _ids(), cfg, Executor("cpu"), tmp_path, None, _exclude()
-    )
-    return model, tables
-
-
-def _exclude():
-    import regex as re
-
-    from hi2.checkpoint import DEFAULT_EXCLUDE
-
-    return re.compile(DEFAULT_EXCLUDE)
+def test_expert_weights_split_one_dense_weight_by_share():
+    counts = _routed(_ids()).double()
+    tables = {
+        f"model.layers.0.mlp.experts.{e}.{proj}.weight": SimpleNamespace(
+            n_tokens=int(counts[e].item())
+        )
+        for e in range(E)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    tables["model.layers.0.q_proj.weight"] = SimpleNamespace(n_tokens=512)
+    w = expert_weights(tables)
+    names = [f"model.layers.0.mlp.experts.{e}.down_proj.weight" for e in range(E)]
+    share = counts / counts.mean()
+    for e, n in enumerate(names):
+        assert w[n] == pytest.approx(max(share[e].item(), 0.05) / E)
+    assert sum(w[n] for n in names) == pytest.approx(1.0, abs=0.06)
+    assert "model.layers.0.q_proj.weight" not in w
 
 
 def _routed(ids):
@@ -309,97 +303,6 @@ def test_gated_activation_detection():
         assert not is_gated_activation(act)
 
 
-def test_expert_statistics_come_from_routed_tokens_only(tmp_path):
-    model, tables = _calibrate(tmp_path, expert_min_tokens=0)
-    ids = _ids()
-    counts = _routed(ids)
-    with torch.no_grad():
-        x = model.model.layers[0].attn_out(model.model.embed(ids)).reshape(-1, H)
-        idx = torch.topk(torch.softmax(x[:, :E], -1), TOPK, dim=-1).indices
-    for e in range(E):
-        name = f"model.layers.0.mlp.experts.{e}.gate_proj.weight"
-        st = ColumnStats.from_state(torch.load(table_stats_path(tmp_path, name)))
-        assert st.n == counts[e] == tables[name].n_tokens
-        xe = x[(idx == e).any(-1)].double()
-        assert xe.shape[0] == counts[e]
-        ref = (xe**2).sum(0) / xe.shape[0]
-        assert torch.allclose(st.diag().double(), ref, rtol=1e-4)
-        # gate and up share one Hessian file, E[x x^T] over the routed tokens
-        hg = table_hessian_path(tmp_path, name)
-        hu = table_hessian_path(tmp_path, name.replace("gate_proj", "up_proj"))
-        assert hu.is_symlink() and hu.resolve() == hg.resolve()
-        sigma = torch.load(hg).double()
-        assert torch.allclose(sigma, xe.T @ xe / xe.shape[0], rtol=1e-4, atol=1e-6)
-    # down_proj saw the same tokens
-    down = "model.layers.1.mlp.experts.1.down_proj.weight"
-    assert tables[down].n_tokens == counts[1]
-
-
-def test_rare_expert_borrows_layer_average(tmp_path):
-    _, tables = _calibrate(tmp_path, expert_min_tokens=2.0)
-    counts = _routed(_ids())
-    need = 2 * H
-    assert counts[RARE] < need <= counts[:RARE].min()
-    info = json.loads((tmp_path / "expert_tokens.json").read_text())
-    fb = set(info["fallback"])
-    for li in range(2):
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            name = f"model.layers.{li}.mlp.experts.{RARE}.{proj}.weight"
-            assert name in fb
-            assert info["counts"][name] == counts[RARE] == tables[name].n_tokens
-            st = ColumnStats.from_state(torch.load(table_stats_path(tmp_path, name)))
-            assert st.n == need
-        assert f"model.layers.{li}.mlp.experts.0.gate_proj.weight" not in fb
-        cov = info["coverage"][f"model.layers.{li}.mlp.experts.*.gate_proj"]
-        assert cov["min"] == counts[RARE] and cov["max"] == counts.max()
-        assert cov["fallback"] == [RARE]
-    # topped-up statistics = own tokens + (need - n) x layer average
-    raw_dir = tmp_path / "raw"
-    _calibrate(raw_dir, expert_min_tokens=0)
-    name = f"model.layers.0.mlp.experts.{RARE}.gate_proj.weight"
-    own = ColumnStats.from_state(torch.load(table_stats_path(raw_dir, name)))
-    tot = [
-        ColumnStats.from_state(
-            torch.load(table_stats_path(raw_dir, name.replace(f".{RARE}.", f".{e}.")))
-        )
-        for e in range(E)
-    ]
-    tot_s, tot_n = sum(t.S for t in tot), sum(t.n for t in tot)
-    want = own.S + (need - own.n) * tot_s / tot_n
-    got = ColumnStats.from_state(torch.load(table_stats_path(tmp_path, name)))
-    assert torch.allclose(got.S, want, rtol=1e-6)
-
-
-@pytest.mark.parametrize("rotation", ["on", "auto"])
-def test_shared_inputs_share_smoothing_and_rotation(tmp_path, rotation):
-    _, tables = _calibrate(tmp_path, rotation=rotation)
-    for li in range(2):
-        p = f"model.layers.{li}."
-        groups = [[p + f"{x}_proj.weight" for x in "qkv"]]
-        groups += [
-            [p + f"mlp.experts.{e}.{x}_proj.weight" for x in ("gate", "up")]
-            for e in range(E)
-        ]
-        for names in groups:
-            first = tables[names[0]]
-            assert first.col_scale is not None
-            for n in names[1:]:
-                assert torch.equal(tables[n].col_scale, first.col_scale), n
-                assert torch.equal(tables[n].had, first.had), n
-
-
-def test_expert_weights_split_one_dense_weight_by_share(tmp_path):
-    _, tables = _calibrate(tmp_path)
-    w = expert_weights(tables)
-    counts = _routed(_ids()).double()
-    names = [f"model.layers.0.mlp.experts.{e}.down_proj.weight" for e in range(E)]
-    share = counts / counts.mean()
-    for e, n in enumerate(names):
-        assert w[n] == pytest.approx(max(share[e].item(), 0.05) / E)
-    assert sum(w[n] for n in names) == pytest.approx(1.0, abs=0.06)
-    assert "model.layers.0.q_proj.weight" not in w
-
-
 # ------------------------------------------------- end to end on a tiny OLMoE
 
 
@@ -436,7 +339,7 @@ def olmoe(tmp_path_factory):
     cfg = tr.OlmoeConfig(
         vocab_size=256,
         hidden_size=128,
-        intermediate_size=64,
+        intermediate_size=128,
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=4,
@@ -461,8 +364,7 @@ def olmoe(tmp_path_factory):
     return d, state, ids, ref
 
 
-def test_olmoe_end_to_end_layout_sharing_and_export(olmoe, tmp_path):
-    from safetensors import safe_open
+def test_olmoe_end_to_end_layout_and_export(olmoe, tmp_path):
     from transformers import AutoModelForCausalLM
 
     from hi2.checkpoint import export_dense, load_dequantized, weight_map
@@ -475,44 +377,25 @@ def test_olmoe_end_to_end_layout_sharing_and_export(olmoe, tmp_path):
             src=d,
             dst=dst,
             workdir=tmp_path / "w",
-            calib_ids=ids,
-            calib_samples=8,
-            seq_len=64,
             target_bpw=3.5,
-            cfg=Config(effort="fast", rotation="auto"),
-            moe_layout="per-expert",
+            qad=False,
+            use_sensitivity=False,
+            verify=False,
         ),
         log=lambda *_: None,
     )
-    assert summary["experts"]["expert"]["tensors"] == 2 * 8 * 3
-    assert summary["experts"]["coverage"]
+    assert summary["quantized_layers"] == 2 * (4 + 8 * 3)
     wmap = weight_map(dst)
     expert_src = [k for k in state if expert_parts(k) is not None]
     assert len(expert_src) == 2 * 8 * 3
     for k in expert_src:
         base = k.removesuffix(".weight")
         assert k not in wmap
-        for f in ("codes", "code_off", "param_off", "blk_params", "row_consts"):
-            assert f"{base}.hi2_{f}" in wmap
+        for f in ("codes", "code_off", "row_scale", "row_nbits"):
+            assert f"{base}.hi2v4_{f}" in wmap
     for li in range(2):
         assert f"model.layers.{li}.mlp.gate.weight" in wmap  # router stays dense
         assert f"model.layers.{li}.post_attention_layernorm.weight" in wmap
-
-    def tens(name):
-        with safe_open(dst / wmap[name], "pt") as f:
-            return f.get_tensor(name)
-
-    for li in range(2):
-        p = f"model.layers.{li}."
-        groups = [[p + f"self_attn.{x}_proj" for x in "qkv"]]
-        groups += [
-            [p + f"mlp.experts.{e}.{x}_proj" for x in ("gate", "up")] for e in range(8)
-        ]
-        for names in groups:
-            for fld in ("hi2_col_scale", "hi2_had"):
-                a = tens(f"{names[0]}.{fld}")
-                for n in names[1:]:
-                    assert torch.equal(tens(f"{n}.{fld}"), a), (n, fld)
 
     deq = load_dequantized(dst)
     g = "model.layers.1.mlp.experts.3.gate_proj.weight"
@@ -526,7 +409,7 @@ def test_olmoe_end_to_end_layout_sharing_and_export(olmoe, tmp_path):
     fused = [k for k in sd if k.endswith("experts.gate_up_proj")]
     if fused:  # transformers fuses the per-expert tensors again on load
         gu = sd["model.layers.1.mlp.experts.gate_up_proj"][3]
-        assert torch.equal(gu[:64], deq[g].half().float())
+        assert torch.equal(gu[:128], deq[g].half().float())
     else:
         assert torch.equal(sd[g], deq[g].half().float())
     with torch.no_grad():
@@ -535,9 +418,8 @@ def test_olmoe_end_to_end_layout_sharing_and_export(olmoe, tmp_path):
     assert ((lg - ref) ** 2).mean() < (ref**2).mean()
 
 
-def test_olmoe_stacked_layout_is_bit_identical(olmoe, tmp_path):
-    """``--moe-layout stacked`` and ``hi2 restack`` give the same weights as the
-    per-expert layout: same arrays, same dequantized state dict, same fp16 export."""
+def test_olmoe_restack_roundtrip_is_bit_identical(olmoe, tmp_path):
+    """``hi2 restack`` converts between per-expert and stacked HI2 v4.1 without re-encoding."""
     import hashlib
 
     from safetensors import safe_open
@@ -548,57 +430,41 @@ def test_olmoe_stacked_layout_is_bit_identical(olmoe, tmp_path):
         verify_checkpoint,
         weight_map,
     )
+    from hi2.format_v4 import HI2V4Checkpoint
     from hi2.pipeline import RunConfig, run
-    from hi2.stack import Hi2Checkpoint, restack
+    from hi2.stack import restack
 
-    d, state, ids, _ = olmoe
-
-    def quantize(dst, layout):
-        return run(
-            RunConfig(
-                src=d,
-                dst=dst,
-                workdir=tmp_path / f"w-{layout}",
-                calib_ids=ids,
-                calib_samples=8,
-                seq_len=64,
-                target_bpw=3.5,
-                cfg=Config(effort="fast", rotation="auto"),
-                moe_layout=layout,
-            ),
-            log=lambda *_: None,
-        )
-
-    pe, st = tmp_path / "pe", tmp_path / "st"
-    quantize(pe, "per-expert")
-    summary = quantize(st, "stacked")
-    assert summary["moe_layout"] == "stacked"
-    assert not (tmp_path / "w-stacked" / "per-expert" / "st").exists()
-    wpe, wst = weight_map(pe), weight_map(st)
-    stacks = [k for k in wst if k.endswith(".hi2_part_off")]
+    d, _, _, _ = olmoe
+    pe = tmp_path / "pe"
+    run(
+        RunConfig(
+            src=d,
+            dst=pe,
+            workdir=tmp_path / "w-pe",
+            target_bpw=3.5,
+            qad=False,
+            use_sensitivity=False,
+            verify=False,
+        ),
+        log=lambda *_: None,
+    )
+    st = tmp_path / "st"
+    restack(pe, st, "stacked", log=lambda *_: None)
+    wst = weight_map(st)
+    stacks = [k for k in wst if k.endswith(".hi2v4_part_off")]
     assert len(stacks) == 2 * 2  # gate_up and down per layer
-    assert len(wpe) - len(wst) == 2 * 8 * 3 * 9 - len(stacks) * 10
     assert not any(".experts.0." in k for k in wst)
     for li in range(2):
         pre = f"model.layers.{li}.mlp.experts"
-        with safe_open(st / wst[f"{pre}.gate_up.hi2_codes"], "pt") as f:
-            assert f.get_tensor(f"{pre}.gate_up.hi2_part_off").tolist() == list(
-                range(0, 2 * 64 * 8 + 1, 64)
+        with safe_open(st / wst[f"{pre}.gate_up.hi2v4_codes"], "pt") as f:
+            assert f.get_tensor(f"{pre}.gate_up.hi2v4_part_off").tolist() == list(
+                range(0, 2 * 128 * 8 + 1, 128)
             )
-            assert tuple(f.get_slice(f"{pre}.gate_up.hi2_had").get_shape()) == (
-                8,
-                128 // 16,
-            )
-            assert tuple(f.get_slice(f"{pre}.down.hi2_col_scale").get_shape()) == (
-                8,
-                64,
-            )
-    a, b = Hi2Checkpoint(pe), Hi2Checkpoint(st)
+    a, b = HI2V4Checkpoint(pe), HI2V4Checkpoint(st)
     assert set(a.logical()) == set(b.logical())
     for base in a.logical():
         ta, tb = a.get(base), b.get(base)
-        for fld in ("codes", "code_off", "blk_params", "param_off", "row_consts",
-                    "row_nbits", "row_block", "had", "col_scale"):  # fmt: skip
+        for fld in ("codes", "code_off", "row_scale", "row_nbits"):
             x, y = getattr(ta, fld), getattr(tb, fld)
             assert x.dtype == y.dtype and torch.equal(x, y), (base, fld)
     da, db = load_dequantized(pe), load_dequantized(st)
@@ -611,13 +477,10 @@ def test_olmoe_stacked_layout_is_bit_identical(olmoe, tmp_path):
         return hashlib.sha256((out / "model.safetensors").read_bytes()).hexdigest()
 
     assert export_hash(pe) == export_hash(st)
-    # restack converts without re-encoding, both ways
-    st2, pe2 = tmp_path / "st2", tmp_path / "pe2"
-    restack(pe, st2, "stacked", log=lambda *_: None)
-    restack(st2, pe2, "per-expert", log=lambda *_: None)
-    for x, y in ((st, st2), (pe, pe2)):
-        wx, wy = weight_map(x), weight_map(y)
-        assert wx.keys() == wy.keys()
-        for k in wx:
-            with safe_open(x / wx[k], "pt") as f, safe_open(y / wy[k], "pt") as g:
-                assert torch.equal(f.get_tensor(k), g.get_tensor(k)), k
+    pe2 = tmp_path / "pe2"
+    restack(st, pe2, "per-expert", log=lambda *_: None)
+    wpe, wpe2 = weight_map(pe), weight_map(pe2)
+    assert wpe.keys() == wpe2.keys()
+    for k in wpe:
+        with safe_open(pe / wpe[k], "pt") as f, safe_open(pe2 / wpe2[k], "pt") as g:
+            assert torch.equal(f.get_tensor(k), g.get_tensor(k)), k

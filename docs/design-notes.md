@@ -1,9 +1,7 @@
 # HI2 design notes: rotation, and where it stands against GGUF and EXL3
 
-Companion to `format-spec.md` (the format) and `./README.md` (the
-quantizer). Everything measured here is Qwen2.5-0.5B-Instruct on held-out text, one
-run each, so differences under about 5% are noise. Raw data is in
-`experiments/results/`.
+Historical background to [`format-spec-v4.md`](format-spec-v4.md) (the current v4.1 spec) and [`../README.md`](../README.md) (the
+quantizer). Everything measured here was recorded on the earlier HI2 v3.2 design (`Qwen2.5-0.5B-Instruct` / `Qwen3.5-0.8B` held-out runs) prior to HI2 v4.1's mandatory `1D FWHT-128` + `gauss_lm` redesign.
 
 ## 1. What HI2 is
 
@@ -135,7 +133,7 @@ probably, in order of what I can say about it:
 * **Joint ladder and rounding optimisation.** The PTQ encoder fits ladders before
   GPTQ rounding. Later QAD can train ladder bytes and codes, and local PTQ code
   refinement is implemented; a separate PTQ ladder refit after rounding remains
-  a distinct proposal ([format-spec.md](format-spec.md), sections 8.9 and 13).
+  a distinct historical proposal.
 
 HI2 targets a decode path with a few fixed RDNA2 dot-product instructions rather
 than a codebook lookup or trellis walk, input widths divisible by 64 and mixed

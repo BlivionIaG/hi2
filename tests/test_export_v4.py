@@ -234,7 +234,7 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
         )
     )
 
-    res = validate_checkpoint(ckpt, log=lambda *_: None)
+    res = validate_checkpoint(ckpt, require_report=False, log=lambda *_: None)
     assert res["ok"] is True
     assert res["stacks"] == 1
     assert res["tensors"] == 4
@@ -245,7 +245,10 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
     cfg_data = json.loads((ckpt / "config.json").read_text())
     cfg_data["quantization_config"]["quant_method"] = "rdna_hint_flex_v4"
     (ckpt / "config.json").write_text(json.dumps(cfg_data))
-    assert validate_checkpoint(ckpt, log=lambda *_: None)["ok"] is True
+    assert (
+        validate_checkpoint(ckpt, require_report=False, log=lambda *_: None)["ok"]
+        is True
+    )
     cfg_data["quantization_config"]["quant_method"] = "hi2"
     (ckpt / "config.json").write_text(json.dumps(cfg_data))
 

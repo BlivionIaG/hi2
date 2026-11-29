@@ -40,6 +40,7 @@ from pathlib import Path
 import numpy as np
 import tomllib
 
+ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "hi2.inkling-calib-v2/1"
 LONG_LENGTHS = (8192, 16384, 32768)
 SHORT_LENGTH = 2048
@@ -733,21 +734,20 @@ def _stage_code(tok, local: Path, hf_cache: Path, seed: int, log=print) -> list[
     permissive trees (MIT/Apache-2.0); the Linux Rust tree is GPL-2.0 and is tagged so the
     build can drop it with ``--exclude-license gpl2``."""
     records = []
-    llama = Path("/home/chenco_adm/Apps/llama.cpp/llama.cpp")
-    vllm = Path("/home/chenco_adm/w4a8_runs/leapquant/tree-inkling2")
     roots = {
         "python": [local / "hi2", local / "experiments"],
-        "c": [llama],
-        "cpp": [llama],
-        "rust": [Path("/home/chenco_adm/rpmbuild/BUILD/linux-6.19.12/drivers")],
-        "typescript": [llama / "tools/ui"],
-        "javascript": [llama, vllm],
-        "shell": [llama, vllm, local / "experiments", local / "bench"],
-        "sql": [
-            Path(
-                "/home/chenco_adm/tensorfold-pr1694/rocm-10.1/share/rocprofiler-sdk-rocpd"
-            )
+        "c": [local / "llama.cpp"],
+        "cpp": [local / "llama.cpp"],
+        "rust": [local / "rust-drivers"],
+        "typescript": [local / "llama.cpp" / "tools/ui"],
+        "javascript": [local / "llama.cpp", local / "vllm"],
+        "shell": [
+            local / "llama.cpp",
+            local / "vllm",
+            local / "experiments",
+            local / "bench",
         ],
+        "sql": [local / "sql"],
         "yaml": [local / "experiments"],
         "json": [local / "experiments"],
     }
@@ -955,7 +955,7 @@ def _stage_long_context(
     except Exception as e:
         log(f"long_context: pg19 skipped ({e})")
     # A local repo as a coherent document: concatenate the files of one directory.
-    for root in (Path("/home/chenco_adm/Apps/llama.cpp/llama.cpp/src"), local / "hi2"):
+    for root in (local / "llama.cpp" / "src", local / "hi2"):
         if not root.exists():
             continue
         files = _iter_local_files(root, (".py", ".c", ".cpp", ".h", ".hpp"), limit=20)
@@ -1586,10 +1586,7 @@ def build(
     return manifest
 
 
-OOD_DOCS_ROOTS = (
-    Path("/home/chenco_adm/w4a8_runs/leapquant/tree-inkling2/docs"),
-    Path("/home/chenco_adm/Apps/llama.cpp/llama.cpp/docs"),
-)
+OOD_DOCS_ROOTS: tuple[Path, ...] = (ROOT / "docs",)
 
 
 def _ood_from_docs(
@@ -1772,7 +1769,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--local",
         type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/tree"),
+        default=ROOT,
     )
     ap.add_argument(
         "--hf-cache", type=Path, default=Path.home() / ".cache/huggingface/hub"

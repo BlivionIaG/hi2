@@ -21,8 +21,7 @@ from pathlib import Path
 import torch
 
 from hi2.datafree import allocate, expert_scores, router_norms, scale_energy, spearman
-from hi2.encode import encode_rows
-from hi2.format import GROUP, fwht_groups
+from hi2.encode_v4 import encode_rows_v4
 from hi2.inkling_source import InklingSource, e4m3_to_float32, ue8m0_to_float32
 from hi2.transform import (
     TILE,
@@ -38,6 +37,19 @@ STUDY_LAYERS = (0, 12, 19, 20, 23)
 SLICE_ROWS = 256
 # Max's MSE-optimal uniform symmetric step sizes for N(0, 1) at 2, 3, 4 bits.
 UNIFORM_DELTA = {2: 0.9957, 3: 0.5860, 4: 0.3352}
+
+
+def _fwht16(w: torch.Tensor) -> torch.Tensor:
+    """In-place orthogonal 16-point Walsh-Hadamard transform along the last dimension."""
+    r, k = w.shape
+    x = w.float().reshape(r, k // 16, 16).clone()
+    h = 1
+    while h < 16:
+        x = x.reshape(r, k // 16, 16 // (2 * h), 2, h)
+        a, b = x[..., 0, :], x[..., 1, :]
+        x = torch.stack((a + b, a - b), dim=-2)
+        h *= 2
+    return x.reshape(r, k) * (16**-0.5)
 
 
 def _summary_stats(vals: list[float]) -> dict[str, float]:
@@ -163,10 +175,9 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
                 r, k = w.shape
                 w64 = w.double()
                 norm2 = float((w64 * w64).sum())
-                flags = torch.ones(k // GROUP, dtype=torch.uint8)
                 d_ones = torch.ones(k, dtype=torch.float32)
 
-                w_h16 = fwht_groups(w, flags)
+                w_h16 = _fwht16(w)
                 w_1d = rot_1d(w)
                 w_2d = rot_2d(w)
 
@@ -203,44 +214,16 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
                     kurt_buckets[tag][fmt].extend(ks)
                     kurt_buckets[tag][proj_name].extend(ks)
 
-                # 1) HI2 v3.2 baseline (had16 + encode_rows)
-                for nbits in (2, 4):
-                    for bs in (16, 32, 64, 128):
-                        enc = encode_rows(w_h16, d_ones, nbits, bs, "normal")
-                        bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(
-                            f"hi2_had16_b{nbits}_B{bs}",
-                            float(enc.sse.sum()),
-                            norm2,
-                            bpw,
-                            k,
-                        )
-
-                # 2) 1D FWHT-128 + HI2 affine ladder
-                for nbits in (2, 4):
-                    for bs in (64, 128):
-                        enc = encode_rows(w_1d, d_ones, nbits, bs, "normal")
-                        bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(
-                            f"fwht1d_ladder_b{nbits}_B{bs}",
-                            float(enc.sse.sum()),
-                            norm2,
-                            bpw,
-                            k,
-                        )
-
-                # 3) 2D FWHT-128 + HI2 affine ladder
-                for nbits in (2, 4):
-                    for bs in (16, 32, 64, 128):
-                        enc = encode_rows(w_2d, d_ones, nbits, bs, "normal")
-                        bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(
-                            f"fwht2d_ladder_b{nbits}_B{bs}",
-                            float(enc.sse.sum()),
-                            norm2,
-                            bpw,
-                            k,
-                        )
+                # 1) had16 / 1D / 2D FWHT-128 with per-row gauss_lm encoding
+                for label, wt in (
+                    ("had16_gauss", w_h16),
+                    ("fwht1d_gauss", w_1d),
+                    ("fwht2d_gauss", w_2d),
+                ):
+                    for nbits in (2, 3, 4):
+                        enc = encode_rows_v4(wt, d_ones, nbits, "gauss_lm")
+                        bpw = nbits + 16.0 / k + 2.0 / k
+                        record(f"{label}_b{nbits}", float(enc.sse.sum()), norm2, bpw, k)
 
                 # 4) 2D FWHT-128 + per-128x128-tile fp16 scale (+16/16384 = 0.0009765625 bpw)
                 w_2d64 = w_2d.double()
@@ -521,16 +504,8 @@ def run_part_b(src: InklingSource, report: dict) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--model", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
-    )
-    ap.add_argument(
-        "--report",
-        type=Path,
-        default=Path(
-            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/hi2_report.json"
-        ),
-    )
+    ap.add_argument("--model", type=Path, required=True)
+    ap.add_argument("--report", type=Path, required=True)
     ap.add_argument(
         "--out",
         type=Path,

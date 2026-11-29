@@ -1,6 +1,6 @@
 {
-  "src": "/home/chenco_adm/hfcache/inkling2-mini",
-  "dst": "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/bpw3.5-v41-ptq",
+  "src": "inkling2-mini",
+  "dst": "<runs>/inkling_v41/bpw3.5-v41-ptq",
   "compute_dtype": "float32",
   "devices": [
     "cuda:0",
@@ -55,12 +55,12 @@
     "refine_passes": 2,
     "rotation": "1d_fwht_128",
     "smooth": 0.0,
-    "stats_dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/cache/stats/1c05567dbd0073ffe31a3af7",
+    "stats_dir": "<runs>/stage8/cache/stats/1c05567dbd0073ffe31a3af7",
     "target_bpw": 3.5
   },
-  "delta_dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/work_qad_v41/qad_v4",
+  "delta_dir": "<runs>/inkling_v41/work_qad_v41/qad_v4",
   "eval_set_meta": {
-    "dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/eval_ids",
+    "dir": "<runs>/stage8/eval_ids",
     "split": "heldout",
     "windows": 101,
     "seq_len": 2048,
@@ -283,7 +283,7 @@
     ]
   },
   "eval_set": {
-    "dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/eval_ids",
+    "dir": "<runs>/stage8/eval_ids",
     "split": "heldout",
     "sets": {
       "agentic__en__2048": {

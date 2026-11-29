@@ -1,6 +1,6 @@
 {
-  "model": "/home/chenco_adm/hfcache/inkling2-mini",
-  "report": "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/hi2_report.json",
+  "model": "inkling2-mini",
+  "report": "<runs>/stage4/runs/bpw3.5/hi2_report.json",
   "timing_sec": {
     "part_a": 20.426305532455444,
     "part_b": 16.613736152648926,

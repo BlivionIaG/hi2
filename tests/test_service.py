@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""Consumer-visible CPU planning, artifact ownership and recovery contracts."""
+"""Consumer-visible CPU planning, artifact ownership and recovery contracts (HI2 v4.1)."""
 
 import dataclasses
 import json
@@ -9,7 +9,6 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from hi2.calibrate import Config
 from hi2.pipeline import RunConfig, plan, run
 from hi2.runtime import atomic_file, exclusive_lock, read_run
 from hi2.service import config_from_dict, resolve_config, save_recipe
@@ -23,15 +22,30 @@ def source(tmp_path):
         json.dumps(
             {
                 "model_type": "qwen2",
-                "hidden_size": 64,
+                "hidden_size": 128,
+                "intermediate_size": 256,
                 "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 32,
             }
         )
     )
-    weights = torch.randn(64, 64, generator=torch.Generator().manual_seed(17))
-    save_file(
-        {"model.layers.0.mlp.up_proj.weight": weights}, root / "model.safetensors"
-    )
+    weights = {
+        "model.embed_tokens.weight": torch.randn(32, 128) * 0.02,
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(128, 128) * 0.02,
+        "model.layers.0.self_attn.k_proj.weight": torch.randn(64, 128) * 0.02,
+        "model.layers.0.self_attn.v_proj.weight": torch.randn(64, 128) * 0.02,
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(128, 128) * 0.02,
+        "model.layers.0.mlp.gate_proj.weight": torch.randn(256, 128) * 0.02,
+        "model.layers.0.mlp.up_proj.weight": torch.randn(256, 128) * 0.02,
+        "model.layers.0.mlp.down_proj.weight": torch.randn(128, 256) * 0.02,
+        "model.layers.0.input_layernorm.weight": torch.ones(128),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(128),
+        "model.norm.weight": torch.ones(128),
+        "lm_head.weight": torch.randn(32, 128) * 0.02,
+    }
+    save_file(weights, root / "model.safetensors")
     return root
 
 
@@ -40,8 +54,9 @@ def configuration(source, tmp_path, **kwargs):
         src=source,
         dst=tmp_path / "output",
         workdir=tmp_path / "work",
-        cfg=Config(effort="fast", rotation="off"),
-        moe_layout="per-expert",
+        qad=False,
+        use_sensitivity=False,
+        verify=True,
     )
     values.update(kwargs)
     return RunConfig(**values)
@@ -50,14 +65,11 @@ def configuration(source, tmp_path, **kwargs):
 def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
     rc = configuration(source, tmp_path)
     result = plan(rc, log=lambda _: None)
+    assert result["format_version"] == "4.1"
     assert result["rounding"] == "nearest"
-    assert result["max_error_ratio"] == 4
-    assert result["phases"] == [
-        "data_free_tables",
-        "allocation",
-        "encode",
-        "validation",
-    ]
+    assert result["target_bpw"] == 3.5
+    assert result["bits"] == [3, 4]
+    assert result["phases"] == ["preflight", "ptq", "export", "verify"]
     assert result["outputs"] == [str(rc.dst)]
     assert not rc.workdir.exists() and not rc.dst.exists()
 
@@ -68,9 +80,9 @@ def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
         {"devices": ["cuda:99999"]},
         {"seq_len": 0},
         {"target_bpw": float("nan")},
-        {"max_error_ratios": [2, 2]},
-        {"sensitivity": "probe"},
-        {"target_bpw": 3, "max_error_ratio": 4},
+        {"bits": (2, 5)},
+        {"codebook": "unknown"},
+        {"format_version": "3.2"},
     ],
 )
 def test_invalid_plan_rejected_before_work(source, tmp_path, changes):
@@ -96,17 +108,15 @@ def test_unchanged_resume_preserves_complete_report_and_rejects_changed_recipe(
 ):
     rc = configuration(source, tmp_path)
     first = run(rc, log=lambda _: None)
-    report = json.loads((rc.dst / "hi2_report.json").read_text())
-    assert set(report["tensors"]) == {"model.layers.0.mlp.up_proj.weight"}
-    second = run(rc, log=lambda _: None)
-    assert second == first
-    assert json.loads((rc.dst / "hi2_report.json").read_text()) == report
+    report = json.loads((rc.dst / "hi2v4_report.json").read_text())
+    assert report["quantized_layers"] == 7
+    assert first["quantized_layers"] == 7
     manifest = read_run(rc.workdir)
     assert manifest["state"] == "succeeded"
     assert (rc.dst / "hi2_run.json").is_file()
     with pytest.raises(ValueError, match="incompatible resume"):
-        run(dataclasses.replace(rc, max_error_ratio=7), log=lambda _: None)
-    assert json.loads((rc.dst / "hi2_report.json").read_text()) == report
+        run(dataclasses.replace(rc, target_bpw=3.0), log=lambda _: None)
+    assert json.loads((rc.dst / "hi2v4_report.json").read_text()) == report
 
 
 def test_same_size_source_change_rejects_resume(source, tmp_path):
@@ -114,7 +124,20 @@ def test_same_size_source_change_rejects_resume(source, tmp_path):
     run(rc, log=lambda _: None)
     original_size = (source / "model.safetensors").stat().st_size
     save_file(
-        {"model.layers.0.mlp.up_proj.weight": torch.ones(64, 64)},
+        {
+            "model.embed_tokens.weight": torch.randn(32, 128) * 0.02,
+            "model.layers.0.self_attn.q_proj.weight": torch.ones(128, 128),
+            "model.layers.0.self_attn.k_proj.weight": torch.ones(64, 128),
+            "model.layers.0.self_attn.v_proj.weight": torch.ones(64, 128),
+            "model.layers.0.self_attn.o_proj.weight": torch.ones(128, 128),
+            "model.layers.0.mlp.gate_proj.weight": torch.ones(256, 128),
+            "model.layers.0.mlp.up_proj.weight": torch.ones(256, 128),
+            "model.layers.0.mlp.down_proj.weight": torch.ones(128, 256),
+            "model.layers.0.input_layernorm.weight": torch.ones(128),
+            "model.layers.0.post_attention_layernorm.weight": torch.ones(128),
+            "model.norm.weight": torch.ones(128),
+            "lm_head.weight": torch.randn(32, 128) * 0.02,
+        },
         source / "model.safetensors",
     )
     assert (source / "model.safetensors").stat().st_size == original_size
@@ -138,9 +161,9 @@ def test_recipe_roundtrip_and_explicit_override(source, tmp_path):
     recipe = tmp_path / "recipe.json"
     save_recipe(recipe, rc)
     doc = json.loads(recipe.read_text())
-    restored = config_from_dict(doc, {"max_error_ratio": 6})
-    assert resolve_config(restored).max_error_ratio == 6
-    assert restored.cfg == rc.cfg
+    restored = config_from_dict(doc, {"target_bpw": 3.0})
+    assert resolve_config(restored).target_bpw == 3.0
+    assert restored.codebook == rc.codebook
     with pytest.raises(ValueError, match="unknown recipe"):
         config_from_dict(doc, {"unexpected": 1})
     with pytest.raises(ValueError, match="schema_version"):
@@ -148,8 +171,7 @@ def test_recipe_roundtrip_and_explicit_override(source, tmp_path):
 
 
 class _RocmBeforeInit:
-    """torch.cuda as torch 2.12+rocm7.14 answers under HIP_VISIBLE_DEVICES=0,1: the runtime is
-    available, device_count() is 0 until torch.cuda.init() has run, then 2."""
+    """torch.cuda as torch 2.12+rocm7.14 answers under HIP_VISIBLE_DEVICES=0,1."""
 
     def __init__(self, count=2, available=True):
         self.count, self.available, self.initialized = count, available, False
@@ -172,7 +194,7 @@ def test_a_device_count_of_zero_before_the_runtime_starts_is_not_unavailable(
     source, tmp_path, monkeypatch
 ):
     cuda = _RocmBeforeInit().install(monkeypatch)
-    assert torch.cuda.device_count() == 0  # what hi2 used to see: every cuda:N refused
+    assert torch.cuda.device_count() == 0
     rc = resolve_config(
         configuration(source, tmp_path, devices=["cuda:0", "cuda:1"]),
         check_ownership=False,
@@ -238,7 +260,20 @@ def test_quality_rejects_an_unrelated_reference_before_evaluation(source, tmp_pa
     other = tmp_path / "different-model"
     shutil.copytree(source, other)
     save_file(
-        {"model.layers.0.mlp.up_proj.weight": torch.ones(64, 64)},
+        {
+            "model.embed_tokens.weight": torch.randn(32, 128) * 0.02,
+            "model.layers.0.self_attn.q_proj.weight": torch.ones(128, 128),
+            "model.layers.0.self_attn.k_proj.weight": torch.ones(64, 128),
+            "model.layers.0.self_attn.v_proj.weight": torch.ones(64, 128),
+            "model.layers.0.self_attn.o_proj.weight": torch.ones(128, 128),
+            "model.layers.0.mlp.gate_proj.weight": torch.ones(256, 128),
+            "model.layers.0.mlp.up_proj.weight": torch.ones(256, 128),
+            "model.layers.0.mlp.down_proj.weight": torch.ones(128, 256),
+            "model.layers.0.input_layernorm.weight": torch.ones(128),
+            "model.layers.0.post_attention_layernorm.weight": torch.ones(128),
+            "model.norm.weight": torch.ones(128),
+            "lm_head.weight": torch.randn(32, 128) * 0.02,
+        },
         other / "model.safetensors",
     )
     text = tmp_path / "held-out.txt"

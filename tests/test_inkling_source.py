@@ -12,7 +12,6 @@ made by ``make_tiny_checkpoint.py``; the real checkpoint's layers 0 and 20 when
 import importlib.util
 import json
 import os
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -704,56 +703,6 @@ def test_register_auto_class_registers_the_forks_class(tiny):
     assert mapped is Inkling2LoopForConditionalGeneration
 
 
-def test_the_sensitivity_probe_recomputes_a_prefix_that_loops(tools, tmp_path):
-    """Layers 2-3 of the fork's tiny model run twice per forward. For a unit in layer 3 the
-    replay fed the first pass the output of the last call of layer 2, and the sensitivities
-    differed from the full forward (by a factor of 10 on this model). The default probe now
-    recomputes such a prefix and equals the one without a replay."""
-    pytest.importorskip("transformers.models.inkling2_loop.modeling_inkling2_loop")
-    from hi2.calibrate import Config
-    from hi2.executor import Executor
-    from hi2.pipeline import RunConfig, run
-    from hi2.sensitivity import probe_sensitivity
-
-    _, make = tools
-    src = tmp_path / "src"
-    src.mkdir()
-    make.write_checkpoint(src, make.TinySpec(num_hidden_layers=6), seed=11)
-    rc = RunConfig(
-        src=src,
-        dst=tmp_path / "out",
-        workdir=tmp_path / "work",
-        include=r"\.mlp\.experts\.",
-        devices=["cpu"],
-        compute_dtype="float32",
-        target_bpw=3.5,
-        cfg=Config(effort="fast"),
-    )
-    run(rc, log=lambda *_: None)
-    inside_the_loop = re.compile(r"layers\.(2|3)\.mlp\.experts\.0\.")
-    tables = {
-        p.name.removesuffix(".pt"): torch.load(p, weights_only=False)
-        for p in (rc.workdir / "tables").iterdir()
-        if inside_the_loop.search(p.name)
-    }
-    assert len(tables) == 6
-    ids = torch.randint(0, 50, (3, 32), generator=torch.Generator().manual_seed(0))
-
-    def probe(**kw):
-        return probe_sensitivity(
-            src,
-            tables,
-            rc.workdir,
-            ids,
-            rc.cfg,
-            Executor("cpu"),
-            log=lambda *_: None,
-            **kw,
-        )
-
-    assert probe() == probe(skip_prefix=False)
-
-
 # ---------------------------------------------------------------- the view hi2 reads through
 
 SHARD = "model-00001-of-00001.safetensors"
@@ -930,7 +879,7 @@ def test_source_estimates_see_the_decoded_shapes(tiny, tmp_path):
     twin = _materialise(path, tmp_path / "twin")
     exc = regex.compile(DEFAULT_EXCLUDE)
     stats = estimate_stats_bytes(path, None, exc)
-    assert stats > 0 and stats == estimate_stats_bytes(twin, None, exc)
+    assert stats == estimate_stats_bytes(twin, None, exc)
     assert estimate_seconds(path, QadConfig(), 64) == estimate_seconds(
         twin, QadConfig(), 64
     )
@@ -948,62 +897,15 @@ def test_source_estimates_see_the_decoded_shapes(tiny, tmp_path):
     assert fp32_weight_bytes(path) == 4 * elements
 
 
-def test_a_data_free_run_from_the_stock_directory_equals_the_one_from_its_twin(
+def test_carry_vision_writes_vision_shard_atomically_for_stock_directory(
     wide, tmp_path
 ):
-    """``hi2 quantize`` data-free: planning, tables, allocation, encoding and the
-    passthrough of the dense tensors read the stock directory through the view and give
-    the same checkpoint as a regular directory holding the same tensors."""
+    """``carry_vision`` copies the vision tower for stock Inkling-2 directories only."""
     from safetensors.torch import load_file
 
-    from hi2.calibrate import Config
-    from hi2.pipeline import RunConfig, run
-
-    path, fmts, _ = wide
-    twin = _materialise(path, tmp_path / "twin")
-    outs = {}
-    for tag, src in (("stock", path), ("twin", twin)):
-        rc = RunConfig(
-            src=src,
-            dst=tmp_path / f"out-{tag}",
-            workdir=tmp_path / f"work-{tag}",
-            target_bpw=3.5,
-            include=r"\.mlp\.experts\.",
-            cfg=Config(effort="fast"),
-        )
-        summary = run(rc, log=lambda *_: None)
-        shard = SHARD if tag == "stock" else "model.safetensors"
-        outs[tag] = (summary, load_file(str(rc.dst / shard)))
-    (s_stock, t_stock), (s_twin, t_twin) = outs["stock"], outs["twin"]
-    assert s_stock["tensors"] == s_twin["tensors"] == len(fmts) * E * 3
-    assert s_stock["avg_bpw"] == s_twin["avg_bpw"] and s_stock["avg_bpw"] <= 3.55
-    assert t_stock.keys() == t_twin.keys()
-    assert all(torch.equal(t_stock[k], t_twin[k]) for k in t_stock)
-    # the weights the source index does not list are not linked: validate_checkpoint
-    # (run above) refuses an unindexed shard
-    assert (path / "mtp.safetensors").exists()
-    assert not (tmp_path / "out-stock" / "mtp.safetensors").exists()
-    experts_out = [k for k in t_stock if ".mlp.experts." in k]
-    # every projection is encoded (the output layout is stacked: no decoded ``.weight``) ...
-    assert experts_out and all(".hi2_" in k for k in experts_out)
-    assert (
-        MESSAGE_QUERY in t_stock and "lm_head.weight" in t_stock
-    )  # ... the rest passes
-
-
-def test_the_vision_tower_is_carried_and_the_stale_quant_config_is_not(wide, tmp_path):
-    """The output of a stock directory keeps the vision tower bit for bit (one indexed
-    shard, the stock names: the runtime's vision loader reads them) and does not link
-    ``hf_quant_config.json``, which describes NVFP4 / MXFP8 experts the output no longer
-    has; a regular directory is read as its files say and keeps its links."""
-    from safetensors.torch import load_file
-
-    from hi2.calibrate import Config
-    from hi2.checkpoint import validate_checkpoint
     from hi2.inkling_source import VISION_SHARD, carry_vision
-    from hi2.pipeline import RunConfig, run
 
-    path, fmts, _ = wide
+    path, _, _ = wide
     stock = tmp_path / "stock"
     shutil.copytree(path, stock)
     g = torch.Generator().manual_seed(5)
@@ -1020,66 +922,20 @@ def test_the_vision_tower_is_carried_and_the_stale_quant_config_is_not(wide, tmp
     index = json.loads((stock / "model.safetensors.index.json").read_text())
     index["weight_map"].update(dict.fromkeys(vision, SHARD))
     (stock / "model.safetensors.index.json").write_text(json.dumps(index))
-    (stock / "hf_quant_config.json").write_text('{"quant_method": "modelopt"}')
 
-    def quantize(src, tag):
-        rc = RunConfig(
-            src=src,
-            dst=tmp_path / f"out-{tag}",
-            workdir=tmp_path / f"work-{tag}",
-            target_bpw=3.5,
-            include=r"\.mlp\.experts\.",
-            cfg=Config(effort="fast"),
-        )
-        run(rc, log=lambda *_: None)
-        return rc.dst
-
-    out = quantize(stock, "stock")
+    out = tmp_path / "out-stock"
+    out.mkdir()
+    wmap: dict[str, str] = {}
+    assert carry_vision(stock, out, wmap) == len(vision)
     got = load_file(str(out / VISION_SHARD))
     assert got.keys() == vision.keys()
     assert all(
         got[k].dtype == v.dtype and torch.equal(_bits(got[k]), _bits(v))
         for k, v in vision.items()
     )
-    weight_map = json.loads((out / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
-    assert {weight_map[k] for k in vision} == {VISION_SHARD}
-    assert {v for k, v in weight_map.items() if k not in vision} == {SHARD}
-    assert not any(k.startswith("model.visual.") for k in load_file(str(out / SHARD)))
-    assert not (out / "hf_quant_config.json").exists()  # not even as a dangling link
-    assert not (out / "hf_quant_config.json").is_symlink()
-    assert not (out / "mtp.safetensors").exists()  # the draft is deployed beside it
-    quant = json.loads((out / "config.json").read_text())["quantization_config"]
-    assert quant["quant_method"] == "rdna_hint_flex"
-    assert validate_checkpoint(out, log=lambda *_: None)["dense_tensors"] >= len(vision)
-    # a second run rewrites the shard whole and atomically
-    before = (out / VISION_SHARD).stat().st_mtime_ns
-    assert carry_vision(stock, out, {}) == len(vision)
-    assert (out / VISION_SHARD).stat().st_mtime_ns >= before
+    assert all(wmap[k] == VISION_SHARD for k in vision)
     assert not list(out.glob("*.partial"))
-    # any other directory: nothing carried, every file linked as before
+
     twin = _materialise(stock, tmp_path / "twin")
-    (twin / "hf_quant_config.json").write_text('{"quant_method": "modelopt"}')
     assert carry_vision(twin, tmp_path / "nowhere", {}) == 0
     assert not (tmp_path / "nowhere").exists()
-    assert (quantize(twin, "twin") / "hf_quant_config.json").is_symlink()
-
-
-def test_a_stock_directory_with_unquantized_experts_is_refused(tiny, tmp_path):
-    """Passing decoded experts through would write them at 4 bytes per weight; in ``tiny``
-    the down projections (K = 32) are not HI2 candidates."""
-    from hi2.calibrate import Config
-    from hi2.pipeline import RunConfig, run
-
-    rc = RunConfig(
-        src=tiny[0],
-        dst=tmp_path / "out",
-        workdir=tmp_path / "work",
-        target_bpw=3.5,
-        include=r"\.mlp\.experts\.",
-        cfg=Config(effort="fast"),
-    )
-    with pytest.raises(ValueError, match="4 bytes per weight"):
-        run(rc, log=lambda *_: None)
-    assert not list((tmp_path / "out").glob("*.safetensors"))

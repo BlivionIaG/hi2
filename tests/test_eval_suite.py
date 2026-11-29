@@ -16,12 +16,8 @@ sys.path.insert(0, str(ROOT / "experiments"))
 
 import eval_suite as es  # noqa: E402
 
-from hi2.calibrate import Config, build_table, encode_with_picks  # noqa: E402
 from hi2.encode_v4 import quantize_linear_v4  # noqa: E402
-from hi2.executor import Executor  # noqa: E402
-from hi2.format import HI2Tensor  # noqa: E402
 from hi2.format_v4 import HI2V4Tensor  # noqa: E402
-from hi2.stats import ColumnStats  # noqa: E402
 
 REF_SOLUTIONS = {
     "fibonacci": """
@@ -240,19 +236,12 @@ def test_eval_suite_compare_table_and_mismatch_warning():
     assert any("text_sets_sha256" in w for w in warnings)
 
 
-def test_qad_workdir_auto_detects_v32_and_v4_tensors(tmp_path: Path):
+def test_qad_workdir_loads_v4_layerwise_and_final_kl(tmp_path: Path):
     torch.manual_seed(0)
     w = torch.randn(16, 128) * 0.05
     t_v4 = quantize_linear_v4(w, torch.full((16,), 3, dtype=torch.uint8))
 
-    st = ColumnStats(128)
-    st.update(torch.randn(64, 128))
-    cfg = Config(candidates=[(2, 32), (4, 32)], rounding="nearest", effort="fast")
-    ex = Executor(["cpu"])
-    tab = build_table("t", w, st, cfg, ex)
-    t_v32 = encode_with_picks(w, st, tab, torch.zeros(16, dtype=torch.long), cfg, ex)
-
-    d_v4 = tmp_path / "w_v4" / "qad"
+    d_v4 = tmp_path / "w_v4" / "qad_v4"
     d_v4.mkdir(parents=True)
     torch.save(
         {
@@ -265,17 +254,17 @@ def test_qad_workdir_auto_detects_v32_and_v4_tensors(tmp_path: Path):
     assert isinstance(t_map["model.layers.0.up.weight"], HI2V4Tensor)
     assert "model.layers.0.input_layernorm.weight" in d_map
 
-    d_fk = tmp_path / "w_v32"
+    d_fk = tmp_path / "w_fk"
     d_fk.mkdir(parents=True)
     torch.save(
         {
-            "tensors": {"model.layers.0.up.weight": t_v32},
+            "tensors": {"model.layers.0.up.weight": t_v4},
             "dense": {"model.norm.weight": torch.ones(128, dtype=torch.float16)},
         },
         d_fk / "final_kl.pt",
     )
     t_map2, d_map2 = es.load_workdir_overlay(d_fk)
-    assert isinstance(t_map2["model.layers.0.up.weight"], HI2Tensor)
+    assert isinstance(t_map2["model.layers.0.up.weight"], HI2V4Tensor)
     assert "model.norm.weight" in d_map2
 
 

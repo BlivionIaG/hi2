@@ -1,164 +1,78 @@
-# How hi2 works
+# How hi2 works (HI2 v4.1 architecture)
 
-`hi2` has four conceptual phases. Phases 1 and 2 select the allocation.
-Post-training quantization (**PTQ**) then encodes the weights.
-With quantization-aware distillation (**QAD**) enabled, PTQ initializes each
-layer before training. The final streaming writer publishes the trained
-tensors afterwards; it does not first publish a complete PTQ checkpoint.
-PTQ-only runs skip distillation.
+`hi2` converts an eligible Hugging Face checkpoint (`K % 128 == 0` on target linear
+layers) into a compact **HI2 v4.1** checkpoint (`quant_method: "hi2"`, tensor prefix
+`hi2v4_*`) in four stages:
 
-For the dated assessment and proposed work, see the
-[architecture and evaluation roadmap](architecture-evaluation-roadmap.md).
-Its evaluation command and format experiments are proposals, not current behavior.
+1. **Collect & Transform** (`transform.py`, `hessian.py`, `encode_v4.py`): apply
+   `1D FWHT-128` (`SEED_COL = 0x12345678`) to every 128-wide column tile and, when
+   calibrated, collect activation Hessians (`Sigma`) and inverse Cholesky factors.
+2. **Allocate** (`encode_v4.py`): build per-row SSE tables across allowed bit
+   widths (`bits=(3, 4)` at `>= 3.2 bpw`, else `(2, 3, 4)`) and solve a global
+   allocation under `--target-bpw`, optionally weighted by Hessian diagonal
+   sensitivity (`use_sensitivity`).
+3. **Encode & Refine** (`encode_v4.py`): fit per-row `fp16` `row_scale` against
+   the Gaussian Lloyd–Max (`gauss_lm`) or symmetric uniform (`uniform_sym`)
+   codebook, run GPTQ error-compensated rounding when calibrated (nearest rounding
+   when data-free), and run local coordinate refinement passes (`refine_passes`).
+4. **Distill (QAD)** (`qad_v4.py`, `qad_looped_v4.py`): when calibrated and
+   `--qad` is enabled, train fp32 latent weights together with per-tensor
+   codebook tables (`cb2`, `cb3`, `cb4`) and post-transform column scales
+   (`col_scale`) against the unquantized prefix output (layer-wise / looped-MoE),
+   optionally followed by whole-network `final_kl_v4`.
+5. **Export & Verify** (`export_v4.py`, `format_v4.py`, `checkpoint.py`): write
+   compressed `hi2v4_*` safetensors (`codes`, `code_off`, `row_nbits`,
+   `row_scale`, optional `cb{2,3,4}` / `col_scale`, and `2+1` INT3 planes),
+   `config.json`, and `hi2v4_report.json`, then run structural and sampled
+   dequantization verification (`verify_v4_checkpoint`).
 
 ```mermaid
 flowchart TD
-    M[HF checkpoint] --> P1
-    T[calibration text] --> P1
-    subgraph P1[1 Tabulate - layerwise.py, stats.py, calibrate.py]
-        S[one decoder layer at a time:<br/>16x16 second-moment blocks per column group]
-        E[error table per row:<br/>every bits x block option]
-        S --> E
+    M["HF checkpoint (K % 128 == 0)"] --> P1
+    T["optional calibration text"] --> P1
+    subgraph P1["1 Collect & Transform - hessian.py, transform.py"]
+        S["1D FWHT-128 per 128-wide tile + optional Sigma & Hessian factors"]
     end
     P1 --> P2
-    subgraph P2[2 Allocate - allocate.py, sensitivity.py]
-        A[pick bits and block for every row<br/>under one model-wide error or bit budget]
+    subgraph P2["2 Allocate & Encode - encode_v4.py"]
+        A["global bit allocation (2/3/4b per row) under --target-bpw"]
+        G["gauss_lm codebook + GPTQ / nearest rounding + refine_passes"]
+        A --> G
     end
-    P2 --> P3
-    subgraph P3[3 Encode - encode.py, hessian.py]
-        G[GPTQ rounding with fixed ladders<br/>per-layer initialization when QAD is on]
-    end
-    P3 -->|QAD enabled| P4
-    subgraph P4[4 Distill - qad.py, finalkl.py]
-        Q[train latent weights and ladder bytes<br/>against the unquantized layer output]
-        K[final logit-KL training<br/>default/thorough request it; fit check can skip]
+    P2 -->|"--qad (calibrated)"| P4
+    subgraph P4["3 Distill - qad_v4.py, qad_looped_v4.py"]
+        Q["layer-wise STE training of latents + cb2/cb3/cb4 + col_scale"]
+        K["optional final_kl_v4 whole-network logit-KL pass"]
         Q --> K
     end
-    P4 --> W[checkpoint.py: publish tensors and metadata]
-    P3 -->|PTQ only| W
-    W --> C[rdna_hint_flex checkpoint]
+    P4 --> W["export_v4.py / checkpoint.py"]
+    P2 -->|"--no-qad or data-free"| W
+    W --> C["HI2 v4.1 checkpoint (hi2v4_*, quant_method: hi2)"]
 ```
-
-## Phase 1: tabulate
-
-The tool copies one decoder layer to a compute device. It runs the calibration sequences
-through that layer. Hooks collect, for every Linear, a 16x16 second-moment block for each
-column group. For input width `K`, this uses `K * 16` floats per tensor.
-These blocks let the tool compute each row's activation-weighted error in the
-rotated basis without keeping the activations.
-
-Each Linear gets a table: the weighted squared error of every row under every candidate
-(INT2 or INT4, block 16, 32 or 64). INT8 candidates exist and are off by default.
-
-## Phase 2: allocate
-
-Every row of the whole model chooses its candidate. The tool minimizes bits under one
-model-wide error limit (`--max-error-ratio`), or minimizes error under a bit budget
-(`--target-bpw`). A sensitivity probe gives each tensor a weight, so errors in sensitive
-tensors cost more. The result is a mix: INT2 for rows that matter less, INT4 for the rest.
-
-The quality constraint is global: the summed sensitivity-weighted candidate
-errors must fit R times the summed best-candidate floor. A row may exceed R
-times its own minimum; the sum, not each row, is constrained. This dimensionless
-allocation proxy is not a bound on end-to-end Kullback–Leibler divergence (KLD)
-([evaluation.md](evaluation.md#allocation-and-kld-targets)).
-
-## Phase 3: encode
-
-The tool streams the checkpoint again. It encodes each tensor with its picks. Each block
-stores `w = fp16(lo + code * step)`. Per-row fp16 constants scale 8-bit `lo` and `step`
-bytes. GPTQ rounding picks the codes with the Hessian and corrects the error as it moves
-along the columns. The ladders stay fixed, so rounding changes only which codes win.
-
-Tensors are written as `<name>.hi2_*`. Other tensors are copied.
-
-## Phase 4: distill (QAD)
-
-QAD trains one layer at a time. The student layer is a fake-quantized copy that follows the
-exact decode of the format. Its input is the hidden state of the already quantized prefix.
-Its target is the unquantized teacher layer's output on the teacher prefix.
-A straight-through estimator (STE) passes gradients through rounding.
-
-```mermaid
-flowchart LR
-    X[hidden state from<br/>quantized prefix] --> S[student layer<br/>FakeQuantLinear]
-    X2[hidden state from<br/>teacher prefix] --> T[teacher layer]
-    S --> L[mean-squared error on layer output]
-    T --> L
-    L -->|STE gradients| S
-    S -->|keep if it beats PTQ<br/>on internal validation| O[export bit-exact]
-```
-
-Row picks, smoothing vectors, and rotation flags stay as PTQ chose them.
-Keep-best selects among evaluated local states, including PTQ. It does not
-guarantee final-corpus KLD or task accuracy.
-
-The final logit-KL **training** phase (`--qad-final-kl`) trains only ladder bytes
-and, by default, norms; codes stay fixed. The `default` and `thorough` presets
-request 200 steps. The `fast` preset requests none, and an explicit 0 disables it.
-The phase shards the student across devices and uses saved teacher head inputs
-when available. A failed model-fit estimate skips it with a note.
-Skipped training is not completed training, and completed training is not
-independent final quality evaluation. Use `quality` on separate final-test text
-to measure and accept or reject the published artifact.
 
 ## Module map
 
 | Module | Job |
 | --- | --- |
-| `__main__.py` | CLI adapters and command presentation. |
-| `service.py`, `workspace.py` | Shared resolution and finite operations; rooted paths and operator-owned capabilities. |
-| `runtime.py`, `jobs.py`, `job_worker.py` | Run/attempt identity, ownership, durable job state and process supervision. |
-| `mcp_server.py`, `mcp_tasks.py` | MCP transport and negotiated task projection over the existing jobs. |
-| `pipeline.py` | The phases, `RunConfig`, resume logic. |
-| `format.py` | The storage format, decode, and reference semantics. |
-| `encode.py` | Block encoder: least-squares fit of `lo` and `step`, 8-bit parameters, code assignment. |
-| `calibrate.py` | Candidate tables per tensor. |
-| `layerwise.py`, `stats.py` | Layer-by-layer statistics collection. |
-| `hessian.py`, `gptq_kernel.py` | Hessian-aware rounding. The kernel is a fused HIP loop for gfx10 and gfx11. |
-| `allocate.py`, `sensitivity.py` | Global allocation and the sensitivity probe. |
-| `qad.py`, `finalkl.py` | Layer-wise distillation and the final logit-KL phase. |
-| `moe.py`, `stack.py` | Expert views, routed-token statistics, the stacked layout. |
-| `checkpoint.py` | Shard enumeration, the streaming writer, verification. |
-| `inkling_source.py` | Optional source reader of the stock Inkling-2-Mini NVFP4/MXFP8 checkpoint and its decoded view for `checkpoint.source_map` / `open_source` ([inkling-source.md](inkling-source.md)); reached only for a directory of that layout. |
-| `cache.py` | The persistent cache. |
-| `executor.py` | Compute placement on one or more devices. |
-| `evalq.py`, `quality.py` | Dense held-out fidelity and explicit acceptance thresholds. |
-| `tune.py` | Target-KLD search; predictions are distinct from measured final quality. |
-| `size.py` | Byte accounting of a checkpoint (`hi2 size`). |
-| `calib.py` | Mixed-domain calibration text (`hi2 calib`). |
+| `__main__.py` | CLI entry point (`quantize`, `quantize-v4` alias, `verify`, `eval`, `quality`, `export-dense`, `export-portable`, `restack`, `size`, `calib`, `cache`, `doctor`, `inspect`, `status`, `recipe`, `jobs`). |
+| `service.py`, `workspace.py` | Shared configuration/recipe validation (`RunConfig`), artifact inspection, rooted paths, and operator-owned capabilities. |
+| `runtime.py`, `jobs.py`, `job_worker.py` | Run/attempt identity, ownership locks (`hi2_run.json`), durable SQLite job registry, and process supervision. |
+| `mcp_server.py`, `mcp_tasks.py` | Local stdio MCP server and optional Tasks extension (`mcp==2.3.0`). |
+| `pipeline.py` | HI2 v4.1 orchestrator (`RunConfig`, `check_inputs`, `plan`, `run`). |
+| `format_v4.py`, `transform.py` | HI2 v4.0/v4.1 storage container (`hi2v4_*`), `1D FWHT-128`, `gauss_lm`/`uniform_sym` codebooks, `2+1` split INT3 packing, and stacked MoE helpers (`build_stack_v4`, `split_stack_v4`). |
+| `encode_v4.py`, `export_v4.py` | HI2 v4.1 GPTQ/nearest encoder, global bit allocator, `V41Config`, end-to-end exporter (`quant_method: "hi2"`), and validator. |
+| `hessian.py`, `sensitivity.py` | Hessian second-moment accumulation, Cholesky inverse factors, and layer/row sensitivity helpers. |
+| `layerwise.py`, `looped.py` | Layer-by-layer capture/execution and looped-architecture scheduling (`default_include`). |
+| `qad.py`, `qad_v4.py`, `qad_looped_v4.py` | QAD trainer infrastructure (`QadConfig`, `StepBudget`), HI2 v4.1 `ScaleLinearV4`/`FakeQuantLinearV4`/`final_kl_v4`, and looped-MoE QAD adapter. |
+| `moe.py`, `stack.py`, `datafree.py` | MoE unfusing/parts, `restack` container movement for `hi2v4_*` stacks, and data-free router/scale ranking. |
+| `checkpoint.py`, `size.py` | Shard enumeration, `validate_checkpoint`, `verify_checkpoint`, `export_dense`, `export_portable`, and `hi2 size` byte accounting. |
+| `inkling_source.py` | Optional reader for stock NVFP4/MXFP8 checkpoints via `checkpoint.source_map` / `open_source` ([inkling-source.md](inkling-source.md)). |
+| `cache.py`, `executor.py`, `pinned.py` | Persistent cache identity, device placement, and pinned host staging. |
+| `evalq.py`, `quality.py`, `calib.py` | Held-out dense perplexity/KLD evaluation, explicit acceptance gates, and `hi2 calib` domain mixing. |
 
-## What the cache holds
+## Boundaries & generations
 
-```mermaid
-flowchart LR
-    K[model + calibration ids + settings] --> H{key}
-    H --> A[statistics]
-    H --> B[Hessians]
-    H --> C[error tables]
-    H --> D[probe results]
-```
-
-The **cache** stores reusable phase products. The **workdir** stores one run's
-identity and recovery state. The **output** stores the published checkpoint and
-reports. Workdir and output reuse require a matching `run_id`; each execution
-gets a fresh `attempt_id`. A durable submission has a separate `job_id`.
-See [identity fields and paths](usage.md#cache-and-work-directory).
-
-Statistics keys include sampled token IDs, the `sha256-content-v1` model
-fingerprint and relevant settings. Compatible Hessians can survive allocation
-and encoder changes. The model fingerprint hashes full config/index/shard
-contents and relative filenames. Statistics version 2 invalidated the earlier
-names-and-sizes-only identity; current `STATS_VERSION=3` also includes active
-auxiliary model inputs by canonical path and full SHA-256.
-Hashing costs a checkpoint read and does not permit changing inputs during
-execution. See [speed.md](speed.md#the-cache) and
-[recovery rules](operations.md#resume-and-invalidation).
-
-## Boundaries
-
-* The tool writes checkpoints. The vLLM fork only reads them. The contract between them is
-  the tensor layout in [format-spec.md](format-spec.md).
-* Calibration and QAD live only in this tool. The runtime does not contain them.
-* The tool changes no model code. `eval` runs the original architecture on dequantized
-  weights.
+- **Contract:** `hi2` writes `hi2v4_*` checkpoints (`quant_method: "hi2"`); [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) loads and runs them on `gfx1030` via unified A8 `sdot4` / A16 `v_dot2` kernels ([format-spec-v4.md](format-spec-v4.md)).
+- **Tool-only training:** Calibration, GPTQ, and QAD live strictly inside `hi2`; the inference runtime contains no training logic.
+- **Dense verification:** `eval` and `quality` dequantize weights into PyTorch modules to check dense numerical fidelity; native runtime verification runs separately inside the inference engine.
+- **Next generation (`v5`):** [format-spec-v5.md](format-spec-v5.md) ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)) documents exploratory `v5-A8` byte-lane repacking and `v5-W4A4` shift-scaled `sdot8` formats (not implemented).

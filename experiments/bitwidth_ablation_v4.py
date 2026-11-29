@@ -30,11 +30,6 @@ from hi2.checkpoint import DEFAULT_EXCLUDE, is_eligible
 from hi2.encode_v4 import TensorTableV4, allocate_global_v4, encode_rows_v4
 from hi2.transform import gauss_levels, rot_1d
 
-DEFAULT_MODEL = (
-    "/home/chenco_adm/.cache/huggingface/hub/"
-    "models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17"
-)
-
 
 def _exact_gaussian_mse(levels: list[float]) -> float:
     """Exact E[(X - Q(X))^2] for X ~ N(0, 1) given ascending reconstruction levels."""
@@ -128,7 +123,7 @@ def _uniform_row_sse(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", type=Path, default=Path(DEFAULT_MODEL))
+    ap.add_argument("--model", type=Path, required=True)
     ap.add_argument(
         "--out",
         type=Path,

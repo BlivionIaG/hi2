@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""``hi2 size``: where the bytes of an HI2 checkpoint go.
-
-Sizes come from the safetensors headers, so no tensor data is read, except the small
-per-row precision array (``hi2_row_nbits``) that gives the INT2/INT4/INT8 shares. The
-same byte accounting works for both expert layouts. It counts everything a loader has
-to read: codes, block parameters, row constants, the smoothing vector, and the row
-index (offsets, precisions, block sizes, rotation flags).
-"""
+"""``hi2 size``: where the bytes of an HI2 v4.x checkpoint go."""
 
 import re
 from collections import defaultdict
@@ -31,26 +24,20 @@ DTYPE_BYTES = {
     "BOOL": 1,
 }
 
-# HI2 field -> the group it is reported under
 FIELD_GROUP = {
     "codes": "codes",
-    "blk_params": "block parameters",
-    "row_consts": "row constants",
     "row_scale": "row constants",
     "cb2": "row constants",
     "cb3": "row constants",
     "cb4": "row constants",
     "col_scale": "smoothing vector",
     "code_off": "row index",
-    "param_off": "row index",
     "row_nbits": "row index",
-    "row_block": "row index",
-    "had": "row index",
     "part_off": "row index",
 }
-GROUPS = ("codes", "block parameters", "row constants", "smoothing vector", "row index")
+GROUPS = ("codes", "row constants", "smoothing vector", "row index")
 
-_HI2 = re.compile(r"^(?P<base>.+)\.hi2(?:v4)?_(?P<field>[a-z0-9_]+)$")
+_HI2 = re.compile(r"^(?P<base>.+)\.hi2v4_(?P<field>[a-z0-9_]+)$")
 _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
@@ -116,8 +103,7 @@ def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
 
 
 def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
-    """Byte accounting of the checkpoint ``ckpt``; with ``src``, the compression
-    against the source checkpoint's tensors."""
+    """Byte accounting of the checkpoint ``ckpt``; with ``src``, compression ratio."""
     info = _tensor_info(ckpt)
     bases: dict[str, dict] = {}
     dense: dict[str, int] = defaultdict(int)
@@ -143,8 +129,6 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
             b["nbits_at"] = (path, name)
         elif field == "code_off":
             b["code_off_at"] = (path, name)
-        elif field == "had":
-            b["k"] = shape[-1] * 16
         elif field == "col_scale" and b["k"] == 0:
             b["k"] = shape[-1]
         elif field == "part_off":

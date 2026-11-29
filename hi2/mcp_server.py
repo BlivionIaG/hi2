@@ -28,7 +28,7 @@ _JOB_ID = re.compile(r"job_[0-9a-f]{32}\Z")
 _ARTIFACT_ID = re.compile(r"artifact:[0-9a-f]{32}\Z")
 _ARTIFACT_FILES = {
     "manifest": ("hi2_run.json", "hi2_portable_manifest.json"),
-    "report": ("hi2_report.json",),
+    "report": ("hi2v4_report.json", "hi2_report.json"),
     "quality": ("hi2_quality.json",),
 }
 JobState = Literal[
@@ -184,10 +184,8 @@ def _file_page(directory: Path, name: str, cursor: int, limit: int) -> dict:
 
 
 def _recipe_model(ConfigDict, Field, create_model):
-    """Reuse service dataclasses, excluding application-owned paths and tensors."""
-    from .calibrate import Config
+    """Reuse HI2 v4.1+ RunConfig dataclass, excluding application-owned paths."""
     from .pipeline import RunConfig
-    from .qad import QadConfig
 
     configuration = ConfigDict(
         extra="forbid",
@@ -198,33 +196,16 @@ def _recipe_model(ConfigDict, Field, create_model):
     )
     path_type = Annotated[str, Field(min_length=1, max_length=4096)]
     positive = {
-        "calib_samples",
+        "target_bpw",
+        "calib_seqs",
         "seq_len",
-        "sens_seqs",
-        "sens_len",
-        "sens_batch",
-        "limit_layers",
-        "samples",
-        "batch",
-        "val",
+        "qad_batch",
         "final_batch",
-        "evals",
-        "final_evals",
-        "kl_tokens",
+        "eval_seqs",
     }
     enums = {
-        "rotation": Literal["on", "off", "auto"],
-        "rounding": Literal["gptq", "nearest"],
-        "effort": Literal["fast", "normal", "max"],
-        "sensitivity": Literal["none", "probe"],
-        "moe_layout": Literal["per-expert", "stacked"],
-        "compute_dtype": Literal["float32", "float16", "bfloat16"],
-        "sens_dtype": Literal["auto", "float32", "float16", "bfloat16"],
-        "dtype": Literal["float32", "float16", "bfloat16"],
-        "buffer_dtype": Literal["auto", "float32", "bfloat16"],
-        "sampling": Literal["random", "balanced", "head"],
-        "latent_units": Literal["abs", "step"],
-        "init": Literal["weights", "ptq"],
+        "format_version": Literal["4.0", "4.1"],
+        "codebook": Literal["gauss_lm", "uniform_sym"],
     }
 
     def model(cls, overrides=None, omit=()):
@@ -236,10 +217,13 @@ def _recipe_model(ConfigDict, Field, create_model):
                 continue
             annotation = (overrides or {}).get(name, enums.get(name, hints[name]))
             constraints = {}
-            if annotation in (int, int | None) and name != "seed":
+            if annotation in (int, int | None):
                 constraints["ge"] = 1 if name in positive else 0
             elif annotation in (float, float | None):
-                constraints["ge"] = 1 if name == "max_error_ratio" else 0
+                constraints["gt"] = 0 if name == "target_bpw" else None
+                if constraints["gt"] is None:
+                    del constraints["gt"]
+                    constraints["ge"] = 0
             elif annotation in (str, str | None):
                 constraints["max_length"] = 4096
             if item.default_factory is not dataclasses.MISSING:
@@ -254,32 +238,23 @@ def _recipe_model(ConfigDict, Field, create_model):
                 )
             else:
                 default = ...
-            if name == "candidates":
-                default = [list(pair) for pair in default]
             definitions[name] = (annotation, Field(default=default, **constraints))
         return create_model(
             cls.__name__ + "Input", __config__=configuration, **definitions
         )
 
-    pair = Annotated[list[int], Field(min_length=2, max_length=2)]
-    encoder = model(
-        Config,
-        {
-            "candidates": Annotated[list[pair], Field(min_length=1, max_length=32)],
-            "smooth_search": Annotated[list[float], Field(max_length=32)],
-        },
-    )
-    qad = model(QadConfig)
+    bit_value = Annotated[int, Field(ge=2, le=4)]
     run = model(
         RunConfig,
         {
             "src": path_type,
             "dst": path_type,
-            "cfg": encoder,
-            "qad": qad | None,
+            "bits": Annotated[list[bit_value], Field(min_length=1, max_length=3)]
+            | None,
             "calib": path_type
             | Annotated[list[path_type], Field(min_length=1, max_length=32)]
             | None,
+            "eval_path": path_type | None,
             "devices": Annotated[
                 list[
                     Annotated[
@@ -288,12 +263,8 @@ def _recipe_model(ConfigDict, Field, create_model):
                 ],
                 Field(min_length=1, max_length=32),
             ],
-            "max_error_ratios": Annotated[
-                list[Annotated[float, Field(ge=1)]], Field(min_length=1, max_length=16)
-            ]
-            | None,
         },
-        omit={"workdir", "cache_dir", "calib_ids"},
+        omit={"workdir", "cache_dir"},
     )
     return create_model(
         "Recipe",
@@ -445,12 +416,14 @@ def create_server(policy, jobs, *, enable_tasks=False):
             key: planned[key]
             for key in (
                 "phases",
+                "format_version",
+                "codebook",
                 "rounding",
                 "target_bpw",
-                "max_error_ratio",
+                "bits",
+                "qad",
                 "devices",
                 "layers",
-                "moe_layout",
                 "native_runtime",
                 "resource_estimates",
             )

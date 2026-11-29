@@ -50,8 +50,8 @@ def local_inputs(tmp_path_factory):
     model = root / "models" / "tiny"
     config = LlamaConfig(
         vocab_size=16,
-        hidden_size=64,
-        intermediate_size=64,
+        hidden_size=128,
+        intermediate_size=128,
         num_hidden_layers=1,
         num_attention_heads=4,
         num_key_value_heads=2,
@@ -106,8 +106,9 @@ def recipe(workspace, **changes):
         "dst": str(workspace["output"]),
         "devices": ["cpu"],
         "include": r"model\.layers\.0\.mlp\.up_proj\.weight$",
-        "moe_layout": "per-expert",
-        "cfg": {"effort": "fast", "rotation": "off", "rounding": "nearest"},
+        "qad": False,
+        "use_sensitivity": False,
+        "verify": False,
     }
     config.update(changes)
     return {"schema_version": 1, "config": config}
@@ -226,8 +227,6 @@ def test_discovery_and_plan_do_not_submit_or_quantize(workspace):
             definitions = tools["hi2_quantize"].input_schema["$defs"]
             assert definitions["Recipe"]["additionalProperties"] is False
             assert definitions["RunConfigInput"]["additionalProperties"] is False
-            assert definitions["ConfigInput"]["additionalProperties"] is False
-            assert definitions["QadConfigInput"]["additionalProperties"] is False
             templates = await client.list_resource_templates()
             assert any(
                 "/events" in item.uri_template for item in templates.resource_templates
@@ -240,10 +239,9 @@ def test_discovery_and_plan_do_not_submit_or_quantize(workspace):
             planned = await call(client, "hi2_plan", {"recipe": recipe(workspace)})
             assert planned["summary"]["rounding"] == "nearest"
             assert planned["summary"]["phases"] == [
-                "data_free_tables",
-                "allocation",
-                "encode",
-                "validation",
+                "preflight",
+                "ptq",
+                "export",
             ]
             assert planned["summary"]["native_runtime"] == "not_measured"
             assert planned["output_ids"][0].startswith("output:")
@@ -287,8 +285,8 @@ def test_cpu_jobs_reconnect_validate_evaluate_and_artifact_ids(workspace):
             assert replay["job_id"] == handle["job_id"]
             done = await finished(client, handle["job_id"])
             assert done["state"] == "succeeded", done
-            assert (workspace["output"] / "hi2_report.json").is_file()
-            changed = recipe(workspace, max_error_ratio=7)
+            assert (workspace["output"] / "hi2v4_report.json").is_file()
+            changed = recipe(workspace, target_bpw=3.25)
             conflict = await client.call_tool(
                 "hi2_quantize", {"recipe": changed, "idempotency_key": "quantize-once"}
             )
@@ -393,7 +391,7 @@ def test_cpu_jobs_reconnect_validate_evaluate_and_artifact_ids(workspace):
             assert "quality" in references(reconnected)
             report = await resource(client, references(inspection)["report"])
             assert report["artifact_id"] == artifact_id
-            assert b'"tensors"' in base64.b64decode(report["data"])
+            assert b'"quantized_layers"' in base64.b64decode(report["data"])
             support = await resource(client, references(inspection)["support"])
             assert support["native_runtime"] == "not_measured"
             status = await resource(client, references(handle)["status"])
@@ -458,7 +456,7 @@ def test_unknown_fields_bounds_and_root_escapes_are_denied(workspace, tmp_path):
                 invalid["config"][key] = value
                 bad_recipes.append(invalid)
             nested = recipe(workspace)
-            nested["config"]["cfg"]["shell"] = "do-not-echo-credential"
+            nested["config"]["shell"] = "do-not-echo-credential"
             bad_recipes.append(nested)
             version = recipe(workspace)
             version["schema_version"] = True
@@ -601,7 +599,7 @@ def test_resources_are_bounded_pageable_and_named_only(workspace, tmp_path):
             # or a filesystem change; a named evidence symlink is not authority.
             secret = tmp_path / "secret.json"
             secret.write_text('{"credential":"not-a-tool-resource"}')
-            report = workspace["output"] / "hi2_report.json"
+            report = workspace["output"] / "hi2v4_report.json"
             report.unlink()
             report.symlink_to(secret)
             with pytest.raises(MCPError):

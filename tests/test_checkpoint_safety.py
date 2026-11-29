@@ -16,36 +16,37 @@ from safetensors import safe_open  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
 from hi2 import checkpoint  # noqa: E402
-from hi2.calibrate import Config, TensorTable  # noqa: E402
 from hi2.checkpoint import (  # noqa: E402
-    Output,
     export_dense,
     export_portable,
-    to_tensors,
+    open_source,
     validate_checkpoint,
     verify_checkpoint,
-    write_checkpoints,
 )
-from hi2.encode import encode_rows  # noqa: E402
-from hi2.executor import Executor  # noqa: E402
-from hi2.format import assemble, dequantize, tensor_bpw  # noqa: E402
+from hi2.encode_v4 import encode_rows_v4, rot_1d  # noqa: E402
+from hi2.format_v4 import (  # noqa: E402
+    HI2V4Checkpoint,
+    assemble_v4,
+    build_stack_v4,
+    dequantize_v4,
+    tensor_bpw_v4,
+    to_tensors_v4,
+)
 from hi2.paths import check_output_paths  # noqa: E402
-from hi2.stack import Hi2Checkpoint, build_stack  # noqa: E402
 
 
 def _json(path, value):
     path.write_text(json.dumps(value))
 
 
-def _tensor(seed=0, bits=2, block=32):
-    weight = torch.randn(2, 64, generator=torch.Generator().manual_seed(seed)) * 0.1
-    encoded = encode_rows(weight, torch.ones(64), bits, block, "fast")
-    tensor = assemble(
-        [(torch.arange(2), encoded.codes, encoded.params, encoded.consts)],
-        torch.full((2,), bits),
-        torch.full((2,), block),
-        torch.zeros(4, dtype=torch.uint8),
-        64,
+def _tensor(seed=0, bits=2):
+    weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(seed)) * 0.1
+    encoded = encode_rows_v4(rot_1d(weight), torch.ones(128), bits, "gauss_lm")
+    tensor = assemble_v4(
+        [(torch.arange(2), encoded.codes, encoded.row_scale)],
+        torch.full((2,), bits, dtype=torch.uint8),
+        128,
+        codebook="gauss_lm",
     )
     return weight, tensor
 
@@ -60,23 +61,23 @@ def _bundle(tmp_path, *, stacked=False):
         parts = []
         for i, projection in enumerate(("gate_proj", "up_proj")):
             name = f"model.layers.0.mlp.experts.{expert}.{projection}.weight"
-            weight, tensor = _tensor(expert * 2 + i, bits=8 if expert else 2)
+            weight, tensor = _tensor(expert * 2 + i, bits=4 if expert else 2)
             source[name] = weight
             tensors[name] = tensor
             parts.append(tensor)
-            report[name] = {"shape": list(tensor.shape), "bpw": tensor_bpw(tensor)}
+            report[name] = {"shape": list(tensor.shape), "bpw": tensor_bpw_v4(tensor)}
             if not stacked:
-                quantized.update(to_tensors(tensor, name.removesuffix(".weight")))
+                quantized.update(to_tensors_v4(tensor, name.removesuffix(".weight")))
         experts.append(parts)
     if stacked:
         quantized.update(
             {
-                f"model.layers.0.mlp.experts.gate_up.hi2_{field}": value
-                for field, value in build_stack(experts).items()
+                f"model.layers.0.mlp.experts.gate_up.hi2v4_{field}": value
+                for field, value in build_stack_v4(experts).items()
             }
         )
-    source["model.norm.weight"] = torch.ones(64)
-    quantized["model.norm.weight"] = torch.ones(64, dtype=torch.float16)
+    source["model.norm.weight"] = torch.ones(128)
+    quantized["model.norm.weight"] = torch.ones(128, dtype=torch.float16)
     save_file(source, str(src / "model.safetensors"))
     save_file(quantized, str(dst / "model.safetensors"))
     _json(src / "config.json", {"model_type": "llama"})
@@ -85,8 +86,10 @@ def _bundle(tmp_path, *, stacked=False):
         {
             "model_type": "llama",
             "quantization_config": {
-                "quant_method": "rdna_hint_flex",
-                "version": "3.2",
+                "quant_method": "hi2",
+                "format_version": "4.1",
+                "codebook": "gauss_lm",
+                "col_seed": 1337,
                 "moe_layout": "stacked" if stacked else "per-expert",
                 **(
                     {"moe_stacks": {"gate_up": ["gate_proj", "up_proj"]}}
@@ -103,7 +106,10 @@ def _bundle(tmp_path, *, stacked=False):
             "weight_map": dict.fromkeys(quantized, "model.safetensors"),
         },
     )
-    _json(dst / "hi2_report.json", {"summary": {}, "tensors": report})
+    _json(
+        dst / "hi2v4_report.json",
+        {"quantized_layers": len(report), "summary": {}, "tensors": report},
+    )
     return src, dst, tensors
 
 
@@ -117,7 +123,7 @@ def _mutate_shard(dst, mutate):
 
 
 def _first_field(values, suffix):
-    return next(name for name in values if name.endswith(".hi2_" + suffix))
+    return next(name for name in values if name.endswith(".hi2v4_" + suffix))
 
 
 @pytest.mark.parametrize("stacked", [False, True])
@@ -144,7 +150,7 @@ def test_sampled_verification_rejects_incompatible_source(tmp_path, problem):
         if problem == "missing_unsampled":
             del values[list(tensors)[-1]]
         elif problem == "shape":
-            values[sampled] = values[sampled].reshape(4, 32)
+            values[sampled] = values[sampled].reshape(4, 64)
         else:
             values[sampled][0, 0] = float("nan")
 
@@ -159,9 +165,9 @@ def test_zero_energy_source_requires_zero_reconstruction(tmp_path, zero_reconstr
     name = next(iter(tensors))
     _mutate_shard(src, lambda values: values[name].zero_())
     if zero_reconstruction:
-        # Zero ladder origin and scales encode an exact zero matrix regardless
-        # of the packed codes; the report's shape and storage bpw stay unchanged.
-        key = name.removesuffix(".weight") + ".hi2_row_consts"
+        # Zero row_scale encodes an exact zero matrix regardless of codes;
+        # report shape and storage bpw remain valid.
+        key = name.removesuffix(".weight") + ".hi2v4_row_scale"
         _mutate_shard(dst, lambda values: values[key].zero_())
         result = verify_checkpoint(src, dst, max_tensors=1, log=lambda *_: None)
         assert result["checked"] == 1
@@ -172,12 +178,15 @@ def test_zero_energy_source_requires_zero_reconstruction(tmp_path, zero_reconstr
 
 
 @pytest.mark.parametrize(
-    "replacement", [{}, {"missing.weight": {"shape": [2, 64], "bpw": 2.0}}]
+    "replacement", [{}, {"missing.weight": {"shape": [2, 128], "bpw": 2.0}}]
 )
 def test_empty_or_incomplete_reports_never_pass(tmp_path, replacement):
     src, dst, _ = _bundle(tmp_path)
-    _json(dst / "hi2_report.json", {"tensors": replacement})
-    with pytest.raises(ValueError, match="coverage|report shape"):
+    _json(
+        dst / "hi2v4_report.json",
+        {"quantized_layers": len(replacement), "tensors": replacement},
+    )
+    with pytest.raises(ValueError, match="coverage|report shape|invalid"):
         validate_checkpoint(dst, log=lambda *_: None)
     with pytest.raises(ValueError, match="coverage"):
         verify_checkpoint(src, dst, log=lambda *_: None)
@@ -187,12 +196,12 @@ def test_missing_one_report_entry_and_zero_sample_rejected(tmp_path):
     src, dst, _ = _bundle(tmp_path)
     with pytest.raises(ValueError, match="zero-coverage"):
         verify_checkpoint(src, dst, max_tensors=0, log=lambda *_: None)
-    report = json.loads((dst / "hi2_report.json").read_text())
+    report = json.loads((dst / "hi2v4_report.json").read_text())
     report["tensors"].pop(next(iter(report["tensors"])))
-    _json(dst / "hi2_report.json", report)
+    _json(dst / "hi2v4_report.json", report)
     with pytest.raises(ValueError, match="coverage"):
         verify_checkpoint(src, dst, log=lambda *_: None)
-    with pytest.raises(ValueError, match="report shape"):
+    with pytest.raises(ValueError, match="coverage|report shape"):
         validate_checkpoint(dst, log=lambda *_: None)
 
 
@@ -204,8 +213,8 @@ def test_explicit_expected_coverage_and_reportless_structure(tmp_path):
         validate_checkpoint(
             dst, expected_tensors=list(tensors)[:-1], log=lambda *_: None
         )
-    (dst / "hi2_report.json").unlink()
-    with pytest.raises(ValueError, match="hi2_report"):
+    (dst / "hi2v4_report.json").unlink()
+    with pytest.raises(ValueError, match="hi2v4_report"):
         validate_checkpoint(dst, log=lambda *_: None)
     result = validate_checkpoint(
         dst, expected_tensors=list(tensors), require_report=False, log=lambda *_: None
@@ -214,13 +223,13 @@ def test_explicit_expected_coverage_and_reportless_structure(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "field,value", [("shape", [64, 2]), ("bpw", 0), ("bpw", "2.75")]
+    "field,value", [("shape", [128, 2]), ("bpw", 0), ("bpw", "2.75")]
 )
 def test_report_measurements_must_match_encoded_tensor(tmp_path, field, value):
     src, dst, tensors = _bundle(tmp_path)
-    report = json.loads((dst / "hi2_report.json").read_text())
+    report = json.loads((dst / "hi2v4_report.json").read_text())
     report["tensors"][next(iter(tensors))][field] = value
-    _json(dst / "hi2_report.json", report)
+    _json(dst / "hi2v4_report.json", report)
     with pytest.raises(ValueError, match="report shape|report bpw"):
         validate_checkpoint(dst, log=lambda *_: None)
     with pytest.raises(ValueError, match="report shape|report bpw"):
@@ -229,7 +238,7 @@ def test_report_measurements_must_match_encoded_tensor(tmp_path, field, value):
 
 @pytest.mark.parametrize(
     "filename",
-    ["config.json", "model.safetensors.index.json", "hi2_report.json"],
+    ["config.json", "model.safetensors.index.json", "hi2v4_report.json"],
 )
 def test_duplicate_json_metadata_keys_are_not_silently_overwritten(tmp_path, filename):
     _, dst, _ = _bundle(tmp_path)
@@ -264,7 +273,7 @@ def test_quantized_container_cannot_split_fields_across_valid_shards(tmp_path):
 def test_dense_and_quantized_names_cannot_claim_same_logical_tensor(tmp_path, stacked):
     _, dst, tensors = _bundle(tmp_path, stacked=stacked)
     name, tensor = next(iter(tensors.items()))
-    _mutate_shard(dst, lambda values: values.update({name: dequantize(tensor)}))
+    _mutate_shard(dst, lambda values: values.update({name: dequantize_v4(tensor)}))
     index = json.loads((dst / "model.safetensors.index.json").read_text())
     index["weight_map"][name] = "model.safetensors"
     _json(dst / "model.safetensors.index.json", index)
@@ -275,16 +284,13 @@ def test_dense_and_quantized_names_cannot_claim_same_logical_tensor(tmp_path, st
 @pytest.mark.parametrize(
     "field,kind,match",
     [
-        ("code_off", "offset", "code_off"),
-        ("param_off", "offset", "param_off"),
+        ("code_off", "offset", r"code_off|inferred K"),
         ("row_nbits", "width", "row_nbits"),
-        ("row_block", "width", "row_block"),
-        ("had", "flag", "hi2_had"),
-        ("row_consts", "nan", "nonfinite"),
-        ("row_consts", "overflow", "nonfinite"),
+        ("row_scale", "nan", r"non-?finite"),
+        ("row_scale", "neg", "negative"),
         ("codes", "dtype", "expected torch.int32"),
-        ("row_consts", "shape", "shape"),
-        ("codes", "missing", "coverage"),
+        ("row_scale", "shape", "shape"),
+        ("codes", "missing", r"coverage|missing or unsupported"),
     ],
 )
 def test_corrupt_quantized_buffers_identify_artifact(tmp_path, field, kind, match):
@@ -295,19 +301,15 @@ def test_corrupt_quantized_buffers_identify_artifact(tmp_path, field, kind, matc
         if kind == "offset":
             values[name][1] = -1
         elif kind == "width":
-            values[name][0] = 3
-        elif kind == "flag":
-            values[name][0] = 2
+            values[name][0] = 5
         elif kind == "nan":
-            values[name][0, 0] = float("nan")
-        elif kind == "overflow":
-            values[name][:, 2] = 65504
-            params = name.removesuffix("row_consts") + "blk_params"
-            values[params][1::2] = 255
+            values[name][0] = float("nan")
+        elif kind == "neg":
+            values[name][0] = -1.0
         elif kind == "dtype":
             values[name] = values[name].to(torch.int64)
         elif kind == "shape":
-            values[name] = values[name].reshape(-1)
+            values[name] = values[name].reshape(-1, 1)
         else:
             del values[name]
 
@@ -319,7 +321,7 @@ def test_corrupt_quantized_buffers_identify_artifact(tmp_path, field, kind, matc
 
 @pytest.mark.parametrize(
     "kind",
-    ["part_start", "part_end", "part_order", "had_shape", "scale_zero", "scale_nan"],
+    ["part_start", "part_end", "part_order", "scale_shape", "scale_zero", "scale_nan"],
 )
 def test_stacked_bounds_and_smoothing_are_validated(tmp_path, kind):
     _, dst, _ = _bundle(tmp_path, stacked=True)
@@ -332,12 +334,13 @@ def test_stacked_bounds_and_smoothing_are_validated(tmp_path, kind):
             values[key][-1] += 1
         elif kind == "part_order":
             values[key][1] = values[key][0]
-        elif kind == "had_shape":
-            had = _first_field(values, "had")
-            values[had] = values[had].reshape(-1)
+        elif kind == "scale_shape":
+            values[key.removesuffix("part_off") + "col_scale"] = torch.ones(
+                (2, 64), dtype=torch.float16
+            )
         else:
             values[key.removesuffix("part_off") + "col_scale"] = torch.full(
-                (2, 64),
+                (2, 128),
                 0.0 if kind == "scale_zero" else float("nan"),
                 dtype=torch.float16,
             )
@@ -345,12 +348,12 @@ def test_stacked_bounds_and_smoothing_are_validated(tmp_path, kind):
     _mutate_shard(dst, corrupt)
     if kind.startswith("scale"):
         index = json.loads((dst / "model.safetensors.index.json").read_text())
-        key = next(n for n in index["weight_map"] if n.endswith(".hi2_part_off"))
+        key = next(n for n in index["weight_map"] if n.endswith(".hi2v4_part_off"))
         index["weight_map"][key.removesuffix("part_off") + "col_scale"] = (
             "model.safetensors"
         )
         _json(dst / "model.safetensors.index.json", index)
-    with pytest.raises(ValueError, match="part_off|hi2_had|col_scale"):
+    with pytest.raises(ValueError, match="part_off|col_scale"):
         validate_checkpoint(dst, log=lambda *_: None)
 
 
@@ -381,7 +384,7 @@ def test_full_validation_checks_whole_artifact(tmp_path, kind):
         _mutate_shard(dst, lambda d: d["model.norm.weight"].fill_(float("nan")))
     elif kind == "version":
         cfg = json.loads((dst / "config.json").read_text())
-        cfg["quantization_config"]["version"] = "999"
+        cfg["quantization_config"]["format_version"] = "999"
         _json(dst / "config.json", cfg)
     else:
         index = json.loads((dst / "model.safetensors.index.json").read_text())
@@ -396,14 +399,14 @@ def test_full_validation_checks_whole_artifact(tmp_path, kind):
 
 def test_zero_quantized_artifact_cannot_pass_reportless_validation(tmp_path):
     _, dst, _ = _bundle(tmp_path)
-    save_file({"model.norm.weight": torch.ones(64)}, str(dst / "model.safetensors"))
+    save_file({"model.norm.weight": torch.ones(128)}, str(dst / "model.safetensors"))
     _json(
         dst / "model.safetensors.index.json",
         {
             "weight_map": {"model.norm.weight": "model.safetensors"},
         },
     )
-    (dst / "hi2_report.json").unlink()
+    (dst / "hi2v4_report.json").unlink()
     with pytest.raises(ValueError, match="zero expected"):
         validate_checkpoint(dst, require_report=False, log=lambda *_: None)
 
@@ -448,118 +451,6 @@ def test_export_aliases_and_existing_output_fail_before_writes(tmp_path):
     assert (dst / "model.safetensors").read_bytes() == before
 
 
-def _writer_fixture(tmp_path):
-    src = tmp_path / "source"
-    src.mkdir()
-    tables, tensors, picks, wmap = {}, {}, {}, {}
-    for i in range(2):
-        name = f"model.layers.{i}.self_attn.q_proj.weight"
-        weight, tensor = _tensor(i)
-        shard = f"model-{i + 1:05d}-of-00002.safetensors"
-        save_file({name: weight}, str(src / shard))
-        wmap[name] = shard
-        tensors[name] = tensor
-        picks[name] = torch.zeros(2, dtype=torch.long)
-        tables[name] = TensorTable(
-            name,
-            (2, 64),
-            tensor.had,
-            ((dequantize(tensor) - weight) ** 2).sum(-1).float()[None, :],
-            [(2, 32)],
-            float(weight.square().sum()),
-            0,
-        )
-    _json(src / "config.json", {"model_type": "qwen2"})
-    _json(src / "model.safetensors.index.json", {"weight_map": wmap})
-    return src, tables, tensors, picks, wmap
-
-
-@pytest.mark.parametrize("staging", [False, True])
-def test_writer_restores_complete_reports_and_preserves_shard_bytes(tmp_path, staging):
-    src, tables, tensors, picks, wmap = _writer_fixture(tmp_path)
-    work = tmp_path / "work"
-    out = work / "staging" if staging else tmp_path / "output"
-    done = work / "shards_done"
-    cfg, ex = Config(rounding="nearest"), Executor("cpu")
-    first = Output(out, picks, {}, done, tensors)
-    write_checkpoints(src, [first], work, tables, cfg, ex, log=lambda *_: None)
-    original_report = json.loads(json.dumps(first.report))
-    before = {shard: (out / shard).stat().st_mtime_ns for shard in wmap.values()}
-    hashes = {
-        shard: hashlib.sha256((out / shard).read_bytes()).hexdigest()
-        for shard in wmap.values()
-    }
-    resumed = Output(out, picks, {}, done, tensors)
-    write_checkpoints(src, [resumed], work, tables, cfg, ex, log=lambda *_: None)
-    assert resumed.report == original_report
-    assert set(resumed.report) == set(tables)
-    assert {
-        shard: (out / shard).stat().st_mtime_ns for shard in wmap.values()
-    } == before
-    assert {
-        shard: hashlib.sha256((out / shard).read_bytes()).hexdigest()
-        for shard in wmap.values()
-    } == hashes
-    _json(out / "hi2_report.json", {"tensors": resumed.report})
-    assert (
-        validate_checkpoint(out, expected_tensors=list(tables), log=lambda *_: None)[
-            "checked"
-        ]
-        == 2
-    )
-
-
-@pytest.mark.parametrize(
-    "recovery", ["legacy", "missing_report", "altered_shard", "partial"]
-)
-def test_old_or_interrupted_shards_never_invent_reports(tmp_path, recovery):
-    src, tables, tensors, picks, wmap = _writer_fixture(tmp_path)
-    work, out = tmp_path / "work", tmp_path / "output"
-    done = work / "shards_done"
-    cfg, ex = Config(rounding="nearest"), Executor("cpu")
-    first = Output(out, picks, {}, done, tensors)
-    write_checkpoints(src, [first], work, tables, cfg, ex, log=lambda *_: None)
-    shard = next(iter(wmap.values()))
-    if recovery == "legacy":
-        (done / shard).write_text("ok")
-    elif recovery == "missing_report":
-        marker = json.loads((done / shard).read_text())
-        marker["tensors"] = {}
-        _json(done / shard, marker)
-    elif recovery == "altered_shard":
-        (out / shard).write_bytes(b"corrupt")
-    else:
-        (out / shard).unlink()
-        (done / shard).unlink()
-    logs = []
-    recovered = Output(out, picks, {}, done, tensors)
-    write_checkpoints(src, [recovered], work, tables, cfg, ex, log=logs.append)
-    assert json.loads(json.dumps(recovered.report)) == json.loads(
-        json.dumps(first.report)
-    )
-    marker = json.loads((done / shard).read_text())
-    assert marker["schema_version"] == 1 and marker["tensors"]
-    assert marker["sha256"] == hashlib.sha256((out / shard).read_bytes()).hexdigest()
-    if recovery != "partial":
-        assert any("re-encoding" in message for message in logs)
-
-
-def test_writer_alias_preflight_precedes_any_artifact_creation(tmp_path):
-    src, tables, tensors, picks, _ = _writer_fixture(tmp_path)
-    work = tmp_path / "work"
-    alias = tmp_path / "alias"
-    alias.symlink_to(src, target_is_directory=True)
-    outputs = [
-        Output(tmp_path / "would-create", picks, {}, work / "done-a", tensors),
-        Output(alias, picks, {}, work / "done-b", tensors),
-    ]
-    with pytest.raises(ValueError, match="overlaps"):
-        write_checkpoints(
-            src, outputs, work, tables, Config(rounding="nearest"), Executor("cpu")
-        )
-    assert not work.exists() and not outputs[0].dst.exists()
-
-
 def _tokenizer_assets(path):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -598,7 +489,7 @@ def test_portable_export_relocates_real_tokenizer_and_retains_quantized_bytes(
     shutil.rmtree(dst)
     tokenizer = AutoTokenizer.from_pretrained(relocated, local_files_only=True)
     assert tokenizer("hello world", add_special_tokens=False)["input_ids"] == [1, 2]
-    assert set(Hi2Checkpoint(relocated).logical()) == {
+    assert set(HI2V4Checkpoint(relocated).logical()) == {
         n.removesuffix(".weight") for n in tensors
     }
     assert validate_checkpoint(relocated, log=lambda *_: None)[
@@ -860,29 +751,17 @@ def test_portable_export_failure_removes_only_its_owned_tree(tmp_path, monkeypat
 
 
 def test_readonly_source_snapshot_links_remain_supported(tmp_path):
-    src, tables, tensors, picks, wmap = _writer_fixture(tmp_path)
+    src, dst, tensors = _bundle(tmp_path)
     blobs = tmp_path / "blobs"
     blobs.mkdir()
-    for shard in wmap.values():
+    wmap = checkpoint.weight_map(src)
+    for shard in set(wmap.values()):
         (src / shard).rename(blobs / shard)
         (src / shard).symlink_to(blobs / shard)
-    index_name = "model.safetensors.index.json"
-    (src / index_name).rename(blobs / index_name)
-    (src / index_name).symlink_to(blobs / index_name)
     assert checkpoint.weight_map(src) == wmap
-    work = tmp_path / "work"
-    out = Output(tmp_path / "output", picks, {}, work / "done", tensors)
-    write_checkpoints(
-        src,
-        [out],
-        work,
-        tables,
-        Config(rounding="nearest"),
-        Executor("cpu"),
-        log=lambda *_: None,
-    )
-    _json(out.dst / "hi2_report.json", {"tensors": out.report})
-    assert validate_checkpoint(out.dst, log=lambda *_: None)["checked"] == 2
+    with open_source(src, next(iter(wmap.values()))) as f:
+        assert set(f.keys()) == set(wmap)
+    assert validate_checkpoint(dst, log=lambda *_: None)["checked"] == 4
 
 
 @pytest.mark.parametrize("name", ["model.safetensors", "model.safetensors.index.json"])

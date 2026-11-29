@@ -9,7 +9,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "experiments"))
 
 import decision_fidelity as df  # noqa: E402
-import decision_prompts as dp  # noqa: E402
+
+DATA_PROMPTS = (
+    Path(__file__).parents[1] / "experiments" / "data" / "decision_prompts.json"
+)
 
 
 def test_parse_well_formed_and_malformed_calls():
@@ -55,11 +58,7 @@ def test_agreement_counts_tool_and_argument(tmp_path):
     assert lo < 0.5 < hi
 
 
-def test_prompt_set_is_committed_and_reproducible():
-    built = dp.build()
-    stored = json.loads(
-        dp.ROOT.joinpath("experiments/data/decision_prompts.json").read_text()
-    )
-    assert len(built) == len(stored) == len(dp.TASKS) * 5 + len(dp.VAGUE)
-    assert [p["id"] for p in built] == [p["id"] for p in stored]
-    assert len({p["id"] for p in built}) == len(built)
+def test_prompt_set_is_valid_json():
+    stored = json.loads(DATA_PROMPTS.read_text())
+    assert len(stored) > 0
+    assert len({p["id"] for p in stored}) == len(stored)

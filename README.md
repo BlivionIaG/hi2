@@ -1,23 +1,33 @@
-# hi2: quantizer for the rdna_hint_flex weight format
+# hi2: quantizer for HI2 v4.1 weights
 
-`hi2` converts a local Hugging Face model into a **rdna_hint_flex** checkpoint.
-Quantization stores weight rows as 2-bit or 4-bit integers (INT2 or INT4), with
-8-bit integers (INT8) available on request. The format adds block parameters,
-an optional smoothing vector, and an order-16 Hadamard rotation. It targets AMD
-RDNA2 GPUs (gfx1030). The [published measurements](docs/results.md) apply to
-specific models and runtime configurations, not every backend.
+`hi2` converts a local Hugging Face model into a low-bit **HI2 v4.1**
+checkpoint (`quant_method: "hi2"`, tensor prefix `hi2v4_*`) targeting AMD
+RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`) GPUs:
 
-Choose an allocation-error budget or a target bit rate. The tool assigns fewer
-bits to less sensitive rows. Then measure the checkpoint on independent text:
-an allocation target is not a model-quality guarantee.
+- **HI2 v4.1 (`hi2 quantize`, alias `hi2 quantize-v4`):** Mandatory
+  `1D FWHT-128`, single `fp16` `row_scale`, Gaussian Lloyd–Max (`gauss_lm`)
+  codebooks with per-tensor QAD tables (`cb2`/`cb3`/`cb4`), and `2+1`
+  sign-magnitude INT3 + mixed `2/3/4`-bit allocation (`hi2v4_*`). Served natively
+  on `gfx1030` via unified INT8 `sdot4` / FP16 `v_dot2` kernels in
+  [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna).
+- **HI2 v5 (exploratory design, not implemented):** `v5-A8` zero-LDS wire
+  packing & `v5-W4A4` (`sdot8`) shift-scaled format blueprint in
+  [format-spec-v5.md](docs/format-spec-v5.md) ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)).
+
+The [published measurements](docs/results.md) and
+[v4.1 spec](docs/format-spec-v4.md) apply to specific models and runtime
+configurations, not every backend. Choose a target bit rate, then measure the
+checkpoint on independent text: an allocation target is not a model-quality
+guarantee.
 
 ```mermaid
 flowchart LR
-    A[Local model + calibration text] --> B[1 Tabulate<br/>statistics, error tables]
-    B --> C[2 Allocate<br/>INT2 / INT4 per row]
-    C --> D[3 Encode<br/>error-aware rounding]
-    D --> E[4 Distill<br/>layer-wise QAD + optional final-KL]
-    E --> F[rdna_hint_flex checkpoint]
+    A["Local model + calibration text"] --> B["1 Transform & Collect\n1D FWHT-128 + Hessian Sigma"]
+    B --> C["2 Allocate\n2/3/4b per row under --target-bpw"]
+    C --> D["3 Encode\nGaussian LM + GPTQ + refine passes"]
+    D --> E["4 Distill\nlayer-wise / looped QAD + optional final-KL"]
+    E -->|"hi2 quantize (v4.1)"| F4["hi2v4_* checkpoint\n(quant_method: hi2)"]
+    F4 --> VLLM["opengfx1030/vllm-rdna\nRDNA2 A8 sdot4 / A16 v_dot2"]
 ```
 
 ## Start here
@@ -25,7 +35,7 @@ flowchart LR
 1. **Inputs and quantization.** [Install](docs/installation.md), then
    [check model eligibility](docs/getting-started.md#supported-inputs-and-evidence).
    Use a local Hugging Face safetensors directory, not a remote model ID.
-   [Prepare separate calibration, tuning and final-test data](docs/evaluation.md#prepare-independent-data).
+   [Prepare separate calibration and final-test data](docs/evaluation.md#prepare-independent-data).
 2. **Validation scope.** [Check structure, size and dense numerical quality](docs/evaluation.md)
    separately. Structural validation does not establish model quality.
    Dense evaluation does not qualify a native low-bit runtime.
@@ -36,13 +46,12 @@ flowchart LR
    Choose [dense export or a separately qualified native runtime](docs/getting-started.md#export-and-native-serving)
    only after validation.
 
-With calibration, the normal recipe starts with **post-training quantization
-(PTQ)**. It then uses **quantization-aware distillation (QAD)** to train quantized
-layers against the original model. The `default` preset also requests
-**final-KL**, a phase that aims to reduce Kullback–Leibler divergence between model
-output distributions. Neither allocation nor QAD guarantees final divergence (KLD).
-`--no-qad` selects PTQ only. Final-KL can be disabled or skipped if the model does
-not fit; check the phase messages.
+With calibration (`--calib`), `hi2 quantize` collects activation Hessians for
+GPTQ encoding, runs post-GPTQ code refinement, and by default runs **layer-wise
+QAD** against the original model (`--no-qad` selects PTQ only; optional
+`--final-kl STEPS` runs whole-network logit-KL distillation). Neither allocation
+nor QAD guarantees final divergence (KLD). Without `--calib`, `hi2 quantize`
+runs data-free nearest rounding in the `1D FWHT-128` domain.
 
 [usage.md](docs/usage.md) is the canonical command-line interface (CLI) reference.
 `python -m hi2 ...` and `hi2 ...` use the same entry point.
@@ -59,30 +68,29 @@ not fit; check the phase messages.
 | Find CPU regression tests and process prerequisites | [usage.md](docs/usage.md#development-tests) |
 | Run task benchmarks against a server | [bench/README.md](bench/README.md) |
 | Understand how it works | [architecture.md](docs/architecture.md) |
-| Explore an interactive orientation and educational size estimate, not a quantization result | [overview.html](docs/overview.html) |
-| Read the v3.2 serialization reference and design studies | [format-spec.md](docs/format-spec.md) |
+| Read the HI2 v4.1 normative specification, diagrams, and RDNA2 contract | [format-spec-v4.md](docs/format-spec-v4.md) |
+| Read the HI2 v5 exploratory W4A4 (`sdot8`) & `v5-A8` design blueprint | [format-spec-v5.md](docs/format-spec-v5.md) |
 | See measured quality and speed | [docs/results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [docs/moe.md](docs/moe.md) |
 | Learn about QAD | [docs/qad.md](docs/qad.md) |
 | Learn about the cache and speed | [docs/speed.md](docs/speed.md) |
-| Review architecture and evaluation work candidates | [docs/architecture-evaluation-roadmap.md](docs/architecture-evaluation-roadmap.md) |
-| See the INT8 and final-KL study | [docs/lowbit.md](docs/lowbit.md) |
 | Find a script that made a number | [experiments/README.md](experiments/README.md) |
 
 The index of all documents is [docs/README.md](docs/README.md).
 
 ## Status
 
-Dense PTQ/QAD and per-expert mixture-of-experts (MoE) PTQ paths are implemented.
-Their measured coverage differs. Consult the
-[support matrix](docs/getting-started.md#supported-inputs-and-evidence).
-The OLMoE measurements do not establish support for MoE QAD, shared-expert
-variants, or fused 3-D expert weights on disk.
-
-Native HIP kernels and the HI2-enabled vLLM loader live outside this repository.
-Published serving results are historical evidence; this checkout does not provide
-a version-pinned, newly validated native installation recipe. Dense numerical
-evaluation is not native-loader validation.
+- **HI2 v4.1 (default & shipped):** `hi2 quantize` (and alias `quantize-v4`),
+  `1D FWHT-128`, `gauss_lm` + per-tensor QAD codebooks (`cb2`/`cb3`/`cb4`),
+  looped-MoE QAD (`hi2/qad_looped_v4.py`), and native `gfx1030` A8 `sdot4` /
+  A16 `v_dot2` serving in
+  [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`PR #240`,
+  `PR #242`), verified on
+  [`BlivionIaG/Inkling-2-Mini-HI2-3.5bpw`](https://huggingface.co/BlivionIaG/Inkling-2-Mini-HI2-3.5bpw).
+- **HI2 v5 (exploratory):** [format-spec-v5.md](docs/format-spec-v5.md)
+  ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)) documents `v5-A8`
+  byte-lane wire packing and `v5-W4A4` integer shift-scaling candidates; not
+  implemented yet.
 
 ## Development tests
 
@@ -90,18 +98,22 @@ Follow the [installation guide](docs/installation.md#checkout-and-virtual-enviro
 for the test and optional MCP extras. Run from the checkout with that interpreter:
 
 ```bash
-python -m pytest -q tests
+python -m pytest -q
 ```
 
-Most tests run on CPU; accelerator-dependent skips are not accelerator acceptance.
-MCP tests require the pinned optional SDK: a suite that skips them is not MCP
-qualification. Durable-job/MCP tests also need POSIX file locking, signals and real
-child processes. See [focused suites and host prerequisites](docs/usage.md#development-tests)
-and the [dated MCP compatibility measurements](docs/mcp.md#installation-and-compatibility).
-The [CI workflow](.github/workflows/tests.yml) is the executable check definition;
-the [recorded environment](docs/installation.md#recorded-environment-and-evidence)
-describes previous results, not a fresh run of this checkout.
+Tests that use Hugging Face Transformers load local fixtures or cached models only;
+offline environments can set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
+Optional MCP tests skip cleanly when the `mcp` extra is absent and run when the
+exact `mcp==2.3.0` extra is installed. Tests requiring a GPU, HIP compiler, or
+multiple GPUs skip when those resources are not available.
+See [usage.md](docs/usage.md#development-tests) for the suite layout.
 
-## License
+## Credits & Acknowledgments
 
-Apache License 2.0, see [LICENSE](LICENSE).
+`hi2` builds on foundational quantization research and open-source engineering:
+
+- **[`ashhart/TFQ`](https://github.com/ashhart/TFQ) (Ash / `ashhart`, Apache-2.0)** — `1D FWHT-128` Knuth multiplicative-hash signs, coarse-scale metadata elimination after Gaussianization, Wave32 zero-LDS butterfly mapping, and data-free MoE heat ranking.
+- **Quantization, Rotation & Distillation Literature** — Lloyd–Max optimal scalar quantization (Lloyd 1957/1982; Max 1960), Knuth multiplicative hashing (TAOCP Vol. 3), **QuIP#** (Tseng et al., ICML 2024), **QuaRot** (Ashkboos et al., NeurIPS 2024), **SpinQuant** (Liu et al., ICLR 2025), **GPTQ** (Frantar et al., ICLR 2023), **SmoothQuant** (Xiao et al., ICML 2023), **AWQ** (Lin et al., MLSys 2024), **QLoRA / NF4** (Dettmers et al., NeurIPS 2023), **STE** (Bengio et al., 2013), **LSQ** (Esser et al., ICLR 2020), **Knowledge Distillation** (Hinton et al., 2015), plus **OCP Microscaling (MX)** (Rouhani et al., 2023) and **SVDQuant** (Li et al., ICLR 2025) for the exploratory `v5` blueprint.
+- **Ecosystem & Comparison Baselines** — [`vllm-project/vllm`](https://github.com/vllm-project/vllm), [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`PR #240`, `PR #242`), **ExLlamaV3** (`turboderp`), **`llama.cpp` / GGUF** (Georgi Gerganov et al.), Hugging Face (`transformers`, `safetensors`), Qwen2.5/Qwen3.5, and Inkling-2.
+
+Full per-concept attributions and citations are documented in [docs/format-spec-v4.md](docs/format-spec-v4.md#0-credits-and-attribution) and [docs/format-spec-v5.md](docs/format-spec-v5.md#6-credits-attribution--references).

@@ -117,13 +117,13 @@ capabilities and semantic constraints before submitting work.
 
 Recipes are service configuration, not a serialization of CLI flags. `devices` is
 a list of `cpu`/`cuda`/`cuda:N` strings, never `"auto"` or a comma-separated string;
-`calib` is one rooted path/ID or a list (up to 32). Encoding settings are nested in
-`cfg`; `qad` is a distillation-settings object or `null`. Omitting `qad` leaves QAD
-off, unlike calibrated CLI `quantize`, which resolves a preset by default. For a
-CLI-planned recipe, omit `workdir`, `cache_dir`, and `calib_ids` before submission:
-they are excluded from the MCP input schema even if null. Keep the remaining
-resolved settings explicit. `--target-kld` is a CLI tuning workflow, not a recipe
-field. `hi2_plan.summary` is compact planning output, not a replayable recipe.
+`calib` is one rooted path/ID or a list (up to 32); `eval_path` is an optional
+rooted path/ID; `qad` is a boolean (`true`/`false`), paired with flat `RunConfig`
+settings (`target_bpw`, `codebook`, `bits`, `qad_steps`, `final_kl`, etc.). For a
+CLI-planned recipe, omit `workdir` and `cache_dir` before submission: they are
+excluded from the MCP input schema even if null. Keep the remaining resolved
+settings explicit. `hi2_plan.summary` is compact planning output, not a
+replayable recipe.
 
 All successful tool responses have `schema_version: 1`. Check `result.is_error`
 before using `result.structured_content`; a protocol-level rejection instead

@@ -309,6 +309,8 @@ def quantize_and_export_v4(
     eval_seqs: int = 8,
     prompts: tuple[str, ...] = DEFAULT_PROMPTS,
     verify: bool = True,
+    include: str | None = None,
+    exclude: str | None = None,
 ) -> dict:
     """Quantise ``src`` into an HI2 v4.0/v4.1 safetensors checkpoint at ``dst`` and verify it."""
     from .executor import Executor
@@ -330,13 +332,19 @@ def quantize_and_export_v4(
     )
     model = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32)
     model.eval()
+    from .moe import unfuse_experts
 
-    excl = re.compile(DEFAULT_EXCLUDE + r"|visual|mtp")
+    unfuse_experts(model)
+
+    incl = re.compile(include) if include else None
+    excl = re.compile(
+        exclude if exclude is not None else DEFAULT_EXCLUDE + r"|visual|mtp"
+    )
     elig: list[tuple[str, torch.nn.Linear]] = [
         (n, m)
         for n, m in model.named_modules()
         if isinstance(m, torch.nn.Linear)
-        and is_eligible(n + ".weight", m.weight.shape, m.weight.dtype, None, excl)
+        and is_eligible(n + ".weight", m.weight.shape, m.weight.dtype, incl, excl)
     ]
     if not elig:
         raise ValueError(f"{src}: no eligible linear layers found")
@@ -954,13 +962,14 @@ def _validate_v4_container(
 
 def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
     """Fast CPU structural validation for single/sharded, dense/stacked HI2 v4.0/v4.1 checkpoints."""
+    from .checkpoint import _local_path, _read_json
     from .stack import GROUPS
 
     ckpt_dir = Path(ckpt_dir)
-    cfg_path = ckpt_dir / "config.json"
+    cfg_path = _local_path(ckpt_dir, "config.json")
     if not cfg_path.is_file():
         raise ValueError(f"{ckpt_dir}: missing config.json")
-    cfg = json.loads(cfg_path.read_text())
+    cfg = _read_json(cfg_path)
     qcfg = cfg.get("quantization_config")
     if (
         not isinstance(qcfg, dict)
@@ -977,7 +986,18 @@ def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
     col_seed = int(qcfg.get("col_seed", SEED_COL))
     col_off = int(qcfg.get("col_off", 0))
     layout = qcfg.get("moe_layout", "per-expert")
-    groups = {**GROUPS, **{g: tuple(p) for g, p in qcfg.get("moe_stacks", {}).items()}}
+    groups = (
+        {g: tuple(p) for g, p in qcfg["moe_stacks"].items()}
+        if "moe_stacks" in qcfg
+        else dict(GROUPS)
+    )
+
+    idx_path = ckpt_dir / "model.safetensors.index.json"
+    idx_meta: dict = {}
+    if idx_path.exists() or idx_path.is_symlink():
+        idx_meta = _read_json(
+            _local_path(ckpt_dir, "model.safetensors.index.json")
+        ).get("metadata", {})
 
     try:
         wmap = weight_map(ckpt_dir)
@@ -1005,51 +1025,95 @@ def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
             raise ValueError(f"{ckpt_dir}:{base}: hi2v4 fields split across shards")
         flds.add(fld)
     if not containers:
-        raise ValueError(f"{ckpt_dir}: zero hi2v4 quantized tensors")
+        raise ValueError(f"{ckpt_dir}: zero expected hi2v4 quantized tensors")
 
     logical_count = 0
     stack_count = 0
     weight_sum = 0
     bit_sum = 0.0
+    total_tensor_bytes = 0
     has_cb_tables = False
     has_col_scale = False
+    quant_logical: set[str] = set()
 
     for shard in sorted(shards):
-        sh_path = ckpt_dir / shard
-        with safe_open(sh_path, framework="pt", device="cpu") as f:
-            keys = set(f.keys())
-            indexed = {n for n, s in wmap.items() if s == shard}
-            if keys != indexed:
-                raise ValueError(f"{sh_path}: tensor/index coverage mismatch")
-            for dn in sorted(keys & dense_names):
-                _v4_finite(f"{sh_path}:{dn}", f.get_tensor(dn))
-            for base, (loc, flds) in sorted(containers.items()):
-                if loc != shard:
-                    continue
-                nparts = None
-                if STACK_MARK_V4 in flds:
-                    grp = base.rpartition(".")[2]
-                    if layout != "stacked" or grp not in groups:
-                        raise ValueError(
-                            f"{sh_path}:{base}: stack contradicts config/moe_layout"
-                        )
-                    nparts = len(groups[grp])
-                    stack_count += 1
-                d = {fld: f.get_tensor(f"{base}{mark}{fld}") for fld in flds}
-                n_log, nw, nb_w, cb_flag, cs_flag = _validate_v4_container(
-                    f"{sh_path}:{base}",
-                    d,
-                    codebook=codebook,
-                    col_seed=col_seed,
-                    col_off=col_off,
-                    nparts=nparts,
-                    base=base,
-                )
-                logical_count += n_log
-                weight_sum += nw
-                bit_sum += nb_w
-                has_cb_tables = has_cb_tables or cb_flag
-                has_col_scale = has_col_scale or cs_flag
+        sh_path = _local_path(ckpt_dir, shard)
+        try:
+            with safe_open(sh_path, framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                indexed = {n for n, s in wmap.items() if s == shard}
+                if keys != indexed:
+                    raise ValueError(f"{sh_path}: tensor/index coverage mismatch")
+                for k_name in keys:
+                    sl = f.get_slice(k_name)
+                    n_elem = 1
+                    for dim in sl.get_shape():
+                        n_elem *= int(dim)
+                    dt_n = {
+                        "F64": 8,
+                        "I64": 8,
+                        "F32": 4,
+                        "I32": 4,
+                        "F16": 2,
+                        "BF16": 2,
+                        "I16": 2,
+                        "U16": 2,
+                        "I8": 1,
+                        "U8": 1,
+                        "BOOL": 1,
+                    }.get(str(sl.get_dtype()), 1)
+                    total_tensor_bytes += n_elem * dt_n
+                for dn in sorted(keys & dense_names):
+                    _v4_finite(f"{sh_path}:{dn}", f.get_tensor(dn))
+                for base, (loc, flds) in sorted(containers.items()):
+                    if loc != shard:
+                        continue
+                    nparts = None
+                    if STACK_MARK_V4 in flds:
+                        grp = base.rpartition(".")[2]
+                        if layout != "stacked" or grp not in groups:
+                            raise ValueError(
+                                f"{sh_path}:{base}: stack contradicts config/moe_layout/moe_stacks"
+                            )
+                        parts = groups[grp]
+                        nparts = len(parts)
+                        stack_count += 1
+                        e_cnt = (
+                            f.get_slice(f"{base}{mark}{STACK_MARK_V4}").get_shape()[0]
+                            - 1
+                        ) // nparts
+                        pre = base.rpartition(".")[0]
+                        for ei in range(e_cnt):
+                            for pname in parts:
+                                quant_logical.add(f"{pre}.{ei}.{pname}.weight")
+                    else:
+                        quant_logical.add(f"{base}.weight")
+                    d = {fld: f.get_tensor(f"{base}{mark}{fld}") for fld in flds}
+                    n_log, nw, nb_w, cb_flag, cs_flag = _validate_v4_container(
+                        f"{sh_path}:{base}",
+                        d,
+                        codebook=codebook,
+                        col_seed=col_seed,
+                        col_off=col_off,
+                        nparts=nparts,
+                        base=base,
+                    )
+                    logical_count += n_log
+                    weight_sum += nw
+                    bit_sum += nb_w
+                    has_cb_tables = has_cb_tables or cb_flag
+                    has_col_scale = has_col_scale or cs_flag
+        except (OSError, SafetensorError) as exc:
+            raise ValueError(f"{sh_path}: unreadable shard: {exc}") from exc
+
+    dup = sorted(quant_logical & dense_names)
+    if dup:
+        raise ValueError(f"{ckpt_dir}: duplicate logical tensor(s) {dup}")
+    expected_total = idx_meta.get("total_size") if isinstance(idx_meta, dict) else None
+    if isinstance(expected_total, int) and expected_total != total_tensor_bytes:
+        raise ValueError(
+            f"{ckpt_dir}: model.safetensors.index.json total_size {expected_total} != {total_tensor_bytes}"
+        )
 
     avg_bpw = bit_sum / max(weight_sum, 1)
     log(

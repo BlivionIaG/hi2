@@ -1,5 +1,5 @@
 {
-  "model": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+  "model": "Qwen/Qwen3.5-0.8B",
   "eligible_layers": 186,
   "total_linear_weights": 497614848,
   "gaussian_n01": {
