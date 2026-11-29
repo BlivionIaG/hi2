@@ -13,6 +13,7 @@ import random
 import shutil
 import string
 import sys
+import types
 import zlib
 from pathlib import Path
 
@@ -407,12 +408,12 @@ def test_sql_public_records_read_the_cached_file(b, tmp_path):
 
 
 def test_ood_falls_back_to_local_docs(b, built, tmp_path, monkeypatch):
-    import datasets
-
     def offline(*a, **k):
         raise ConnectionError("OfflineModeIsEnabled")
 
-    monkeypatch.setattr(datasets, "load_dataset", offline)
+    monkeypatch.setitem(
+        sys.modules, "datasets", types.SimpleNamespace(load_dataset=offline)
+    )
     docs = tmp_path / "docs"
     docs.mkdir()
     for i in range(16):
