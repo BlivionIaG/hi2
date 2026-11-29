@@ -224,7 +224,7 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
         json.dumps(
             {
                 "quantization_config": {
-                    "quant_method": "rdna_hint_flex_v4",
+                    "quant_method": "hi2",
                     "format_version": "4.1",
                     "codebook": "gauss_lm",
                     "moe_layout": "stacked",
@@ -240,6 +240,14 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
     assert res["tensors"] == 4
     assert res["has_codebook_tables"] is True
     assert res["has_col_scale"] is True
+
+    # Legacy alias rdna_hint_flex_v4 remains readable.
+    cfg_data = json.loads((ckpt / "config.json").read_text())
+    cfg_data["quantization_config"]["quant_method"] = "rdna_hint_flex_v4"
+    (ckpt / "config.json").write_text(json.dumps(cfg_data))
+    assert validate_checkpoint(ckpt, log=lambda *_: None)["ok"] is True
+    cfg_data["quantization_config"]["quant_method"] = "hi2"
+    (ckpt / "config.json").write_text(json.dumps(cfg_data))
 
     def _mutate(fn):
         with safe_open(

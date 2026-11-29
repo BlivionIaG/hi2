@@ -20,6 +20,7 @@ import torch
 from .calibrate import Config, EncodeRequest, TensorTable, encode_many
 from .executor import Executor
 from .format import FIELDS, HI2Tensor, dequantize, tensor_bpw
+from .format_v4 import QUANT_METHOD_V4_NAMES
 from .paths import check_output_paths
 from .runtime import file_digest
 from .stats import ColumnStats
@@ -787,7 +788,7 @@ def validate_checkpoint(
     dst = Path(dst)
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config")
-    if isinstance(qc, dict) and qc.get("quant_method") == "rdna_hint_flex_v4":
+    if isinstance(qc, dict) and qc.get("quant_method") in QUANT_METHOD_V4_NAMES:
         from .export_v4 import validate_v4_checkpoint
 
         return validate_v4_checkpoint(dst, log=log)

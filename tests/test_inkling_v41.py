@@ -253,7 +253,7 @@ def test_hi2v4_checkpoint_stacked_roundtrip(tmp_path: Path):
         json.dumps(
             {
                 "quantization_config": {
-                    "quant_method": "rdna_hint_flex_v4",
+                    "quant_method": "hi2",
                     "version": "4.1",
                     "codebook": "gauss_lm",
                     "moe_layout": "stacked",
@@ -463,7 +463,7 @@ def test_continuous_delta_roundtrip_and_load(tmp_path: Path):
         json.dumps(
             {
                 "quantization_config": {
-                    "quant_method": "rdna_hint_flex_v4",
+                    "quant_method": "hi2",
                     "version": "4.1",
                 }
             }

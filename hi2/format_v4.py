@@ -29,6 +29,9 @@ from .transform import SEED_COL, TILE, gauss_levels, rot_activation, unrot_1d
 SPEC_VERSION_V4 = "4.0"
 FORMAT_VERSION_V41 = "4.1"
 SUPPORTED_V4_VERSIONS = (SPEC_VERSION_V4, FORMAT_VERSION_V41)
+QUANT_METHOD_V4 = "hi2"
+QUANT_METHOD_V4_ALIASES = ("rdna_hint_flex_v4",)
+QUANT_METHOD_V4_NAMES = (QUANT_METHOD_V4, *QUANT_METHOD_V4_ALIASES)
 SUPPORTED_NBITS = (2, 3, 4)
 CODEBOOKS = ("gauss_lm", "uniform_sym")
 # Max's MSE-optimal symmetric uniform step sizes for N(0, 1) at 2, 3, 4 bits.

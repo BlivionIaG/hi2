@@ -38,6 +38,7 @@ from hi2.encode_v4 import (
 from hi2.executor import Executor, activate
 from hi2.export_v4 import default_bits_v4
 from hi2.format_v4 import (
+    QUANT_METHOD_V4,
     SPEC_VERSION_V4,
     TENSOR_PREFIX_V4,
     HI2V4Tensor,
@@ -637,7 +638,7 @@ def _export_stacked_checkpoint(
 
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
-        "quant_method": "rdna_hint_flex_v4",
+        "quant_method": QUANT_METHOD_V4,
         "format_version": "4.1",
         "version": "4.1",
         "spec_version": SPEC_VERSION_V4,

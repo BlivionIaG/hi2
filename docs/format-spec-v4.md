@@ -7,7 +7,7 @@ Sections 2–3 define the normative tensor representation, codebook constants, `
 | --- | --- |
 | Scope | Linear weight matrices (`K % 128 == 0`). Activation handling is defined for the dot-product input (`rot_activation`). KV cache is out of scope. |
 | Reference implementation | [`hi2/format_v4.py`](../hi2/format_v4.py), [`hi2/encode_v4.py`](../hi2/encode_v4.py), [`hi2/transform.py`](../hi2/transform.py), tested in [`tests/test_format_v4.py`](../tests/test_format_v4.py). |
-| Compatibility | Self-contained alongside v3.2 (`hi2_*` tensors and `hi2/format.py` remain untouched). v4.0 emits `hi2v4_*` tensor suffixes and `quant_method: "rdna_hint_flex_v4"` (or `"format_version": "4.0"`). |
+| Compatibility | Self-contained alongside v3.2 (`hi2_*` tensors and `hi2/format.py` remain untouched). v4.0/v4.1 emits `hi2v4_*` tensor suffixes and `quant_method: "hi2"` (`"rdna_hint_flex_v4"` supported as a legacy read alias). |
 | Target hardware | AMD RDNA2 (`gfx1030` V620/RX 6900 XT) and RDNA3 (`gfx1100`), wave32 `v_dot2_f32_f16` / `__hfma2`. |
 
 ---
@@ -115,7 +115,7 @@ Flat per-tensor arrays under `<base>.hi2v4_<field>`:
 **Checkpoint `quantization_config` additions (`config.json`):**
 ```json
 {
-  "quant_method": "rdna_hint_flex_v4",
+  "quant_method": "hi2",
   "format_version": "4.0",
   "codebook": "gauss_lm",
   "transform": "fwht128_1d",

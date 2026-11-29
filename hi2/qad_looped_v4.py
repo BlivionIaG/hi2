@@ -38,6 +38,7 @@ from torch import nn
 
 from .checkpoint import open_source, source_map
 from .format_v4 import (
+    QUANT_METHOD_V4,
     SPEC_VERSION_V4,
     TENSOR_PREFIX_V4,
     HI2V4Checkpoint,
@@ -820,7 +821,7 @@ def export_qad_v4_checkpoint(
     }
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
-        "quant_method": "rdna_hint_flex_v4",
+        "quant_method": QUANT_METHOD_V4,
         "format_version": "4.1",
         "version": "4.1",
         "spec_version": SPEC_VERSION_V4,

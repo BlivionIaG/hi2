@@ -39,6 +39,8 @@ from .encode_v4 import (
 )
 from .format_v4 import (
     FORMAT_VERSION_V41,
+    QUANT_METHOD_V4,
+    QUANT_METHOD_V4_NAMES,
     SPEC_VERSION_V4,
     STACK_MARK_V4,
     SUPPORTED_NBITS,
@@ -654,7 +656,7 @@ def quantize_and_export_v4(
 
     cfg = json.loads((src / "config.json").read_text())
     cfg["quantization_config"] = {
-        "quant_method": "rdna_hint_flex_v4",
+        "quant_method": QUANT_METHOD_V4,
         "format_version": FORMAT_VERSION_V41,
         "spec_version": SPEC_VERSION_V4,
         "codebook": codebook,
@@ -960,9 +962,12 @@ def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
         raise ValueError(f"{ckpt_dir}: missing config.json")
     cfg = json.loads(cfg_path.read_text())
     qcfg = cfg.get("quantization_config")
-    if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "rdna_hint_flex_v4":
+    if (
+        not isinstance(qcfg, dict)
+        or qcfg.get("quant_method") not in QUANT_METHOD_V4_NAMES
+    ):
         raise ValueError(
-            f"{cfg_path}: unsupported quant_method (expected 'rdna_hint_flex_v4')"
+            f"{cfg_path}: unsupported quant_method (expected {QUANT_METHOD_V4!r})"
         )
     ver = str(qcfg.get("format_version") or qcfg.get("version") or "")
     if ver not in SUPPORTED_V4_VERSIONS:
@@ -1085,7 +1090,7 @@ def verify_v4_checkpoint(
     src_dir = Path(src_dir)
     cfg = json.loads((ckpt_dir / "config.json").read_text())
     qcfg = cfg["quantization_config"]
-    assert qcfg["quant_method"] == "rdna_hint_flex_v4"
+    assert qcfg["quant_method"] in QUANT_METHOD_V4_NAMES
     ver = str(qcfg.get("format_version") or qcfg.get("version") or "")
     assert ver in SUPPORTED_V4_VERSIONS, f"unsupported format_version {ver!r}"
     codebook = qcfg["codebook"]
