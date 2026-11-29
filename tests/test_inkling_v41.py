@@ -35,8 +35,13 @@ from hi2.format_v4 import (
 )
 from hi2.hessian import inverse_factor
 from hi2.qad import QadConfig
-from hi2.qad_looped_v4 import build_group_quants_v4
-from hi2.qad_v4 import v41_default_options
+from hi2.qad_looped_v4 import (
+    apply_continuous_delta_v4,
+    build_group_quants_v4,
+    extract_continuous_delta_v4,
+    load_tensors_with_deltas_v4,
+)
+from hi2.qad_v4 import final_kl_v4, v41_default_options
 from hi2.transform import TILE, rot_1d
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -338,3 +343,168 @@ def test_scale_weight_adapter_shared_col_scale_and_stack():
 
 def test_fake_quant_v4_shared_col_scale_and_stack():
     _run_adapter_steps_and_stack("full")
+
+
+def test_continuous_delta_roundtrip_and_load(tmp_path: Path):
+    torch.manual_seed(77)
+    k = TILE
+    r = 6
+    base_names = ("gate_proj", "up_proj", "down_proj")
+    gu_ex, dn_ex = [], []
+    orig: dict[str, HI2V4Tensor] = {}
+    for e in range(2):
+        per_e = {}
+        for proj in base_names:
+            nb = torch.tensor([3, 4] * (r // 2), dtype=torch.uint8)
+            per_e[proj] = quantize_linear_v4(torch.randn(r, k) * 0.04, nb)
+            orig[f"model.language_model.layers.0.mlp.experts.{e}.{proj}.weight"] = per_e[proj]
+        gu_ex.append([per_e["gate_proj"], per_e["up_proj"]])
+        dn_ex.append([per_e["down_proj"]])
+
+    ckpt_dir = tmp_path / "ptq"
+    ckpt_dir.mkdir()
+    tensors_st: dict[str, torch.Tensor] = {}
+    for group, stk in (("gate_up", build_stack_v4(gu_ex)), ("down", build_stack_v4(dn_ex))):
+        base = f"model.language_model.layers.0.mlp.experts.{group}"
+        for fld, val in stk.items():
+            tensors_st[f"{base}.{TENSOR_PREFIX_V4}{fld}"] = val.contiguous()
+    shard = "model-00001-of-00001.safetensors"
+    save_file(tensors_st, str(ckpt_dir / shard), metadata={"format": "pt"})
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": dict.fromkeys(tensors_st, shard)})
+    )
+    (ckpt_dir / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "rdna_hint_flex_v4", "version": "4.1"}})
+    )
+
+    modified = {}
+    for nm, t in orig.items():
+        cbt = {b: (cb * 1.05).to(torch.float16) for b, cb in t.codebook_tables.items()} if t.codebook_tables else None
+        modified[nm] = apply_continuous_delta_v4(
+            t,
+            {
+                "row_scale": (t.row_scale * 1.1).to(torch.float16),
+                "codebook_tables": cbt,
+                "col_scale": (t.col_scale * 0.95).to(torch.float16) if t.col_scale is not None else None,
+            },
+        )
+    delta_dir = tmp_path / "qad_v4"
+    delta_dir.mkdir()
+    torch.save({"fingerprint": "fp", "deltas": extract_continuous_delta_v4(modified), "info": {}}, delta_dir / "layer000.delta.pt")
+
+    reloaded, dense = load_tensors_with_deltas_v4(ckpt_dir, delta_dir)
+    assert dense == {}
+    assert set(reloaded) == set(modified)
+    for nm, ref_t in modified.items():
+        got = reloaded[nm]
+        assert torch.equal(got.codes, orig[nm].codes)
+        assert torch.equal(got.row_scale, ref_t.row_scale)
+        assert torch.equal(dequantize_v4(got), dequantize_v4(ref_t))
+
+
+def test_final_kl_v4_looped_shared_col_scale(monkeypatch):
+    import torch.nn as nn
+
+    import hi2.looped as looped_mod
+    from hi2.moe import UnfusedExperts
+
+    torch.manual_seed(23)
+    dim, inter, vocab = TILE, TILE, 32
+
+    class _TinyNorm(nn.Module):
+        def __init__(self, d):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d))
+
+        def forward(self, x):
+            return x * self.weight * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+    class _FusedStub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(2, 2 * inter, dim) * 0.08)
+            self.down_proj = nn.Parameter(torch.randn(2, dim, inter) * 0.08)
+            self.act_fn = lambda g, u: torch.nn.functional.silu(g) * u
+
+    class _TinyLoopBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = _TinyNorm(dim)
+            self.mlp = nn.Module()
+            self.mlp.experts = UnfusedExperts(_FusedStub())
+            self.router = nn.Linear(dim, 2, bias=False)
+
+        def forward(self, x):
+            h = self.norm(x)
+            scores = torch.softmax(self.router(h), dim=-1)
+            idx = torch.arange(2, device=x.device).view(1, 2).expand(h.shape[0] * h.shape[1], 2)
+            wts = scores.reshape(-1, 2)
+            out = self.mlp.experts(h.reshape(-1, dim), idx, wts).reshape_as(h)
+            return x + out
+
+    class _TinyLoopLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_TinyLoopBlock()])
+            self.model.norm = _TinyNorm(dim)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+            h = self.embed(input_ids)
+            for lay in self.model.layers:
+                h = lay(h)
+            return self.lm_head(self.model.norm(h))
+
+    lm = _TinyLoopLM()
+    monkeypatch.setattr(looped_mod, "is_looped", lambda m: True)
+
+    tensors: dict[str, HI2V4Tensor] = {}
+    for e in range(2):
+        mlp = lm.model.layers[0].mlp.experts[e]
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            w = getattr(mlp, proj).weight.detach().float()
+            nb = torch.tensor([3, 4] * (w.shape[0] // 2), dtype=torch.uint8)
+            tensors[f"model.layers.0.mlp.experts.{e}.{proj}.weight"] = quantize_linear_v4(w, nb)
+
+    ids = torch.randint(0, vocab, (6, 16))
+    qc = QadConfig(
+        final_kl=6,
+        final_batch=2,
+        final_lr_p=2e-2,
+        final_lr_norm=1e-3,
+        final_evals=2,
+        seed=0,
+    )
+    opts = v41_default_options()
+    out_t, _, info = final_kl_v4(
+        lm,
+        ids,
+        [0, 1, 2, 3],
+        [4, 5],
+        tensors,
+        {},
+        qc,
+        [torch.device("cpu")],
+        lambda n: n,
+        log=lambda *_: None,
+        v4_opts=opts,
+    )
+    assert lm.model.layers[0].mlp.experts.checkpoint_experts is True
+    for e in range(2):
+        g_mod = lm.model.layers[0].mlp.experts[e].gate_proj
+        u_mod = lm.model.layers[0].mlp.experts[e].up_proj
+        assert u_mod.cs_mult is None
+        assert len(u_mod._cs_owner) == 1 and u_mod._cs_owner[0] is g_mod
+        gt = out_t[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"]
+        ut = out_t[f"model.layers.0.mlp.experts.{e}.up_proj.weight"]
+        dt = out_t[f"model.layers.0.mlp.experts.{e}.down_proj.weight"]
+        assert torch.equal(gt.col_scale, ut.col_scale)
+        stk = build_stack_v4([[gt, ut]])
+        assert "col_scale" in stk and "cb3" in stk and "cb4" in stk
+        assert torch.equal(dt.codes, tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"].codes)
+    assert info["val_after"] <= info["val_before"]

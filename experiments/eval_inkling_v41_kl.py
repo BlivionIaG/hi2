@@ -41,6 +41,7 @@ from hi2.format_v4 import HI2V4Checkpoint, dequantize_v4
 from hi2.inkling_source import InklingSource
 from hi2.moe import ExpertMLP, UnfusedExperts
 from hi2.pipeline import RunConfig, _load_model
+from hi2.qad_looped_v4 import apply_continuous_delta_v4, load_delta_overlays_v4
 from hi2.runtime import atomic_torch_save
 
 BASELINE_V32_PTQ = {
@@ -55,13 +56,24 @@ BASELINE_V32_PTQ = {
 class _ExpertsV4:
     """Install HI2 v4.x decoded experts into unfused Inkling-2-Mini layers and measure RMS error."""
 
-    def __init__(self, model, src: InklingSource, ck: HI2V4Checkpoint, device: torch.device):
+    def __init__(
+        self,
+        model,
+        src: InklingSource,
+        ck: HI2V4Checkpoint,
+        device: torch.device,
+        deltas: dict[str, dict] | None = None,
+        dense_norms: dict[str, torch.Tensor] | None = None,
+    ):
         from hi2.layerwise import find_layers
 
         self.path, layers = find_layers(model)
         self.src = src
         self.ck = ck
         self.device = device
+        self.deltas = deltas or {}
+        self.dense_norms = dense_norms or {}
+        self.model = model
         self.mods: dict[int, list[ExpertMLP]] = {}
         for i, layer in enumerate(layers):
             mod = getattr(getattr(layer, "mlp", None), "experts", None)
@@ -74,6 +86,13 @@ class _ExpertsV4:
     @torch.no_grad()
     def install_student(self, log=print) -> None:
         t0 = time.time()
+        if self.dense_norms:
+            applied_norms = 0
+            for pname, param in self.model.named_parameters():
+                if pname in self.dense_norms:
+                    param.copy_(self.dense_norms[pname].to(device=param.device, dtype=param.dtype))
+                    applied_norms += 1
+            log(f"[eval] applied {applied_norms} dense norm delta tensor(s)")
         for layer, mod in sorted(self.mods.items()):
             dtype = mod[0].gate_proj.weight.dtype
             gate_up_ref, down_ref = self.src.fused_layer(layer, device=self.device, dtype=dtype)
@@ -88,7 +107,11 @@ class _ExpertsV4:
                 }
                 for proj, ref_w in refs.items():
                     lin = getattr(mlp, proj)
-                    t = self.ck.get(f"{self.path}.{layer}.mlp.experts.{e}.{proj}")
+                    base = f"{self.path}.{layer}.mlp.experts.{e}.{proj}"
+                    t = self.ck.get(base)
+                    delta = self.deltas.get(f"{base}.weight") or self.deltas.get(base)
+                    if delta is not None:
+                        t = apply_continuous_delta_v4(t, delta)
                     w = dequantize_v4(t, self.device).to(dtype)
                     if tuple(w.shape) != tuple(lin.weight.shape):
                         raise SystemExit(
@@ -207,6 +230,7 @@ def eval_inkling_v41_set(
     transformers_path: Path | None = None,
     compare_v32_heldout: Path | None = None,
     compare_v32_new: Path | None = None,
+    delta_dir: Path | None = None,
     log=print,
 ) -> dict:
     if transformers_path is not None and str(transformers_path) not in sys.path:
@@ -231,6 +255,8 @@ def eval_inkling_v41_set(
 
     fp = _set_fingerprint(src_dir, compute_dtype, entries)
     result = _base_result(src_dir, dst_dir, compute_dtype, list(devices))
+    if delta_dir is not None:
+        result["delta_dir"] = str(delta_dir)
     result["eval_set_meta"] = {
         "dir": str(eval_set_dir),
         "split": eval_split,
@@ -238,6 +264,10 @@ def eval_inkling_v41_set(
         "seq_len": lengths[0],
         "fingerprint": fp,
     }
+
+    deltas, dense_norms = load_delta_overlays_v4(delta_dir)
+    if deltas:
+        log(f"[eval] loaded {len(deltas)} QAD delta tensor(s) from {delta_dir}")
 
     with HI2V4Checkpoint(dst_dir) as ck, InklingSource(src_dir, device=decode_dev) as src:
         ex = Executor(list(devices))
@@ -274,7 +304,7 @@ def eval_inkling_v41_set(
                 )
                 log(f"[eval] saved teacher head cache to {teacher_set_cache}")
 
-        experts = _ExpertsV4(model, src, ck, decode_dev)
+        experts = _ExpertsV4(model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms)
         experts.install_student(log=log)
         result["tensors_installed"] = experts.installed
         result["weight_error_per_layer"] = {str(k): v for k, v in sorted(experts.weight_error.items())}
@@ -344,6 +374,7 @@ def eval_inkling_v41(
     devices: list[str],
     compute_dtype: str = "float32",
     transformers_path: Path | None = None,
+    delta_dir: Path | None = None,
     log=print,
 ) -> dict:
     if transformers_path is not None and str(transformers_path) not in sys.path:
@@ -355,8 +386,14 @@ def eval_inkling_v41(
     head_dev = dev_objs[0] if dev_objs[0].type != "cpu" else None
 
     result = _base_result(src_dir, dst_dir, compute_dtype, devices)
+    if delta_dir is not None:
+        result["delta_dir"] = str(delta_dir)
     result["splits"] = {}
     result["baseline_v32_ptq"] = BASELINE_V32_PTQ
+
+    deltas, dense_norms = load_delta_overlays_v4(delta_dir)
+    if deltas:
+        log(f"[eval] loaded {len(deltas)} QAD delta tensor(s) from {delta_dir}")
 
     with HI2V4Checkpoint(dst_dir) as ck, InklingSource(src_dir, device=decode_dev) as src:
         ex = Executor(devices)
@@ -368,7 +405,7 @@ def eval_inkling_v41(
             devices=devices,
         )
         model = _load_model(rc, log)
-        experts = _ExpertsV4(model, src, ck, decode_dev)
+        experts = _ExpertsV4(model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms)
         experts.install_student(log=log)
         result["tensors_installed"] = experts.installed
         result["weight_error_per_layer"] = {str(k): v for k, v in sorted(experts.weight_error.items())}
@@ -423,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini"))
     ap.add_argument("--dst", type=Path, required=True)
+    ap.add_argument("--delta-dir", type=Path, default=None, help="optional layer*.delta.pt directory to overlay on --dst")
     ap.add_argument("--teacher-dir", type=Path, default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/teacher"))
     ap.add_argument("--calib-dir", type=Path, default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib"))
     ap.add_argument("--eval-set-dir", type=Path, default=None)
@@ -452,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             transformers_path=args.transformers,
             compare_v32_heldout=args.compare_v32_heldout,
             compare_v32_new=args.compare_v32_new,
+            delta_dir=args.delta_dir,
         )
     else:
         eval_inkling_v41(
@@ -464,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
             devices=args.devices,
             compute_dtype=args.compute_dtype,
             transformers_path=args.transformers,
+            delta_dir=args.delta_dir,
         )
     return 0
 

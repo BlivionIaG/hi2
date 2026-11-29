@@ -242,6 +242,74 @@ def _ptq_inits_v4(ck: HI2V4Checkpoint, linears: dict[str, str]) -> dict[str, HI2
     return out
 
 
+def extract_continuous_delta_v4(tensors: dict[str, HI2V4Tensor]) -> dict[str, dict]:
+    """Extract compact scale/codebook/smoothing deltas (~120 MiB vs ~14 GiB full codes)."""
+    deltas: dict[str, dict] = {}
+    for ckpt, t in tensors.items():
+        deltas[ckpt] = {
+            "row_scale": t.row_scale.to(torch.float16).cpu().clone(),
+            "codebook_tables": (
+                {int(b): v.to(torch.float16).cpu().clone() for b, v in t.codebook_tables.items()}
+                if t.codebook_tables is not None
+                else None
+            ),
+            "col_scale": t.col_scale.to(torch.float16).cpu().clone() if t.col_scale is not None else None,
+        }
+    return deltas
+
+
+def apply_continuous_delta_v4(base: HI2V4Tensor, delta: dict) -> HI2V4Tensor:
+    """Apply saved ``continuous`` scale/codebook/smoothing deltas onto a base ``HI2V4Tensor``."""
+    return dataclasses.replace(
+        base,
+        row_scale=delta["row_scale"].to(torch.float16),
+        codebook_tables=(
+            {int(b): v.to(torch.float16) for b, v in delta["codebook_tables"].items()}
+            if delta.get("codebook_tables") is not None
+            else None
+        ),
+        col_scale=delta["col_scale"].to(torch.float16) if delta.get("col_scale") is not None else None,
+    )
+
+
+def load_delta_overlays_v4(
+    delta_dir: Path | None,
+) -> tuple[dict[str, dict], dict[str, torch.Tensor]]:
+    """Load all ``layer*.delta.pt`` overlays and trained norm tensors from ``delta_dir``."""
+    deltas: dict[str, dict] = {}
+    dense: dict[str, torch.Tensor] = {}
+    if delta_dir is None:
+        return deltas, dense
+    for path in sorted(Path(delta_dir).glob("layer*.delta.pt")):
+        rec = torch.load(path, map_location="cpu", weights_only=False)
+        deltas.update(rec.get("deltas", {}))
+        for k, v in rec.get("norms", {}).items():
+            dense[k] = v.to(torch.float16).cpu()
+    return deltas, dense
+
+
+def load_tensors_with_deltas_v4(
+    ptq_dir: Path,
+    delta_dir: Path | None = None,
+) -> tuple[dict[str, HI2V4Tensor], dict[str, torch.Tensor]]:
+    """Materialize ``{ckpt_weight_name: HI2V4Tensor}`` from ``ptq_dir`` with optional delta overlays."""
+    deltas, dense = load_delta_overlays_v4(delta_dir)
+    tensors: dict[str, HI2V4Tensor] = {}
+    with HI2V4Checkpoint(ptq_dir) as ck:
+        for base in ck.single:
+            ckpt = f"{base}.weight"
+            t = ck.get(base)
+            tensors[ckpt] = apply_continuous_delta_v4(t, deltas[ckpt]) if ckpt in deltas else t
+        for stack in ck.stacked:
+            pre = stack.rpartition(".")[0]
+            parts = ck.parts(stack)
+            for eid, member_ts in enumerate(ck.members(stack)):
+                for proj, t in zip(parts, member_ts):
+                    ckpt = f"{pre}.{eid}.{proj}.weight"
+                    tensors[ckpt] = apply_continuous_delta_v4(t, deltas[ckpt]) if ckpt in deltas else t
+    return tensors, dense
+
+
 def _train_groups_v4(
     layer: nn.Module,
     li: int,
@@ -367,6 +435,8 @@ def qad_looped_v4(
     pre_captured: tuple | None = None,
     log=print,
     qdir: Path | None = None,
+    chunk_layers: int = 0,
+    return_tensors: bool = True,
 ) -> QadResult:
     """Layer-wise HI2 v4.1 QAD on looped Inkling models, returning trained ``HI2V4Tensor``s."""
     opts = v4_opts or v41_default_options()
@@ -389,6 +459,25 @@ def qad_looped_v4(
     wstager = PinnedWindow()
     res = QadResult()
     t_start = time.time()
+    use_delta = mode == "continuous"
+
+    def art_path(li: int) -> Path:
+        return qdir / (f"layer{li:03d}.delta.pt" if use_delta else f"layer{li:03d}.pt")
+
+    def rec_tensors(rec: dict, inits: dict[str, HI2V4Tensor], linears: dict[str, str]) -> dict[str, HI2V4Tensor]:
+        if not return_tensors:
+            return {}
+        if use_delta:
+            deltas = rec.get("deltas", {})
+            return {
+                linears[nm]: (
+                    apply_continuous_delta_v4(inits[nm], deltas[linears[nm]])
+                    if linears[nm] in deltas
+                    else inits[nm]
+                )
+                for nm in linears
+            }
+        return rec["tensors"]
 
     with HI2V4Checkpoint(ptq_dir) as ck:
         ptq_logical = set(ck.stacked) | set(ck.single)
@@ -409,7 +498,7 @@ def qad_looped_v4(
 
         missing = []
         for li in selected:
-            art = qdir / f"layer{li:03d}.pt"
+            art = art_path(li)
             rec = torch.load(art, weights_only=False, mmap=True) if art.exists() else None
             if rec is None or rec.get("fingerprint") != fp:
                 missing.append(li)
@@ -417,95 +506,149 @@ def qad_looped_v4(
         log(
             f"QAD-v4 looped ({mode}): {n_layers} layers ({len(selected)} selected, {len(missing)} to train), "
             f"{len(ids)} seqs x {ids.shape[1]} tok, {qc.steps} steps x {qc.batch}, lr={qc.lr_w:g}/{qc.lr_p:g}, "
-            f"expert_groups={qc.expert_groups}, train_cb={opts.train_codebook}, train_cs={opts.train_col_scale}"
+            f"expert_groups={qc.expert_groups}, chunk_layers={chunk_layers}, "
+            f"train_cb={opts.train_codebook}, train_cs={opts.train_col_scale}"
         )
-
-        prog = teacher = layout = None
-        if missing:
-            if pre_captured is not None:
-                prog, layout, teacher = pre_captured
-                log("QAD-v4 looped: reusing pre-captured teacher states")
-            else:
-                prog = _Program(model, ids, ex, log)
-                layout = _layout(prog.calls, prog.layers, text.config)
-                teacher = _capture(prog, missing, qc, qdir, fp, log)
-        elif selected:
-            log("QAD-v4 looped: all selected layers cached; teacher capture skipped")
 
         budget = StepBudget(qc, len(selected))
         todo = set(selected)
+        layer_info: dict[int, dict] = {}
+        layer_norms: dict[int, dict] = {}
         trained_time, trained_n = 0.0, 0
 
+        # Reuse cached layer records first cleanly before capturing any remaining chunks.
         for li in range(n_layers):
-            layer = layers[li]
-            linears = linears_of(li)
-            inits = _ptq_inits_v4(ck, linears)
-            art = qdir / f"layer{li:03d}.pt"
-            rec = torch.load(art, weights_only=False, mmap=True) if art.exists() else None
-            norms: dict = {}
-            if rec is not None and rec.get("fingerprint") == fp:
-                tensors, info = rec["tensors"], rec["info"]
-                norms = rec.get("norms", {})
-                log(f"QAD-v4 layer {li:02d}: reusing {art.name}")
-                if li in todo:
-                    budget.record(info)
-            elif li in todo and linears:
-                assert prog is not None and teacher is not None and layout is not None
-                tl = time.time()
-                samples, xs, ys, train_idx, val_idx, groups = _samples_for(
-                    teacher, layout, li, qc, teacher.n_seq
-                )
-                calls = _Samples(prog, teacher, layout, samples, ex.devices)
-                tensors, info, norms = _train_groups_v4(
-                    layer,
-                    li,
-                    linears,
-                    inits,
-                    qc,
-                    ex,
-                    budget.allot(),
-                    xs,
-                    ys,
-                    train_idx,
-                    val_idx,
-                    groups,
-                    calls,
-                    log,
-                    wstager,
-                    prefix,
-                    resolve,
-                    mode=mode,
-                    v4_opts=opts,
-                )
-                info["passes"] = calls_per_layer[li]
-                del samples, xs, ys, calls
+            if li not in todo or li in missing:
+                continue
+            art = art_path(li)
+            rec = torch.load(art, weights_only=False, mmap=True)
+            info = rec["info"]
+            norms = rec.get("norms", {})
+            layer_info[li] = info
+            layer_norms[li] = norms
+            budget.record(info)
+            log(f"QAD-v4 layer {li:02d}: reusing {art.name}")
+            if return_tensors:
+                linears = linears_of(li)
+                inits = _ptq_inits_v4(ck, linears)
+                res.tensors.update(rec_tensors(rec, inits, linears))
+                del inits
                 gc.collect()
-                trained_time += time.time() - tl
-                trained_n += 1
-                rec_save = {"fingerprint": fp, "tensors": tensors, "info": info}
-                if norms:
-                    rec_save["norms"] = norms
-                atomic_torch_save(rec_save, art)
-                budget.record(info)
-                lb = info.get("layer_val_before", info.get("val_before", 0.0))
-                la = info.get("layer_val_after", info.get("val_after", 0.0))
-                log(
-                    f"QAD-v4 layer {li:02d}/{n_layers - 1}: {len(linears)} linears, "
-                    f"nMSE {lb:.4e} -> {la:.4e} ({-100 * (1 - la / max(lb, 1e-30)):+.1f}%), "
-                    f"kept={info.get('kept')}, {info['seconds']:.0f}s, rss {_rss_gib()} GiB"
-                )
-            else:
-                tensors = {linears[nm]: inits[nm] for nm in linears}
-                info = {"kept": "ptq", "seconds": 0.0, "passes": calls_per_layer[li]}
 
+        prog = layout = None
+        if missing:
+            if pre_captured is not None:
+                prog, layout, pre_teacher = pre_captured
+                log("QAD-v4 looped: reusing pre-captured teacher states")
+                chunks = [missing]
+            else:
+                prog = _Program(model, ids, ex, log)
+                layout = _layout(prog.calls, prog.layers, text.config)
+                step_c = chunk_layers if chunk_layers > 0 else len(missing)
+                chunks = [missing[i : i + step_c] for i in range(0, len(missing), step_c)]
+
+            for ci_chunk, ch in enumerate(chunks):
+                teacher = pre_teacher if pre_captured is not None else _capture(prog, ch, qc, qdir, fp, log)
+                if len(chunks) > 1:
+                    log(f"QAD-v4 looped: training chunk {ci_chunk + 1}/{len(chunks)} layers={ch}")
+                for li in ch:
+                    layer = layers[li]
+                    linears = linears_of(li)
+                    if not linears:
+                        layer_info[li] = {"kept": "ptq", "seconds": 0.0, "passes": calls_per_layer[li]}
+                        continue
+                    inits = _ptq_inits_v4(ck, linears)
+                    assert prog is not None and teacher is not None and layout is not None
+                    tl = time.time()
+                    samples, xs, ys, train_idx, val_idx, groups = _samples_for(
+                        teacher, layout, li, qc, teacher.n_seq
+                    )
+                    calls = _Samples(prog, teacher, layout, samples, ex.devices)
+                    tensors, info, norms = _train_groups_v4(
+                        layer,
+                        li,
+                        linears,
+                        inits,
+                        qc,
+                        ex,
+                        budget.allot(),
+                        xs,
+                        ys,
+                        train_idx,
+                        val_idx,
+                        groups,
+                        calls,
+                        log,
+                        wstager,
+                        prefix,
+                        resolve,
+                        mode=mode,
+                        v4_opts=opts,
+                    )
+                    info["passes"] = calls_per_layer[li]
+                    del samples, xs, ys, calls
+                    gc.collect()
+                    trained_time += time.time() - tl
+                    trained_n += 1
+                    art = art_path(li)
+                    if use_delta:
+                        rec_save = {
+                            "fingerprint": fp,
+                            "deltas": extract_continuous_delta_v4(tensors),
+                            "info": info,
+                        }
+                    else:
+                        rec_save = {"fingerprint": fp, "tensors": tensors, "info": info}
+                    if norms:
+                        rec_save["norms"] = norms
+                    atomic_torch_save(rec_save, art)
+                    budget.record(info)
+                    layer_info[li] = info
+                    layer_norms[li] = norms
+                    lb = info.get("layer_val_before", info.get("val_before", 0.0))
+                    la = info.get("layer_val_after", info.get("val_after", 0.0))
+                    log(
+                        f"QAD-v4 layer {li:02d}/{n_layers - 1}: {len(linears)} linears, "
+                        f"nMSE {lb:.4e} -> {la:.4e} ({-100 * (1 - la / max(lb, 1e-30)):+.1f}%), "
+                        f"kept={info.get('kept')}, {info['seconds']:.0f}s, rss {_rss_gib()} GiB"
+                    )
+                    if return_tensors:
+                        res.tensors.update(tensors)
+                    del tensors, inits, rec_save
+                    gc.collect()
+                if pre_captured is None:
+                    del teacher
+                    gc.collect()
+        elif selected:
+            log("QAD-v4 looped: all selected layers cached; teacher capture skipped")
+
+        # Guarantee head_inputs.pt exists whenever Final-KL is requested, even if L23 was already cached.
+        if selected and qc.final_kl > 0 and not (qdir / "head_inputs.pt").exists():
+            if prog is None:
+                prog = _Program(model, ids, ex, log)
+            t_hi = _capture(prog, [selected[-1]], qc, qdir, fp, log)
+            del t_hi
+            gc.collect()
+        if pre_captured is None and prog is not None:
+            del prog
+            gc.collect()
+
+        for li in range(n_layers):
+            norms = layer_norms.get(li, {})
             if norms:
                 for pn, val in norms.items():
                     full = f"{prefix}{pn}" if not pn.startswith(prefix) else pn
                     res.dense[(resolve(full) if resolve else full) or full] = val.to(torch.float16)
-            res.tensors.update(tensors)
+            if li in layer_info:
+                info = layer_info[li]
+            else:
+                info = {"kept": "ptq", "seconds": 0.0, "passes": calls_per_layer[li]}
+                if return_tensors:
+                    linears = linears_of(li)
+                    inits = _ptq_inits_v4(ck, linears)
+                    res.tensors.update({linears[nm]: inits[nm] for nm in linears})
+                    del inits
             res.layers.append({"layer": li, **{k: v for k, v in info.items() if k != "trace"}})
-            del tensors, inits
-            gc.collect()
 
         if selected:
             log(budget.summary())
@@ -595,6 +738,7 @@ def export_qad_v4_checkpoint(
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
         "quant_method": "rdna_hint_flex_v4",
+        "format_version": "4.1",
         "version": "4.1",
         "spec_version": SPEC_VERSION_V4,
         **quant_meta,

@@ -368,6 +368,7 @@ class ScaleLinearV4(nn.Module):
         t: HI2V4Tensor,
         bias: torch.Tensor | None = None,
         v4_opts: V4QadOptions | None = None,
+        shared_cs_owner: ScaleLinearV4 | None = None,
     ):
         super().__init__()
         opts = v4_opts or V4QadOptions()
@@ -379,12 +380,20 @@ class ScaleLinearV4(nn.Module):
         self.col_seed = int(t.col_seed)
         self.col_off = int(t.col_off)
         self.train_codebook = bool(opts.train_codebook)
-        self.train_col_scale = bool(opts.train_col_scale)
+        self.train_col_scale = False if shared_cs_owner is not None else bool(opts.train_col_scale)
         self.final_code_flips = bool(opts.final_code_flips)
         self.max_shift = float(opts.final_max_shift)
         self._has_init_cbt = t.codebook_tables is not None
+        # Plain list avoids registering owner as a child nn.Module or duplicating parameters.
+        self._cs_owner: list[ScaleLinearV4] = (
+            [shared_cs_owner] if shared_cs_owner is not None else []
+        )
 
-        self.has_scale = (t.col_scale is not None) or self.train_col_scale
+        self.has_scale = (
+            False
+            if shared_cs_owner is not None
+            else ((t.col_scale is not None) or self.train_col_scale)
+        )
         if self.has_scale:
             base_cs = (
                 t.col_scale.float()
@@ -546,7 +555,10 @@ class ScaleLinearV4(nn.Module):
 
     def weight(self) -> torch.Tensor:
         w = _unrot_1d_fast(self.stored(), self.h128, self.dr)
-        if self.has_scale:
+        if self._cs_owner:
+            _, cs_h = self._cs_owner[0]._col_scale(grad=True)
+            w = w / cs_h
+        elif self.has_scale:
             _, cs_h = self._col_scale(grad=True)
             w = w / cs_h
         return w
@@ -577,7 +589,10 @@ class ScaleLinearV4(nn.Module):
             if keep_cbt:
                 cbt[nbits] = to_host(cb_q.to(torch.float16))
         cs_out = None
-        if self.has_scale:
+        if self._cs_owner:
+            cs_q, _ = self._cs_owner[0]._col_scale(grad=False)
+            cs_out = to_host(cs_q.to(torch.float16))
+        elif self.has_scale:
             cs_q, _ = self._col_scale(grad=False)
             cs_out = to_host(cs_q.to(torch.float16))
         return assemble_v4(
@@ -822,6 +837,8 @@ def final_kl_v4(
     """Whole-network logit-KL distillation over HI2 v4.0/v4.1 scales, codebooks, smoothing, and code flips."""
     from .finalkl import _checkpointed, _head_input, _kl_loss, _logits_fn
     from .layerwise import find_layers
+    from .looped import is_looped
+    from .moe import UnfusedExperts, expert_parts
     from .sensitivity import shard_layers
 
     opts = v4_opts or V4QadOptions()
@@ -860,14 +877,36 @@ def final_kl_v4(
         t_teacher = time.time() - t0
 
     mods: dict[str, ScaleLinearV4] = {}
+    targets: list[tuple[int, str, nn.Linear, str]] = []
+    proj_rank = {"gate_proj": 0, "up_proj": 1, "down_proj": 2}
     for name, mod in list(model.named_modules()):
         if isinstance(mod, nn.Linear):
             ckpt = resolve(f"{name}.weight")
             if ckpt in tensors:
-                b = mod.bias.detach().float() if mod.bias is not None else None
-                sl = ScaleLinearV4(tensors[ckpt], b, v4_opts=opts)
-                model.set_submodule(name, sl)
-                mods[ckpt] = sl
+                parts = expert_parts(ckpt)
+                rk = proj_rank.get(parts[2], 3) if parts is not None else 3
+                targets.append((rk, name, mod, ckpt))
+    targets.sort(key=lambda item: (item[0], item[1]))
+    cs_owners: dict[tuple[str, int], ScaleLinearV4] = {}
+    for _, name, mod, ckpt in targets:
+        b = mod.bias.detach().float() if mod.bias is not None else None
+        parts = expert_parts(ckpt)
+        owner = (
+            cs_owners.get((parts[0], parts[1]))
+            if (parts is not None and parts[2] == "up_proj")
+            else None
+        )
+        sl = ScaleLinearV4(tensors[ckpt], b, v4_opts=opts, shared_cs_owner=owner)
+        model.set_submodule(name, sl)
+        mods[ckpt] = sl
+        if parts is not None and parts[2] == "gate_proj":
+            cs_owners[(parts[0], parts[1])] = sl
+    del targets
+    if is_looped(model):
+        for m in model.modules():
+            if isinstance(m, UnfusedExperts):
+                m.checkpoint_experts = True
+    gc.collect()
 
     norms: dict[str, nn.Parameter] = {}
     for name, p in model.named_parameters():
