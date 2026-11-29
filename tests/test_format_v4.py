@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-import math
 
 import pytest
 import torch
@@ -8,8 +7,6 @@ import torch
 from hi2.encode_v4 import (
     TensorTableV4,
     allocate_global_v4,
-    encode_rows_v4,
-    encode_rows_v4_gptq,
     quantize_linear_v4,
     transform_sigma_v4,
 )
@@ -17,7 +14,6 @@ from hi2.format import unpack_codes
 from hi2.format_v4 import (
     SEED_COL,
     TILE,
-    HI2V4Tensor,
     assemble_v4,
     build_stack_v4,
     codebook_fp16,
@@ -32,7 +28,6 @@ from hi2.format_v4 import (
     to_tensors_v4,
     unpack_codes_v4,
 )
-from hi2.hessian import inverse_factor
 from hi2.transform import hadamard, rademacher
 
 
@@ -62,7 +57,9 @@ def test_int3_wire_format_is_sign_magnitude_and_bit_exact_with_mag_lut(kind):
     w0, w1, w2 = packed[0, 0], packed[0, 1], int(packed[0, 2].item()) & 0xFFFFFFFF
 
     # Check exact wire layout: codes 0..3 -> mag [3,2,1,0], sign=1; 4..7 -> mag [0,1,2,3], sign=0
-    mag = torch.cat([unpack_codes(w0.reshape(1, 1), 2), unpack_codes(w1.reshape(1, 1), 2)], dim=-1)[0]
+    mag = torch.cat(
+        [unpack_codes(w0.reshape(1, 1), 2), unpack_codes(w1.reshape(1, 1), 2)], dim=-1
+    )[0]
     assert mag[:8].tolist() == [3, 2, 1, 0, 0, 1, 2, 3]
     assert mag[31].item() == 0
     assert (w2 & 0xFF) == 0b00001111
@@ -84,11 +81,15 @@ def test_v4_container_serialize_and_reference_linear(codebook, with_smooth):
     w = torch.randn(r, k, generator=g)
     row_nbits = torch.tensor([2, 3, 4] * 4, dtype=torch.uint8)
     col_scale = torch.linspace(0.5, 1.5, k).to(torch.float16) if with_smooth else None
-    t = quantize_linear_v4(w, row_nbits, codebook=codebook, col_scale=col_scale, col_off=128)
+    t = quantize_linear_v4(
+        w, row_nbits, codebook=codebook, col_scale=col_scale, col_off=128
+    )
 
     # Serialization round-trip
     sd = to_tensors_v4(t, "layer0.proj")
-    t2 = from_tensors_v4(sd, "layer0.proj", codebook=codebook, col_seed=SEED_COL, col_off=128)
+    t2 = from_tensors_v4(
+        sd, "layer0.proj", codebook=codebook, col_seed=SEED_COL, col_off=128
+    )
     assert torch.equal(t2.codes, t.codes)
     assert torch.equal(t2.code_off, t.code_off)
     assert torch.equal(t2.row_scale, t.row_scale)
@@ -121,7 +122,7 @@ def test_v4_container_serialize_and_reference_linear(codebook, with_smooth):
 def test_build_and_split_stack_v4_round_trip():
     g = torch.Generator().manual_seed(300)
     experts = []
-    for e in range(3):
+    for _e in range(3):
         cs = torch.linspace(0.8, 1.2, 128).to(torch.float16)
         p0 = quantize_linear_v4(
             torch.randn(8, 128, generator=g),
@@ -143,7 +144,9 @@ def test_build_and_split_stack_v4_round_trip():
             assert torch.equal(restored[e][p].codes, experts[e][p].codes)
             assert torch.equal(restored[e][p].row_scale, experts[e][p].row_scale)
             assert torch.equal(restored[e][p].row_nbits, experts[e][p].row_nbits)
-            assert torch.allclose(dequantize_v4(restored[e][p]), dequantize_v4(experts[e][p]))
+            assert torch.allclose(
+                dequantize_v4(restored[e][p]), dequantize_v4(experts[e][p])
+            )
 
 
 def test_transform_sigma_v4_matches_explicit_matrix():
@@ -180,17 +183,33 @@ def test_gptq_v4_beats_nearest_on_correlated_activations(nbits):
     sigma = (x.T @ x) / x.shape[0]
     w = torch.randn(r, k, generator=g)
     t = quantize_linear_v4(w, torch.full((r,), nbits, dtype=torch.uint8), sigma=None)
-    t_gptq = quantize_linear_v4(w, torch.full((r,), nbits, dtype=torch.uint8), sigma=sigma, damp=0.01)
+    t_gptq = quantize_linear_v4(
+        w, torch.full((r,), nbits, dtype=torch.uint8), sigma=sigma, damp=0.01
+    )
 
-    err_near = float(((x.double() @ dequantize_v4(t).T) - (x.double() @ w.double().T)).pow(2).sum())
-    err_gptq = float(((x.double() @ dequantize_v4(t_gptq).T) - (x.double() @ w.double().T)).pow(2).sum())
+    err_near = float(
+        ((x.double() @ dequantize_v4(t).T) - (x.double() @ w.double().T)).pow(2).sum()
+    )
+    err_gptq = float(
+        ((x.double() @ dequantize_v4(t_gptq).T) - (x.double() @ w.double().T))
+        .pow(2)
+        .sum()
+    )
     assert err_gptq < err_near
 
     # Also verify act_order perm path produces finite lower error than nearest
     t_act = quantize_linear_v4(
-        w, torch.full((r,), nbits, dtype=torch.uint8), sigma=sigma, damp=0.01, act_order=True
+        w,
+        torch.full((r,), nbits, dtype=torch.uint8),
+        sigma=sigma,
+        damp=0.01,
+        act_order=True,
     )
-    err_act = float(((x.double() @ dequantize_v4(t_act).T) - (x.double() @ w.double().T)).pow(2).sum())
+    err_act = float(
+        ((x.double() @ dequantize_v4(t_act).T) - (x.double() @ w.double().T))
+        .pow(2)
+        .sum()
+    )
     assert err_act < err_near
 
 
@@ -258,13 +277,13 @@ def test_export_and_verify_v4_safetensors_round_trip(tmp_path):
         qt2 = from_tensors_v4(loaded, "model.layers.0.proj", codebook="gauss_lm")
 
     x = torch.randn(3, 128, dtype=torch.float64, generator=g)
-    assert torch.allclose(reference_linear_v4(x, qt2), x @ dequantize_v4(qt2).T, atol=1e-9)
+    assert torch.allclose(
+        reference_linear_v4(x, qt2), x @ dequantize_v4(qt2).T, atol=1e-9
+    )
     assert torch.equal(qt2.codes, qt.codes)
 
 
 def test_codebook_tables_roundtrip_and_gptq_refine():
-    from safetensors import safe_open
-    from safetensors.torch import save_file
     from hi2.format_v4 import codebook_fp16, tensor_nbytes_v4
 
     g = torch.Generator().manual_seed(701)
@@ -275,10 +294,18 @@ def test_codebook_tables_roundtrip_and_gptq_refine():
     sigma = (x.T @ x) / x.shape[0]
     w = torch.randn(r, k, generator=g)
 
-    qt0 = quantize_linear_v4(w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=0)
-    qt2 = quantize_linear_v4(w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=2)
-    e0 = float(((x.double() @ dequantize_v4(qt0).T) - (x.double() @ w.double().T)).pow(2).sum())
-    e2 = float(((x.double() @ dequantize_v4(qt2).T) - (x.double() @ w.double().T)).pow(2).sum())
+    qt0 = quantize_linear_v4(
+        w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=0
+    )
+    qt2 = quantize_linear_v4(
+        w, torch.full((r,), 3, dtype=torch.uint8), sigma=sigma, refine_passes=2
+    )
+    e0 = float(
+        ((x.double() @ dequantize_v4(qt0).T) - (x.double() @ w.double().T)).pow(2).sum()
+    )
+    e2 = float(
+        ((x.double() @ dequantize_v4(qt2).T) - (x.double() @ w.double().T)).pow(2).sum()
+    )
     assert e2 <= e0 + 1e-6
 
     cb2 = codebook_fp16(2, "gauss_lm") * 1.07
@@ -287,8 +314,16 @@ def test_codebook_tables_roundtrip_and_gptq_refine():
     cbt = {2: cb2, 3: cb3}
     qt_custom = assemble_v4(
         [
-            (torch.arange(0, 8), torch.zeros(8, k, dtype=torch.uint8), torch.ones(8, dtype=torch.float16)),
-            (torch.arange(8, 16), torch.ones(8, k, dtype=torch.uint8) * 5, torch.ones(8, dtype=torch.float16) * 0.5),
+            (
+                torch.arange(0, 8),
+                torch.zeros(8, k, dtype=torch.uint8),
+                torch.ones(8, dtype=torch.float16),
+            ),
+            (
+                torch.arange(8, 16),
+                torch.ones(8, k, dtype=torch.uint8) * 5,
+                torch.ones(8, dtype=torch.float16) * 0.5,
+            ),
         ],
         row_nbits=torch.tensor([2] * 8 + [3] * 8, dtype=torch.uint8),
         k=k,
@@ -297,8 +332,16 @@ def test_codebook_tables_roundtrip_and_gptq_refine():
     assert tensor_nbytes_v4(qt_custom) > tensor_nbytes_v4(
         assemble_v4(
             [
-                (torch.arange(0, 8), torch.zeros(8, k, dtype=torch.uint8), torch.ones(8, dtype=torch.float16)),
-                (torch.arange(8, 16), torch.ones(8, k, dtype=torch.uint8) * 5, torch.ones(8, dtype=torch.float16) * 0.5),
+                (
+                    torch.arange(0, 8),
+                    torch.zeros(8, k, dtype=torch.uint8),
+                    torch.ones(8, dtype=torch.float16),
+                ),
+                (
+                    torch.arange(8, 16),
+                    torch.ones(8, k, dtype=torch.uint8) * 5,
+                    torch.ones(8, dtype=torch.float16) * 0.5,
+                ),
             ],
             row_nbits=torch.tensor([2] * 8 + [3] * 8, dtype=torch.uint8),
             k=k,

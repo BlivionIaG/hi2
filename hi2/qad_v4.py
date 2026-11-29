@@ -20,7 +20,6 @@ This module mirrors :mod:`hi2.qad` and :mod:`hi2.finalkl` for :class:`HI2V4Tenso
 
 from __future__ import annotations
 
-import contextlib
 import gc
 import math
 import time
@@ -30,7 +29,6 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from .format_v4 import (
     HI2V4Tensor,
@@ -130,9 +128,7 @@ class _GroupV4(nn.Module):
         self.register_buffer("rows", rows.to(torch.int64))
         self.register_buffer("cb", cb_f)
         self.register_buffer("base_scale", base_scale.float())
-        self.scale_mult = nn.Parameter(
-            torch.ones(rows.numel(), dtype=torch.float32)
-        )
+        self.scale_mult = nn.Parameter(torch.ones(rows.numel(), dtype=torch.float32))
         if train_codebook:
             init_p = cb_f[4:].clone() if self.nbits == 3 else cb_f.clone()
             self.cb_param: nn.Parameter | None = nn.Parameter(init_p)
@@ -204,10 +200,16 @@ class FakeQuantLinearV4(nn.Module):
         cs = t0.col_scale
         self.has_scale = (cs is not None) or self.train_col_scale
         if self.has_scale:
-            base_cs = cs.clone().to(torch.float16) if cs is not None else torch.ones(k, dtype=torch.float16)
+            base_cs = (
+                cs.clone().to(torch.float16)
+                if cs is not None
+                else torch.ones(k, dtype=torch.float16)
+            )
             self.register_buffer("col_scale", base_cs)
             self.cs_mult: nn.Parameter | None = (
-                nn.Parameter(torch.ones(k, dtype=torch.float32)) if self.train_col_scale else None
+                nn.Parameter(torch.ones(k, dtype=torch.float32))
+                if self.train_col_scale
+                else None
             )
         else:
             self.register_buffer("col_scale", torch.ones(0, dtype=torch.float16))
@@ -338,9 +340,7 @@ class FakeQuantLinearV4(nn.Module):
         keep_cbt = self.train_codebook or self._has_init_cbt
         for g in self.groups:
             _, q, sc16, cb16 = self._group(g, False)
-            pieces.append(
-                (to_host(g.rows), to_host(q.to(torch.uint8)), to_host(sc16))
-            )
+            pieces.append((to_host(g.rows), to_host(q.to(torch.uint8)), to_host(sc16)))
             if keep_cbt:
                 cbt[g.nbits] = to_host(cb16)
         cs_out = None
@@ -380,7 +380,9 @@ class ScaleLinearV4(nn.Module):
         self.col_seed = int(t.col_seed)
         self.col_off = int(t.col_off)
         self.train_codebook = bool(opts.train_codebook)
-        self.train_col_scale = False if shared_cs_owner is not None else bool(opts.train_col_scale)
+        self.train_col_scale = (
+            False if shared_cs_owner is not None else bool(opts.train_col_scale)
+        )
         self.final_code_flips = bool(opts.final_code_flips)
         self.max_shift = float(opts.final_max_shift)
         self._has_init_cbt = t.codebook_tables is not None
@@ -402,7 +404,9 @@ class ScaleLinearV4(nn.Module):
             )
             self.register_buffer("col_scale", base_cs)
             self.cs_mult: nn.Parameter | None = (
-                nn.Parameter(torch.ones(k, dtype=torch.float32)) if self.train_col_scale else None
+                nn.Parameter(torch.ones(k, dtype=torch.float32))
+                if self.train_col_scale
+                else None
             )
         else:
             self.register_buffer("col_scale", torch.ones(0, dtype=torch.float32))
@@ -433,9 +437,7 @@ class ScaleLinearV4(nn.Module):
             self.register_buffer(f"rows{i}", rows.to(torch.int64))
             cb_init = effective_codebook_fp16(t, nbits).float()
             self.register_buffer(f"cb{i}", cb_init)
-            self.register_buffer(
-                f"mean_step{i}", (cb_init[1:] - cb_init[:-1]).mean()
-            )
+            self.register_buffer(f"mean_step{i}", (cb_init[1:] - cb_init[:-1]).mean())
             self.register_buffer(f"base_scale{i}", t.row_scale[rows].float())
             mults.append(nn.Parameter(torch.ones(rows.numel(), dtype=torch.float32)))
             if self.train_codebook:
@@ -525,7 +527,10 @@ class ScaleLinearV4(nn.Module):
     @torch.no_grad()
     def flipped_codes(self) -> tuple[int, int]:
         if not self.final_code_flips:
-            tot = sum(int(self.shape[1]) * getattr(self, f"rows{i}").numel() for i in range(len(self.cfgs)))
+            tot = sum(
+                int(self.shape[1]) * getattr(self, f"rows{i}").numel()
+                for i in range(len(self.cfgs))
+            )
             return 0, tot
         changed = 0
         total = 0
@@ -609,7 +614,8 @@ class ScaleLinearV4(nn.Module):
 
 @torch.no_grad()
 def changed_scales(
-    scale_params: list[tuple[torch.Tensor, nn.Parameter]], init_scales: list[torch.Tensor]
+    scale_params: list[tuple[torch.Tensor, nn.Parameter]],
+    init_scales: list[torch.Tensor],
 ) -> dict:
     """Count how many ``fp16`` row scales differ from the start of final logit-KL."""
     changed = 0
@@ -690,7 +696,7 @@ def qad_layerwise_v4(
     qdir = qdir or workdir / "qad_v4"
     qdir.mkdir(parents=True, exist_ok=True)
     res = QadResult()
-    t_start, trained_time, trained_n = time.time(), 0.0, 0
+    trained_time, trained_n = 0.0, 0
     todo = sorted(i for i in train_set if i < n_layers)
     budget = StepBudget(qc, len(todo))
     head = None
@@ -769,7 +775,12 @@ def qad_layerwise_v4(
                 tensors = {linears[nm]: t for nm, t in layer_inits.items()}
                 info = {"kept": "ptq", "seconds": time.time() - tl}
             atomic_torch_save(
-                {"fingerprint": fp, "tensors": tensors, "info": info, **({"norms": norms} if norms else {})},
+                {
+                    "fingerprint": fp,
+                    "tensors": tensors,
+                    "info": info,
+                    **({"norms": norms} if norms else {}),
+                },
                 art,
             )
             left = len([i for i in todo if i > li])
@@ -782,9 +793,13 @@ def qad_layerwise_v4(
                     f"{info['steps']}/{info['allotted']} steps, {info['seconds']:.0f} s, ETA {eta / 60:.1f} min"
                 )
             else:
-                log(f"QAD v4 layer {li}/{n_layers - 1}: {len(linears)} linears kept at PTQ")
+                log(
+                    f"QAD v4 layer {li}/{n_layers - 1}: {len(linears)} linears kept at PTQ"
+                )
         res.tensors.update(tensors)
-        res.layers.append({"layer": li, **{k: v for k, v in info.items() if k != "trace"}})
+        res.layers.append(
+            {"layer": li, **{k: v for k, v in info.items() if k != "trace"}}
+        )
 
         originals = {}
         for name, ckpt in linears.items():
@@ -797,7 +812,9 @@ def qad_layerwise_v4(
             norm_orig[pn] = prm.data
             prm.data = val.to(torch.float16).to(prm.dtype)
             full = f"{prefix}{li}.{pn}"
-            res.dense[(resolve(full) if resolve else full) or full] = val.to(torch.float16)
+            res.dense[(resolve(full) if resolve else full) or full] = val.to(
+                torch.float16
+            )
         if propagate:
             _propagate(layer, ex, xs, kwargs, xs)
         for name, wv in originals.items():
@@ -814,7 +831,9 @@ def qad_layerwise_v4(
         with torch.no_grad():
             for i, x in enumerate(xt):
                 out[i].copy_(norm(x.float())[0])
-        atomic_torch_save({"fingerprint": fp, "head_inputs": out}, qdir / "head_inputs.pt")
+        atomic_torch_save(
+            {"fingerprint": fp, "head_inputs": out}, qdir / "head_inputs.pt"
+        )
         log(f"QAD v4: saved teacher head_inputs ({out.numel() * 4 / 2**30:.2f} GiB)")
         del out
     return res
@@ -939,7 +958,9 @@ def final_kl_v4(
                     p = m.cb_params[m._cb_param_idx[i]]
                     p.requires_grad_(True)
                     cb_p.append(p)
-                    cb_init_ref.append((m, i, getattr(m, f"cb{i}").to(torch.float16).cpu().clone()))
+                    cb_init_ref.append(
+                        (m, i, getattr(m, f"cb{i}").to(torch.float16).cpu().clone())
+                    )
         if cb_p:
             groups.append({"params": cb_p, "lr": opts.final_lr_cb})
     cs_p: list[nn.Parameter] = []
@@ -1052,7 +1073,9 @@ def final_kl_v4(
     order: list[int] = []
     g = torch.Generator().manual_seed(qc.seed)
     trace = [(0, None, v0)]
-    evals = [{"step": 0, "held_out": v0, "windows": v0_each, "changed_scales": sc_stats()}]
+    evals = [
+        {"step": 0, "held_out": v0, "windows": v0_each, "changed_scales": sc_stats()}
+    ]
     steps_log: list[dict] = []
     touched: set[str] = set()
     with _checkpointed(layers):
@@ -1097,7 +1120,12 @@ def final_kl_v4(
                 cs = sc_stats()
                 trace.append((step + 1, tot, vl))
                 evals.append(
-                    {"step": step + 1, "held_out": vl, "windows": each, "changed_scales": cs}
+                    {
+                        "step": step + 1,
+                        "held_out": vl,
+                        "windows": each,
+                        "changed_scales": cs,
+                    }
                 )
                 if vl < best:
                     best, best_state, best_step = vl, snapshot(), step + 1
@@ -1121,7 +1149,11 @@ def final_kl_v4(
     if opts.final_code_flips:
         ch_c = sum(m.flipped_codes()[0] for m in mods.values())
         tot_c = sum(m.flipped_codes()[1] for m in mods.values())
-        flipped_info = {"count": ch_c, "values": tot_c, "share": ch_c / tot_c if tot_c else 0.0}
+        flipped_info = {
+            "count": ch_c,
+            "values": tot_c,
+            "share": ch_c / tot_c if tot_c else 0.0,
+        }
     changed_cb = None
     if opts.train_codebook and cb_init_ref:
         ch_cb, tot_cb = 0, 0
@@ -1129,7 +1161,11 @@ def final_kl_v4(
             cur_cb = m._codebook(gi, grad=False)[0].to(torch.float16).cpu()
             ch_cb += int((cur_cb != init_cb).sum())
             tot_cb += cur_cb.numel()
-        changed_cb = {"count": ch_cb, "values": tot_cb, "share": ch_cb / tot_cb if tot_cb else 0.0}
+        changed_cb = {
+            "count": ch_cb,
+            "values": tot_cb,
+            "share": ch_cb / tot_cb if tot_cb else 0.0,
+        }
     changed_cs = None
     if opts.train_col_scale and cs_init_ref:
         ch_cs, tot_cs = 0, 0
@@ -1137,7 +1173,11 @@ def final_kl_v4(
             cur_cs = m._col_scale(grad=False)[0].to(torch.float16).cpu()
             ch_cs += int((cur_cs != init_cs).sum())
             tot_cs += cur_cs.numel()
-        changed_cs = {"count": ch_cs, "values": tot_cs, "share": ch_cs / tot_cs if tot_cs else 0.0}
+        changed_cs = {
+            "count": ch_cs,
+            "values": tot_cs,
+            "share": ch_cs / tot_cs if tot_cs else 0.0,
+        }
 
     info = {
         "val_before": v0,
@@ -1159,7 +1199,9 @@ def final_kl_v4(
     }
     extra_log = ""
     if flipped_info is not None:
-        extra_log += f", codes flipped {flipped_info['count']:,}/{flipped_info['values']:,}"
+        extra_log += (
+            f", codes flipped {flipped_info['count']:,}/{flipped_info['values']:,}"
+        )
     if changed_cb is not None:
         extra_log += f", cb changed {changed_cb['count']:,}/{changed_cb['values']:,}"
     if changed_cs is not None:

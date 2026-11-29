@@ -105,6 +105,7 @@ def test_v41_default_config_contract():
     assert c35.qad_batch == 4
     assert c35.qad_lr_w == 2e-3
     assert c35.qad_lr_p == 1e-3
+    assert c35.final_kl == 0
 
     c28 = v41_default_config(2.8)
     assert c28.bits == (2, 3, 4)
@@ -149,7 +150,9 @@ def test_quantize_v41_qad_roundtrip_preserves_cb_and_col_scale(tmp_path):
         keys = set(f.keys())
         assert any(k.endswith(".hi2v4_col_scale") for k in keys)
         assert any(k.endswith((".hi2v4_cb3", ".hi2v4_cb4")) for k in keys)
-        base = next(k.removesuffix(".hi2v4_codes") for k in keys if k.endswith(".hi2v4_codes"))
+        base = next(
+            k.removesuffix(".hi2v4_codes") for k in keys if k.endswith(".hi2v4_codes")
+        )
         raw = {k: f.get_tensor(k) for k in keys if k.startswith(base + ".hi2v4_")}
         qt = from_tensors_v4(raw, base)
         assert qt.codebook_tables is not None
@@ -174,7 +177,9 @@ def test_quantize_v41_qad_roundtrip_preserves_cb_and_col_scale(tmp_path):
     assert art["size"]["linears"]["bases"] == 14
 
     # Re-running verify_v4_checkpoint standalone also passes (reads modified_dense_tensors).
-    ver2 = verify_v4_checkpoint(dst, src, eval_path=calib, eval_seqs=4, seq_len=64, prompts=())
+    ver2 = verify_v4_checkpoint(
+        dst, src, eval_path=calib, eval_seqs=4, seq_len=64, prompts=()
+    )
     assert ver2["reloaded_v4_tensors"] == 14
 
 
@@ -209,7 +214,9 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
         json.dumps(
             {
                 "metadata": {},
-                "weight_map": dict.fromkeys(tensors, "model-00001-of-00001.safetensors"),
+                "weight_map": dict.fromkeys(
+                    tensors, "model-00001-of-00001.safetensors"
+                ),
             }
         )
     )
@@ -235,7 +242,9 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
     assert res["has_col_scale"] is True
 
     def _mutate(fn):
-        with safe_open(ckpt / "model-00001-of-00001.safetensors", framework="pt", device="cpu") as f:
+        with safe_open(
+            ckpt / "model-00001-of-00001.safetensors", framework="pt", device="cpu"
+        ) as f:
             cur = {k: f.get_tensor(k).clone() for k in f.keys()}  # noqa: SIM118
         fn(cur)
         save_file(cur, str(ckpt / "model-00001-of-00001.safetensors"))
@@ -246,7 +255,9 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
     for p in ckpt.iterdir():
         if p.is_file():
             (bad_co / p.name).write_bytes(p.read_bytes())
-    with safe_open(bad_co / "model-00001-of-00001.safetensors", framework="pt", device="cpu") as f:
+    with safe_open(
+        bad_co / "model-00001-of-00001.safetensors", framework="pt", device="cpu"
+    ) as f:
         cur = {k: f.get_tensor(k).clone() for k in f.keys()}  # noqa: SIM118
     cur["model.layers.0.mlp.experts.gate_up.hi2v4_code_off"][2] += 5
     save_file(cur, str(bad_co / "model-00001-of-00001.safetensors"))
@@ -254,19 +265,31 @@ def test_validate_v4_checkpoint_stacked_and_negative_cases(tmp_path):
         validate_v4_checkpoint(bad_co, log=lambda *_: None)
 
     # 2. NaN row_scale
-    _mutate(lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_row_scale"].__setitem__(0, float("nan")))
+    _mutate(
+        lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_row_scale"].__setitem__(
+            0, float("nan")
+        )
+    )
     with pytest.raises(ValueError, match="non-finite"):
         validate_v4_checkpoint(ckpt, log=lambda *_: None)
 
     # Restore valid, then test non-monotonic cb3
     save_file(tensors, str(ckpt / "model-00001-of-00001.safetensors"))
-    _mutate(lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_cb3"][0].__setitem__(0, 10.0))
+    _mutate(
+        lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_cb3"][0].__setitem__(
+            0, 10.0
+        )
+    )
     with pytest.raises(ValueError, match="ascending"):
         validate_v4_checkpoint(ckpt, log=lambda *_: None)
 
     # Restore valid, then test negative col_scale
     save_file(tensors, str(ckpt / "model-00001-of-00001.safetensors"))
-    _mutate(lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_col_scale"][0].__setitem__(0, -0.5))
+    _mutate(
+        lambda c: c["model.layers.0.mlp.experts.gate_up.hi2v4_col_scale"][
+            0
+        ].__setitem__(0, -0.5)
+    )
     with pytest.raises(ValueError, match="non-positive"):
         validate_v4_checkpoint(ckpt, log=lambda *_: None)
 

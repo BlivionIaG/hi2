@@ -90,12 +90,18 @@ class _ExpertsV4:
             applied_norms = 0
             for pname, param in self.model.named_parameters():
                 if pname in self.dense_norms:
-                    param.copy_(self.dense_norms[pname].to(device=param.device, dtype=param.dtype))
+                    param.copy_(
+                        self.dense_norms[pname].to(
+                            device=param.device, dtype=param.dtype
+                        )
+                    )
                     applied_norms += 1
             log(f"[eval] applied {applied_norms} dense norm delta tensor(s)")
         for layer, mod in sorted(self.mods.items()):
             dtype = mod[0].gate_proj.weight.dtype
-            gate_up_ref, down_ref = self.src.fused_layer(layer, device=self.device, dtype=dtype)
+            gate_up_ref, down_ref = self.src.fused_layer(
+                layer, device=self.device, dtype=dtype
+            )
             inter = mod[0].gate_proj.weight.shape[0]
             err = ref = 0.0
             count = 0
@@ -135,7 +141,9 @@ class _ExpertsV4:
             torch.cuda.empty_cache()
 
 
-def _run_chunked_heads(model, ids: torch.Tensor, ex: Executor, batch_windows: int, log=print) -> torch.Tensor:
+def _run_chunked_heads(
+    model, ids: torch.Tensor, ex: Executor, batch_windows: int, log=print
+) -> torch.Tensor:
     n = int(ids.shape[0])
     if not batch_windows or n <= batch_windows:
         return looped.teacher_head_inputs(model, ids, ex, log=log)
@@ -147,7 +155,9 @@ def _run_chunked_heads(model, ids: torch.Tensor, ex: Executor, batch_windows: in
     return torch.cat(parts, dim=0)
 
 
-def aggregate_eval_set(entries_stats: list[tuple[str, dict, dict[str, torch.Tensor]]]) -> dict:
+def aggregate_eval_set(
+    entries_stats: list[tuple[str, dict, dict[str, torch.Tensor]]],
+) -> dict:
     """Aggregate per-file stats into sets, categories, languages, and pooled ``student``."""
     sets: dict[str, dict] = {}
     by_cat: dict[str, list[dict[str, torch.Tensor]]] = collections.defaultdict(list)
@@ -177,7 +187,9 @@ def aggregate_eval_set(entries_stats: list[tuple[str, dict, dict[str, torch.Tens
     }
 
 
-def _set_fingerprint(src_dir: Path, compute_dtype: str, entries: list[tuple[str, np.ndarray, dict]]) -> str:
+def _set_fingerprint(
+    src_dir: Path, compute_dtype: str, entries: list[tuple[str, np.ndarray, dict]]
+) -> str:
     h = hashlib.sha256()
     meta = {
         "src": str(src_dir),
@@ -188,10 +200,14 @@ def _set_fingerprint(src_dir: Path, compute_dtype: str, entries: list[tuple[str,
     return h.hexdigest()
 
 
-def _base_result(src_dir: Path, dst_dir: Path, compute_dtype: str, devices: list[str]) -> dict:
+def _base_result(
+    src_dir: Path, dst_dir: Path, compute_dtype: str, devices: list[str]
+) -> dict:
     report_path = dst_dir / "hi2v4_report.json"
     v4_report = json.loads(report_path.read_text()) if report_path.exists() else {}
-    shard_sizes = {p.name: p.stat().st_size for p in sorted(dst_dir.glob("*.safetensors"))}
+    shard_sizes = {
+        p.name: p.stat().st_size for p in sorted(dst_dir.glob("*.safetensors"))
+    }
     return {
         "src": str(src_dir),
         "dst": str(dst_dir),
@@ -203,13 +219,18 @@ def _base_result(src_dir: Path, dst_dir: Path, compute_dtype: str, devices: list
     }
 
 
-def _finalize_metrics(result: dict, devices: list[str], t_all: float, out_path: Path, log=print) -> dict:
+def _finalize_metrics(
+    result: dict, devices: list[str], t_all: float, out_path: Path, log=print
+) -> dict:
     result["seconds_total"] = round(time.perf_counter() - t_all, 1)
-    result["rss_gib"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1)
+    result["rss_gib"] = round(
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1
+    )
     cuda_devs = [d for d in devices if str(d).startswith("cuda")]
     if cuda_devs and torch.cuda.is_available():
         result["peak_memory_gib"] = {
-            str(d): round(torch.cuda.max_memory_allocated(d) / 2**30, 2) for d in cuda_devs
+            str(d): round(torch.cuda.max_memory_allocated(d) / 2**30, 2)
+            for d in cuda_devs
         }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2))
@@ -244,8 +265,12 @@ def eval_inkling_v41_set(
     entries = load_eval_set(eval_set_dir, eval_split, limit=0)
     lengths = sorted({int(arr.shape[1]) for _, arr, _ in entries})
     if len(lengths) != 1:
-        raise SystemExit(f"Expected uniform sequence length in {eval_set_dir}, got {lengths}")
-    ids_all = torch.from_numpy(np.concatenate([arr for _, arr, _ in entries], axis=0).astype(np.int64))
+        raise SystemExit(
+            f"Expected uniform sequence length in {eval_set_dir}, got {lengths}"
+        )
+    ids_all = torch.from_numpy(
+        np.concatenate([arr for _, arr, _ in entries], axis=0).astype(np.int64)
+    )
     spans: list[tuple[str, dict, int, int]] = []
     off = 0
     for key, arr, meta in entries:
@@ -269,7 +294,10 @@ def eval_inkling_v41_set(
     if deltas:
         log(f"[eval] loaded {len(deltas)} QAD delta tensor(s) from {delta_dir}")
 
-    with HI2V4Checkpoint(dst_dir) as ck, InklingSource(src_dir, device=decode_dev) as src:
+    with (
+        HI2V4Checkpoint(dst_dir) as ck,
+        InklingSource(src_dir, device=decode_dev) as src,
+    ):
         ex = Executor(list(devices))
         rc = RunConfig(
             src=src_dir,
@@ -288,10 +316,14 @@ def eval_inkling_v41_set(
             blob = torch.load(teacher_set_cache, map_location="cpu", weights_only=True)
             if blob.get("fingerprint") == fp:
                 ht_all = blob["heads"]
-                log(f"[eval] reused FP32 teacher head cache {teacher_set_cache} {tuple(ht_all.shape)}")
+                log(
+                    f"[eval] reused FP32 teacher head cache {teacher_set_cache} {tuple(ht_all.shape)}"
+                )
         if ht_all is None:
             t_tp = time.perf_counter()
-            log(f"[eval] running FP32 teacher program across {ids_all.shape[0]} windows...")
+            log(
+                f"[eval] running FP32 teacher program across {ids_all.shape[0]} windows..."
+            )
             ht_all = _run_chunked_heads(model, ids_all, ex, batch_windows, log=log)
             if not bool(torch.isfinite(ht_all).all()):
                 raise RuntimeError("nonfinite teacher head inputs")
@@ -299,15 +331,23 @@ def eval_inkling_v41_set(
             if teacher_set_cache is not None:
                 teacher_set_cache.parent.mkdir(parents=True, exist_ok=True)
                 atomic_torch_save(
-                    {"fingerprint": fp, "keys": [k for k, _, _ in entries], "heads": ht_all},
+                    {
+                        "fingerprint": fp,
+                        "keys": [k for k, _, _ in entries],
+                        "heads": ht_all,
+                    },
                     teacher_set_cache,
                 )
                 log(f"[eval] saved teacher head cache to {teacher_set_cache}")
 
-        experts = _ExpertsV4(model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms)
+        experts = _ExpertsV4(
+            model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms
+        )
         experts.install_student(log=log)
         result["tensors_installed"] = experts.installed
-        result["weight_error_per_layer"] = {str(k): v for k, v in sorted(experts.weight_error.items())}
+        result["weight_error_per_layer"] = {
+            str(k): v for k, v in sorted(experts.weight_error.items())
+        }
 
         t_sp = time.perf_counter()
         log(f"[eval] running v4.1 student program across {ids_all.shape[0]} windows...")
@@ -320,7 +360,9 @@ def eval_inkling_v41_set(
         for key, meta, a, b in spans:
             st = kl_stats(lm, hs_all[a:b], ht_all[a:b], ids_all[a:b], head_dev)
             entries_stats.append((key, meta, st))
-            log(f"[eval] {key}: KL={float(st['kl'].mean()):.6g} top1={float(st['top1'].mean()):.4f}")
+            log(
+                f"[eval] {key}: KL={float(st['kl'].mean()):.6g} top1={float(st['top1'].mean()):.4f}"
+            )
 
         agg = aggregate_eval_set(entries_stats)
         result["student"] = agg.pop("student")
@@ -332,14 +374,19 @@ def eval_inkling_v41_set(
         )
 
     vs_v32: dict[str, dict] = {}
-    for label, p in (("v32_old_heldout", compare_v32_heldout), ("v32_new_heldout", compare_v32_new)):
+    for label, p in (
+        ("v32_old_heldout", compare_v32_heldout),
+        ("v32_new_heldout", compare_v32_new),
+    ):
         if p is not None and p.exists():
             ref = json.loads(p.read_text())
             comp = {
                 "pooled": {
                     "v41_kl": result["student"]["kl_mean"],
                     "ref_kl": ref["student"]["kl_mean"],
-                    "delta_pct": 100.0 * (result["student"]["kl_mean"] - ref["student"]["kl_mean"]) / ref["student"]["kl_mean"],
+                    "delta_pct": 100.0
+                    * (result["student"]["kl_mean"] - ref["student"]["kl_mean"])
+                    / ref["student"]["kl_mean"],
                     "v41_top1": result["student"]["top1_agreement"],
                     "ref_top1": ref["student"]["top1_agreement"],
                     "v41_ppl_ratio": result["student"]["ppl_ratio"],
@@ -353,7 +400,9 @@ def eval_inkling_v41_set(
                     comp["category"][cat] = {
                         "v41_kl": v4_c["kl_mean"],
                         "ref_kl": ref_c["kl_mean"],
-                        "delta_pct": 100.0 * (v4_c["kl_mean"] - ref_c["kl_mean"]) / ref_c["kl_mean"],
+                        "delta_pct": 100.0
+                        * (v4_c["kl_mean"] - ref_c["kl_mean"])
+                        / ref_c["kl_mean"],
                         "v41_top1": v4_c["top1_agreement"],
                         "ref_top1": ref_c["top1_agreement"],
                     }
@@ -395,7 +444,10 @@ def eval_inkling_v41(
     if deltas:
         log(f"[eval] loaded {len(deltas)} QAD delta tensor(s) from {delta_dir}")
 
-    with HI2V4Checkpoint(dst_dir) as ck, InklingSource(src_dir, device=decode_dev) as src:
+    with (
+        HI2V4Checkpoint(dst_dir) as ck,
+        InklingSource(src_dir, device=decode_dev) as src,
+    ):
         ex = Executor(devices)
         rc = RunConfig(
             src=src_dir,
@@ -405,10 +457,14 @@ def eval_inkling_v41(
             devices=devices,
         )
         model = _load_model(rc, log)
-        experts = _ExpertsV4(model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms)
+        experts = _ExpertsV4(
+            model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms
+        )
         experts.install_student(log=log)
         result["tensors_installed"] = experts.installed
-        result["weight_error_per_layer"] = {str(k): v for k, v in sorted(experts.weight_error.items())}
+        result["weight_error_per_layer"] = {
+            str(k): v for k, v in sorted(experts.weight_error.items())
+        }
 
         lm = _logits_fn(model)
         if head_dev is not None:
@@ -426,7 +482,9 @@ def eval_inkling_v41(
             fp_got = fingerprint(src_dir, ids_np, compute_dtype)
             ids = torch.from_numpy(ids_np.astype(np.int64))
 
-            log(f"[eval] running student program for split={split} ({n_win} x {ids.shape[1]} tokens)")
+            log(
+                f"[eval] running student program for split={split} ({n_win} x {ids.shape[1]} tokens)"
+            )
             hs = looped.teacher_head_inputs(model, ids, ex, log=log)
             if not bool(torch.isfinite(hs).all()):
                 raise RuntimeError(f"split={split}: nonfinite student head inputs")
@@ -442,7 +500,11 @@ def eval_inkling_v41(
             )
 
     comp: dict[str, dict] = {}
-    for split, key_b in (("mixed", "mixed_kl"), ("wiki", "wiki_kl"), ("pydocs", "pydocs_kl")):
+    for split, key_b in (
+        ("mixed", "mixed_kl"),
+        ("wiki", "wiki_kl"),
+        ("pydocs", "pydocs_kl"),
+    ):
         if split in result["splits"]:
             v4_kl = result["splits"][split]["kl_mean"]
             v32_kl = BASELINE_V32_PTQ[key_b]
@@ -458,13 +520,30 @@ def eval_inkling_v41(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini"))
+    ap.add_argument(
+        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
+    )
     ap.add_argument("--dst", type=Path, required=True)
-    ap.add_argument("--delta-dir", type=Path, default=None, help="optional layer*.delta.pt directory to overlay on --dst")
-    ap.add_argument("--teacher-dir", type=Path, default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/teacher"))
-    ap.add_argument("--calib-dir", type=Path, default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib"))
+    ap.add_argument(
+        "--delta-dir",
+        type=Path,
+        default=None,
+        help="optional layer*.delta.pt directory to overlay on --dst",
+    )
+    ap.add_argument(
+        "--teacher-dir",
+        type=Path,
+        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/teacher"),
+    )
+    ap.add_argument(
+        "--calib-dir",
+        type=Path,
+        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib"),
+    )
     ap.add_argument("--eval-set-dir", type=Path, default=None)
-    ap.add_argument("--eval-split", choices=("heldout", "calib", "ood"), default="heldout")
+    ap.add_argument(
+        "--eval-split", choices=("heldout", "calib", "ood"), default="heldout"
+    )
     ap.add_argument("--teacher-set-cache", type=Path, default=None)
     ap.add_argument("--batch-windows", type=int, default=32)
     ap.add_argument("--compare-v32-heldout", type=Path, default=None)

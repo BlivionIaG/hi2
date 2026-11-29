@@ -87,7 +87,9 @@ def _quantize_tile_uniform_sym(w_rot: torch.Tensor, bits: int) -> torch.Tensor:
 def _quantize_row_gauss_fp16_scale(w_rot: torch.Tensor, bits: int) -> torch.Tensor:
     """Per-row fp16 RMS scale + Gaussian Lloyd-Max (for 1D FWHT-128 without unrot_output)."""
     wf = w_rot.to(torch.float64)
-    sc16 = wf.pow(2).mean(dim=-1, keepdim=True).sqrt().to(torch.float16).to(torch.float64)
+    sc16 = (
+        wf.pow(2).mean(dim=-1, keepdim=True).sqrt().to(torch.float16).to(torch.float64)
+    )
     levels = gauss_levels(bits)
     bounds = (levels[:-1] + levels[1:]) / 2.0
     idx = torch.bucketize(wf / sc16.clamp_min(1e-30), bounds)
@@ -98,14 +100,18 @@ def _quantize_strip128_gauss_fp16_scale(w_rot: torch.Tensor, bits: int) -> torch
     """Per-128-col-strip fp16 RMS scale + Gaussian Lloyd-Max (for 1D FWHT-128)."""
     rows, cols = w_rot.shape
     wf = w_rot.to(torch.float64).reshape(rows, cols // TILE, TILE)
-    sc16 = wf.pow(2).mean(dim=-1, keepdim=True).sqrt().to(torch.float16).to(torch.float64)
+    sc16 = (
+        wf.pow(2).mean(dim=-1, keepdim=True).sqrt().to(torch.float16).to(torch.float64)
+    )
     levels = gauss_levels(bits)
     bounds = (levels[:-1] + levels[1:]) / 2.0
     idx = torch.bucketize(wf / sc16.clamp_min(1e-30), bounds)
     return (levels[idx] * sc16).reshape(rows, cols)
 
 
-def _select_hot_cold_experts(report: dict, layers: tuple[int, ...]) -> dict[int, tuple[int, int]]:
+def _select_hot_cold_experts(
+    report: dict, layers: tuple[int, ...]
+) -> dict[int, tuple[int, int]]:
     tensors = report["tensors"]
     out: dict[int, tuple[int, int]] = {}
     for layer in layers:
@@ -122,7 +128,14 @@ def _select_hot_cold_experts(report: dict, layers: tuple[int, ...]) -> dict[int,
 def run_part_a(src: InklingSource, report: dict) -> dict:
     picks = _select_hot_cold_experts(report, STUDY_LAYERS)
     kurt_buckets: dict[str, dict[str, list[float]]] = {
-        tag: {"all": [], "nvfp4": [], "mxfp8": [], "gate_proj": [], "up_proj": [], "down_proj": []}
+        tag: {
+            "all": [],
+            "nvfp4": [],
+            "mxfp8": [],
+            "gate_proj": [],
+            "up_proj": [],
+            "down_proj": [],
+        }
         for tag in ("raw", "had16", "fwht128_1d", "fwht128_2d")
     }
 
@@ -141,7 +154,11 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
         hot_e, cold_e = picks[layer]
         for role_tag, expert_idx in (("hot", hot_e), ("cold", cold_e)):
             gate, up, down = src.expert(layer, expert_idx)
-            for proj_name, mat in (("gate_proj", gate), ("up_proj", up), ("down_proj", down)):
+            for proj_name, mat in (
+                ("gate_proj", gate),
+                ("up_proj", up),
+                ("down_proj", down),
+            ):
                 w = mat[:SLICE_ROWS, :].contiguous()
                 r, k = w.shape
                 w64 = w.double()
@@ -154,10 +171,19 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
                 w_2d = rot_2d(w)
 
                 # Verify orthogonality identity on each slice: ||rot(deq) - rot(w)|| == ||unrot(deq) - w||
-                if layer == STUDY_LAYERS[0] and role_tag == "hot" and proj_name == "gate_proj":
+                if (
+                    layer == STUDY_LAYERS[0]
+                    and role_tag == "hot"
+                    and proj_name == "gate_proj"
+                ):
                     from hi2.transform import rot_activation, unrot_output
 
-                    x_probe = torch.randn(2, k, dtype=torch.float64, generator=torch.Generator().manual_seed(42))
+                    x_probe = torch.randn(
+                        2,
+                        k,
+                        dtype=torch.float64,
+                        generator=torch.Generator().manual_seed(42),
+                    )
                     y_ref = x_probe @ w64.T
                     y_2d = unrot_output(rot_activation(x_probe) @ w_2d.double().T)
                     y_1d = rot_activation(x_probe) @ w_1d.double().T
@@ -182,37 +208,73 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
                     for bs in (16, 32, 64, 128):
                         enc = encode_rows(w_h16, d_ones, nbits, bs, "normal")
                         bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(f"hi2_had16_b{nbits}_B{bs}", float(enc.sse.sum()), norm2, bpw, k)
+                        record(
+                            f"hi2_had16_b{nbits}_B{bs}",
+                            float(enc.sse.sum()),
+                            norm2,
+                            bpw,
+                            k,
+                        )
 
                 # 2) 1D FWHT-128 + HI2 affine ladder
                 for nbits in (2, 4):
                     for bs in (64, 128):
                         enc = encode_rows(w_1d, d_ones, nbits, bs, "normal")
                         bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(f"fwht1d_ladder_b{nbits}_B{bs}", float(enc.sse.sum()), norm2, bpw, k)
+                        record(
+                            f"fwht1d_ladder_b{nbits}_B{bs}",
+                            float(enc.sse.sum()),
+                            norm2,
+                            bpw,
+                            k,
+                        )
 
                 # 3) 2D FWHT-128 + HI2 affine ladder
                 for nbits in (2, 4):
                     for bs in (16, 32, 64, 128):
                         enc = encode_rows(w_2d, d_ones, nbits, bs, "normal")
                         bpw = nbits + 16.0 / bs + 48.0 / k + 1.0 / (r * k)
-                        record(f"fwht2d_ladder_b{nbits}_B{bs}", float(enc.sse.sum()), norm2, bpw, k)
+                        record(
+                            f"fwht2d_ladder_b{nbits}_B{bs}",
+                            float(enc.sse.sum()),
+                            norm2,
+                            bpw,
+                            k,
+                        )
 
                 # 4) 2D FWHT-128 + per-128x128-tile fp16 scale (+16/16384 = 0.0009765625 bpw)
                 w_2d64 = w_2d.double()
                 tile_meta = 16.0 / (TILE * TILE)
                 for bits in (2, 3, 4):
-                    deq_lm = _quantize_tile_gauss_fp16_scale(w_2d64, bits, polish_scale=False)
+                    deq_lm = _quantize_tile_gauss_fp16_scale(
+                        w_2d64, bits, polish_scale=False
+                    )
                     sse_lm = float((deq_lm - w_2d64).pow(2).sum())
-                    record(f"fwht2d_tile_lm_b{bits}", sse_lm, norm2, bits + tile_meta, k)
+                    record(
+                        f"fwht2d_tile_lm_b{bits}", sse_lm, norm2, bits + tile_meta, k
+                    )
 
-                    deq_pol = _quantize_tile_gauss_fp16_scale(w_2d64, bits, polish_scale=True)
+                    deq_pol = _quantize_tile_gauss_fp16_scale(
+                        w_2d64, bits, polish_scale=True
+                    )
                     sse_pol = float((deq_pol - w_2d64).pow(2).sum())
-                    record(f"fwht2d_tile_lm_pol_b{bits}", sse_pol, norm2, bits + tile_meta, k)
+                    record(
+                        f"fwht2d_tile_lm_pol_b{bits}",
+                        sse_pol,
+                        norm2,
+                        bits + tile_meta,
+                        k,
+                    )
 
                     deq_uni = _quantize_tile_uniform_sym(w_2d64, bits)
                     sse_uni = float((deq_uni - w_2d64).pow(2).sum())
-                    record(f"fwht2d_tile_unisym_b{bits}", sse_uni, norm2, bits + tile_meta, k)
+                    record(
+                        f"fwht2d_tile_unisym_b{bits}",
+                        sse_uni,
+                        norm2,
+                        bits + tile_meta,
+                        k,
+                    )
 
                 # 5) 1D FWHT-128 + per-row / per-128-strip fp16 scale + Lloyd-Max
                 w_1d64 = w_1d.double()
@@ -223,7 +285,13 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
 
                     deq_strip = _quantize_strip128_gauss_fp16_scale(w_1d64, bits)
                     sse_strip = float((deq_strip - w_1d64).pow(2).sum())
-                    record(f"fwht1d_strip128_lm_b{bits}", sse_strip, norm2, bits + 16.0 / TILE, k)
+                    record(
+                        f"fwht1d_strip128_lm_b{bits}",
+                        sse_strip,
+                        norm2,
+                        bits + 16.0 / TILE,
+                        k,
+                    )
 
     kurt_summary = {
         tag: {bucket: _summary_stats(vals) for bucket, vals in buckets.items()}
@@ -256,7 +324,9 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
         bpw_sum = 0.0
         f_hi_list = []
         for a, b in zip(lo_recs, hi_recs):
-            row_flag_overhead = (1.0 / a["k"]) if per == "row" else (1.0 / (TILE * TILE))
+            row_flag_overhead = (
+                (1.0 / a["k"]) if per == "row" else (1.0 / (TILE * TILE))
+            )
             ba = a["bpw"] + row_flag_overhead
             bb = b["bpw"] + row_flag_overhead
             f_hi = max(0.0, min(1.0, (target_bpw - ba) / (bb - ba)))
@@ -280,24 +350,48 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
             "fwht2d_tile_lm_b3": scheme_summary["fwht2d_tile_lm_b3"],
             "fwht2d_tile_lm_pol_b3": scheme_summary["fwht2d_tile_lm_pol_b3"],
             "fwht2d_tile_unisym_b3": scheme_summary["fwht2d_tile_unisym_b3"],
-            "fwht2d_tile_lm_pol_mix24": mix("fwht2d_tile_lm_pol_b2", "fwht2d_tile_lm_pol_b4", 3.001, "tile"),
+            "fwht2d_tile_lm_pol_mix24": mix(
+                "fwht2d_tile_lm_pol_b2", "fwht2d_tile_lm_pol_b4", 3.001, "tile"
+            ),
             "fwht1d_row_lm_b3": scheme_summary["fwht1d_row_lm_b3"],
         },
         "3.50_bpw": {
             "hi2_v32_mix_B64": mix("hi2_had16_b2_B64", "hi2_had16_b4_B64", 3.50, "row"),
-            "fwht2d_ladder_mix_B64": mix("fwht2d_ladder_b2_B64", "fwht2d_ladder_b4_B64", 3.50, "row"),
-            "fwht2d_ladder_mix_B128": mix("fwht2d_ladder_b2_B128", "fwht2d_ladder_b4_B128", 3.50, "row"),
-            "fwht1d_ladder_mix_B128": mix("fwht1d_ladder_b2_B128", "fwht1d_ladder_b4_B128", 3.50, "row"),
-            "fwht2d_tile_lm_pol_mix24": mix("fwht2d_tile_lm_pol_b2", "fwht2d_tile_lm_pol_b4", 3.50, "tile"),
-            "fwht2d_tile_lm_pol_mix34": mix("fwht2d_tile_lm_pol_b3", "fwht2d_tile_lm_pol_b4", 3.501, "tile"),
-            "fwht2d_tile_unisym_mix34": mix("fwht2d_tile_unisym_b3", "fwht2d_tile_unisym_b4", 3.501, "tile"),
-            "fwht1d_row_lm_mix24": mix("fwht1d_row_lm_b2", "fwht1d_row_lm_b4", 3.50, "row"),
-            "fwht1d_strip128_lm_mix24": mix("fwht1d_strip128_lm_b2", "fwht1d_strip128_lm_b4", 3.50, "row"),
+            "fwht2d_ladder_mix_B64": mix(
+                "fwht2d_ladder_b2_B64", "fwht2d_ladder_b4_B64", 3.50, "row"
+            ),
+            "fwht2d_ladder_mix_B128": mix(
+                "fwht2d_ladder_b2_B128", "fwht2d_ladder_b4_B128", 3.50, "row"
+            ),
+            "fwht1d_ladder_mix_B128": mix(
+                "fwht1d_ladder_b2_B128", "fwht1d_ladder_b4_B128", 3.50, "row"
+            ),
+            "fwht2d_tile_lm_pol_mix24": mix(
+                "fwht2d_tile_lm_pol_b2", "fwht2d_tile_lm_pol_b4", 3.50, "tile"
+            ),
+            "fwht2d_tile_lm_pol_mix34": mix(
+                "fwht2d_tile_lm_pol_b3", "fwht2d_tile_lm_pol_b4", 3.501, "tile"
+            ),
+            "fwht2d_tile_unisym_mix34": mix(
+                "fwht2d_tile_unisym_b3", "fwht2d_tile_unisym_b4", 3.501, "tile"
+            ),
+            "fwht1d_row_lm_mix24": mix(
+                "fwht1d_row_lm_b2", "fwht1d_row_lm_b4", 3.50, "row"
+            ),
+            "fwht1d_strip128_lm_mix24": mix(
+                "fwht1d_strip128_lm_b2", "fwht1d_strip128_lm_b4", 3.50, "row"
+            ),
         },
         "4.00_bpw": {
-            "hi2_v32_mix_B64": mix("hi2_had16_b2_B64", "hi2_had16_b4_B64", 4.001, "row"),
-            "fwht2d_ladder_mix_B128": mix("fwht2d_ladder_b2_B128", "fwht2d_ladder_b4_B128", 4.001, "row"),
-            "fwht1d_ladder_mix_B128": mix("fwht1d_ladder_b2_B128", "fwht1d_ladder_b4_B128", 4.001, "row"),
+            "hi2_v32_mix_B64": mix(
+                "hi2_had16_b2_B64", "hi2_had16_b4_B64", 4.001, "row"
+            ),
+            "fwht2d_ladder_mix_B128": mix(
+                "fwht2d_ladder_b2_B128", "fwht2d_ladder_b4_B128", 4.001, "row"
+            ),
+            "fwht1d_ladder_mix_B128": mix(
+                "fwht1d_ladder_b2_B128", "fwht1d_ladder_b4_B128", 4.001, "row"
+            ),
             "fwht2d_tile_lm_b4": scheme_summary["fwht2d_tile_lm_b4"],
             "fwht2d_tile_lm_pol_b4": scheme_summary["fwht2d_tile_lm_pol_b4"],
             "fwht2d_tile_unisym_b4": scheme_summary["fwht2d_tile_unisym_b4"],
@@ -317,7 +411,9 @@ def run_part_a(src: InklingSource, report: dict) -> dict:
         "tiles_128x128": len(kurt_buckets["raw"]["all"]),
         "slice_rows": SLICE_ROWS,
         "layers": list(STUDY_LAYERS),
-        "selected_experts": {str(k): {"hot": v[0], "cold": v[1]} for k, v in picks.items()},
+        "selected_experts": {
+            str(k): {"hot": v[0], "cold": v[1]} for k, v in picks.items()
+        },
         "orthogonality_check_rel_diff": orthogonality_check_max_diff,
         "kurtosis": kurt_summary,
         "schemes": scheme_summary,
@@ -338,7 +434,9 @@ def run_part_b(src: InklingSource, report: dict) -> dict:
         _, s13, amax13, den13 = src.raw(layer, "w13")
         _, s2, amax2, den2 = src.raw(layer, "w2")
         if fmt == "nvfp4":
-            g13 = (amax13.double() / den13.double().reshape(-1)[0]).float()[:, None, None]
+            g13 = (amax13.double() / den13.double().reshape(-1)[0]).float()[
+                :, None, None
+            ]
             eff13 = e4m3_to_float32(s13) * g13
             g2 = (amax2.double() / den2.double().reshape(-1)[0]).float()[:, None, None]
             eff2 = e4m3_to_float32(s2) * g2
@@ -363,7 +461,9 @@ def run_part_b(src: InklingSource, report: dict) -> dict:
             g_rep = tensors[f"{prefix}{e}.gate_proj.weight"]
             u_rep = tensors[f"{prefix}{e}.up_proj.weight"]
             cal_tokens.append(float(d_rep["n_tokens"]))
-            cal_bpw.append((float(d_rep["bpw"]) + float(g_rep["bpw"]) + float(u_rep["bpw"])) / 3.0)
+            cal_bpw.append(
+                (float(d_rep["bpw"]) + float(g_rep["bpw"]) + float(u_rep["bpw"])) / 3.0
+            )
 
         t_tokens = torch.tensor(cal_tokens, dtype=torch.float64)
         t_bpw = torch.tensor(cal_bpw, dtype=torch.float64)
@@ -394,25 +494,42 @@ def run_part_b(src: InklingSource, report: dict) -> dict:
     nvfp4_rows = [r for r in per_layer if r["format"] == "nvfp4"]
     mxfp8_rows = [r for r in per_layer if r["format"] == "mxfp8"]
     signals = ("combined", "router_only", "energy_only")
-    metrics = ("spearman_tokens", "spearman_bpw", "top58_overlap_tokens", "top58_overlap_bpw")
+    metrics = (
+        "spearman_tokens",
+        "spearman_bpw",
+        "top58_overlap_tokens",
+        "top58_overlap_bpw",
+    )
 
     summary = {}
-    for subset_name, subset_rows in (("all_24", per_layer), ("nvfp4_0_19", nvfp4_rows), ("mxfp8_20_23", mxfp8_rows)):
+    for subset_name, subset_rows in (
+        ("all_24", per_layer),
+        ("nvfp4_0_19", nvfp4_rows),
+        ("mxfp8_20_23", mxfp8_rows),
+    ):
         summary[subset_name] = {
-            sig: {met: agg(subset_rows, sig, met) for met in metrics}
-            for sig in signals
+            sig: {met: agg(subset_rows, sig, met) for met in metrics} for sig in signals
         }
 
-    return {"n_layers": len(per_layer), "n_experts": src.n_experts, "summary": summary, "per_layer": per_layer}
+    return {
+        "n_layers": len(per_layer),
+        "n_experts": src.n_experts,
+        "summary": summary,
+        "per_layer": per_layer,
+    }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini"))
+    ap.add_argument(
+        "--model", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
+    )
     ap.add_argument(
         "--report",
         type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/hi2_report.json"),
+        default=Path(
+            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/hi2_report.json"
+        ),
     )
     ap.add_argument(
         "--out",
@@ -439,7 +556,9 @@ def main() -> None:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2))
-    print(f"wrote {args.out} in {payload['timing_sec']['total']:.1f}s (A={t_a:.1f}s, B={t_b:.1f}s)")
+    print(
+        f"wrote {args.out} in {payload['timing_sec']['total']:.1f}s (A={t_a:.1f}s, B={t_b:.1f}s)"
+    )
 
 
 if __name__ == "__main__":

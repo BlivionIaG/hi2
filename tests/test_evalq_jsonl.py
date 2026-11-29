@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
 """The held-out eval JSONL reader splits records on LF only."""
+
 import json
 from types import SimpleNamespace
 
@@ -24,8 +25,10 @@ def test_eval_jsonl_splits_only_on_line_feed(tmp_path):
     text = "eval\x85with\u2028separators"
     path = tmp_path / "eval.jsonl"
     path.write_text(
-        json.dumps({"text": text}, ensure_ascii=False) + "\n"
-        + json.dumps({"text": "second"}, ensure_ascii=False) + "\n",
+        json.dumps({"text": text}, ensure_ascii=False)
+        + "\n"
+        + json.dumps({"text": "second"}, ensure_ascii=False)
+        + "\n",
         encoding="utf-8",
     )
     tok = _Tokenizer()

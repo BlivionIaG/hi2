@@ -49,7 +49,9 @@ def rademacher(size: int, seed: int, offset: int = 0) -> torch.Tensor:
     )
 
 
-def hadamard(size: int = TILE, dtype: torch.dtype = torch.float64, device="cpu") -> torch.Tensor:
+def hadamard(
+    size: int = TILE, dtype: torch.dtype = torch.float64, device="cpu"
+) -> torch.Tensor:
     """Normalised Walsh-Hadamard matrix ``H_size`` (symmetric, ``H @ H = I``)."""
     if size < 2 or size & (size - 1):
         raise ValueError(f"size must be a power of two, got {size}")
@@ -113,12 +115,18 @@ def rot_2d(
     work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
     z = w.to(work).reshape(rt, TILE, ct, TILE)
     dl = torch.tensor(
-        [[_sgn(row_seed, row_off + ri * TILE + j) for j in range(TILE)] for ri in range(rt)],
+        [
+            [_sgn(row_seed, row_off + ri * TILE + j) for j in range(TILE)]
+            for ri in range(rt)
+        ],
         dtype=work,
         device=w.device,
     ).reshape(rt, TILE, 1, 1)
     dr = torch.tensor(
-        [[_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)] for ci in range(ct)],
+        [
+            [_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)]
+            for ci in range(ct)
+        ],
         dtype=work,
         device=w.device,
     ).reshape(1, 1, ct, TILE)
@@ -137,7 +145,10 @@ def _col_signs(
 ) -> torch.Tensor:
     """``[ct, TILE]`` Rademacher signs keyed by global column index."""
     return torch.tensor(
-        [[_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)] for ci in range(ct)],
+        [
+            [_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)]
+            for ci in range(ct)
+        ],
         dtype=dtype,
         device=device,
     )
@@ -178,7 +189,9 @@ def unrot_1d(
     if cols % TILE:
         raise ValueError(f"K={cols} must be a multiple of {TILE}")
     ct = cols // TILE
-    work = w_rot.dtype if w_rot.dtype in (torch.float32, torch.float64) else torch.float64
+    work = (
+        w_rot.dtype if w_rot.dtype in (torch.float32, torch.float64) else torch.float64
+    )
     z = w_rot.to(work).reshape(*w_rot.shape[:-1], ct, TILE)
     dr = _col_signs(ct, col_seed, col_off, work, w_rot.device)
     z = fwht_ortho(z, axis=-1) * dr
@@ -233,7 +246,7 @@ def kurtosis(x: torch.Tensor) -> float:
     var = (f * f).mean()
     if float(var) == 0.0:
         return 0.0
-    return float((f ** 4).mean() / (var * var) - 3.0)
+    return float((f**4).mean() / (var * var) - 3.0)
 
 
 @functools.lru_cache(maxsize=8)
@@ -260,7 +273,11 @@ def _gauss_levels_tuple(bits: int) -> tuple[float, ...]:
         levels = nxt
         if max(abs(levels[i] - prev[i]) for i in range(k)) < 1e-13:
             break
-        edges = [-math.inf] + [0.5 * (levels[i] + levels[i + 1]) for i in range(k - 1)] + [math.inf]
+        edges = (
+            [-math.inf]
+            + [0.5 * (levels[i] + levels[i + 1]) for i in range(k - 1)]
+            + [math.inf]
+        )
     return tuple(levels)
 
 

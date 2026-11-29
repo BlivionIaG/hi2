@@ -44,7 +44,7 @@ def spaced_rows(n: int, take: int) -> list[int]:
 def select_windows(counts: dict[str, int], total: int) -> dict[str, int]:
     """Simple selection: first window of every file in sorted order, then
     extra windows in the same order, until ``total``."""
-    selected = {name: 0 for name in sorted(counts)}
+    selected = dict.fromkeys(sorted(counts), 0)
     remaining = min(int(total), sum(max(0, int(n)) for n in counts.values()))
     if remaining <= 0:
         return selected
@@ -106,9 +106,7 @@ def _take_files(
             used.setdefault(name, []).extend(rows)
 
 
-def select_balanced(
-    files: dict, max_length: int, total: int
-) -> dict[str, list[int]]:
+def select_balanced(files: dict, max_length: int, total: int) -> dict[str, list[int]]:
     """Fixed category/language quotas, row-spread; returns row indices per file."""
     quotas = category_quotas(total)
     used: dict[str, list[int]] = {}
@@ -151,7 +149,6 @@ def select_balanced(
     by_len: dict[int, list[str]] = {}
     for name in long_names:
         by_len.setdefault(int(files[name]["length"]), []).append(name)
-    lengths = sorted(by_len)
     if 16384 in by_len and 8192 in by_len:
         q8 = quotas["long_context"] // 2
         q16 = quotas["long_context"] - q8
@@ -221,7 +218,7 @@ def build_subset(
     new_files = {}
     for name, rows in sorted(selected.items()):
         ids = np.load(src / name, mmap_mode="r")
-        out_ids = ids[sorted(set(int(r) for r in rows))]
+        out_ids = ids[sorted({int(r) for r in rows})]
         out = dst / name
         np.save(out, out_ids)
         info = dict(files[name])

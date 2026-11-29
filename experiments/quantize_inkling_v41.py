@@ -14,9 +14,7 @@ Credits & Attribution:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import math
 import os
 import shutil
 import tempfile
@@ -125,7 +123,9 @@ def _tabulate_layers(
         with InklingSource(src, device=dev, stager=stager) as source:
             for layer in layer_ids:
                 tl = time.time()
-                gate_up, down = source.fused_layer(layer, chunk=16, device=dev, dtype=torch.float32)
+                gate_up, down = source.fused_layer(
+                    layer, chunk=16, device=dev, dtype=torch.float32
+                )
                 local_tables: dict[str, TensorTableV4] = {}
                 for e in range(n_experts):
                     g_name = expert_name(layer, e, "gate_proj")
@@ -140,7 +140,10 @@ def _tabulate_layers(
 
                     w_rot_gu = rot_1d(gate_up[e])
                     sse_gu = torch.stack(
-                        [encode_rows_v4(w_rot_gu, d_gu, nb, codebook).sse for nb in bits_list]
+                        [
+                            encode_rows_v4(w_rot_gu, d_gu, nb, codebook).sse
+                            for nb in bits_list
+                        ]
                     )
                     w_g, w_u = w_rot_gu[:inter], w_rot_gu[inter:]
                     local_tables[g_name] = TensorTableV4(
@@ -173,7 +176,10 @@ def _tabulate_layers(
 
                     w_rot_dn = rot_1d(down[e])
                     sse_dn = torch.stack(
-                        [encode_rows_v4(w_rot_dn, d_dn, nb, codebook).sse for nb in bits_list]
+                        [
+                            encode_rows_v4(w_rot_dn, d_dn, nb, codebook).sse
+                            for nb in bits_list
+                        ]
                     ).cpu()
                     local_tables[d_name] = TensorTableV4(
                         name=d_name,
@@ -203,7 +209,10 @@ def _tabulate_layers(
         run_worker(ex.devices[0], splits[0])
     else:
         with ThreadPoolExecutor(len(splits)) as pool:
-            futs = [pool.submit(run_worker, ex.devices[i], sp) for i, sp in enumerate(splits)]
+            futs = [
+                pool.submit(run_worker, ex.devices[i], sp)
+                for i, sp in enumerate(splits)
+            ]
             for fut in futs:
                 fut.result()
     log(f"[phase1] completed {len(tables)} expert tables in {time.time() - t0:.1f}s")
@@ -224,7 +233,9 @@ def _split_assemble_pair(
         rows = (nb_cpu == nb).nonzero().flatten()
         rows_d = rows.to(codes.device)
         pieces.append((rows, codes[rows_d], row_scale[rows_d]))
-    return assemble_v4(pieces, row_nbits=nb_cpu.to(torch.uint8), k=k, codebook=codebook, stager=stager)
+    return assemble_v4(
+        pieces, row_nbits=nb_cpu.to(torch.uint8), k=k, codebook=codebook, stager=stager
+    )
 
 
 def _tensor_report_v4(
@@ -337,7 +348,9 @@ def _encode_layers(
         with InklingSource(src, device=dev, stager=stager) as source:
             for layer in layer_ids:
                 tl = time.time()
-                gate_up, down = source.fused_layer(layer, chunk=16, device=dev, dtype=torch.float32)
+                gate_up, down = source.fused_layer(
+                    layer, chunk=16, device=dev, dtype=torch.float32
+                )
                 gu_experts: list[list[HI2V4Tensor]] = [None] * n_experts  # type: ignore[list-item]
                 dn_experts: list[list[HI2V4Tensor]] = [None] * n_experts  # type: ignore[list-item]
                 layer_rep: dict[str, dict] = {}
@@ -345,19 +358,36 @@ def _encode_layers(
                 # Batched gate_proj + up_proj GPTQ across b_gu experts at a time
                 for e0 in range(0, n_experts, b_gu):
                     e1 = min(e0 + b_gu, n_experts)
-                    g_names = [expert_name(layer, e, "gate_proj") for e in range(e0, e1)]
+                    g_names = [
+                        expert_name(layer, e, "gate_proj") for e in range(e0, e1)
+                    ]
                     u_names = [expert_name(layer, e, "up_proj") for e in range(e0, e1)]
                     nb_gs = [
-                        torch.tensor([tables[n].candidates[i] for i in picks[n].tolist()], dtype=torch.uint8)
+                        torch.tensor(
+                            [tables[n].candidates[i] for i in picks[n].tolist()],
+                            dtype=torch.uint8,
+                        )
                         for n in g_names
                     ]
                     nb_us = [
-                        torch.tensor([tables[n].candidates[i] for i in picks[n].tolist()], dtype=torch.uint8)
+                        torch.tensor(
+                            [tables[n].candidates[i] for i in picks[n].tolist()],
+                            dtype=torch.uint8,
+                        )
                         for n in u_names
                     ]
-                    nb_gu = torch.stack([torch.cat([g, u], dim=0) for g, u in zip(nb_gs, nb_us)])
+                    nb_gu = torch.stack(
+                        [torch.cat([g, u], dim=0) for g, u in zip(nb_gs, nb_us)]
+                    )
                     d_b, u_b, perm_b, hs_b = _prepare_hessians_batch(
-                        g_names, sigma_dir, leader, stager, dev, act_order, refine_passes, damp
+                        g_names,
+                        sigma_dir,
+                        leader,
+                        stager,
+                        dev,
+                        act_order,
+                        refine_passes,
+                        damp,
                     )
                     w_rot_gu = rot_1d(gate_up[e0:e1])
                     enc_gu = encode_rows_v4_gptq_batched(
@@ -390,10 +420,16 @@ def _encode_layers(
                             stager,
                         )
                         layer_rep[g_name] = _tensor_report_v4(
-                            tables[g_name], picks[g_name], enc_gu.sse[idx, :inter].cpu(), gate_t
+                            tables[g_name],
+                            picks[g_name],
+                            enc_gu.sse[idx, :inter].cpu(),
+                            gate_t,
                         )
                         layer_rep[u_name] = _tensor_report_v4(
-                            tables[u_name], picks[u_name], enc_gu.sse[idx, inter:].cpu(), up_t
+                            tables[u_name],
+                            picks[u_name],
+                            enc_gu.sse[idx, inter:].cpu(),
+                            up_t,
                         )
                         gu_experts[e] = [gate_t, up_t]
                     del d_b, u_b, perm_b, hs_b, w_rot_gu, enc_gu
@@ -407,14 +443,26 @@ def _encode_layers(
                 # Batched down_proj GPTQ across b_dn experts at a time
                 for e0 in range(0, n_experts, b_dn):
                     e1 = min(e0 + b_dn, n_experts)
-                    d_names = [expert_name(layer, e, "down_proj") for e in range(e0, e1)]
+                    d_names = [
+                        expert_name(layer, e, "down_proj") for e in range(e0, e1)
+                    ]
                     nb_ds = [
-                        torch.tensor([tables[n].candidates[i] for i in picks[n].tolist()], dtype=torch.uint8)
+                        torch.tensor(
+                            [tables[n].candidates[i] for i in picks[n].tolist()],
+                            dtype=torch.uint8,
+                        )
                         for n in d_names
                     ]
                     nb_dn = torch.stack(nb_ds)
                     d_b, u_b, perm_b, hs_b = _prepare_hessians_batch(
-                        d_names, sigma_dir, leader, stager, dev, act_order, refine_passes, damp
+                        d_names,
+                        sigma_dir,
+                        leader,
+                        stager,
+                        dev,
+                        act_order,
+                        refine_passes,
+                        damp,
                     )
                     w_rot_dn = rot_1d(down[e0:e1])
                     enc_dn = encode_rows_v4_gptq_batched(
@@ -453,7 +501,9 @@ def _encode_layers(
                 gu_stack = build_stack_v4(gu_experts)
                 dn_stack = build_stack_v4(dn_experts)
                 lpath = layers_dir / f"layer_{layer:02d}.pt"
-                atomic_torch_save({"gate_up": gu_stack, "down": dn_stack, "report": layer_rep}, lpath)
+                atomic_torch_save(
+                    {"gate_up": gu_stack, "down": dn_stack, "report": layer_rep}, lpath
+                )
 
                 with progress_lock:
                     report.update(layer_rep)
@@ -461,8 +511,12 @@ def _encode_layers(
                     done_n = completed[0]
                     elapsed = time.time() - t0
                     eta = (elapsed / done_n) * (len(todo) - done_n)
-                    mean_bpw = sum(r["bpw"] for r in layer_rep.values()) / len(layer_rep)
-                    mean_rel = sum(r["gptq_rel_err"] for r in layer_rep.values()) / len(layer_rep)
+                    mean_bpw = sum(r["bpw"] for r in layer_rep.values()) / len(
+                        layer_rep
+                    )
+                    mean_rel = sum(r["gptq_rel_err"] for r in layer_rep.values()) / len(
+                        layer_rep
+                    )
                     log(
                         f"[phase3] layer {layer:02d} done in {time.time() - tl:.1f}s "
                         f"({done_n}/{len(todo)}, dev={dev}) | bpw={mean_bpw:.4f} "
@@ -470,12 +524,18 @@ def _encode_layers(
                     )
 
     splits = _layer_split(len(todo), len(ex.devices))
-    assigned = [[todo[idx] for idx in range(i, len(todo), len(splits))] for i in range(len(splits))]
+    assigned = [
+        [todo[idx] for idx in range(i, len(todo), len(splits))]
+        for i in range(len(splits))
+    ]
     if len(splits) == 1:
         run_worker(ex.devices[0], assigned[0])
     else:
         with ThreadPoolExecutor(len(splits)) as pool:
-            futs = [pool.submit(run_worker, ex.devices[i], lst) for i, lst in enumerate(assigned)]
+            futs = [
+                pool.submit(run_worker, ex.devices[i], lst)
+                for i, lst in enumerate(assigned)
+            ]
             for fut in futs:
                 fut.result()
     return report
@@ -483,7 +543,9 @@ def _encode_layers(
 
 def _summarize_report(report: dict[str, dict]) -> dict:
     params = sum(r["shape"][0] * r["shape"][1] for r in report.values())
-    bpw = sum(r["bpw"] * r["shape"][0] * r["shape"][1] for r in report.values()) / max(params, 1)
+    bpw = sum(r["bpw"] * r["shape"][0] * r["shape"][1] for r in report.values()) / max(
+        params, 1
+    )
     nbytes = sum(r["nbytes"] for r in report.values())
     rows = sum(r["shape"][0] for r in report.values())
     by_bits: dict[str, float] = {}
@@ -502,8 +564,10 @@ def _summarize_report(report: dict[str, dict]) -> dict:
         "quantized_bytes": nbytes,
         "frac_by_bits": {b: c / max(rows, 1) for b, c in sorted(by_bits.items())},
         "bpw_by_projection": {k: sum(v) / len(v) for k, v in sorted(by_proj.items())},
-        "mean_pred_rel_err": sum(r["pred_rel_err"] for r in report.values()) / max(len(report), 1),
-        "mean_gptq_rel_err": sum(r["gptq_rel_err"] for r in report.values()) / max(len(report), 1),
+        "mean_pred_rel_err": sum(r["pred_rel_err"] for r in report.values())
+        / max(len(report), 1),
+        "mean_gptq_rel_err": sum(r["gptq_rel_err"] for r in report.values())
+        / max(len(report), 1),
     }
 
 
@@ -535,7 +599,9 @@ def _export_stacked_checkpoint(
 
     layers_dir = workdir / "layers"
     for layer in range(n_layers):
-        obj = torch.load(layers_dir / f"layer_{layer:02d}.pt", map_location="cpu", weights_only=False)
+        obj = torch.load(
+            layers_dir / f"layer_{layer:02d}.pt", map_location="cpu", weights_only=False
+        )
         for group in ("gate_up", "down"):
             base = f"{HF_PREFIX}.layers.{layer}.mlp.experts.{group}"
             for fld, val in obj[group].items():
@@ -560,10 +626,14 @@ def _export_stacked_checkpoint(
     with safe_open(str(shard_path), "pt") as f:
         keys = set(f.keys())
         if keys != set(new_map):
-            raise RuntimeError(f"{shard_path}: key mismatch after save ({len(keys)} vs {len(new_map)})")
+            raise RuntimeError(
+                f"{shard_path}: key mismatch after save ({len(keys)} vs {len(new_map)})"
+            )
 
     carry_vision(src, dst, new_map)
-    atomic_json(dst / "model.safetensors.index.json", {"metadata": {}, "weight_map": new_map})
+    atomic_json(
+        dst / "model.safetensors.index.json", {"metadata": {}, "weight_map": new_map}
+    )
 
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
@@ -584,11 +654,18 @@ def _export_stacked_checkpoint(
     summary["main_shard_bytes"] = main_bytes
     summary["vision_shard_bytes"] = vision_bytes
     summary["total_safetensors_bytes"] = main_bytes + vision_bytes
-    atomic_json(dst / "hi2v4_report.json", {"summary": summary, "config": quant_meta, "tensors": report})
+    atomic_json(
+        dst / "hi2v4_report.json",
+        {"summary": summary, "config": quant_meta, "tensors": report},
+    )
 
     skip = {"config.json", "model.safetensors.index.json", main_shard, *STALE_FILES}
     for entry in src.iterdir():
-        if entry.name in skip or entry.name.startswith(".") or entry.suffix == ".safetensors":
+        if (
+            entry.name in skip
+            or entry.name.startswith(".")
+            or entry.suffix == ".safetensors"
+        ):
             continue
         link = dst / entry.name
         if not link.exists():
@@ -646,9 +723,15 @@ def quantize_inkling_v41(
         for e in range(n_experts)
         for proj in PROJECTIONS
     ]
-    missing_sig = [n for n in expected if n not in leader or not (stats_dir / "sigma" / _fname(leader[n])).exists()]
+    missing_sig = [
+        n
+        for n in expected
+        if n not in leader or not (stats_dir / "sigma" / _fname(leader[n])).exists()
+    ]
     if missing_sig:
-        raise FileNotFoundError(f"Missing {len(missing_sig)} cached Sigmas, first: {missing_sig[0]}")
+        raise FileNotFoundError(
+            f"Missing {len(missing_sig)} cached Sigmas, first: {missing_sig[0]}"
+        )
 
     ex = Executor(devices)
     log(
@@ -673,13 +756,25 @@ def quantize_inkling_v41(
             log(f"[phase1] reused {p1_path} ({len(tables)} tables)")
     if tables is None:
         tables = _tabulate_layers(
-            src, stats_dir, leader, counts, n_layers, n_experts, inter, bits, codebook, ex, log=log
+            src,
+            stats_dir,
+            leader,
+            counts,
+            n_layers,
+            n_experts,
+            inter,
+            bits,
+            codebook,
+            ex,
+            log=log,
         )
         atomic_torch_save({"spec": spec_key, "tables": tables}, p1_path)
 
     weights = expert_weights(tables, share_floor=0.05, power=1.0)
     alloc = allocate_global_v4(list(tables.values()), target_bpw, sensitivity=weights)
-    mix = ", ".join(f"INT{b}={100 * f:.1f}%" for b, f in sorted(alloc.frac_by_bits.items()))
+    mix = ", ".join(
+        f"INT{b}={100 * f:.1f}%" for b, f in sorted(alloc.frac_by_bits.items())
+    )
     log(
         f"[phase2] allocated bpw={alloc.bpw:.4f} (lam={alloc.lam:.4g}, feasible={alloc.feasible}): {mix}"
     )
@@ -716,13 +811,21 @@ def quantize_inkling_v41(
         "rotation": "1d_fwht_128",
         "col_seed": SEED_COL,
         "col_off": 0,
-        "stats_dir": str(stats_dir),
         "load_weighting": {"share_floor": 0.05, "power": 1.0},
-        "alloc_frac_by_bits": {str(k): v for k, v in sorted(alloc.frac_by_bits.items())},
+        "alloc_frac_by_bits": {
+            str(k): v for k, v in sorted(alloc.frac_by_bits.items())
+        },
         "n_layers": n_layers,
     }
     summary = _export_stacked_checkpoint(
-        src, dst, workdir, n_layers, quant_meta, report, clean_layers=clean_layers, log=log
+        src,
+        dst,
+        workdir,
+        n_layers,
+        quant_meta,
+        report,
+        clean_layers=clean_layers,
+        log=log,
     )
     summary["elapsed_seconds"] = round(time.time() - t_all, 1)
     log(f"Inkling-2-Mini v4.1 complete in {summary['elapsed_seconds'] / 60:.1f} min")
@@ -731,11 +834,15 @@ def quantize_inkling_v41(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini"))
+    ap.add_argument(
+        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
+    )
     ap.add_argument(
         "--stats-dir",
         type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/cache/stats/1c05567dbd0073ffe31a3af7"),
+        default=Path(
+            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/cache/stats/1c05567dbd0073ffe31a3af7"
+        ),
     )
     ap.add_argument("--dst", type=Path, required=True)
     ap.add_argument("--workdir", type=Path, required=True)
@@ -748,7 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--devices", default="cuda:0,cuda:1")
     ap.add_argument("--limit-layers", type=int, default=None)
     ap.add_argument("--expert-batch", type=int, default=64)
-    ap.add_argument("--clean-layers", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--clean-layers", action=argparse.BooleanOptionalAction, default=True
+    )
     args = ap.parse_args(argv)
 
     bits = tuple(args.bits) if args.bits else None

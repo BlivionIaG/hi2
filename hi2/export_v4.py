@@ -70,7 +70,9 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _load_token_windows(path: Path, tokenizer, n_seq: int, seq_len: int) -> torch.Tensor:
+def _load_token_windows(
+    path: Path, tokenizer, n_seq: int, seq_len: int
+) -> torch.Tensor:
     text = path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     need = n_seq * seq_len
@@ -122,7 +124,9 @@ def _collect_hessians(
 
         return hook
 
-    handles = [mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig]
+    handles = [
+        mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig
+    ]
     for b in range(calib_ids.shape[0]):
         model(calib_ids[b : b + 1])
         if recording:
@@ -175,7 +179,9 @@ def _eval_and_generate(
                 lp_s = F.log_softmax(logits, dim=-1)
                 lp_t = t_lp[bi]
                 p_t = lp_t.exp()
-                nll_sum += float(-lp_s.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum())
+                nll_sum += float(
+                    -lp_s.gather(-1, labels.unsqueeze(-1)).squeeze(-1).sum()
+                )
                 kl_sum += float((p_t * (lp_t - lp_s)).sum(dim=-1).sum())
                 agree_sum += int((logits.argmax(dim=-1) == t_arg[bi]).sum())
                 tok_count += int(labels.numel())
@@ -208,7 +214,11 @@ def _eval_and_generate(
 def _copy_auxiliary_files(src: Path, dst: Path) -> None:
     skip = {"config.json", "model.safetensors.index.json"}
     for item in src.iterdir():
-        if item.name in skip or item.name.endswith(".safetensors") or item.name.startswith("."):
+        if (
+            item.name in skip
+            or item.name.endswith(".safetensors")
+            or item.name.startswith(".")
+        ):
             continue
         target = dst / item.name
         if item.is_dir():
@@ -351,7 +361,9 @@ def quantize_and_export_v4(
     use_gptq = hess_stats is not None
     factors: dict[
         tuple[str, bytes | None],
-        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+        tuple[
+            torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+        ],
     ] = {}
     tables: list[TensorTableV4] = []
     diags: dict[str, torch.Tensor] = {}
@@ -402,7 +414,7 @@ def quantize_and_export_v4(
 
         prepared[mod_name] = (w_rot, cs16, d, u, perm, hs_ref)
         sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in bits])
-        energy = float((d * (w_rot ** 2)).sum())
+        energy = float((d * (w_rot**2)).sum())
         diags[f"{mod_name}.weight"] = d
         tables.append(
             TensorTableV4(
@@ -445,7 +457,7 @@ def quantize_and_export_v4(
 
     alloc = allocate_global_v4(tables, target_bpw=target_bpw, sensitivity=sens)
     quant_by_ckpt: dict[str, HI2V4Tensor] = {}
-    nb_counts = {b: 0 for b in bits}
+    nb_counts = dict.fromkeys(bits, 0)
     tot_rows = 0
     tot_weights = 0
     tot_qbytes = 0
@@ -477,7 +489,9 @@ def quantize_and_export_v4(
             )
             pieces.append((rows, enc.codes, enc.row_scale))
             nb_counts[nb] += int(rows.numel())
-        qt = assemble_v4(pieces, row_nbits=row_nbits, k=k, codebook=codebook, col_scale=cs16)
+        qt = assemble_v4(
+            pieces, row_nbits=row_nbits, k=k, codebook=codebook, col_scale=cs16
+        )
         quant_by_ckpt[mod_to_ckpt[mod_name]] = qt
         tot_rows += r
         tot_weights += r * k
@@ -492,7 +506,9 @@ def quantize_and_export_v4(
     if qad and calib_ids is not None:
         n_seq = int(calib_ids.shape[0])
         if n_seq < 2:
-            raise ValueError(f"QAD requires at least 2 calibration windows, got {n_seq}")
+            raise ValueError(
+                f"QAD requires at least 2 calibration windows, got {n_seq}"
+            )
         eff_val = min(qad_val, max(1, n_seq // 4)) if n_seq <= qad_val else qad_val
         opts = v4_opts or v41_default_options()
         opts = type(opts)(
@@ -573,7 +589,9 @@ def quantize_and_export_v4(
         if final_kl > 0:
             hi_path = qad_work / "qad_v4" / "head_inputs.pt"
             head_inputs = (
-                torch.load(hi_path, map_location="cpu", weights_only=False).get("head_inputs")
+                torch.load(hi_path, map_location="cpu", weights_only=False).get(
+                    "head_inputs"
+                )
                 if hi_path.exists()
                 else None
             )
@@ -601,7 +619,9 @@ def quantize_and_export_v4(
     del model
 
     tot_qbytes = sum(tensor_nbytes_v4(qt) for qt in quant_by_ckpt.values())
-    modeled_sum = sum(tensor_bpw_v4(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_by_ckpt.values())
+    modeled_sum = sum(
+        tensor_bpw_v4(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_by_ckpt.values()
+    )
 
     out_tensors: dict[str, torch.Tensor] = {}
     src_shards = sorted(set(wmap.values()))
@@ -622,7 +642,11 @@ def quantize_and_export_v4(
 
     st_tmp = dst / "model.safetensors.tmp"
     st_dst = dst / "model.safetensors"
-    save_file(out_tensors, str(st_tmp), metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V41})
+    save_file(
+        out_tensors,
+        str(st_tmp),
+        metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V41},
+    )
     st_tmp.replace(st_dst)
     del out_tensors
 
@@ -767,7 +791,9 @@ def _validate_v4_container(
     req = {"codes", "code_off", "row_scale", "row_nbits"}
     opt = {"part_off", "col_scale", *(f"cb{nb}" for nb in SUPPORTED_NBITS)}
     if not req.issubset(d) or set(d) - req - opt:
-        raise ValueError(f"{label}: missing or unsupported hi2v4 fields {sorted(set(d))}")
+        raise ValueError(
+            f"{label}: missing or unsupported hi2v4 fields {sorted(set(d))}"
+        )
 
     dtypes = {
         "codes": torch.int32,
@@ -782,7 +808,9 @@ def _validate_v4_container(
     }
     for fld, tensor in d.items():
         if tensor.dtype != dtypes[fld]:
-            raise ValueError(f"{label}.hi2v4_{fld}: expected {dtypes[fld]}, got {tensor.dtype}")
+            raise ValueError(
+                f"{label}.hi2v4_{fld}: expected {dtypes[fld]}, got {tensor.dtype}"
+            )
         _v4_finite(f"{label}.hi2v4_{fld}", tensor)
 
     nb = d["row_nbits"].to(torch.int64)
@@ -794,7 +822,9 @@ def _validate_v4_container(
 
     rs = d["row_scale"]
     if rs.shape != (r,):
-        raise ValueError(f"{label}.hi2v4_row_scale: shape {tuple(rs.shape)}, expected {(r,)}")
+        raise ValueError(
+            f"{label}.hi2v4_row_scale: shape {tuple(rs.shape)}, expected {(r,)}"
+        )
     if bool((rs < 0).any()):
         raise ValueError(f"{label}.hi2v4_row_scale: negative scale")
 
@@ -808,7 +838,9 @@ def _validate_v4_container(
     w0 = int(co[1] - co[0])
     k = (w0 * 32) // nb0
     if k <= 0 or k % TILE or (w0 * 32) % nb0:
-        raise ValueError(f"{label}: inferred K={k} is not a positive multiple of {TILE}")
+        raise ValueError(
+            f"{label}: inferred K={k} is not a positive multiple of {TILE}"
+        )
     if bool(((k * nb) % 32 != 0).any()):
         raise ValueError(f"{label}: row width {k} incompatible with row_nbits")
     expected_strides = (k * nb) // 32
@@ -824,21 +856,31 @@ def _validate_v4_container(
         if bool((po[1:] <= po[:-1]).any()):
             raise ValueError(f"{label}.hi2v4_part_off: non-increasing offsets")
         if (po.numel() - 1) % nparts:
-            raise ValueError(f"{label}.hi2v4_part_off: length incompatible with nparts={nparts}")
+            raise ValueError(
+                f"{label}.hi2v4_part_off: length incompatible with nparts={nparts}"
+            )
         e_count = (po.numel() - 1) // nparts
         if has_cs:
             cs = d["col_scale"]
             if cs.shape != (e_count, k) or bool((cs <= 0).any()):
-                raise ValueError(f"{label}.hi2v4_col_scale: invalid shape or non-positive scales")
+                raise ValueError(
+                    f"{label}.hi2v4_col_scale: invalid shape or non-positive scales"
+                )
         for b in SUPPORTED_NBITS:
             key = f"cb{b}"
             if key in d:
                 cb = d[key]
                 if cb.shape != (e_count * nparts, 1 << b):
-                    raise ValueError(f"{label}.hi2v4_{key}: invalid shape {tuple(cb.shape)}")
+                    raise ValueError(
+                        f"{label}.hi2v4_{key}: invalid shape {tuple(cb.shape)}"
+                    )
                 if bool((cb[:, 1:] < cb[:, :-1]).any()):
-                    raise ValueError(f"{label}.hi2v4_{key}: codebook levels must be ascending")
-        members = split_stack_v4(d, nparts, codebook=codebook, col_seed=col_seed, col_off=col_off)
+                    raise ValueError(
+                        f"{label}.hi2v4_{key}: codebook levels must be ascending"
+                    )
+        members = split_stack_v4(
+            d, nparts, codebook=codebook, col_seed=col_seed, col_off=col_off
+        )
         n_logical = 0
         w_sum = 0
         b_sum = 0.0
@@ -855,18 +897,26 @@ def _validate_v4_container(
     if has_cs:
         cs = d["col_scale"]
         if cs.shape != (k,) or bool((cs <= 0).any()):
-            raise ValueError(f"{label}.hi2v4_col_scale: invalid shape or non-positive scales")
+            raise ValueError(
+                f"{label}.hi2v4_col_scale: invalid shape or non-positive scales"
+            )
     for b in SUPPORTED_NBITS:
         key = f"cb{b}"
         if key in d:
             cb = d[key]
             if cb.shape != (1 << b,):
-                raise ValueError(f"{label}.hi2v4_{key}: invalid shape {tuple(cb.shape)}")
+                raise ValueError(
+                    f"{label}.hi2v4_{key}: invalid shape {tuple(cb.shape)}"
+                )
             if bool((cb[1:] < cb[:-1]).any()):
-                raise ValueError(f"{label}.hi2v4_{key}: codebook levels must be ascending")
+                raise ValueError(
+                    f"{label}.hi2v4_{key}: codebook levels must be ascending"
+                )
 
     raw = {f"{base}.{TENSOR_PREFIX_V4}{fld}": val for fld, val in d.items()}
-    qt = from_tensors_v4(raw, base, codebook=codebook, col_seed=col_seed, col_off=col_off)
+    qt = from_tensors_v4(
+        raw, base, codebook=codebook, col_seed=col_seed, col_off=col_off
+    )
     if r <= 64:
         _v4_finite(label, dequantize_v4(qt))
     else:
@@ -878,14 +928,25 @@ def _validate_v4_container(
             f"{base}.{TENSOR_PREFIX_V4}code_off": sub_co.to(torch.int32),
             f"{base}.{TENSOR_PREFIX_V4}row_scale": rs[:sub_r],
             f"{base}.{TENSOR_PREFIX_V4}row_nbits": d["row_nbits"][:sub_r],
-            **({f"{base}.{TENSOR_PREFIX_V4}col_scale": d["col_scale"]} if has_cs else {}),
+            **(
+                {f"{base}.{TENSOR_PREFIX_V4}col_scale": d["col_scale"]}
+                if has_cs
+                else {}
+            ),
             **{
                 f"{base}.{TENSOR_PREFIX_V4}cb{b}": d[f"cb{b}"]
                 for b in SUPPORTED_NBITS
                 if f"cb{b}" in d
             },
         }
-        _v4_finite(label, dequantize_v4(from_tensors_v4(sub_raw, base, codebook=codebook, col_seed=col_seed, col_off=col_off)))
+        _v4_finite(
+            label,
+            dequantize_v4(
+                from_tensors_v4(
+                    sub_raw, base, codebook=codebook, col_seed=col_seed, col_off=col_off
+                )
+            ),
+        )
     return 1, r * k, tensor_bpw_v4(qt) * (r * k), has_cb, has_cs
 
 
@@ -900,7 +961,9 @@ def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
     cfg = json.loads(cfg_path.read_text())
     qcfg = cfg.get("quantization_config")
     if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "rdna_hint_flex_v4":
-        raise ValueError(f"{cfg_path}: unsupported quant_method (expected 'rdna_hint_flex_v4')")
+        raise ValueError(
+            f"{cfg_path}: unsupported quant_method (expected 'rdna_hint_flex_v4')"
+        )
     ver = str(qcfg.get("format_version") or qcfg.get("version") or "")
     if ver not in SUPPORTED_V4_VERSIONS:
         raise ValueError(f"{cfg_path}: unsupported HI2 v4 version {ver!r}")
@@ -962,7 +1025,9 @@ def validate_v4_checkpoint(ckpt_dir: Path, log=print) -> dict:
                 if STACK_MARK_V4 in flds:
                     grp = base.rpartition(".")[2]
                     if layout != "stacked" or grp not in groups:
-                        raise ValueError(f"{sh_path}:{base}: stack contradicts config/moe_layout")
+                        raise ValueError(
+                            f"{sh_path}:{base}: stack contradicts config/moe_layout"
+                        )
                     nparts = len(groups[grp])
                     stack_count += 1
                 d = {fld: f.get_tensor(f"{base}{mark}{fld}") for fld in flds}
@@ -1044,11 +1109,22 @@ def verify_v4_checkpoint(
 
     with safe_open(ckpt_path, framework="pt", device="cpu") as f:
         keys = set(f.keys())
-        v4_bases = sorted(k[: -len(suffix_codes)] for k in keys if k.endswith(suffix_codes))
+        v4_bases = sorted(
+            k[: -len(suffix_codes)] for k in keys if k.endswith(suffix_codes)
+        )
         v4_tensor_names = set()
         for base in v4_bases:
             d = {}
-            for fld in ("codes", "code_off", "row_scale", "row_nbits", "col_scale", "cb2", "cb3", "cb4"):
+            for fld in (
+                "codes",
+                "code_off",
+                "row_scale",
+                "row_nbits",
+                "col_scale",
+                "cb2",
+                "cb3",
+                "cb4",
+            ):
                 name = f"{base}.{TENSOR_PREFIX_V4}{fld}"
                 if name in keys:
                     d[name] = f.get_tensor(name)
@@ -1067,7 +1143,9 @@ def verify_v4_checkpoint(
                 shard = src_map[k_name]
                 sf = src_files.get(shard)
                 if sf is None:
-                    sf = src_files[shard] = safe_open(src_dir / shard, framework="pt", device="cpu")
+                    sf = src_files[shard] = safe_open(
+                        src_dir / shard, framework="pt", device="cpu"
+                    )
                 got = f.get_tensor(k_name)
                 ref = sf.get_tensor(k_name)
                 if k_name in modified_dense:
@@ -1075,12 +1153,18 @@ def verify_v4_checkpoint(
                         raise ValueError(f"{k_name}: invalid QAD-modified dense tensor")
                     dense_overrides[k_name] = got
                 elif got.dtype != ref.dtype or not torch.equal(got, ref):
-                    raise ValueError(f"{k_name}: non-quantized tensor mismatch against {src_dir}")
+                    raise ValueError(
+                        f"{k_name}: non-quantized tensor mismatch against {src_dir}"
+                    )
                 non_quant_checked += 1
         finally:
             src_files.clear()
 
-    tok = AutoTokenizer.from_pretrained(ckpt_dir) if (eval_path is not None or prompts) else None
+    tok = (
+        AutoTokenizer.from_pretrained(ckpt_dir)
+        if (eval_path is not None or prompts)
+        else None
+    )
     model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=torch.float32)
     model.eval()
 
@@ -1100,7 +1184,9 @@ def verify_v4_checkpoint(
                 mod.weight.data.copy_(dequantized[ck].to(dtype=mod.weight.dtype))
                 swapped += 1
     if swapped != len(dequantized):
-        raise RuntimeError(f"swapped {swapped} modules != {len(dequantized)} disk v4 tensors")
+        raise RuntimeError(
+            f"swapped {swapped} modules != {len(dequantized)} disk v4 tensors"
+        )
     for k_name, val in dense_overrides.items():
         try:
             prm = model.get_parameter(k_name)
@@ -1135,7 +1221,9 @@ def verify_v4_checkpoint(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Export and verify an HI2 v4.0 checkpoint (CPU)")
+    ap = argparse.ArgumentParser(
+        description="Export and verify an HI2 v4.0 checkpoint (CPU)"
+    )
     ap.add_argument("--src", type=Path, required=True)
     ap.add_argument("--dst", type=Path, required=True)
     ap.add_argument("--target-bpw", type=float, default=3.5)
@@ -1144,7 +1232,9 @@ def main() -> None:
     ap.add_argument("--eval", type=Path, default=None)
     ap.add_argument("--eval-seqs", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=512)
-    ap.add_argument("--codebook", choices=("gauss_lm", "uniform_sym"), default="gauss_lm")
+    ap.add_argument(
+        "--codebook", choices=("gauss_lm", "uniform_sym"), default="gauss_lm"
+    )
     ap.add_argument("--smooth", type=float, default=0.0)
     ap.add_argument("--damp", type=float, default=0.01)
     args = ap.parse_args()

@@ -35,19 +35,29 @@ def test_sign_hash_matches_tfq_pw_sgn():
 
 def test_fwht_ortho_equals_the_matrix():
     for n in (2, 4, 8, 128):
-        x = torch.randn(3, n, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        x = torch.randn(
+            3, n, dtype=torch.float64, generator=torch.Generator().manual_seed(0)
+        )
         assert torch.allclose(fwht_ortho(x), x @ hadamard(n), atol=1e-12)
         assert torch.allclose(fwht_ortho(x, axis=1), x @ hadamard(n), atol=1e-12)
-    assert torch.allclose(fwht(torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64)),
-                          torch.tensor([10.0, -2.0, -4.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(
+        fwht(torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64)),
+        torch.tensor([10.0, -2.0, -4.0, 0.0], dtype=torch.float64),
+    )
     assert math.isclose(float(hadamard(16).abs().sum()), 64.0, rel_tol=1e-12)
 
 
 def test_rot_2d_is_orthogonal_and_matches_the_three_factor_form():
-    w = torch.randn(256, 384, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
-    v = torch.randn(256, 384, dtype=torch.float64, generator=torch.Generator().manual_seed(5))
+    w = torch.randn(
+        256, 384, dtype=torch.float64, generator=torch.Generator().manual_seed(1)
+    )
+    v = torch.randn(
+        256, 384, dtype=torch.float64, generator=torch.Generator().manual_seed(5)
+    )
     # orthogonal: the inner product survives (this is why the transform is invertible)
-    assert float((rot_2d(w) * rot_2d(v)).sum()) == pytest.approx(float((w * v).sum()), rel=1e-12)
+    assert float((rot_2d(w) * rot_2d(v)).sum()) == pytest.approx(
+        float((w * v).sum()), rel=1e-12
+    )
     # it is NOT an involution (H and D do not commute); the round trip is via
     # rot_activation / unrot_output, which the next test covers
     assert not torch.allclose(rot_2d(rot_2d(w)), w)
@@ -60,7 +70,9 @@ def test_rot_2d_is_orthogonal_and_matches_the_three_factor_form():
 
 
 def test_activation_and_output_round_trip_a_linear():
-    w = torch.randn(256, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    w = torch.randn(
+        256, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(2)
+    )
     x = torch.randn(4, 256, dtype=torch.float64)
     ref = x @ w.T
     got = unrot_output(rot_activation(x) @ rot_2d(w).T)
@@ -123,7 +135,11 @@ def test_quantize_tile_gauss_stays_on_the_codebook_and_improves_with_bits():
         spread = sc.repeat_interleave(TILE, -2).repeat_interleave(TILE, -1)
         # every dequantised value is exactly level * sigma (no clipping, no drift)
         ratio = (deq.to(torch.float64) / spread).flatten()
-        assert torch.isclose(ratio.unsqueeze(1), lv.unsqueeze(0), atol=1e-9).any(dim=1).all()
+        assert (
+            torch.isclose(ratio.unsqueeze(1), lv.unsqueeze(0), atol=1e-9)
+            .any(dim=1)
+            .all()
+        )
         err = (deq - w).abs()
         assert torch.isfinite(err).all()
         rms = float(err.pow(2).mean().sqrt())
@@ -143,13 +159,17 @@ def test_rejects_non_tile_shapes(shape):
 
 def test_gauss_levels_match_true_lloyd_max():
     lv2 = gauss_levels(2)
-    want2 = torch.tensor([-1.5104176, -0.4527800, 0.4527800, 1.5104176], dtype=torch.float64)
+    want2 = torch.tensor(
+        [-1.5104176, -0.4527800, 0.4527800, 1.5104176], dtype=torch.float64
+    )
     assert torch.allclose(lv2, want2, atol=1e-4)
     lv4 = gauss_levels(4)
     assert float(lv4[-1]) == pytest.approx(2.7326, abs=1e-3)
     assert float(lv4[0]) == pytest.approx(-2.7326, abs=1e-3)
 
-    z = torch.randn(100_000, dtype=torch.float64, generator=torch.Generator().manual_seed(7))
+    z = torch.randn(
+        100_000, dtype=torch.float64, generator=torch.Generator().manual_seed(7)
+    )
     for bits, max_mse in ((2, 0.125), (4, 0.011)):
         lv = gauss_levels(bits)
         idx = torch.bucketize(z, (lv[:-1] + lv[1:]) / 2.0)
@@ -158,10 +178,18 @@ def test_gauss_levels_match_true_lloyd_max():
 
 
 def test_rot_1d_orthogonality_round_trip_and_offsets():
-    w = torch.randn(192, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(9))
-    v = torch.randn(192, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(10))
-    assert float((rot_1d(w) * rot_1d(v)).sum()) == pytest.approx(float((w * v).sum()), rel=1e-12)
-    x = torch.randn(5, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+    w = torch.randn(
+        192, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(9)
+    )
+    v = torch.randn(
+        192, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(10)
+    )
+    assert float((rot_1d(w) * rot_1d(v)).sum()) == pytest.approx(
+        float((w * v).sum()), rel=1e-12
+    )
+    x = torch.randn(
+        5, 256, dtype=torch.float64, generator=torch.Generator().manual_seed(11)
+    )
     assert torch.allclose(rot_activation(x) @ rot_1d(w).T, x @ w.T, atol=1e-9)
     full = rot_1d(w)
     shard = rot_1d(w[:, 128:256], col_off=128)
@@ -169,7 +197,9 @@ def test_rot_1d_orthogonality_round_trip_and_offsets():
     with pytest.raises(ValueError):
         rot_1d(torch.zeros(128, 100))
     assert torch.allclose(unrot_1d(rot_1d(w, col_off=128), col_off=128), w, atol=1e-12)
-    assert torch.allclose(rot_activation(x[:, 128:], col_off=128), rot_activation(x)[:, 128:], atol=1e-12)
+    assert torch.allclose(
+        rot_activation(x[:, 128:], col_off=128), rot_activation(x)[:, 128:], atol=1e-12
+    )
     with pytest.raises(ValueError):
         unrot_1d(torch.zeros(128, 100))
 

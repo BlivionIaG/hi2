@@ -25,7 +25,13 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from hi2.allocate import allocate_global
-from hi2.calibrate import ALL_CANDIDATES, Config, EncodeRequest, build_table, encode_many, smoothing_scale
+from hi2.calibrate import (
+    ALL_CANDIDATES,
+    Config,
+    EncodeRequest,
+    build_table,
+    encode_many,
+)
 from hi2.checkpoint import DEFAULT_EXCLUDE, is_eligible
 from hi2.encode_v4 import (
     TensorTableV4,
@@ -55,7 +61,9 @@ DEFAULT_CALIB = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/calib.txt"
 DEFAULT_EVAL = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_wiki.txt"
 
 
-def _load_token_windows(path: Path, tokenizer, n_seq: int, seq_len: int) -> torch.Tensor:
+def _load_token_windows(
+    path: Path, tokenizer, n_seq: int, seq_len: int
+) -> torch.Tensor:
     text = path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     need = n_seq * seq_len
@@ -126,7 +134,9 @@ def _collect_stats_and_teacher(
 
         return hook
 
-    handles = [mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig]
+    handles = [
+        mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig
+    ]
     for b in range(calib_ids.shape[0]):
         model(calib_ids[b : b + 1])
         if recording_groups:
@@ -157,7 +167,14 @@ def _collect_stats_and_teacher(
         teacher_log_probs.append(lp.cpu())
         teacher_argmax.append(logits.argmax(dim=-1).cpu())
     fp32_ppl = math.exp(nll_sum / tok_count)
-    return col_stats, hess_stats, name_to_gid, teacher_log_probs, teacher_argmax, fp32_ppl
+    return (
+        col_stats,
+        hess_stats,
+        name_to_gid,
+        teacher_log_probs,
+        teacher_argmax,
+        fp32_ppl,
+    )
 
 
 @torch.no_grad()
@@ -211,7 +228,10 @@ def _apply_dequant_v32(orig_weights, mods, quant_tensors: dict[str, HI2Tensor]):
             nb_counts[nb] += int((qt.row_nbits == nb).sum())
         tot_rows += r
     return {
-        "modeled_bpw": sum(_tensor_bpw_v32(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_tensors.values())
+        "modeled_bpw": sum(
+            _tensor_bpw_v32(qt) * (qt.shape[0] * qt.shape[1])
+            for qt in quant_tensors.values()
+        )
         / total_w,
         "actual_bytes": total_bytes,
         "actual_bpw": (total_bytes * 8.0) / total_w,
@@ -234,7 +254,10 @@ def _apply_dequant_v4(orig_weights, mods, quant_tensors: dict[str, HI2V4Tensor])
             nb_counts[nb] += int((qt.row_nbits == nb).sum())
         tot_rows += r
     return {
-        "modeled_bpw": sum(tensor_bpw_v4(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_tensors.values())
+        "modeled_bpw": sum(
+            tensor_bpw_v4(qt) * (qt.shape[0] * qt.shape[1])
+            for qt in quant_tensors.values()
+        )
         / total_w,
         "actual_bytes": total_bytes,
         "actual_bpw": (total_bytes * 8.0) / total_w,
@@ -318,7 +341,9 @@ def _run_v4_family(
     t0 = time.time()
     # Precompute smoothed/rotated weights, diag, and optional GPTQ inverse factors once per group.
     factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    prepared: dict[str, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]] = {}
+    prepared: dict[
+        str, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]
+    ] = {}
     tables: dict[str, TensorTableV4] = {}
     cached_gptq: dict[tuple[str, int], object] = {}
 
@@ -349,8 +374,10 @@ def _run_v4_family(
             n_tok = 0
 
         prepared[name] = (w_rot, cs16, d, u)
-        sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in candidates])
-        energy = float((d * (w_rot ** 2)).sum())
+        sses = torch.stack(
+            [encode_rows_v4(w_rot, d, nb, codebook).sse for nb in candidates]
+        )
+        energy = float((d * (w_rot**2)).sum())
         tables[name] = TensorTableV4(
             name=name,
             shape=(r, k),
@@ -381,7 +408,9 @@ def _run_v4_family(
         for name, (w_rot, cs16, _d, _u) in prepared.items():
             r, k = w_rot.shape
             picks = alloc.picks[name]
-            row_nbits = torch.tensor([candidates[i] for i in picks.tolist()], dtype=torch.uint8)
+            row_nbits = torch.tensor(
+                [candidates[i] for i in picks.tolist()], dtype=torch.uint8
+            )
             pieces = []
             for ci, nb in enumerate(candidates):
                 rows = (picks == ci).nonzero().flatten()
@@ -431,11 +460,14 @@ def main() -> None:
     mods = dict(elig)
     orig_weights = {n: m.weight.detach().clone() for n, m in elig}
     total_weights = sum(w.numel() for w in orig_weights.values())
-    print(f"model={args.model.name} eligible={len(elig)} linear_weights={total_weights:,}", flush=True)
+    print(
+        f"model={args.model.name} eligible={len(elig)} linear_weights={total_weights:,}",
+        flush=True,
+    )
 
     t0 = time.time()
-    col_stats, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl = _collect_stats_and_teacher(
-        model, elig, calib_ids, eval_ids
+    col_stats, hess_stats, name_to_gid, t_lp, t_arg, fp32_ppl = (
+        _collect_stats_and_teacher(model, elig, calib_ids, eval_ids)
     )
     print(f"teacher fp32 ppl={fp32_ppl:.4f} (prep {time.time() - t0:.1f}s)", flush=True)
 
@@ -445,7 +477,9 @@ def main() -> None:
 
     runs = []
 
-    def evaluate_family(label: str, family_map: dict[float, tuple[dict, float]], is_v4: bool):
+    def evaluate_family(
+        label: str, family_map: dict[float, tuple[dict, float]], is_v4: bool
+    ):
         for target, (qmap, q_sec) in family_map.items():
             stats = (
                 _apply_dequant_v4(orig_weights, mods, qmap)
@@ -477,21 +511,55 @@ def main() -> None:
         evaluate_family(
             f"v32_df_{args.effort}",
             _run_v32_family(
-                orig_weights, mods, None, None, name_to_gid, ALL_CANDIDATES, 0.0, "nearest", df_targets, ex, effort=args.effort
+                orig_weights,
+                mods,
+                None,
+                None,
+                name_to_gid,
+                ALL_CANDIDATES,
+                0.0,
+                "nearest",
+                df_targets,
+                ex,
+                effort=args.effort,
             ),
             is_v4=False,
         )
         evaluate_family(
             f"v32_gptq_{args.effort}_r0",
             _run_v32_family(
-                orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort, refine_passes=0, tables_cache=cal_cache
+                orig_weights,
+                mods,
+                col_stats,
+                hess_stats,
+                name_to_gid,
+                ALL_CANDIDATES,
+                0.5,
+                "gptq",
+                cal_targets,
+                ex,
+                effort=args.effort,
+                refine_passes=0,
+                tables_cache=cal_cache,
             ),
             is_v4=False,
         )
         evaluate_family(
             f"v32_gptq_{args.effort}_r2",
             _run_v32_family(
-                orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort, refine_passes=2, tables_cache=cal_cache
+                orig_weights,
+                mods,
+                col_stats,
+                hess_stats,
+                name_to_gid,
+                ALL_CANDIDATES,
+                0.5,
+                "gptq",
+                cal_targets,
+                ex,
+                effort=args.effort,
+                refine_passes=2,
+                tables_cache=cal_cache,
             ),
             is_v4=False,
         )
@@ -499,54 +567,153 @@ def main() -> None:
         # 1. Data-free paths (#119 Idea 2)
         evaluate_family(
             "v32_df",
-            _run_v32_family(orig_weights, mods, None, None, name_to_gid, ALL_CANDIDATES, 0.0, "nearest", df_targets, ex, effort=args.effort),
+            _run_v32_family(
+                orig_weights,
+                mods,
+                None,
+                None,
+                name_to_gid,
+                ALL_CANDIDATES,
+                0.0,
+                "nearest",
+                df_targets,
+                ex,
+                effort=args.effort,
+            ),
             is_v4=False,
         )
         evaluate_family(
             "v4_df_lm_24",
-            _run_v4_family(orig_weights, None, name_to_gid, [2, 4], "gauss_lm", 0.0, False, df_targets),
+            _run_v4_family(
+                orig_weights,
+                None,
+                name_to_gid,
+                [2, 4],
+                "gauss_lm",
+                0.0,
+                False,
+                df_targets,
+            ),
             is_v4=True,
         )
         evaluate_family(
             "v4_df_lm_234",
-            _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, False, df_targets),
+            _run_v4_family(
+                orig_weights,
+                None,
+                name_to_gid,
+                [2, 3, 4],
+                "gauss_lm",
+                0.0,
+                False,
+                df_targets,
+            ),
             is_v4=True,
         )
         evaluate_family(
             "v4_df_uni_234",
-            _run_v4_family(orig_weights, None, name_to_gid, [2, 3, 4], "uniform_sym", 0.0, False, df_targets),
+            _run_v4_family(
+                orig_weights,
+                None,
+                name_to_gid,
+                [2, 3, 4],
+                "uniform_sym",
+                0.0,
+                False,
+                df_targets,
+            ),
             is_v4=True,
         )
 
         # 2. Calibrated + GPTQ paths (#107, #108, #111, #112, #119)
         evaluate_family(
             "v32_gptq",
-            _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES, 0.5, "gptq", cal_targets, ex, effort=args.effort),
+            _run_v32_family(
+                orig_weights,
+                mods,
+                col_stats,
+                hess_stats,
+                name_to_gid,
+                ALL_CANDIDATES,
+                0.5,
+                "gptq",
+                cal_targets,
+                ex,
+                effort=args.effort,
+            ),
             is_v4=False,
         )
         evaluate_family(
             "v32_b128_gptq",
-            _run_v32_family(orig_weights, mods, col_stats, hess_stats, name_to_gid, ALL_CANDIDATES + [(2, 128), (4, 128)], 0.5, "gptq", cal_targets, ex, effort=args.effort),
+            _run_v32_family(
+                orig_weights,
+                mods,
+                col_stats,
+                hess_stats,
+                name_to_gid,
+                ALL_CANDIDATES + [(2, 128), (4, 128)],
+                0.5,
+                "gptq",
+                cal_targets,
+                ex,
+                effort=args.effort,
+            ),
             is_v4=False,
         )
         evaluate_family(
             "v4_gptq_lm_24_s05",
-            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 4], "gauss_lm", 0.5, True, cal_targets),
+            _run_v4_family(
+                orig_weights,
+                hess_stats,
+                name_to_gid,
+                [2, 4],
+                "gauss_lm",
+                0.5,
+                True,
+                cal_targets,
+            ),
             is_v4=True,
         )
         evaluate_family(
             "v4_gptq_lm_234_s05",
-            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.5, True, cal_targets),
+            _run_v4_family(
+                orig_weights,
+                hess_stats,
+                name_to_gid,
+                [2, 3, 4],
+                "gauss_lm",
+                0.5,
+                True,
+                cal_targets,
+            ),
             is_v4=True,
         )
         evaluate_family(
             "v4_gptq_lm_234_s00",
-            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "gauss_lm", 0.0, True, cal_targets),
+            _run_v4_family(
+                orig_weights,
+                hess_stats,
+                name_to_gid,
+                [2, 3, 4],
+                "gauss_lm",
+                0.0,
+                True,
+                cal_targets,
+            ),
             is_v4=True,
         )
         evaluate_family(
             "v4_gptq_uni_234_s05",
-            _run_v4_family(orig_weights, hess_stats, name_to_gid, [2, 3, 4], "uniform_sym", 0.5, True, cal_targets),
+            _run_v4_family(
+                orig_weights,
+                hess_stats,
+                name_to_gid,
+                [2, 3, 4],
+                "uniform_sym",
+                0.5,
+                True,
+                cal_targets,
+            ),
             is_v4=True,
         )
 

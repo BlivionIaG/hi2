@@ -135,11 +135,19 @@ def main() -> None:
     if args.teacher_cache and args.teacher_cache.exists():
         teacher_cache = torch.load(args.teacher_cache, weights_only=False)
         teacher_text = {
-            k: {"fp32_ppl": v[2], "ppl": v[2], "ppl_ratio": 1.0, "kl_nats": 0.0, "top1": 1.0}
+            k: {
+                "fp32_ppl": v[2],
+                "ppl": v[2],
+                "ppl_ratio": 1.0,
+                "kl_nats": 0.0,
+                "top1": 1.0,
+            }
             for k, v in teacher_cache.items()
         }
     else:
-        m_ref = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(dev)
+        m_ref = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=torch.float32
+        ).to(dev)
         m_ref.eval()
         teacher_text, teacher_cache = es.eval_text_sets(
             m_ref, text_sets, dev, teacher_cache=None, batch_size=args.text_batch_size
@@ -153,7 +161,13 @@ def main() -> None:
     ptq_rec = torch.load(args.ptq_ckpt, weights_only=False)
     ptq_map: dict[str, HI2V4Tensor] = dict(ptq_rec["tensors"])
     ev_ptq = _score_overlay(
-        args.model, ptq_map, {}, text_sets, teacher_cache, dev, batch_size=args.text_batch_size
+        args.model,
+        ptq_map,
+        {},
+        text_sets,
+        teacher_cache,
+        dev,
+        batch_size=args.text_batch_size,
     )
     print(_fmt("v41 PTQ", ev_ptq), flush=True)
 
@@ -206,7 +220,10 @@ def main() -> None:
             if src_f.exists() and not dst_f.exists():
                 shutil.copy2(src_f, dst_f)
                 copied += 1
-        print(f"Reused {copied} prefix layer checkpoints from {args.reuse_prefix_dir}", flush=True)
+        print(
+            f"Reused {copied} prefix layer checkpoints from {args.reuse_prefix_dir}",
+            flush=True,
+        )
 
     tq0 = time.time()
     q_res = qad_layerwise_v4(
@@ -230,7 +247,13 @@ def main() -> None:
     lw_dense = dict(q_res.dense)
     torch.save({"tensors": lw_map, "dense": lw_dense}, qad_work / "final_kl.pt")
     ev_lw = _score_overlay(
-        args.model, lw_map, lw_dense, text_sets, teacher_cache, dev, batch_size=args.text_batch_size
+        args.model,
+        lw_map,
+        lw_dense,
+        text_sets,
+        teacher_cache,
+        dev,
+        batch_size=args.text_batch_size,
     )
     print(_fmt("v41 QAD-LW", ev_lw, qad_lw_sec), flush=True)
 
@@ -266,7 +289,13 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     ev_fk = _score_overlay(
-        args.model, fk_map, fk_dense, text_sets, teacher_cache, dev, batch_size=args.text_batch_size
+        args.model,
+        fk_map,
+        fk_dense,
+        text_sets,
+        teacher_cache,
+        dev,
+        batch_size=args.text_batch_size,
     )
     print(_fmt("v41 Final-KL", ev_fk, final_kl_sec), flush=True)
 
@@ -312,9 +341,7 @@ def main() -> None:
         "final_kl": ev_fk,
         "qad_layers": q_res.layers,
         "final_kl_info": {
-            k: v
-            for k, v in fk_info.items()
-            if k not in ("evals", "steps_log")
+            k: v for k, v in fk_info.items() if k not in ("evals", "steps_log")
         },
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)

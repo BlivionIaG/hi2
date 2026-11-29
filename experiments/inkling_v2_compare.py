@@ -114,7 +114,7 @@ def _pair_rows(old_doc: dict, new_doc: dict, limit: int = 0) -> dict:
 
 def _pool_rows(rows: dict, field: str) -> dict:
     groups: dict[str, list[dict]] = {}
-    for key, row in rows.items():
+    for _key, row in rows.items():
         groups.setdefault(str(row[field]), []).append(row)
     out = {}
     for name, items in sorted(groups.items()):
@@ -126,13 +126,9 @@ def _pool_rows(rows: dict, field: str) -> dict:
             sets=sorted(k for k, r in rows.items() if r[field] == name),
             old_top1=sum((i["old_top1"] or 0.0) * i["windows"] for i in items) / n,
             new_top1=sum((i["new_top1"] or 0.0) * i["windows"] for i in items) / n,
-            old_ppl_ratio=sum(
-                (i["old_ppl_ratio"] or 1.0) * i["windows"] for i in items
-            )
+            old_ppl_ratio=sum((i["old_ppl_ratio"] or 1.0) * i["windows"] for i in items)
             / n,
-            new_ppl_ratio=sum(
-                (i["new_ppl_ratio"] or 1.0) * i["windows"] for i in items
-            )
+            new_ppl_ratio=sum((i["new_ppl_ratio"] or 1.0) * i["windows"] for i in items)
             / n,
             worst=sorted(
                 [
@@ -176,7 +172,11 @@ def compare(
         }
         for name, d in categories.items()
     }
-    ood = _pair_rows(old_ood, new_ood) if old_ood is not None and new_ood is not None else None
+    ood = (
+        _pair_rows(old_ood, new_ood)
+        if old_ood is not None and new_ood is not None
+        else None
+    )
     return {
         "sets": held,
         "pooled": pooled,

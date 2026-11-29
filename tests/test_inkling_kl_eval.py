@@ -1054,9 +1054,7 @@ def test_a_directory_of_v2_sets_is_read_from_the_manifest(kl, tmp_path):
         kl.load_eval_set(root, "heldout")
 
 
-def test_a_directory_scores_every_set_at_its_own_length(
-    kl, tiny, students, tmp_path
-):
+def test_a_directory_scores_every_set_at_its_own_length(kl, tiny, students, tmp_path):
     root = tmp_path / "sets"
     root.mkdir()
     rng = np.random.default_rng(7)
@@ -1076,21 +1074,35 @@ def test_a_directory_scores_every_set_at_its_own_length(
         }
     (root / "manifest.json").write_text(
         json.dumps(
-            {"schema": "hi2.inkling-calib-v2/1", "ok": True, "gates": {}, "files": files}
+            {
+                "schema": "hi2.inkling-calib-v2/1",
+                "ok": True,
+                "gates": {},
+                "files": files,
+            }
         )
     )
     out = tmp_path / "kl_sets.json"
     code = kl.main(
         [
-            "--src", str(tiny),
-            "--dst", str(students["fine"]),
-            "--ids", str(root),
-            "--devices", "cpu",
-            "--compute-dtype", "float32",
-            "--batch-windows", "1",
-            "--position-buckets", "0-2,2-",
-            "--groups", "none",
-            "--out", str(out),
+            "--src",
+            str(tiny),
+            "--dst",
+            str(students["fine"]),
+            "--ids",
+            str(root),
+            "--devices",
+            "cpu",
+            "--compute-dtype",
+            "float32",
+            "--batch-windows",
+            "1",
+            "--position-buckets",
+            "0-2,2-",
+            "--groups",
+            "none",
+            "--out",
+            str(out),
         ]
     )
     assert code == 0

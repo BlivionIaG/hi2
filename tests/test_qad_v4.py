@@ -47,7 +47,12 @@ def _ptq_v4(
     col_scale = None
     if smooth > 0:
         d = hs.mean().diagonal().float().clamp_min(1e-12)
-        col_scale = (d / d.log().mean().exp()).pow(smooth / 2.0).clamp(0.05, 20.0).to(torch.float16)
+        col_scale = (
+            (d / d.log().mean().exp())
+            .pow(smooth / 2.0)
+            .clamp(0.05, 20.0)
+            .to(torch.float16)
+        )
     row_nbits = torch.tensor([2, 3, 4] * (r // 3 + 1), dtype=torch.uint8)[:r]
     return quantize_linear_v4(
         w,
@@ -146,12 +151,20 @@ def test_qad_v4_layerwise_reduces_output_error_vs_ptq():
     t_up = _ptq_v4(layer.up.weight.detach(), xc, use_gptq=True)
     t_dn = _ptq_v4(layer.down.weight.detach(), F.silu(layer.up(xc)), use_gptq=True)
     fq = {
-        "up": FakeQuantLinearV4(layer.up.weight.detach(), t_up, init="weights", units="step"),
-        "down": FakeQuantLinearV4(layer.down.weight.detach(), t_dn, init="weights", units="step"),
+        "up": FakeQuantLinearV4(
+            layer.up.weight.detach(), t_up, init="weights", units="step"
+        ),
+        "down": FakeQuantLinearV4(
+            layer.down.weight.detach(), t_dn, init="weights", units="step"
+        ),
     }
     fb = {
-        "up": FakeQuantLinearV4(dequantize_v4(t_up).float(), t_up, init="ptq", units="abs"),
-        "down": FakeQuantLinearV4(dequantize_v4(t_dn).float(), t_dn, init="ptq", units="abs"),
+        "up": FakeQuantLinearV4(
+            dequantize_v4(t_up).float(), t_up, init="ptq", units="abs"
+        ),
+        "down": FakeQuantLinearV4(
+            dequantize_v4(t_dn).float(), t_dn, init="ptq", units="abs"
+        ),
     }
     qc = make_config(
         "default",
@@ -172,7 +185,7 @@ def test_qad_v4_layerwise_reduces_output_error_vs_ptq():
     )
     assert info["val_after"] < info["val_before"]
     assert info["kept"] in ("best", "trained")
-    for name, mod in fq.items():
+    for _name, mod in fq.items():
         t = mod.export()
         assert (dequantize_v4(t).float() - mod().detach()).abs().max() <= 1e-4
 
@@ -186,7 +199,7 @@ def test_scale_linear_v4_exact_parity_and_gradients():
     ref = F.linear(xb, dequantize_v4(t0).float(), bias)
     got = sl(xb)
     assert (got - ref).abs().max() <= 1e-5 * ref.abs().max().clamp_min(1.0)
-    (got ** 2).mean().backward()
+    (got**2).mean().backward()
     for p in sl.scale_mult:
         assert p.grad is not None and torch.isfinite(p.grad).all()
     assert sum(p.grad.abs().sum() for p in sl.scale_mult) > 0
@@ -197,7 +210,9 @@ def test_scale_linear_v4_exact_parity_and_gradients():
     t1 = sl.export()
     assert torch.equal(t1.codes, t0.codes)
     ref2 = F.linear(xb, dequantize_v4(t1).float(), bias)
-    assert (sl(xb).detach() - ref2).abs().max() <= 1e-5 * ref2.abs().max().clamp_min(1.0)
+    assert (sl(xb).detach() - ref2).abs().max() <= 1e-5 * ref2.abs().max().clamp_min(
+        1.0
+    )
 
 
 class _RMSNorm(nn.Module):
@@ -229,7 +244,9 @@ class _TinyLM(nn.Module):
         torch.manual_seed(11)
         self.embed = nn.Embedding(vocab, dim)
         self.model = nn.Module()
-        self.model.layers = nn.ModuleList([_TinyBlock(dim, 256, 1), _TinyBlock(dim, 256, 3)])
+        self.model.layers = nn.ModuleList(
+            [_TinyBlock(dim, 256, 1), _TinyBlock(dim, 256, 3)]
+        )
         self.model.norm = _RMSNorm(dim)
         self.lm_head = nn.Linear(dim, vocab, bias=False)
 
@@ -251,8 +268,12 @@ def test_final_kl_v4_reduces_kl_on_tiny_lm():
     xh = torch.randn(128, 256) * 0.3
     tensors = {}
     for li, lay in enumerate(lm.model.layers):
-        tensors[f"model.layers.{li}.up.weight"] = _ptq_v4(lay.up.weight.detach(), x, use_gptq=False)
-        tensors[f"model.layers.{li}.down.weight"] = _ptq_v4(lay.down.weight.detach(), xh, use_gptq=False)
+        tensors[f"model.layers.{li}.up.weight"] = _ptq_v4(
+            lay.up.weight.detach(), x, use_gptq=False
+        )
+        tensors[f"model.layers.{li}.down.weight"] = _ptq_v4(
+            lay.down.weight.detach(), xh, use_gptq=False
+        )
 
     qc = make_config(
         "default",
@@ -299,8 +320,17 @@ def test_v41_fake_quant_trainable_codebook_and_col_scale():
     loss = (fq() - w).pow(2).mean()
     loss.backward()
     assert fq.latent.grad is not None and fq.latent.grad.abs().sum() > 0
-    assert fq.cs_mult is not None and fq.cs_mult.grad is not None and fq.cs_mult.grad.abs().sum() > 0
-    assert all(g.cb_param is not None and g.cb_param.grad is not None and g.cb_param.grad.abs().sum() > 0 for g in fq.groups)
+    assert (
+        fq.cs_mult is not None
+        and fq.cs_mult.grad is not None
+        and fq.cs_mult.grad.abs().sum() > 0
+    )
+    assert all(
+        g.cb_param is not None
+        and g.cb_param.grad is not None
+        and g.cb_param.grad.abs().sum() > 0
+        for g in fq.groups
+    )
 
     opt = torch.optim.AdamW(fq.param_groups()[1], lr=2e-2)
     opt.step()
@@ -330,7 +360,7 @@ def test_v41_final_kl_codebooks_col_scale_and_code_flips():
     ref = F.linear(x[:16], dequantize_v4(t0).float())
     got = sl(x[:16])
     assert (got - ref).abs().max() <= 1e-5 * ref.abs().max().clamp_min(1.0)
-    (got ** 2).mean().backward()
+    (got**2).mean().backward()
     assert sl.cs_mult is not None and sl.cs_mult.grad.abs().sum() > 0
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in sl.cb_params)
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in sl.code_delta)
@@ -341,12 +371,23 @@ def test_v41_final_kl_codebooks_col_scale_and_code_flips():
     xh = torch.randn(128, 256) * 0.3
     tensors = {}
     for li, lay in enumerate(lm.model.layers):
-        tensors[f"model.layers.{li}.up.weight"] = _ptq_v4(lay.up.weight.detach(), xt, use_gptq=False, smooth=0.5)
-        tensors[f"model.layers.{li}.down.weight"] = _ptq_v4(lay.down.weight.detach(), xh, use_gptq=False, smooth=0.5)
+        tensors[f"model.layers.{li}.up.weight"] = _ptq_v4(
+            lay.up.weight.detach(), xt, use_gptq=False, smooth=0.5
+        )
+        tensors[f"model.layers.{li}.down.weight"] = _ptq_v4(
+            lay.down.weight.detach(), xh, use_gptq=False, smooth=0.5
+        )
 
     qc = make_config(
         "default",
-        {"final_kl": 12, "final_batch": 2, "final_lr_p": 0.05, "final_lr_norm": 1e-3, "final_evals": 3, "seed": 0},
+        {
+            "final_kl": 12,
+            "final_batch": 2,
+            "final_lr_p": 0.05,
+            "final_lr_norm": 1e-3,
+            "final_evals": 3,
+            "seed": 0,
+        },
     )
     opts_lm = V4QadOptions(
         train_codebook=True,

@@ -238,7 +238,11 @@ def estimate_seconds(
     if n_layers <= 0 or total == 0:
         return 0.0, n_layers
     per_layer = total / n_layers
-    step = _STEP_S * (per_layer / _STEP_P) ** _STEP_EXP * (qc.batch * qc.accum * seq_len / 8192)
+    step = (
+        _STEP_S
+        * (per_layer / _STEP_P) ** _STEP_EXP
+        * (qc.batch * qc.accum * seq_len / 8192)
+    )
     steps = qc.steps * min(qc.budget, 1.0) * len(parse_layers(qc.layers, n_layers))
     sec = step * steps * _OVERHEAD
     return (sec if gpu else 30 * sec), n_layers
@@ -529,7 +533,9 @@ def _parallel_step(w, wd, batch, xs, ys, workers, dtype=torch.float32):
         wk = (
             wd
             if k == 0
-            else {a: stager.to_device(v.detach(), dev, dtype=dtype) for a, v in w.items()}
+            else {
+                a: stager.to_device(v.detach(), dev, dtype=dtype) for a, v in w.items()
+            }
         )
         if k:
             for v in wk.values():
@@ -799,12 +805,8 @@ def train_layer(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_scale)
     g = torch.Generator().manual_seed(qc.seed)
     if groups is not None and len(groups) != len(xs):
-        raise ValueError(
-            f"groups has {len(groups)} entries for {len(xs)} samples"
-        )
-    gb = (
-        _GroupBatches(groups, qc.batch, g, train_idx) if groups is not None else None
-    )
+        raise ValueError(f"groups has {len(groups)} entries for {len(xs)} samples")
+    gb = _GroupBatches(groups, qc.batch, g, train_idx) if groups is not None else None
     order: list[int] = []
     every = qc.eval_every or max(1, n_steps // max(1, qc.evals))
     trace = [(0, None, loss0)]
@@ -817,9 +819,7 @@ def train_layer(
         if gb is not None:
             batches = [gb.next() for _ in range(accum)]
         else:
-            batches, order = _sample_batches(
-                order, qc.batch, accum, train_idx, g
-            )
+            batches, order = _sample_batches(order, qc.batch, accum, train_idx, g)
         total_n = sum(len(b) for b in batches)
         w = weights()
         # the detached copies are the leaves the backward writes into: the rounding of the
@@ -850,9 +850,7 @@ def train_layer(
                     v.grad = None
         if not reps:
             names = [k for k in w if wd[k].grad is not None]
-            torch.autograd.backward(
-                [w[k] for k in names], [wd[k].grad for k in names]
-            )
+            torch.autograd.backward([w[k] for k in names], [wd[k].grad for k in names])
         else:
             torch.autograd.backward(list(w.values()), grads)
         # Global gradient norm of the trained tensors (latents, ladder parameters, norms)
@@ -874,9 +872,7 @@ def train_layer(
         for m in fq.values():
             m.project()
         train_loss = tot
-        step_trace.append(
-            {"step": step + 1, "train": tot, "grad_norm": grad_norm}
-        )
+        step_trace.append({"step": step + 1, "train": tot, "grad_norm": grad_norm})
         if (step + 1) % every == 0 or step + 1 == n_steps:
             prev = trace[-1][2]
             vl = val_loss()

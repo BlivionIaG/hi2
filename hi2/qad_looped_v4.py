@@ -49,7 +49,6 @@ from .format_v4 import (
 )
 from .inkling_source import (
     HF_PREFIX,
-    PROJECTIONS,
     STALE_FILES,
     carry_vision,
     expert_name,
@@ -85,15 +84,21 @@ class ScaleWeightAdapterV4(nn.Module):
         self,
         t0: HI2V4Tensor,
         v4_opts: V4QadOptions | None = None,
-        shared_cs_owner: "ScaleWeightAdapterV4 | None" = None,
+        shared_cs_owner: ScaleWeightAdapterV4 | None = None,
     ):
         super().__init__()
         opts = v4_opts or v41_default_options()
-        inner_t = dataclasses.replace(t0, col_scale=None) if shared_cs_owner is not None else t0
+        inner_t = (
+            dataclasses.replace(t0, col_scale=None)
+            if shared_cs_owner is not None
+            else t0
+        )
         inner_opts = dataclasses.replace(
             opts,
             final_code_flips=False,
-            train_col_scale=False if shared_cs_owner is not None else opts.train_col_scale,
+            train_col_scale=False
+            if shared_cs_owner is not None
+            else opts.train_col_scale,
         )
         self.inner = ScaleLinearV4(inner_t, bias=None, v4_opts=inner_opts)
         # Keep non-Module list reference so nn.Module never registers owner as a submodule.
@@ -128,7 +133,11 @@ class ScaleWeightAdapterV4(nn.Module):
     def export(self, stager: PinnedWindow | None = None) -> HI2V4Tensor:
         t = self.inner.export(stager=stager)
         if self._cs_owner:
-            to_host = (lambda x: stager.to_host(x)) if stager is not None else (lambda x: x.cpu())
+            to_host = (
+                (lambda x: stager.to_host(x))
+                if stager is not None
+                else (lambda x: x.cpu())
+            )
             cs_q, _ = self._cs_owner[0].inner._col_scale(grad=False)
             t = dataclasses.replace(t, col_scale=to_host(cs_q.to(torch.float16)))
         return t
@@ -144,10 +153,14 @@ class SharedFakeQuantV4(FakeQuantLinearV4):
         init: str = "ptq",
         units: str = "step",
         v4_opts: V4QadOptions | None = None,
-        shared_cs_owner: "SharedFakeQuantV4 | None" = None,
+        shared_cs_owner: SharedFakeQuantV4 | None = None,
     ):
         opts = v4_opts or v41_default_options()
-        use_t0 = dataclasses.replace(t0, col_scale=None) if shared_cs_owner is not None else t0
+        use_t0 = (
+            dataclasses.replace(t0, col_scale=None)
+            if shared_cs_owner is not None
+            else t0
+        )
         use_opts = (
             dataclasses.replace(opts, train_col_scale=False)
             if shared_cs_owner is not None
@@ -172,7 +185,11 @@ class SharedFakeQuantV4(FakeQuantLinearV4):
     def export(self, stager: PinnedWindow | None = None) -> HI2V4Tensor:
         t = super().export(stager=stager)
         if self._cs_owner:
-            to_host = (lambda x: stager.to_host(x)) if stager is not None else (lambda x: x.cpu())
+            to_host = (
+                (lambda x: stager.to_host(x))
+                if stager is not None
+                else (lambda x: x.cpu())
+            )
             cs_q, _ = self._cs_owner[0]._col_scale_fp16_and_ste(False)
             t = dataclasses.replace(t, col_scale=to_host(cs_q.to(torch.float16)))
         return t
@@ -213,7 +230,9 @@ def build_group_quants_v4(
 
         if mode == "continuous":
             mod: nn.Module = ScaleWeightAdapterV4(
-                inits[name], v4_opts=v4_opts, shared_cs_owner=owner  # type: ignore[arg-type]
+                inits[name],
+                v4_opts=v4_opts,
+                shared_cs_owner=owner,  # type: ignore[arg-type]
             )
         elif mode == "full":
             w = wstager.to_host(layer.get_submodule(name).weight.detach().float())
@@ -226,7 +245,9 @@ def build_group_quants_v4(
                 shared_cs_owner=owner,  # type: ignore[arg-type]
             )
         else:
-            raise ValueError(f"Unsupported QAD v4 mode {mode!r}; expected 'continuous' or 'full'")
+            raise ValueError(
+                f"Unsupported QAD v4 mode {mode!r}; expected 'continuous' or 'full'"
+            )
 
         fq[name] = mod
         if eid is not None and proj == "gate_proj":
@@ -234,7 +255,9 @@ def build_group_quants_v4(
     return fq
 
 
-def _ptq_inits_v4(ck: HI2V4Checkpoint, linears: dict[str, str]) -> dict[str, HI2V4Tensor]:
+def _ptq_inits_v4(
+    ck: HI2V4Checkpoint, linears: dict[str, str]
+) -> dict[str, HI2V4Tensor]:
     out: dict[str, HI2V4Tensor] = {}
     for name, ckpt in linears.items():
         base = ckpt.removesuffix(".weight")
@@ -249,11 +272,16 @@ def extract_continuous_delta_v4(tensors: dict[str, HI2V4Tensor]) -> dict[str, di
         deltas[ckpt] = {
             "row_scale": t.row_scale.to(torch.float16).cpu().clone(),
             "codebook_tables": (
-                {int(b): v.to(torch.float16).cpu().clone() for b, v in t.codebook_tables.items()}
+                {
+                    int(b): v.to(torch.float16).cpu().clone()
+                    for b, v in t.codebook_tables.items()
+                }
                 if t.codebook_tables is not None
                 else None
             ),
-            "col_scale": t.col_scale.to(torch.float16).cpu().clone() if t.col_scale is not None else None,
+            "col_scale": t.col_scale.to(torch.float16).cpu().clone()
+            if t.col_scale is not None
+            else None,
         }
     return deltas
 
@@ -268,7 +296,9 @@ def apply_continuous_delta_v4(base: HI2V4Tensor, delta: dict) -> HI2V4Tensor:
             if delta.get("codebook_tables") is not None
             else None
         ),
-        col_scale=delta["col_scale"].to(torch.float16) if delta.get("col_scale") is not None else None,
+        col_scale=delta["col_scale"].to(torch.float16)
+        if delta.get("col_scale") is not None
+        else None,
     )
 
 
@@ -299,14 +329,20 @@ def load_tensors_with_deltas_v4(
         for base in ck.single:
             ckpt = f"{base}.weight"
             t = ck.get(base)
-            tensors[ckpt] = apply_continuous_delta_v4(t, deltas[ckpt]) if ckpt in deltas else t
+            tensors[ckpt] = (
+                apply_continuous_delta_v4(t, deltas[ckpt]) if ckpt in deltas else t
+            )
         for stack in ck.stacked:
             pre = stack.rpartition(".")[0]
             parts = ck.parts(stack)
             for eid, member_ts in enumerate(ck.members(stack)):
                 for proj, t in zip(parts, member_ts):
                     ckpt = f"{pre}.{eid}.{proj}.weight"
-                    tensors[ckpt] = apply_continuous_delta_v4(t, deltas[ckpt]) if ckpt in deltas else t
+                    tensors[ckpt] = (
+                        apply_continuous_delta_v4(t, deltas[ckpt])
+                        if ckpt in deltas
+                        else t
+                    )
     return tensors, dense
 
 
@@ -334,7 +370,11 @@ def _train_groups_v4(
     groups, _ = _group_names(layer, linears, qc.expert_groups)
     tensors = {linears[n]: t for n, t in inits.items()}
     if not groups or steps == 0:
-        return tensors, {"kept": "ptq", "seconds": 0.0, "groups": max(len(groups), 1)}, {}
+        return (
+            tensors,
+            {"kept": "ptq", "seconds": 0.0, "groups": max(len(groups), 1)},
+            {},
+        )
 
     shares = [steps // len(groups)] * len(groups)
     shares[-1] += steps % len(groups)
@@ -354,7 +394,9 @@ def _train_groups_v4(
                     mod = layer.get_submodule(n)
                     mod.weight.data = orig[n] if n in names else current[n]
             try:
-                fq = build_group_quants_v4(layer, names, inits, qc, wstager, mode=mode, v4_opts=v4_opts)
+                fq = build_group_quants_v4(
+                    layer, names, inits, qc, wstager, mode=mode, v4_opts=v4_opts
+                )
                 info = train_layer(
                     layer,
                     fq,
@@ -386,7 +428,9 @@ def _train_groups_v4(
             if reverted_to_ptq:
                 info["kept"] = "ptq"
             for nm, m in fq.items():
-                tensors[linears[nm]] = inits[nm] if reverted_to_ptq else m.export(wstager)  # type: ignore[operator]
+                tensors[linears[nm]] = (
+                    inits[nm] if reverted_to_ptq else m.export(wstager)
+                )  # type: ignore[operator]
                 if len(groups) > 1:
                     current[nm] = dequantize_v4(tensors[linears[nm]]).to(orig[nm].dtype)
             if not reverted_to_ptq:
@@ -395,7 +439,9 @@ def _train_groups_v4(
                     orig_norms.setdefault(pn, prm.data)
                     prm.data = val.to(prm.dtype)
                     full = f"{layer_prefix}{li}.{pn}"
-                    dense[(resolve(full) if resolve else full) or full] = val.to(torch.float16)
+                    dense[(resolve(full) if resolve else full) or full] = val.to(
+                        torch.float16
+                    )
 
             infos.append(info)
             peak = info.get("gpu_peak_gib")
@@ -464,7 +510,9 @@ def qad_looped_v4(
     def art_path(li: int) -> Path:
         return qdir / (f"layer{li:03d}.delta.pt" if use_delta else f"layer{li:03d}.pt")
 
-    def rec_tensors(rec: dict, inits: dict[str, HI2V4Tensor], linears: dict[str, str]) -> dict[str, HI2V4Tensor]:
+    def rec_tensors(
+        rec: dict, inits: dict[str, HI2V4Tensor], linears: dict[str, str]
+    ) -> dict[str, HI2V4Tensor]:
         if not return_tensors:
             return {}
         if use_delta:
@@ -499,7 +547,9 @@ def qad_looped_v4(
         missing = []
         for li in selected:
             art = art_path(li)
-            rec = torch.load(art, weights_only=False, mmap=True) if art.exists() else None
+            rec = (
+                torch.load(art, weights_only=False, mmap=True) if art.exists() else None
+            )
             if rec is None or rec.get("fingerprint") != fp:
                 missing.append(li)
 
@@ -545,20 +595,34 @@ def qad_looped_v4(
                 prog = _Program(model, ids, ex, log)
                 layout = _layout(prog.calls, prog.layers, text.config)
                 step_c = chunk_layers if chunk_layers > 0 else len(missing)
-                chunks = [missing[i : i + step_c] for i in range(0, len(missing), step_c)]
+                chunks = [
+                    missing[i : i + step_c] for i in range(0, len(missing), step_c)
+                ]
 
             for ci_chunk, ch in enumerate(chunks):
-                teacher = pre_teacher if pre_captured is not None else _capture(prog, ch, qc, qdir, fp, log)
+                teacher = (
+                    pre_teacher
+                    if pre_captured is not None
+                    else _capture(prog, ch, qc, qdir, fp, log)
+                )
                 if len(chunks) > 1:
-                    log(f"QAD-v4 looped: training chunk {ci_chunk + 1}/{len(chunks)} layers={ch}")
+                    log(
+                        f"QAD-v4 looped: training chunk {ci_chunk + 1}/{len(chunks)} layers={ch}"
+                    )
                 for li in ch:
                     layer = layers[li]
                     linears = linears_of(li)
                     if not linears:
-                        layer_info[li] = {"kept": "ptq", "seconds": 0.0, "passes": calls_per_layer[li]}
+                        layer_info[li] = {
+                            "kept": "ptq",
+                            "seconds": 0.0,
+                            "passes": calls_per_layer[li],
+                        }
                         continue
                     inits = _ptq_inits_v4(ck, linears)
-                    assert prog is not None and teacher is not None and layout is not None
+                    assert (
+                        prog is not None and teacher is not None and layout is not None
+                    )
                     tl = time.time()
                     samples, xs, ys, train_idx, val_idx, groups = _samples_for(
                         teacher, layout, li, qc, teacher.n_seq
@@ -638,7 +702,9 @@ def qad_looped_v4(
             if norms:
                 for pn, val in norms.items():
                     full = f"{prefix}{pn}" if not pn.startswith(prefix) else pn
-                    res.dense[(resolve(full) if resolve else full) or full] = val.to(torch.float16)
+                    res.dense[(resolve(full) if resolve else full) or full] = val.to(
+                        torch.float16
+                    )
             if li in layer_info:
                 info = layer_info[li]
             else:
@@ -648,7 +714,9 @@ def qad_looped_v4(
                     inits = _ptq_inits_v4(ck, linears)
                     res.tensors.update({linears[nm]: inits[nm] for nm in linears})
                     del inits
-            res.layers.append({"layer": li, **{k: v for k, v in info.items() if k != "trace"}})
+            res.layers.append(
+                {"layer": li, **{k: v for k, v in info.items() if k != "trace"}}
+            )
 
         if selected:
             log(budget.summary())
@@ -696,7 +764,11 @@ def export_qad_v4_checkpoint(
             g_name = expert_name(layer, e, "gate_proj")
             u_name = expert_name(layer, e, "up_proj")
             d_name = expert_name(layer, e, "down_proj")
-            gt, ut, dt = qad_res.tensors[g_name], qad_res.tensors[u_name], qad_res.tensors[d_name]
+            gt, ut, dt = (
+                qad_res.tensors[g_name],
+                qad_res.tensors[u_name],
+                qad_res.tensors[d_name],
+            )
             gu_experts.append([gt, ut])
             dn_experts.append([dt])
             for nm, t in ((g_name, gt), (u_name, ut), (d_name, dt)):
@@ -706,11 +778,15 @@ def export_qad_v4_checkpoint(
                     "bpw": tensor_bpw_v4(t),
                     "nbytes": tensor_nbytes_v4(t),
                     "frac_by_bits": {
-                        str(b): float((nb == b).float().mean()) for b in sorted(set(nb.tolist()))
+                        str(b): float((nb == b).float().mean())
+                        for b in sorted(set(nb.tolist()))
                     },
                 }
 
-        for group, stk in (("gate_up", build_stack_v4(gu_experts)), ("down", build_stack_v4(dn_experts))):
+        for group, stk in (
+            ("gate_up", build_stack_v4(gu_experts)),
+            ("down", build_stack_v4(dn_experts)),
+        ):
             base = f"{HF_PREFIX}.layers.{layer}.mlp.experts.{group}"
             for fld, val in stk.items():
                 out_tensors[f"{base}.{TENSOR_PREFIX_V4}{fld}"] = val.contiguous()
@@ -733,22 +809,31 @@ def export_qad_v4_checkpoint(
             raise RuntimeError(f"{shard_path}: key mismatch after QAD export")
 
     carry_vision(src, dst, new_map)
-    atomic_json(dst / "model.safetensors.index.json", {"metadata": {}, "weight_map": new_map})
+    atomic_json(
+        dst / "model.safetensors.index.json", {"metadata": {}, "weight_map": new_map}
+    )
 
+    clean_meta = {
+        k: v
+        for k, v in quant_meta.items()
+        if k not in ("stats_dir", "workdir", "ptq_dir", "calib")
+    }
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
         "quant_method": "rdna_hint_flex_v4",
         "format_version": "4.1",
         "version": "4.1",
         "spec_version": SPEC_VERSION_V4,
-        **quant_meta,
+        **clean_meta,
         "moe_layout": "stacked",
         "moe_stacks": {"down": ["down_proj"], "gate_up": ["gate_proj", "up_proj"]},
     }
     atomic_json(dst / "config.json", cfgj)
 
     params = sum(r["shape"][0] * r["shape"][1] for r in report.values())
-    bpw = sum(r["bpw"] * r["shape"][0] * r["shape"][1] for r in report.values()) / max(params, 1)
+    bpw = sum(r["bpw"] * r["shape"][0] * r["shape"][1] for r in report.values()) / max(
+        params, 1
+    )
     summary = {
         "tensors": len(report),
         "params": params,
@@ -759,11 +844,18 @@ def export_qad_v4_checkpoint(
         if (dst / "model-vision.safetensors").exists()
         else 0,
     }
-    atomic_json(dst / "hi2v4_report.json", {"summary": summary, "config": quant_meta, "tensors": report})
+    atomic_json(
+        dst / "hi2v4_report.json",
+        {"summary": summary, "config": clean_meta, "tensors": report},
+    )
 
     skip = {"config.json", "model.safetensors.index.json", main_shard, *STALE_FILES}
     for entry in src.iterdir():
-        if entry.name in skip or entry.name.startswith(".") or entry.suffix == ".safetensors":
+        if (
+            entry.name in skip
+            or entry.name.startswith(".")
+            or entry.suffix == ".safetensors"
+        ):
             continue
         link = dst / entry.name
         if not link.exists():

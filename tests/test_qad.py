@@ -13,7 +13,6 @@ from hi2.calibrate import Config, build_table, encode_with_picks
 from hi2.executor import Executor
 from hi2.format import dequantize, dequantize_stored
 from hi2.hessian import HessianStats
-
 from hi2.qad import (
     FakeQuantLinear,
     _sample_batches,
@@ -150,9 +149,7 @@ def test_gradient_clipping_changes_the_update_and_is_traced():
         ys = [layer(xs[0])]
     fq = {}
     for name, clip in (("free", 0.0), ("clipped", 1e-9)):
-        fq[name] = {
-            "linear": FakeQuantLinear(w, t0, comp, "weights", "step")
-        }
+        fq[name] = {"linear": FakeQuantLinear(w, t0, comp, "weights", "step")}
         qc = make_config(
             "default",
             {
@@ -179,9 +176,7 @@ def test_gradient_clipping_changes_the_update_and_is_traced():
             lambda *_: None,
         )
         assert info["step_trace"][0]["grad_norm"] > 1e-9
-    assert not torch.equal(
-        fq["free"]["linear"].latent, fq["clipped"]["linear"].latent
-    )
+    assert not torch.equal(fq["free"]["linear"].latent, fq["clipped"]["linear"].latent)
 
 
 @pytest.mark.parametrize("act_order", [False, True])

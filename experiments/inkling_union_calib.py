@@ -62,7 +62,7 @@ def attempt(tok, v1_text, v2_text, ids_v1, ids_v2, sep: str):
         return None
     left_ok = torch.equal(u[:keep], prefix_ids)
     if s:
-        left_ok = left_ok and torch.equal(u[keep:keep + s], sep_ids)
+        left_ok = left_ok and torch.equal(u[keep : keep + s], sep_ids)
     right_ok = torch.equal(u[NEED : NEED + NEED], ids_v2[:NEED])
     if left_ok and right_ok:
         return union, prefix, prefix_ids, sep_ids, s, u
@@ -124,8 +124,9 @@ def main() -> int:
             "second_half_from_v2": pure_v2 == HALF,
             "union_tokens": SAMPLES * SEQ,
             "v1_last_window_note": (
-                "window 127 is 2048-%d v1 tokens + the separator" % s if s else
-                "window 127 is pure v1"
+                f"window 127 is 2048-{s} v1 tokens + the separator"
+                if s
+                else "window 127 is pure v1"
             ),
         },
     }

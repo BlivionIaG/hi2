@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
 """CPU tests for the stage-8 driver (no GPU, no model)."""
+
 import re
 from pathlib import Path
 
@@ -20,10 +21,10 @@ def test_every_eval_gets_the_stock_source():
 def test_balanced_120_windows_and_budget():
     text = CHAIN.read_text()
     assert "SUB=${SUB:-120}" in text
-    assert "--windows \"$SUB\" --balanced" in text
+    assert '--windows "$SUB" --balanced' in text
     assert "25.0 / 32.0" in text
     assert "101 windows" in text
-    assert 'GATE_SRC=${GATE_SRC:-$TREE/stage8_GATE_${SUB}.md}' in text
+    assert "GATE_SRC=${GATE_SRC:-$TREE/stage8_GATE_${SUB}.md}" in text
     assert 'cmp -s "$GATE_SRC" "$GATE"' in text
 
 
@@ -51,30 +52,71 @@ def test_8192_preflight_failure_continues_with_101():
 
 def _quantize_argv():
     return [
-        "quantize", "MODEL", "OUT",
-        "--workdir", "WORK", "--cache-dir", "CACHE",
-        "--devices", "cuda:0,cuda:1", "--compute-dtype", "float16",
-        "--moe-layout", "stacked", "--include", r"\.mlp\.experts\.",
-        "--exclude", "x", "--target-bpw", "3.5", "--calib", "CALIB",
-        "--calib-samples", "256", "--seq-len", "2048",
-        "--sens-seqs", "8", "--sens-len", "512", "--sensitivity", "none",
+        "quantize",
+        "MODEL",
+        "OUT",
+        "--workdir",
+        "WORK",
+        "--cache-dir",
+        "CACHE",
+        "--devices",
+        "cuda:0,cuda:1",
+        "--compute-dtype",
+        "float16",
+        "--moe-layout",
+        "stacked",
+        "--include",
+        r"\.mlp\.experts\.",
+        "--exclude",
+        "x",
+        "--target-bpw",
+        "3.5",
+        "--calib",
+        "CALIB",
+        "--calib-samples",
+        "256",
+        "--seq-len",
+        "2048",
+        "--sens-seqs",
+        "8",
+        "--sens-len",
+        "512",
+        "--sensitivity",
+        "none",
         "--no-qad",
     ]
 
 
 def _eval_argv(dst, ids, out, windows=0, split=("heldout",), batch="1"):
     return [
-        "--src", "STOCK", "--dst", dst, "--ids", ids, "--windows", str(windows),
+        "--src",
+        "STOCK",
+        "--dst",
+        dst,
+        "--ids",
+        ids,
+        "--windows",
+        str(windows),
         *(["--split", *split] if split else []),
-        "--devices", "cuda:0", "cuda:1", "--compute-dtype", "float32",
-        "--groups", "none", "--batch-windows", batch,
-        "--position-buckets", "0-2048,2048-8192", "--out", out,
+        "--devices",
+        "cuda:0",
+        "cuda:1",
+        "--compute-dtype",
+        "float32",
+        "--groups",
+        "none",
+        "--batch-windows",
+        batch,
+        "--position-buckets",
+        "0-2048,2048-8192",
+        "--out",
+        out,
     ]
 
 
 def test_every_gpu_argv_parses_against_the_real_clis():
-    from hi2.__main__ import _UsageError, build_parser
     from experiments.inkling_kl_eval import parser as eval_parser
+    from hi2.__main__ import _UsageError, build_parser
 
     text = CHAIN.read_text()
     assert text.count("--devices cuda:0,cuda:1") == 2
@@ -93,7 +135,9 @@ def test_every_gpu_argv_parses_against_the_real_clis():
     assert "unrecognized arguments: cuda:1" in str(err.value)
 
     evals = [
-        _eval_argv("OLD", "PRE/window_8192.npy", "PRE/eval.json", 1, split=(), batch="1"),
+        _eval_argv(
+            "OLD", "PRE/window_8192.npy", "PRE/eval.json", 1, split=(), batch="1"
+        ),
         _eval_argv("OLD", "EVAL_IDS", "EVAL/old_heldout.json", 0, ("heldout",), "1"),
         _eval_argv("NEW", "EVAL_IDS", "EVAL/new_heldout.json", 0, ("heldout",), "1"),
         _eval_argv("OLD", "OOD.npy", "EVAL/old_ood.json", 8, split=(), batch="1"),

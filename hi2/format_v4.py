@@ -62,7 +62,7 @@ def codebook_mag_fp16(
 
 
 def effective_codebook_fp16(
-    t: "HI2V4Tensor", nbits: int, device: torch.device | str | None = None
+    t: HI2V4Tensor, nbits: int, device: torch.device | str | None = None
 ) -> torch.Tensor:
     """Return per-tensor ``fp16`` codebook if overridden on ``t``, else the global preset."""
     if t.codebook_tables is not None and int(nbits) in t.codebook_tables:
@@ -143,7 +143,9 @@ class HI2V4Tensor:
     col_seed: int = SEED_COL
     col_off: int = 0
     col_scale: torch.Tensor | None = None  # optional fp16 [K] smoothing vector
-    codebook_tables: dict[int, torch.Tensor] | None = None  # optional per-tensor fp16[2**nbits]
+    codebook_tables: dict[int, torch.Tensor] | None = (
+        None  # optional per-tensor fp16[2**nbits]
+    )
 
 
 def _normalize_codebook_tables(
@@ -157,7 +159,9 @@ def _normalize_codebook_tables(
         if nbi not in SUPPORTED_NBITS:
             raise ValueError(f"codebook_tables key {nbi} must be in {SUPPORTED_NBITS}")
         if cb.shape != (1 << nbi,):
-            raise ValueError(f"codebook_tables[{nbi}] shape {tuple(cb.shape)} != ({1 << nbi},)")
+            raise ValueError(
+                f"codebook_tables[{nbi}] shape {tuple(cb.shape)} != ({1 << nbi},)"
+            )
         out[nbi] = cb.detach().to(torch.float16).cpu().clone()
     return out or None
 
@@ -248,7 +252,9 @@ def dequantize_stored_v4(t: HI2V4Tensor, device=None) -> torch.Tensor:
         if rows.numel() == 0:
             continue
         wr = row_words_v4(k, nbits)
-        widx = t.code_off[rows].to(torch.int64).unsqueeze(1) + torch.arange(wr, device=dev)
+        widx = t.code_off[rows].to(torch.int64).unsqueeze(1) + torch.arange(
+            wr, device=dev
+        )
         codes = unpack_codes_v4(t.codes[widx], nbits)
         cb = effective_codebook_fp16(t, nbits, dev).float()
         sc = t.row_scale[rows].float().unsqueeze(-1)
@@ -259,7 +265,9 @@ def dequantize_stored_v4(t: HI2V4Tensor, device=None) -> torch.Tensor:
 
 def dequantize_v4(t: HI2V4Tensor, device=None) -> torch.Tensor:
     """Reconstruction in the original basis: ``unrot_1d`` then divide by ``col_scale``."""
-    w = unrot_1d(dequantize_stored_v4(t, device), col_seed=t.col_seed, col_off=t.col_off)
+    w = unrot_1d(
+        dequantize_stored_v4(t, device), col_seed=t.col_seed, col_off=t.col_off
+    )
     if t.col_scale is not None:
         w = w / t.col_scale.to(w.device).double()
     return w
@@ -270,9 +278,10 @@ def reference_linear_v4(x: torch.Tensor, t: HI2V4Tensor) -> torch.Tensor:
     xd = x.double()
     if t.col_scale is not None:
         xd = xd / t.col_scale.to(xd.device).double()
-    return rot_activation(xd, col_seed=t.col_seed, col_off=t.col_off) @ dequantize_stored_v4(
-        t, xd.device
-    ).T
+    return (
+        rot_activation(xd, col_seed=t.col_seed, col_off=t.col_off)
+        @ dequantize_stored_v4(t, xd.device).T
+    )
 
 
 def to_tensors_v4(t: HI2V4Tensor, base: str) -> dict[str, torch.Tensor]:
@@ -305,11 +314,15 @@ def from_tensors_v4(
     k = (w0 * 32) // nb0
     if k <= 0 or k % TILE or (w0 * 32) % nb0:
         raise ValueError(f"{base}: inferred K={k} is not a positive multiple of {TILE}")
-    diffs = (g["code_off"][1:].to(torch.int64) - g["code_off"][:-1].to(torch.int64)).tolist()
+    diffs = (
+        g["code_off"][1:].to(torch.int64) - g["code_off"][:-1].to(torch.int64)
+    ).tolist()
     nbs = g["row_nbits"].to(torch.int64).tolist()
     for row_i, (dw, nb_i) in enumerate(zip(diffs, nbs)):
         if dw != row_words_v4(k, nb_i):
-            raise ValueError(f"{base}: row {row_i} code_off stride {dw} != {row_words_v4(k, nb_i)}")
+            raise ValueError(
+                f"{base}: row {row_i} code_off stride {dw} != {row_words_v4(k, nb_i)}"
+            )
     cbt: dict[int, torch.Tensor] = {}
     for nb_c in SUPPORTED_NBITS:
         key = f"{base}.{TENSOR_PREFIX_V4}cb{nb_c}"
@@ -322,7 +335,9 @@ def from_tensors_v4(
             cbt[nb_c] = cb
     cs = d.get(f"{base}.{TENSOR_PREFIX_V4}col_scale")
     if cs is not None and cs.shape != (k,):
-        raise ValueError(f"{base}.{TENSOR_PREFIX_V4}col_scale: shape {tuple(cs.shape)}, expected {(k,)}")
+        raise ValueError(
+            f"{base}.{TENSOR_PREFIX_V4}col_scale: shape {tuple(cs.shape)}, expected {(k,)}"
+        )
     return HI2V4Tensor(
         **g,
         shape=(r, k),
@@ -348,8 +363,14 @@ def build_stack_v4(experts: list[list[HI2V4Tensor]]) -> dict[str, torch.Tensor]:
         for p in parts:
             if p.shape[1] != k:
                 raise ValueError(f"expert {e}: K={p.shape[1]}, expected {k}")
-            if p.codebook != first.codebook or p.col_seed != first.col_seed or p.col_off != first.col_off:
-                raise ValueError(f"expert {e}: inconsistent transform/codebook metadata")
+            if (
+                p.codebook != first.codebook
+                or p.col_seed != first.col_seed
+                or p.col_off != first.col_off
+            ):
+                raise ValueError(
+                    f"expert {e}: inconsistent transform/codebook metadata"
+                )
             if (p.col_scale is not None) != first_cs:
                 raise ValueError("smoothing on for some experts only")
             if first_cs and not torch.equal(p.col_scale, parts[0].col_scale):
@@ -374,11 +395,18 @@ def build_stack_v4(experts: list[list[HI2V4Tensor]]) -> dict[str, torch.Tensor]:
         ).to(torch.int32),
     }
     if first_cs:
-        out["col_scale"] = torch.stack([parts[0].col_scale.reshape(-1) for parts in experts])
-    cb_bits = sorted({int(nb) for p in pieces if p.codebook_tables for nb in p.codebook_tables})
+        out["col_scale"] = torch.stack(
+            [parts[0].col_scale.reshape(-1) for parts in experts]
+        )
+    cb_bits = sorted(
+        {int(nb) for p in pieces if p.codebook_tables for nb in p.codebook_tables}
+    )
     for nb in cb_bits:
         out[f"cb{nb}"] = torch.stack(
-            [effective_codebook_fp16(p, nb, device="cpu").to(torch.float16) for p in pieces]
+            [
+                effective_codebook_fp16(p, nb, device="cpu").to(torch.float16)
+                for p in pieces
+            ]
         )
     return out
 
@@ -393,7 +421,9 @@ def split_stack_v4(
     """Inverse of :func:`build_stack_v4`."""
     po = d[STACK_MARK_V4].to(torch.int64)
     if (po.numel() - 1) % nparts:
-        raise ValueError(f"part_off length {po.numel()} incompatible with nparts={nparts}")
+        raise ValueError(
+            f"part_off length {po.numel()} incompatible with nparts={nparts}"
+        )
     e_count = (po.numel() - 1) // nparts
     co = d["code_off"].to(torch.int64)
     nb0 = int(d["row_nbits"][0])
@@ -473,7 +503,9 @@ def tensor_nbytes_v4(t: HI2V4Tensor) -> int:
     if t.col_scale is not None:
         total += t.col_scale.numel() * t.col_scale.element_size()
     if t.codebook_tables:
-        total += sum(cb.numel() * cb.element_size() for cb in t.codebook_tables.values())
+        total += sum(
+            cb.numel() * cb.element_size() for cb in t.codebook_tables.values()
+        )
     return int(total)
 
 
@@ -514,11 +546,15 @@ class HI2V4Checkpoint:
         }
         mark = f".{TENSOR_PREFIX_V4}{STACK_MARK_V4}"
         codes_sfx = f".{TENSOR_PREFIX_V4}codes"
-        self.stacked = sorted(n.removesuffix(mark) for n in self.wmap if n.endswith(mark))
+        self.stacked = sorted(
+            n.removesuffix(mark) for n in self.wmap if n.endswith(mark)
+        )
         st_set = set(self.stacked)
         self.single = sorted(
             b
-            for b in (n.removesuffix(codes_sfx) for n in self.wmap if n.endswith(codes_sfx))
+            for b in (
+                n.removesuffix(codes_sfx) for n in self.wmap if n.endswith(codes_sfx)
+            )
             if b not in st_set
         )
         self._handles: dict[str, object] = {}
@@ -530,7 +566,7 @@ class HI2V4Checkpoint:
         self._keys.clear()
         self._cache.clear()
 
-    def __enter__(self) -> "HI2V4Checkpoint":
+    def __enter__(self) -> HI2V4Checkpoint:
         return self
 
     def __exit__(self, *exc) -> None:

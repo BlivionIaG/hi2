@@ -40,7 +40,11 @@ def _exact_gaussian_mse(levels: list[float]) -> float:
     """Exact E[(X - Q(X))^2] for X ~ N(0, 1) given ascending reconstruction levels."""
     nd = NormalDist()
     k = len(levels)
-    edges = [-math.inf] + [0.5 * (levels[i] + levels[i + 1]) for i in range(k - 1)] + [math.inf]
+    edges = (
+        [-math.inf]
+        + [0.5 * (levels[i] + levels[i + 1]) for i in range(k - 1)]
+        + [math.inf]
+    )
     mse = 0.0
     for i, c in enumerate(levels):
         a, b = edges[i], edges[i + 1]
@@ -88,7 +92,9 @@ def _optimal_uniform_delta(nbits: int) -> tuple[float, float]:
     return delta, mse_of(delta)
 
 
-def _uniform_row_sse(w_rot: torch.Tensor, nbits: int, delta: float, ls_steps: int = 2) -> torch.Tensor:
+def _uniform_row_sse(
+    w_rot: torch.Tensor, nbits: int, delta: float, ls_steps: int = 2
+) -> torch.Tensor:
     """Fast vectorized zero-LUT symmetric uniform row SSE on 1D FWHT-128 rotated weights."""
     k_levels = 1 << nbits
     half_shift = (k_levels - 1) / 2.0
@@ -104,7 +110,9 @@ def _uniform_row_sse(w_rot: torch.Tensor, nbits: int, delta: float, ls_steps: in
     best_err = ((sc.unsqueeze(-1) * c - wb) ** 2).sum(dim=-1)
     for _ in range(ls_steps):
         den = (c * c).sum(dim=-1)
-        sc_new = torch.where(den > 1e-30, (wb * c).sum(dim=-1) / den.clamp_min(1e-30), sc)
+        sc_new = torch.where(
+            den > 1e-30, (wb * c).sum(dim=-1) / den.clamp_min(1e-30), sc
+        )
         c_new = quant_c(sc_new)
         err_new = ((sc_new.unsqueeze(-1) * c_new - wb) ** 2).sum(dim=-1)
         keep = (sc_new > 0) & (err_new < best_err)
@@ -170,14 +178,17 @@ def main() -> None:
     total_energy = 0.0
     total_weights = 0
 
-    print(f"\nPre-computing 1D FWHT-128 row SSE across {len(elig)} tensors for bits {all_nb}...", flush=True)
+    print(
+        f"\nPre-computing 1D FWHT-128 row SSE across {len(elig)} tensors for bits {all_nb}...",
+        flush=True,
+    )
     with torch.no_grad():
         for n, mod in elig:
             w_rot = rot_1d(mod.weight.detach().float())
             r, k = w_rot.shape
             d1 = torch.ones(k, dtype=torch.float32)
             shapes[n] = (r, k)
-            e = float((w_rot ** 2).sum())
+            e = float((w_rot**2).sum())
             energies[n] = e
             total_energy += e
             total_weights += r * k
@@ -233,10 +244,16 @@ def main() -> None:
                 "feasible": alloc.feasible,
                 "rel_mse": rel_mse,
                 "snr_db": round(snr_db, 4),
-                "frac_by_bits": {str(k): round(v, 4) for k, v in sorted(alloc.frac_by_bits.items())},
+                "frac_by_bits": {
+                    str(k): round(v, 4) for k, v in sorted(alloc.frac_by_bits.items())
+                },
             }
             ablation.append(rec)
-            mix = " ".join(f"{k}b:{100*v:.1f}%" for k, v in sorted(alloc.frac_by_bits.items()) if v >= 0.0005)
+            mix = " ".join(
+                f"{k}b:{100 * v:.1f}%"
+                for k, v in sorted(alloc.frac_by_bits.items())
+                if v >= 0.0005
+            )
             flag = "" if alloc.feasible else " [SAT]"
             print(
                 f"  {label:10s} bpw={alloc.bpw:.4f}{flag:6s} snr={snr_db:6.2f} dB  "

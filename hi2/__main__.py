@@ -733,9 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
     qv4.add_argument("--bits", type=int, nargs="+", default=None)
     qv4.add_argument("--smooth", type=float, default=0.0)
     qv4.add_argument("--damp", type=float, default=0.01)
-    qv4.add_argument(
-        "--act-order", action=argparse.BooleanOptionalAction, default=True
-    )
+    qv4.add_argument("--act-order", action=argparse.BooleanOptionalAction, default=True)
     qv4.add_argument("--refine-passes", type=int, default=2)
     qv4.add_argument(
         "--sensitivity", action=argparse.BooleanOptionalAction, default=True

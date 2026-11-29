@@ -25,7 +25,13 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from hi2.allocate import allocate_global
-from hi2.calibrate import ALL_CANDIDATES, Config, EncodeRequest, build_table, encode_many
+from hi2.calibrate import (
+    ALL_CANDIDATES,
+    Config,
+    EncodeRequest,
+    build_table,
+    encode_many,
+)
 from hi2.checkpoint import DEFAULT_EXCLUDE, is_eligible
 from hi2.encode_v4 import (
     TensorTableV4,
@@ -56,14 +62,18 @@ DEFAULT_MODEL = (
 )
 DEFAULT_CALIB = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/calib.txt"
 DEFAULT_EVAL = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_wiki.txt"
-DEFAULT_EVAL_MIXED = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_mixed.txt"
+DEFAULT_EVAL_MIXED = (
+    "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/heldout_mixed.txt"
+)
 DEFAULT_PROMPTS = (
     "The capital of France is",
     "def fibonacci(n):",
 )
 
 
-def _load_token_windows(path: Path, tokenizer, n_seq: int, seq_len: int) -> torch.Tensor:
+def _load_token_windows(
+    path: Path, tokenizer, n_seq: int, seq_len: int
+) -> torch.Tensor:
     text = path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     need = n_seq * seq_len
@@ -79,7 +89,9 @@ def _tensor_nbytes_v32(t: HI2Tensor) -> int:
     return int(total)
 
 
-def _eligible(model: torch.nn.Module) -> tuple[list[tuple[str, torch.nn.Linear]], object]:
+def _eligible(
+    model: torch.nn.Module,
+) -> tuple[list[tuple[str, torch.nn.Linear]], object]:
     excl = re.compile(DEFAULT_EXCLUDE + r"|visual|mtp")
     elig = [
         (n, m)
@@ -134,7 +146,9 @@ def _collect_stats_and_teacher(
 
         return hook
 
-    handles = [mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig]
+    handles = [
+        mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig
+    ]
     for b in range(calib_ids.shape[0]):
         model(calib_ids[b : b + 1].to(dev), use_cache=False)
         if recording:
@@ -220,7 +234,9 @@ def _eval_model(
             do_sample=False,
             pad_token_id=tokenizer.eos_token_id,
         )
-        gens[p] = tokenizer.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True)
+        gens[p] = tokenizer.decode(
+            out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True
+        )
 
     model.cpu()
     if dev.type == "cuda":
@@ -244,7 +260,9 @@ def _stats_v32(qmap: dict[str, HI2Tensor]) -> dict:
         for nb in nb_counts:
             nb_counts[nb] += int((t.row_nbits == nb).sum())
     return {
-        "modeled_bpw": sum(tensor_bpw(t) * (t.shape[0] * t.shape[1]) for t in qmap.values())
+        "modeled_bpw": sum(
+            tensor_bpw(t) * (t.shape[0] * t.shape[1]) for t in qmap.values()
+        )
         / total_w,
         "actual_bytes": total_bytes,
         "actual_bpw": (total_bytes * 8.0) / total_w,
@@ -263,7 +281,9 @@ def _stats_v4(qmap: dict[str, HI2V4Tensor]) -> dict:
         for nb in nb_counts:
             nb_counts[nb] += int((t.row_nbits == nb).sum())
     return {
-        "modeled_bpw": sum(tensor_bpw_v4(t) * (t.shape[0] * t.shape[1]) for t in qmap.values())
+        "modeled_bpw": sum(
+            tensor_bpw_v4(t) * (t.shape[0] * t.shape[1]) for t in qmap.values()
+        )
         / total_w,
         "actual_bytes": total_bytes,
         "actual_bpw": (total_bytes * 8.0) / total_w,
@@ -379,7 +399,10 @@ def _run_arm_v32(
     ]
     ptq_map = dict(zip(orig_weights.keys(), encode_many(reqs, cfg, ex)))
     ptq_sec = time.time() - t0
-    print(f"[v32] PTQ complete in {ptq_sec:.1f}s ({_stats_v32(ptq_map)['modeled_bpw']:.4f} bpw)", flush=True)
+    print(
+        f"[v32] PTQ complete in {ptq_sec:.1f}s ({_stats_v32(ptq_map)['modeled_bpw']:.4f} bpw)",
+        flush=True,
+    )
 
     m_ptq = _apply_weights_and_norms(args.model, ptq_map, {}, is_v4=False)
     ev_ptq = _eval_model(m_ptq, tok, eval_sets, teacher, ex.primary)
@@ -533,8 +556,10 @@ def _run_arm_v4(
             gid = name_to_gid[n]
             d, u = factors[gid]
             w_rot = rot_1d(mod.weight.detach().to(dev, dtype=torch.float32))
-            sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands]).cpu()
-            energy = float((d * (w_rot ** 2)).sum())
+            sses = torch.stack(
+                [encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands]
+            ).cpu()
+            energy = float((d * (w_rot**2)).sum())
             tables[ck] = TensorTableV4(
                 name=ck,
                 shape=tuple(w_rot.shape),
@@ -550,7 +575,9 @@ def _run_arm_v4(
         alloc = allocate_global_v4(list(tables.values()), target_bpw=args.target_bpw)
         for ck, (w_rot, d, u) in staged.items():
             picks = alloc.picks[ck]
-            row_nbits = torch.tensor([cands[i] for i in picks.tolist()], dtype=torch.uint8)
+            row_nbits = torch.tensor(
+                [cands[i] for i in picks.tolist()], dtype=torch.uint8
+            )
             pieces = []
             for ci, nb in enumerate(cands):
                 rows = (picks == ci).nonzero().flatten()
@@ -558,14 +585,19 @@ def _run_arm_v4(
                     continue
                 enc = encode_rows_v4_gptq(w_rot[rows.to(dev)], d, u, nb, codebook)
                 pieces.append((rows, enc.codes, enc.row_scale))
-            ptq_map[ck] = assemble_v4(pieces, row_nbits=row_nbits, k=w_rot.shape[1], codebook=codebook)
+            ptq_map[ck] = assemble_v4(
+                pieces, row_nbits=row_nbits, k=w_rot.shape[1], codebook=codebook
+            )
         staged.clear()
         factors.clear()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
     ptq_sec = time.time() - t0
-    print(f"[v4] PTQ complete in {ptq_sec:.1f}s ({_stats_v4(ptq_map)['modeled_bpw']:.4f} bpw)", flush=True)
+    print(
+        f"[v4] PTQ complete in {ptq_sec:.1f}s ({_stats_v4(ptq_map)['modeled_bpw']:.4f} bpw)",
+        flush=True,
+    )
 
     m_ptq = _apply_weights_and_norms(args.model, ptq_map, {}, is_v4=True)
     ev_ptq = _eval_model(m_ptq, tok, eval_sets, teacher, dev)
@@ -784,7 +816,15 @@ def main() -> None:
     for arm in arms:
         if arm == "v32":
             results["arms"]["v32"] = _run_arm_v32(
-                args, tok, qad_ids, eval_sets, col_stats, hess_stats, name_to_gid, teacher, ex
+                args,
+                tok,
+                qad_ids,
+                eval_sets,
+                col_stats,
+                hess_stats,
+                name_to_gid,
+                teacher,
+                ex,
             )
         elif arm == "v4":
             results["arms"]["v4"] = _run_arm_v4(

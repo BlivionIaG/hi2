@@ -66,18 +66,36 @@ def test_encode_rows_v4_gptq_mixed_bit_identical():
 
     row_nbits = torch.tensor([3, 4, 3, 4, 4, 3, 3, 4, 3, 4, 4, 3], dtype=torch.uint8)
     enc_mix = encode_rows_v4_gptq_mixed(
-        w_rot, d, u, row_nbits, codebook="gauss_lm", ls_steps=2, perm=perm, refine_passes=2, hs=hs
+        w_rot,
+        d,
+        u,
+        row_nbits,
+        codebook="gauss_lm",
+        ls_steps=2,
+        perm=perm,
+        refine_passes=2,
+        hs=hs,
     )
 
     for nb in (3, 4):
         idx = (row_nbits == nb).nonzero().flatten()
         enc_ref = encode_rows_v4_gptq(
-            w_rot[idx], d, u, nb, codebook="gauss_lm", ls_steps=2, perm=perm, refine_passes=2, hs=hs
+            w_rot[idx],
+            d,
+            u,
+            nb,
+            codebook="gauss_lm",
+            ls_steps=2,
+            perm=perm,
+            refine_passes=2,
+            hs=hs,
         )
         assert torch.equal(enc_mix.codes[idx], enc_ref.codes)
         assert torch.equal(enc_mix.row_scale[idx], enc_ref.row_scale)
 
-    qt_direct = quantize_linear_v4(w, row_nbits, sigma=sigma, act_order=True, refine_passes=2)
+    qt_direct = quantize_linear_v4(
+        w, row_nbits, sigma=sigma, act_order=True, refine_passes=2
+    )
     assert dequantize_v4(qt_direct).shape == (rows, k)
 
 
@@ -99,7 +117,9 @@ def test_encode_rows_v4_gptq_batched_bit_identical():
         u_list.append(u)
         perm_list.append(perm)
         hs_list.append(hs)
-        nb = torch.tensor([(3 if (r + b) % 2 == 0 else 4) for r in range(rows)], dtype=torch.uint8)
+        nb = torch.tensor(
+            [(3 if (r + b) % 2 == 0 else 4) for r in range(rows)], dtype=torch.uint8
+        )
         nb_list.append(nb)
 
     row_nbits = torch.stack(nb_list)
@@ -161,13 +181,21 @@ def test_build_split_stack_v4_roundtrip_and_codebooks():
     assert len(restored) == 4
     for e in range(4):
         for p_idx in range(2):
-            assert torch.equal(dequantize_v4(restored[e][p_idx]), dequantize_v4(experts[e][p_idx]))
+            assert torch.equal(
+                dequantize_v4(restored[e][p_idx]), dequantize_v4(experts[e][p_idx])
+            )
 
     # Also verify no cb* keys emitted when codebook_tables is None (PTQ path)
     ptq_experts = [
         [
             assemble_v4(
-                [(torch.arange(r), torch.randint(0, 8, (r, k), dtype=torch.uint8), torch.ones(r, dtype=torch.float16))],
+                [
+                    (
+                        torch.arange(r),
+                        torch.randint(0, 8, (r, k), dtype=torch.uint8),
+                        torch.ones(r, dtype=torch.float16),
+                    )
+                ],
                 torch.full((r,), 3, dtype=torch.uint8),
                 k=k,
             )
@@ -178,7 +206,9 @@ def test_build_split_stack_v4_roundtrip_and_codebooks():
     assert "cb3" not in ptq_stack and "cb4" not in ptq_stack
     ptq_restored = split_stack_v4(ptq_stack, nparts=1)
     for e in range(3):
-        assert torch.equal(dequantize_v4(ptq_restored[e][0]), dequantize_v4(ptq_experts[e][0]))
+        assert torch.equal(
+            dequantize_v4(ptq_restored[e][0]), dequantize_v4(ptq_experts[e][0])
+        )
 
 
 def test_hi2v4_checkpoint_stacked_roundtrip(tmp_path: Path):
@@ -206,7 +236,10 @@ def test_hi2v4_checkpoint_stacked_roundtrip(tmp_path: Path):
             expected[f"{pre}.up_proj"] = u_t
             expected[f"{pre}.down_proj"] = d_t
 
-        for group, stk in (("gate_up", build_stack_v4(gu_ex)), ("down", build_stack_v4(dn_ex))):
+        for group, stk in (
+            ("gate_up", build_stack_v4(gu_ex)),
+            ("down", build_stack_v4(dn_ex)),
+        ):
             base = f"model.language_model.layers.{layer}.mlp.experts.{group}"
             for fld, val in stk.items():
                 tensors[f"{base}.{TENSOR_PREFIX_V4}{fld}"] = val.contiguous()
@@ -224,7 +257,10 @@ def test_hi2v4_checkpoint_stacked_roundtrip(tmp_path: Path):
                     "version": "4.1",
                     "codebook": "gauss_lm",
                     "moe_layout": "stacked",
-                    "moe_stacks": {"down": ["down_proj"], "gate_up": ["gate_proj", "up_proj"]},
+                    "moe_stacks": {
+                        "down": ["down_proj"],
+                        "gate_up": ["gate_proj", "up_proj"],
+                    },
                 }
             }
         )
@@ -248,16 +284,34 @@ def test_eval_set_aggregation_schema():
         }
 
     entries = [
-        ("code__python__2048", {"category": "code", "language": "python", "length": 2048}, make_st([0.02, 0.04], [0.95, 0.93], [1.5, 1.6], [1.52, 1.64])),
-        ("code__rust__2048", {"category": "code", "language": "rust", "length": 2048}, make_st([0.03], [0.94], [1.7], [1.73])),
-        ("agentic__en__2048", {"category": "agentic", "language": "en", "length": 2048}, make_st([0.10, 0.14], [0.91, 0.89], [1.4, 1.5], [1.50, 1.64])),
+        (
+            "code__python__2048",
+            {"category": "code", "language": "python", "length": 2048},
+            make_st([0.02, 0.04], [0.95, 0.93], [1.5, 1.6], [1.52, 1.64]),
+        ),
+        (
+            "code__rust__2048",
+            {"category": "code", "language": "rust", "length": 2048},
+            make_st([0.03], [0.94], [1.7], [1.73]),
+        ),
+        (
+            "agentic__en__2048",
+            {"category": "agentic", "language": "en", "length": 2048},
+            make_st([0.10, 0.14], [0.91, 0.89], [1.4, 1.5], [1.50, 1.64]),
+        ),
     ]
     agg = aggregate_eval_set(entries)
-    assert set(agg["sets"]) == {"code__python__2048", "code__rust__2048", "agentic__en__2048"}
+    assert set(agg["sets"]) == {
+        "code__python__2048",
+        "code__rust__2048",
+        "agentic__en__2048",
+    }
     assert abs(agg["category"]["code"]["kl_mean"] - 0.03) < 1e-12
     assert abs(agg["category"]["agentic"]["kl_mean"] - 0.12) < 1e-12
     assert agg["student"]["windows"] == 5
-    assert abs(agg["student"]["kl_mean"] - (0.02 + 0.04 + 0.03 + 0.10 + 0.14) / 5) < 1e-12
+    assert (
+        abs(agg["student"]["kl_mean"] - (0.02 + 0.04 + 0.03 + 0.10 + 0.14) / 5) < 1e-12
+    )
 
 
 def _make_synthetic_expert_layer(r: int = 8, k: int = TILE):
@@ -278,7 +332,9 @@ def _make_synthetic_expert_layer(r: int = 8, k: int = TILE):
             nm = f"mlp.experts.{e}.{proj}"
             nb = torch.tensor([3, 4] * (r // 2), dtype=torch.uint8)
             inits[nm] = quantize_linear_v4(lin.weight.detach(), nb)
-            targets[nm] = lin.weight.detach().clone() + 0.01 * torch.randn_like(lin.weight)
+            targets[nm] = lin.weight.detach().clone() + 0.01 * torch.randn_like(
+                lin.weight
+            )
         experts.append(mlp)
     layer.mlp = nn.Module()
     layer.mlp.experts = experts
@@ -292,7 +348,9 @@ def _run_adapter_steps_and_stack(mode: str):
     opts = v41_default_options()
     from hi2.pinned import PinnedWindow
 
-    fq = build_group_quants_v4(layer, names, inits, qc, PinnedWindow(), mode=mode, v4_opts=opts)
+    fq = build_group_quants_v4(
+        layer, names, inits, qc, PinnedWindow(), mode=mode, v4_opts=opts
+    )
     # up_proj shares gate_proj's cs_mult cleanly without duplicate submodule registration
     assert len(fq["mlp.experts.0.up_proj"]._cs_owner) == 1
     assert "shared_cs_owner" not in fq["mlp.experts.0.up_proj"].state_dict()
@@ -309,19 +367,36 @@ def _run_adapter_steps_and_stack(mode: str):
         loss.backward()
         if mode == "continuous":
             g_mod = fq["mlp.experts.0.gate_proj"].inner
-            assert g_mod.scale_mult[0].grad is not None and g_mod.scale_mult[0].grad.abs().sum() > 0
-            assert g_mod.cb_params[0].grad is not None and g_mod.cb_params[0].grad.abs().sum() > 0
-            assert g_mod.cs_mult is not None and g_mod.cs_mult.grad is not None and g_mod.cs_mult.grad.abs().sum() > 0
+            assert (
+                g_mod.scale_mult[0].grad is not None
+                and g_mod.scale_mult[0].grad.abs().sum() > 0
+            )
+            assert (
+                g_mod.cb_params[0].grad is not None
+                and g_mod.cb_params[0].grad.abs().sum() > 0
+            )
+            assert (
+                g_mod.cs_mult is not None
+                and g_mod.cs_mult.grad is not None
+                and g_mod.cs_mult.grad.abs().sum() > 0
+            )
         else:
             g_mod = fq["mlp.experts.0.gate_proj"]
             assert g_mod.latent.grad is not None and g_mod.latent.grad.abs().sum() > 0
-            assert g_mod.cs_mult is not None and g_mod.cs_mult.grad is not None and g_mod.cs_mult.grad.abs().sum() > 0
+            assert (
+                g_mod.cs_mult is not None
+                and g_mod.cs_mult.grad is not None
+                and g_mod.cs_mult.grad.abs().sum() > 0
+            )
         opt.step()
         for m in fq.values():
             m.project()
 
     exported = {n: m.export() for n, m in fq.items()}
-    gu_experts = [[exported[f"mlp.experts.{e}.gate_proj"], exported[f"mlp.experts.{e}.up_proj"]] for e in range(2)]
+    gu_experts = [
+        [exported[f"mlp.experts.{e}.gate_proj"], exported[f"mlp.experts.{e}.up_proj"]]
+        for e in range(2)
+    ]
     dn_experts = [[exported[f"mlp.experts.{e}.down_proj"]] for e in range(2)]
     for e in range(2):
         assert torch.equal(gu_experts[e][0].col_scale, gu_experts[e][1].col_scale)
@@ -332,9 +407,15 @@ def _run_adapter_steps_and_stack(mode: str):
     gu_back = split_stack_v4(gu_stk, nparts=2)
     dn_back = split_stack_v4(dn_stk, nparts=1)
     for e in range(2):
-        assert torch.equal(dequantize_v4(gu_back[e][0]), dequantize_v4(gu_experts[e][0]))
-        assert torch.equal(dequantize_v4(gu_back[e][1]), dequantize_v4(gu_experts[e][1]))
-        assert torch.equal(dequantize_v4(dn_back[e][0]), dequantize_v4(dn_experts[e][0]))
+        assert torch.equal(
+            dequantize_v4(gu_back[e][0]), dequantize_v4(gu_experts[e][0])
+        )
+        assert torch.equal(
+            dequantize_v4(gu_back[e][1]), dequantize_v4(gu_experts[e][1])
+        )
+        assert torch.equal(
+            dequantize_v4(dn_back[e][0]), dequantize_v4(dn_experts[e][0])
+        )
 
 
 def test_scale_weight_adapter_shared_col_scale_and_stack():
@@ -357,14 +438,19 @@ def test_continuous_delta_roundtrip_and_load(tmp_path: Path):
         for proj in base_names:
             nb = torch.tensor([3, 4] * (r // 2), dtype=torch.uint8)
             per_e[proj] = quantize_linear_v4(torch.randn(r, k) * 0.04, nb)
-            orig[f"model.language_model.layers.0.mlp.experts.{e}.{proj}.weight"] = per_e[proj]
+            orig[f"model.language_model.layers.0.mlp.experts.{e}.{proj}.weight"] = (
+                per_e[proj]
+            )
         gu_ex.append([per_e["gate_proj"], per_e["up_proj"]])
         dn_ex.append([per_e["down_proj"]])
 
     ckpt_dir = tmp_path / "ptq"
     ckpt_dir.mkdir()
     tensors_st: dict[str, torch.Tensor] = {}
-    for group, stk in (("gate_up", build_stack_v4(gu_ex)), ("down", build_stack_v4(dn_ex))):
+    for group, stk in (
+        ("gate_up", build_stack_v4(gu_ex)),
+        ("down", build_stack_v4(dn_ex)),
+    ):
         base = f"model.language_model.layers.0.mlp.experts.{group}"
         for fld, val in stk.items():
             tensors_st[f"{base}.{TENSOR_PREFIX_V4}{fld}"] = val.contiguous()
@@ -374,23 +460,43 @@ def test_continuous_delta_roundtrip_and_load(tmp_path: Path):
         json.dumps({"metadata": {}, "weight_map": dict.fromkeys(tensors_st, shard)})
     )
     (ckpt_dir / "config.json").write_text(
-        json.dumps({"quantization_config": {"quant_method": "rdna_hint_flex_v4", "version": "4.1"}})
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "rdna_hint_flex_v4",
+                    "version": "4.1",
+                }
+            }
+        )
     )
 
     modified = {}
     for nm, t in orig.items():
-        cbt = {b: (cb * 1.05).to(torch.float16) for b, cb in t.codebook_tables.items()} if t.codebook_tables else None
+        cbt = (
+            {b: (cb * 1.05).to(torch.float16) for b, cb in t.codebook_tables.items()}
+            if t.codebook_tables
+            else None
+        )
         modified[nm] = apply_continuous_delta_v4(
             t,
             {
                 "row_scale": (t.row_scale * 1.1).to(torch.float16),
                 "codebook_tables": cbt,
-                "col_scale": (t.col_scale * 0.95).to(torch.float16) if t.col_scale is not None else None,
+                "col_scale": (t.col_scale * 0.95).to(torch.float16)
+                if t.col_scale is not None
+                else None,
             },
         )
     delta_dir = tmp_path / "qad_v4"
     delta_dir.mkdir()
-    torch.save({"fingerprint": "fp", "deltas": extract_continuous_delta_v4(modified), "info": {}}, delta_dir / "layer000.delta.pt")
+    torch.save(
+        {
+            "fingerprint": "fp",
+            "deltas": extract_continuous_delta_v4(modified),
+            "info": {},
+        },
+        delta_dir / "layer000.delta.pt",
+    )
 
     reloaded, dense = load_tensors_with_deltas_v4(ckpt_dir, delta_dir)
     assert dense == {}
@@ -437,7 +543,11 @@ def test_final_kl_v4_looped_shared_col_scale(monkeypatch):
         def forward(self, x):
             h = self.norm(x)
             scores = torch.softmax(self.router(h), dim=-1)
-            idx = torch.arange(2, device=x.device).view(1, 2).expand(h.shape[0] * h.shape[1], 2)
+            idx = (
+                torch.arange(2, device=x.device)
+                .view(1, 2)
+                .expand(h.shape[0] * h.shape[1], 2)
+            )
             wts = scores.reshape(-1, 2)
             out = self.mlp.experts(h.reshape(-1, dim), idx, wts).reshape_as(h)
             return x + out
@@ -469,7 +579,9 @@ def test_final_kl_v4_looped_shared_col_scale(monkeypatch):
         for proj in ("gate_proj", "up_proj", "down_proj"):
             w = getattr(mlp, proj).weight.detach().float()
             nb = torch.tensor([3, 4] * (w.shape[0] // 2), dtype=torch.uint8)
-            tensors[f"model.layers.0.mlp.experts.{e}.{proj}.weight"] = quantize_linear_v4(w, nb)
+            tensors[f"model.layers.0.mlp.experts.{e}.{proj}.weight"] = (
+                quantize_linear_v4(w, nb)
+            )
 
     ids = torch.randint(0, vocab, (6, 16))
     qc = QadConfig(
@@ -506,5 +618,7 @@ def test_final_kl_v4_looped_shared_col_scale(monkeypatch):
         assert torch.equal(gt.col_scale, ut.col_scale)
         stk = build_stack_v4([[gt, ut]])
         assert "col_scale" in stk and "cb3" in stk and "cb4" in stk
-        assert torch.equal(dt.codes, tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"].codes)
+        assert torch.equal(
+            dt.codes, tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"].codes
+        )
     assert info["val_after"] <= info["val_before"]

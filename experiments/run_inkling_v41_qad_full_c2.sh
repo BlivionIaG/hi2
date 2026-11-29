@@ -33,7 +33,12 @@ VENV="$HOME/Apps/vllm/venv-7.14.0_0.34.0-rebase-1e1cac5340"
 PY="$VENV/bin/python"
 LEASE="b4"
 BUSES=(dd e0 e3 e6)
-FINAL_KL_STEPS="${FINAL_KL_STEPS:-30}"
+FINAL_KL_STEPS="${FINAL_KL_STEPS:-0}"
+if [[ "$FINAL_KL_STEPS" -gt 0 ]]; then
+    QAD_DST="$OUT_ROOT/bpw3.5-v41-qad"
+else
+    QAD_DST="$OUT_ROOT/bpw3.5-v41-qad-lw"
+fi
 
 mkdir -p "$LEASE_DIR" "$QUIET_DIR" "$OUT_ROOT" "$WORK_DIR"
 
@@ -188,8 +193,12 @@ else
       --transformers "$TFM" 2>&1 | tee "$OUT_ROOT/eval_qad_lw_101.log"
 fi
 
-# Phase 3: Whole-network final_kl_v4 + export single bpw3.5-v41-qad checkpoint
-FKL_OUT="$OUT_ROOT/qad_v41_final_kl.json"
+# Phase 3: Export LW-QAD checkpoint (default FINAL_KL_STEPS=0) or run final_kl_v4 + export
+if [[ "$FINAL_KL_STEPS" -gt 0 ]]; then
+    FKL_OUT="$OUT_ROOT/qad_v41_final_kl.json"
+else
+    FKL_OUT="$OUT_ROOT/qad_v41_lw_export.json"
+fi
 if [[ "${FORCE_PHASE:-0}" != "1" && -s "$FKL_OUT" && -s "$QAD_DST/model-00001-of-00001.safetensors" ]]; then
     echo "[$(date +%T)] Phase 3: reusing $FKL_OUT and $QAD_DST"
 else
@@ -199,40 +208,63 @@ else
         echo "[$(date +%T)] ABORT: insufficient disk headroom (${AVAIL_NOW}G < 18G)" >&2
         exit 2
     fi
-    echo "[$(date +%T)] Phase 3: final_kl_v4 (${FINAL_KL_STEPS} steps) + export $QAD_DST..."
-    "$PY" -u "$REPO/experiments/run_inkling_v41_qad.py" \
-      --phase final_kl \
-      --src "$SRC" \
-      --ptq-dir "$PTQ_DST" \
-      --dst "$QAD_DST" \
-      --calib "$CALIB_TXT" \
-      --workdir "$WORK_DIR" \
-      --samples 64 \
-      --val 8 \
-      --seq-len 2048 \
-      --final-kl "$FINAL_KL_STEPS" \
-      --final-batch 2 \
-      --final-evals 5 \
-      --final-lr-p 2e-4 \
-      --final-lr-cb 3e-4 \
-      --final-lr-cs 2e-4 \
-      --final-lr-norm 5e-5 \
-      --warmup 0.15 \
-      --devices cuda:0,cuda:1 \
-      --compute-dtype float32 \
-      --qad-dtype float32 \
-      --transformers "$TFM" \
-      --out "$FKL_OUT" 2>&1 | tee "$OUT_ROOT/qad_v41_final_kl.log"
-    rm -f "$WORK_DIR/qad_v4/head_inputs.pt"
-    echo "[$(date +%T)] Cleaned temporary head_inputs.pt; / avail=$(root_avail_gib)G"
+    if [[ "$FINAL_KL_STEPS" -gt 0 ]]; then
+        echo "[$(date +%T)] Phase 3: final_kl_v4 (${FINAL_KL_STEPS} steps) + export $QAD_DST..."
+        "$PY" -u "$REPO/experiments/run_inkling_v41_qad.py" \
+          --phase final_kl \
+          --src "$SRC" \
+          --ptq-dir "$PTQ_DST" \
+          --dst "$QAD_DST" \
+          --calib "$CALIB_TXT" \
+          --workdir "$WORK_DIR" \
+          --samples 64 \
+          --val 8 \
+          --seq-len 2048 \
+          --final-kl "$FINAL_KL_STEPS" \
+          --final-batch 2 \
+          --final-evals 5 \
+          --final-lr-p 2e-4 \
+          --final-lr-cb 3e-4 \
+          --final-lr-cs 2e-4 \
+          --final-lr-norm 5e-5 \
+          --warmup 0.15 \
+          --devices cuda:0,cuda:1 \
+          --compute-dtype float32 \
+          --qad-dtype float32 \
+          --transformers "$TFM" \
+          --out "$FKL_OUT" 2>&1 | tee "$OUT_ROOT/qad_v41_final_kl.log"
+        rm -f "$WORK_DIR/qad_v4/head_inputs.pt"
+        echo "[$(date +%T)] Cleaned temporary head_inputs.pt; / avail=$(root_avail_gib)G"
+    else
+        echo "[$(date +%T)] Phase 3: exporting LW-QAD checkpoint (final_kl disabled) to $QAD_DST..."
+        "$PY" -u "$REPO/experiments/run_inkling_v41_qad.py" \
+          --phase export_lw \
+          --src "$SRC" \
+          --ptq-dir "$PTQ_DST" \
+          --dst "$QAD_DST" \
+          --workdir "$WORK_DIR" \
+          --devices cpu \
+          --transformers "$TFM" \
+          --out "$FKL_OUT" 2>&1 | tee "$OUT_ROOT/qad_v41_lw_export.log"
+    fi
 fi
 
-# Phase 4: 101-window multi-domain eval + Stage-4 mixed/wiki/pydocs eval of exported bpw3.5-v41-qad
-EVAL_FINAL_101="$OUT_ROOT/eval_qad_final_heldout101.json"
+# Phase 4: 101-window multi-domain eval + Stage-4 mixed/wiki/pydocs eval of exported $QAD_DST
+if [[ "$FINAL_KL_STEPS" -gt 0 ]]; then
+    EVAL_FINAL_101="$OUT_ROOT/eval_qad_final_heldout101.json"
+    EVAL_FINAL_101_LOG="$OUT_ROOT/eval_qad_final_101.log"
+    EVAL_FINAL_S4="$OUT_ROOT/eval_qad_final_fp32.json"
+    EVAL_FINAL_S4_LOG="$OUT_ROOT/eval_qad_final_s4.log"
+else
+    EVAL_FINAL_101="$OUT_ROOT/eval_qad_lw_exported_heldout101.json"
+    EVAL_FINAL_101_LOG="$OUT_ROOT/eval_qad_lw_exported_101.log"
+    EVAL_FINAL_S4="$OUT_ROOT/eval_qad_lw_fp32.json"
+    EVAL_FINAL_S4_LOG="$OUT_ROOT/eval_qad_lw_s4.log"
+fi
 if [[ "${FORCE_PHASE:-0}" != "1" && -s "$EVAL_FINAL_101" ]]; then
     echo "[$(date +%T)] Phase 4a: reusing $EVAL_FINAL_101"
 else
-    echo "[$(date +%T)] Phase 4a: 101-window eval of exported bpw3.5-v41-qad..."
+    echo "[$(date +%T)] Phase 4a: 101-window eval of exported $QAD_DST..."
     "$PY" -u "$REPO/experiments/eval_inkling_v41_kl.py" \
       --src "$SRC" \
       --dst "$QAD_DST" \
@@ -245,14 +277,13 @@ else
       --out "$EVAL_FINAL_101" \
       --devices cuda:0 cuda:1 cuda:2 cuda:3 \
       --compute-dtype float32 \
-      --transformers "$TFM" 2>&1 | tee "$OUT_ROOT/eval_qad_final_101.log"
+      --transformers "$TFM" 2>&1 | tee "$EVAL_FINAL_101_LOG"
 fi
 
-EVAL_FINAL_S4="$OUT_ROOT/eval_qad_final_fp32.json"
 if [[ "${FORCE_PHASE:-0}" != "1" && -s "$EVAL_FINAL_S4" ]]; then
     echo "[$(date +%T)] Phase 4b: reusing $EVAL_FINAL_S4"
 else
-    echo "[$(date +%T)] Phase 4b: stage-4 (mixed,wiki,pydocs) eval of exported bpw3.5-v41-qad..."
+    echo "[$(date +%T)] Phase 4b: stage-4 (mixed,wiki,pydocs) eval of exported $QAD_DST..."
     "$PY" -u "$REPO/experiments/eval_inkling_v41_kl.py" \
       --src "$SRC" \
       --dst "$QAD_DST" \
@@ -260,7 +291,7 @@ else
       --out "$EVAL_FINAL_S4" \
       --devices cuda:0 cuda:1 cuda:2 cuda:3 \
       --compute-dtype float32 \
-      --transformers "$TFM" 2>&1 | tee "$OUT_ROOT/eval_qad_final_s4.log"
+      --transformers "$TFM" 2>&1 | tee "$EVAL_FINAL_S4_LOG"
 fi
 
 FAULTS_AFTER=$(dmesg 2>/dev/null | grep -cE "PERMISSION_FAULTS|Page fault" || true)

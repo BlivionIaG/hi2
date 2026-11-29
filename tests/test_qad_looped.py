@@ -29,11 +29,11 @@ from hi2.looped import _Program, run_program  # noqa: E402
 from hi2.pipeline import RunConfig, _load_model, run  # noqa: E402
 from hi2.qad import _GroupBatches, make_config  # noqa: E402
 from hi2.qad_looped import (  # noqa: E402
-    _Samples,
     _capture,
     _group_names,
     _layout,
     _needed,
+    _Samples,
     _samples_for,
     _state_count,
 )
@@ -141,9 +141,13 @@ def test_the_capture_keeps_one_state_per_unique_call(prog, tmp_path):
     )
     layout = _layout(prog.calls, prog.layers, prog.text.config)
     inputs, outputs = _needed(layout, prog.calls, list(range(6)))
-    assert len(teacher.slots) == _state_count(
-        prog.calls, inputs, outputs, prog.text.config.loop_layer_index_start
-    ) == 9
+    assert (
+        len(teacher.slots)
+        == _state_count(
+            prog.calls, inputs, outputs, prog.text.config.loop_layer_index_start
+        )
+        == 9
+    )
     # the first call's input is the captured layer-0 input, bit for bit
     for w in range(prog.n_seq):
         assert teacher.slots[teacher.inputs[0]][w] is prog.hidden[w]
@@ -211,9 +215,7 @@ def test_the_later_passes_see_the_states_of_the_pass_before(prog3, tmp_path):
         got = calls.kwargs(i, torch.device("cpu"), torch.float32)
         want = ref[ci][w]
         assert torch.allclose(got["messages"], want, atol=1e-6), (ci, w)
-        assert torch.allclose(
-            got["block_states"], ref_bs[ci][w], atol=0.0
-        ), (ci, w)
+        assert torch.allclose(got["block_states"], ref_bs[ci][w], atol=0.0), (ci, w)
         wide = calls.kwargs(i, torch.device("cpu"), torch.float64)
         assert wide["messages"].dtype == torch.float64
         assert wide["block_states"].dtype == torch.float64
@@ -237,7 +239,9 @@ def test_a_loop_layer_has_one_sample_per_pass_and_whole_groups(prog, tmp_path):
         batch = gb.next()
         assert len(batch) >= qc.batch
         for w in {groups[i] for i in batch}:
-            assert {i for i in batch if groups[i] == w} == {i for i in train_idx if groups[i] == w}
+            assert {i for i in batch if groups[i] == w} == {
+                i for i in train_idx if groups[i] == w
+            }
 
 
 # ---------------------------------------------------------------- the expert groups
@@ -306,9 +310,7 @@ def test_128_experts_split_into_four_groups(monkeypatch):
     monkeypatch.setattr(QL, "GROUP_WEIGHTS", 1536)
     groups, n = _group_names(layer, linears, 0)
     assert n == 4 and [len(g) for g in groups] == [96, 96, 96, 96]
-    experts = [
-        {int(n.split(".")[2]) for n in g if ".experts." in n} for g in groups
-    ]
+    experts = [{int(n.split(".")[2]) for n in g if ".experts." in n} for g in groups]
     assert sorted(i for g in experts for i in g) == list(range(128))
     assert all(len(g) == 32 for g in experts)
 
@@ -491,7 +493,7 @@ def test_a_ptq_fallback_is_the_ptq_tensor_not_a_re_encoding():
 
 
 def test_the_cli_carries_the_looped_qad_options():
-    from hi2.__main__ import build_parser, _qad_overrides
+    from hi2.__main__ import _qad_overrides, build_parser
 
     a = build_parser().parse_args(
         [
@@ -526,9 +528,8 @@ def test_the_cli_carries_the_looped_qad_options():
 def test_a_looped_quantize_trains_the_single_pass_and_loop_layers(
     src, ids, tmp_path, monkeypatch
 ):
-    from hi2.checkpoint import validate_checkpoint
-
     import hi2.qad_looped as QL
+    from hi2.checkpoint import validate_checkpoint
 
     seen: dict[str, list[int] | None] = {}
     orig = QL.train_layer

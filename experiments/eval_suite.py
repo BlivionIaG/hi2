@@ -38,16 +38,15 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import decision_fidelity as df  # noqa: E402
-import torch
-import torch.nn.functional as F
-from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from safetensors import safe_open  # noqa: E402
+from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
 
-from hi2.checkpoint import FIELDS as FIELDS_V32
-from hi2.checkpoint import from_tensors, make_resolver, weight_map
-from hi2.format import HI2Tensor, dequantize, tensor_bpw
-from hi2.format_v4 import (
-    FIELDS_V4,
+from hi2.checkpoint import FIELDS as FIELDS_V32  # noqa: E402
+from hi2.checkpoint import from_tensors, make_resolver, weight_map  # noqa: E402
+from hi2.format import HI2Tensor, dequantize, tensor_bpw  # noqa: E402
+from hi2.format_v4 import (  # noqa: E402
     TENSOR_PREFIX_V4,
     HI2V4Tensor,
     dequantize_v4,
@@ -237,8 +236,7 @@ CODE_TASKS: tuple[dict[str, str], ...] = (
             '    """Return the greatest common divisor across non-empty positive list nums."""\n'
         ),
         "tests": (
-            "assert gcd_list([24, 36, 60]) == 12\n"
-            "assert gcd_list([7, 13]) == 1\n"
+            "assert gcd_list([24, 36, 60]) == 12\nassert gcd_list([7, 13]) == 1\n"
         ),
     },
     {
@@ -283,7 +281,9 @@ def _sha256_json(obj) -> str:
 def _git_sha() -> str:
     try:
         return (
-            subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"])
+            subprocess.check_output(
+                ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"]
+            )
             .decode()
             .strip()
         )
@@ -292,7 +292,9 @@ def _git_sha() -> str:
 
 
 def _tensor_nbytes_v32(t: HI2Tensor) -> int:
-    total = sum(getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V32)
+    total = sum(
+        getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V32
+    )
     if t.col_scale is not None:
         total += t.col_scale.numel() * t.col_scale.element_size()
     return int(total)
@@ -300,7 +302,12 @@ def _tensor_nbytes_v32(t: HI2Tensor) -> int:
 
 def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
     if not qmap:
-        return {"modeled_bpw": 16.0, "actual_bpw": 16.0, "body_mib": 0.0, "frac_by_bits": {}}
+        return {
+            "modeled_bpw": 16.0,
+            "actual_bpw": 16.0,
+            "body_mib": 0.0,
+            "frac_by_bits": {},
+        }
     total_w = 0
     total_bytes = 0
     modeled_bits = 0.0
@@ -317,7 +324,9 @@ def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
             modeled_bits += tensor_bpw(t) * (r * k)
             total_bytes += _tensor_nbytes_v32(t)
         for nb in sorted(set(t.row_nbits.tolist())):
-            nb_counts[int(nb)] = nb_counts.get(int(nb), 0) + int((t.row_nbits == nb).sum())
+            nb_counts[int(nb)] = nb_counts.get(int(nb), 0) + int(
+                (t.row_nbits == nb).sum()
+            )
     return {
         "tensors": len(qmap),
         "modeled_bpw": modeled_bits / total_w,
@@ -328,7 +337,9 @@ def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
     }
 
 
-def load_workdir_overlay(workdir: Path) -> tuple[dict[str, HI2Tensor | HI2V4Tensor], dict[str, torch.Tensor]]:
+def load_workdir_overlay(
+    workdir: Path,
+) -> tuple[dict[str, HI2Tensor | HI2V4Tensor], dict[str, torch.Tensor]]:
     """Load quantized tensors and trained norms from ``final_kl.pt`` or ``qad/layer*.pt``."""
     workdir = Path(workdir)
     fk = workdir / "final_kl.pt"
@@ -337,7 +348,9 @@ def load_workdir_overlay(workdir: Path) -> tuple[dict[str, HI2Tensor | HI2V4Tens
         return dict(rec.get("tensors", {})), dict(rec.get("dense", {}))
     qad_dir = workdir / "qad" if (workdir / "qad").is_dir() else workdir / "qad_v4"
     if not qad_dir.is_dir():
-        raise FileNotFoundError(f"{workdir}: no final_kl.pt and no qad/ or qad_v4/ directory")
+        raise FileNotFoundError(
+            f"{workdir}: no final_kl.pt and no qad/ or qad_v4/ directory"
+        )
     tensors: dict[str, HI2Tensor | HI2V4Tensor] = {}
     dense: dict[str, torch.Tensor] = {}
     for layer_file in sorted(qad_dir.glob("layer*.pt")):
@@ -347,14 +360,18 @@ def load_workdir_overlay(workdir: Path) -> tuple[dict[str, HI2Tensor | HI2V4Tens
         norms = rec.get("norms", {})
         if norms and tdict:
             sample_key = next(iter(tdict))
-            prefix = sample_key.split(".layers.")[0] if ".layers." in sample_key else "model"
+            prefix = (
+                sample_key.split(".layers.")[0] if ".layers." in sample_key else "model"
+            )
             layer_idx = int(layer_file.stem.removeprefix("layer"))
             for n_name, val in norms.items():
                 dense[f"{prefix}.layers.{layer_idx}.{n_name}"] = val
     return tensors, dense
 
 
-def _load_safetensors_dir(ckpt_dir: Path) -> tuple[str, dict[str, HI2Tensor | HI2V4Tensor]]:
+def _load_safetensors_dir(
+    ckpt_dir: Path,
+) -> tuple[str, dict[str, HI2Tensor | HI2V4Tensor]]:
     cfg = json.loads((ckpt_dir / "config.json").read_text())
     qcfg = cfg.get("quantization_config", {})
     wmap = weight_map(ckpt_dir)
@@ -362,7 +379,9 @@ def _load_safetensors_dir(ckpt_dir: Path) -> tuple[str, dict[str, HI2Tensor | HI
     v4_suffix = f".{TENSOR_PREFIX_V4}codes"
     v32_suffix = ".hi2_codes"
     v4_bases = sorted(k[: -len(v4_suffix)] for k in all_keys if k.endswith(v4_suffix))
-    v32_bases = sorted(k[: -len(v32_suffix)] for k in all_keys if k.endswith(v32_suffix))
+    v32_bases = sorted(
+        k[: -len(v32_suffix)] for k in all_keys if k.endswith(v32_suffix)
+    )
     if not v4_bases and not v32_bases:
         return "stock", {}
 
@@ -405,7 +424,11 @@ def load_model_for_eval(
         return model, {"format": "stock", "path": str(src_dir), "size": None}
 
     candidate = Path(candidate)
-    if (candidate / "final_kl.pt").exists() or (candidate / "qad").is_dir() or (candidate / "qad_v4").is_dir():
+    if (
+        (candidate / "final_kl.pt").exists()
+        or (candidate / "qad").is_dir()
+        or (candidate / "qad_v4").is_dir()
+    ):
         qmap, dense = load_workdir_overlay(candidate)
         fmt = (
             "workdir_v4"
@@ -417,18 +440,24 @@ def load_model_for_eval(
         fmt, qmap = _load_safetensors_dir(candidate)
         dense = {}
         ckpt_for_nonquant = candidate if fmt in ("hi2v4", "hi2v32") else src_dir
-        model = AutoModelForCausalLM.from_pretrained(ckpt_for_nonquant, dtype=eval_dtype)
+        model = AutoModelForCausalLM.from_pretrained(
+            ckpt_for_nonquant, dtype=eval_dtype
+        )
 
     model.eval()
     if qmap:
-        resolve = make_resolver({k: "s.safetensors" for k in qmap})
+        resolve = make_resolver(dict.fromkeys(qmap, "s.safetensors"))
         with torch.no_grad():
             for mod_name, mod in model.named_modules():
                 if isinstance(mod, torch.nn.Linear):
                     ck = resolve(f"{mod_name}.weight") or f"{mod_name}.weight"
                     if ck in qmap:
                         qt = qmap[ck]
-                        w = dequantize_v4(qt) if isinstance(qt, HI2V4Tensor) else dequantize(qt)
+                        w = (
+                            dequantize_v4(qt)
+                            if isinstance(qt, HI2V4Tensor)
+                            else dequantize(qt)
+                        )
                         mod.weight.data.copy_(w.to(mod.weight.dtype))
     if dense:
         with torch.no_grad():
@@ -438,10 +467,16 @@ def load_model_for_eval(
                     prm.data.copy_(val.to(prm.dtype))
                 except AttributeError:
                     pass
-    return model, {"format": fmt, "path": str(candidate), "size": _summarize_quant_dict(qmap)}
+    return model, {
+        "format": fmt,
+        "path": str(candidate),
+        "size": _summarize_quant_dict(qmap),
+    }
 
 
-def _load_token_windows(path: Path, tokenizer, n_seq: int, seq_len: int) -> torch.Tensor:
+def _load_token_windows(
+    path: Path, tokenizer, n_seq: int, seq_len: int
+) -> torch.Tensor:
     text = path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     need = n_seq * seq_len
@@ -455,10 +490,13 @@ def eval_text_sets(
     model: torch.nn.Module,
     sets: dict[str, dict],
     dev: torch.device,
-    teacher_cache: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]] | None = None,
+    teacher_cache: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]]
+    | None = None,
     batch_size: int = 1,
     teacher_cache_fp16: bool = True,
-) -> tuple[dict[str, dict], dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]]]:
+) -> tuple[
+    dict[str, dict], dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]]
+]:
     """Compute PPL / KLD / Top-1 across text domains; returns (metrics, teacher_cache)."""
     out: dict[str, dict] = {}
     cache_out: dict[str, tuple[list[torch.Tensor], list[torch.Tensor], float]] = {}
@@ -473,7 +511,9 @@ def eval_text_sets(
         tok_count = 0
         t_lp: list[torch.Tensor] = []
         t_arg: list[torch.Tensor] = []
-        ref_lp, ref_arg, ref_ppl = (None, None, None) if is_teacher else teacher_cache[name]
+        ref_lp, ref_arg, ref_ppl = (
+            (None, None, None) if is_teacher else teacher_cache[name]
+        )
         for start in range(0, n_seqs, bs):
             end = min(start + bs, n_seqs)
             cur_bs = end - start
@@ -492,18 +532,24 @@ def eval_text_sets(
                 preds_c = lg_c.argmax(dim=-1)
                 del lg_c
                 lbl_c = labels[:, t0:t1]
-                nll_sum += float(-lp_c.gather(-1, lbl_c.unsqueeze(-1)).squeeze(-1).sum().item())
+                nll_sum += float(
+                    -lp_c.gather(-1, lbl_c.unsqueeze(-1)).squeeze(-1).sum().item()
+                )
                 if is_teacher:
                     lp_store = lp_c.half() if teacher_cache_fp16 else lp_c
                     for bi in range(cur_bs):
                         seq_lp[bi].append(lp_store[bi : bi + 1].cpu())
                         seq_arg[bi].append(preds_c[bi : bi + 1].cpu())
                 else:
-                    lp_t = torch.cat([ref_lp[k][:, t0:t1, :] for k in range(start, end)], dim=0).to(
-                        dev, dtype=torch.float32
+                    lp_t = torch.cat(
+                        [ref_lp[k][:, t0:t1, :] for k in range(start, end)], dim=0
+                    ).to(dev, dtype=torch.float32)
+                    arg_t = torch.cat(
+                        [ref_arg[k][:, t0:t1] for k in range(start, end)], dim=0
+                    ).to(dev)
+                    kl_sum += float(
+                        (lp_t.exp() * (lp_t - lp_c)).sum(dim=-1).sum().item()
                     )
-                    arg_t = torch.cat([ref_arg[k][:, t0:t1] for k in range(start, end)], dim=0).to(dev)
-                    kl_sum += float((lp_t.exp() * (lp_t - lp_c)).sum(dim=-1).sum().item())
                     agree_sum += int((preds_c == arg_t).sum().item())
                     del lp_t, arg_t
                 del lp_c, preds_c
@@ -547,7 +593,9 @@ def _format_chat_prompt(tokenizer, messages: list[dict]) -> str:
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
     except TypeError:
-        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
 
 
 @torch.no_grad()
@@ -567,7 +615,9 @@ def _batched_generate(
     if bs <= 1 or len(texts) <= 1:
         out_rows: list[tuple[str, int]] = []
         for text in texts:
-            enc = {k: v.to(dev) for k, v in tokenizer(text, return_tensors="pt").items()}
+            enc = {
+                k: v.to(dev) for k, v in tokenizer(text, return_tensors="pt").items()
+            }
             out = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
@@ -576,7 +626,12 @@ def _batched_generate(
                 pad_token_id=pad_id,
             )
             new_toks = out[0, enc["input_ids"].shape[1] :]
-            out_rows.append((tokenizer.decode(new_toks, skip_special_tokens=True), int(new_toks.numel())))
+            out_rows.append(
+                (
+                    tokenizer.decode(new_toks, skip_special_tokens=True),
+                    int(new_toks.numel()),
+                )
+            )
         return out_rows
 
     orig_side = getattr(tokenizer, "padding_side", "right")
@@ -593,7 +648,9 @@ def _batched_generate(
             chunk = order[start : start + bs]
             enc = {
                 k: v.to(dev)
-                for k, v in tokenizer([texts[i] for i in chunk], return_tensors="pt", padding=True).items()
+                for k, v in tokenizer(
+                    [texts[i] for i in chunk], return_tensors="pt", padding=True
+                ).items()
             }
             in_len = enc["input_ids"].shape[1]
             out = model.generate(
@@ -632,7 +689,9 @@ def eval_decision_fidelity(
     if limit > 0:
         prompts = prompts[:limit]
     texts = [_format_chat_prompt(tokenizer, p["messages"]) for p in prompts]
-    generated = _batched_generate(model, tokenizer, texts, dev, max_new_tokens, batch_size=batch_size)
+    generated = _batched_generate(
+        model, tokenizer, texts, dev, max_new_tokens, batch_size=batch_size
+    )
     rows: list[dict] = []
     for p, (reply, tok_n) in zip(prompts, generated):
         row = {"id": p["id"], "stage": p["stage"], "tokens": tok_n, "text": reply}
@@ -716,14 +775,21 @@ def extract_function_code(prompt: str, completion: str, fn_name: str) -> str:
     return prompt + "\n".join(body_lines) + "\n"
 
 
-def run_code_task(prompt: str, fn_name: str, completion: str, tests: str, timeout: float = 3.0) -> dict:
+def run_code_task(
+    prompt: str, fn_name: str, completion: str, tests: str, timeout: float = 3.0
+) -> dict:
     """Syntax-check and execute a single Python completion inside an isolated subprocess."""
     src = extract_function_code(prompt, completion, fn_name)
     try:
         ast.parse(src)
         syntax_ok = True
     except SyntaxError as exc:
-        return {"syntax_ok": False, "passed": False, "error": f"SyntaxError: {exc.msg}", "code": src}
+        return {
+            "syntax_ok": False,
+            "passed": False,
+            "error": f"SyntaxError: {exc.msg}",
+            "code": src,
+        }
 
     script = f"{src}\n{tests}\n"
     try:
@@ -735,10 +801,23 @@ def run_code_task(prompt: str, fn_name: str, completion: str, tests: str, timeou
             check=False,
         )
         passed = res.returncode == 0
-        err = "" if passed else (res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"rc={res.returncode}")
+        err = (
+            ""
+            if passed
+            else (
+                res.stderr.strip().splitlines()[-1]
+                if res.stderr.strip()
+                else f"rc={res.returncode}"
+            )
+        )
         return {"syntax_ok": syntax_ok, "passed": passed, "error": err, "code": src}
     except subprocess.TimeoutExpired:
-        return {"syntax_ok": syntax_ok, "passed": False, "error": "TimeoutExpired", "code": src}
+        return {
+            "syntax_ok": syntax_ok,
+            "passed": False,
+            "error": "TimeoutExpired",
+            "code": src,
+        }
 
 
 @torch.no_grad()
@@ -753,12 +832,17 @@ def eval_code_tasks(
     """Evaluate deterministic Python completion tasks."""
     tasks = CODE_TASKS[:limit] if limit > 0 else CODE_TASKS
     generated = _batched_generate(
-        model, tokenizer, [t["prompt"] for t in tasks], dev, max_new_tokens, batch_size=batch_size
+        model,
+        tokenizer,
+        [t["prompt"] for t in tasks],
+        dev,
+        max_new_tokens,
+        batch_size=batch_size,
     )
     results: list[dict] = []
     for task, (comp, _) in zip(tasks, generated):
         r = run_code_task(task["prompt"], task["fn_name"], comp, task["tests"])
-        results.append({"id": task["id"], **{k: v for k, v in r.items()}})
+        results.append({"id": task["id"], **dict(r)})
     n = len(results)
     return {
         "n": n,
@@ -808,7 +892,9 @@ def format_compare_markdown(reports: list[dict]) -> tuple[str, list[str]]:
         else:
             for k, v in meta.items():
                 if v != ref_meta[k]:
-                    warnings.append(f"metadata mismatch for {k}: {v!r} != {ref_meta[k]!r}")
+                    warnings.append(
+                        f"metadata mismatch for {k}: {v!r} != {ref_meta[k]!r}"
+                    )
         if "results" in rep:
             for name, entry in rep["results"].items():
                 rows_flat.append((name, entry))
@@ -825,10 +911,10 @@ def format_compare_markdown(reports: list[dict]) -> tuple[str, list[str]]:
         mib = f"{sz['body_mib']:.1f}" if "body_mib" in sz else "ref"
         tx = e.get("text") or {}
 
-        def fmt_t(k: str) -> str:
-            if k not in tx:
+        def fmt_t(k: str, _tx=tx) -> str:
+            if k not in _tx:
                 return "n/m"
-            return f"{tx[k]['kl_nats']:.4f} ({100 * tx[k]['top1']:.1f}%)"
+            return f"{_tx[k]['kl_nats']:.4f} ({100 * _tx[k]['top1']:.1f}%)"
 
         dc = e.get("decision") or {}
         if dc:
@@ -854,7 +940,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     dev = torch.device(args.device)
     eval_dtype = getattr(torch, args.eval_dtype)
     tok = AutoTokenizer.from_pretrained(args.ref)
-    text_sets = {} if args.skip_text else _parse_text_sets(args.text_set, tok, args.seq_len)
+    text_sets = (
+        {} if args.skip_text else _parse_text_sets(args.text_set, tok, args.seq_len)
+    )
 
     candidates: list[tuple[str, Path | None]] = [("stock", None)]
     for raw in args.candidate:
@@ -876,19 +964,33 @@ def cmd_run(args: argparse.Namespace) -> int:
         "eval_dtype": args.eval_dtype,
         "seq_len": args.seq_len,
         "prompts_sha256": _sha256_file(df.PROMPTS) if not args.skip_decision else None,
-        "code_tasks_sha256": _sha256_json(list(CODE_TASKS)) if not args.skip_code else None,
+        "code_tasks_sha256": _sha256_json(list(CODE_TASKS))
+        if not args.skip_code
+        else None,
         "text_sets_sha256": {k: v["sha256"] for k, v in text_sets.items()},
         "results": {},
     }
 
-    text_bs = args.text_batch_size if args.text_batch_size > 0 else (4 if dev.type == "cuda" else 1)
-    gen_bs = args.gen_batch_size if args.gen_batch_size > 0 else (8 if dev.type == "cuda" else 1)
+    text_bs = (
+        args.text_batch_size
+        if args.text_batch_size > 0
+        else (4 if dev.type == "cuda" else 1)
+    )
+    gen_bs = (
+        args.gen_batch_size
+        if args.gen_batch_size > 0
+        else (8 if dev.type == "cuda" else 1)
+    )
 
     for cname, cpath in candidates:
         tc0 = time.time()
         model, meta = load_model_for_eval(args.ref, cpath, eval_dtype=eval_dtype)
         model.to(dev)
-        entry: dict = {"format": meta["format"], "path": meta["path"], "size": meta["size"]}
+        entry: dict = {
+            "format": meta["format"],
+            "path": meta["path"],
+            "size": meta["size"],
+        }
 
         if not args.skip_text and text_sets:
             text_res, got_cache = eval_text_sets(
@@ -919,7 +1021,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             entry["decision"] = dec
 
         if not args.skip_code:
-            entry["code"] = eval_code_tasks(model, tok, dev, limit=args.code_limit, batch_size=gen_bs)
+            entry["code"] = eval_code_tasks(
+                model, tok, dev, limit=args.code_limit, batch_size=gen_bs
+            )
 
         entry["eval_sec"] = round(time.time() - tc0, 2)
         report["results"][cname] = entry
@@ -954,10 +1058,17 @@ def main() -> int:
 
     r = sub.add_parser("run")
     r.add_argument("--ref", type=Path, required=True)
-    r.add_argument("--candidate", action="append", default=[], help="name=path to checkpoint or workdir")
+    r.add_argument(
+        "--candidate",
+        action="append",
+        default=[],
+        help="name=path to checkpoint or workdir",
+    )
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--device", default="cuda:0")
-    r.add_argument("--eval-dtype", choices=("float32", "float16", "bfloat16"), default="float32")
+    r.add_argument(
+        "--eval-dtype", choices=("float32", "float16", "bfloat16"), default="float32"
+    )
     r.add_argument("--seq-len", type=int, default=1024)
     r.add_argument("--text-set", action="append", default=[], help="name=path:n_seqs")
     r.add_argument("--teacher-cache", type=Path, default=None)

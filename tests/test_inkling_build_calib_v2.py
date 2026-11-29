@@ -44,7 +44,9 @@ def _import(name: str, path: Path):
 def b():
     return _import(
         "hi2_test_build_calib_v2",
-        Path(__file__).resolve().parents[1] / "experiments" / "inkling_build_calib_v2.py",
+        Path(__file__).resolve().parents[1]
+        / "experiments"
+        / "inkling_build_calib_v2.py",
     )
 
 
@@ -112,7 +114,8 @@ def _stage(out: Path, docs: dict[str, int] | None = None) -> None:
         )
     n = docs.get("multilingual", DEFAULT_DOCS["multilingual"])
     (src / "multilingual.jsonl").write_text(
-        "\n".join(line("multilingual", "zh" if i % 2 else "en", i) for i in range(n)) + "\n"
+        "\n".join(line("multilingual", "zh" if i % 2 else "en", i) for i in range(n))
+        + "\n"
     )
     lines = []
     for lang, default in CODE_DOCS.items():
@@ -293,7 +296,16 @@ def test_the_manifest_holds_every_gate_and_the_provenance(b, built):
                 assert set(row["license_classes"]) == {"permissive"}
     for info in m["files"].values():
         assert info["category"] in CATS
-        assert info["language"] in ("en", "zh", "python", "shell", "sql", "javascript", "typescript", "rust")
+        assert info["language"] in (
+            "en",
+            "zh",
+            "python",
+            "shell",
+            "sql",
+            "javascript",
+            "typescript",
+            "rust",
+        )
 
 
 def test_verify_refuses_a_tampered_window_file(b, built, tmp_path):
@@ -443,7 +455,15 @@ def test_a_unicode_line_separator_does_not_split_a_record(b, tmp_path):
 def test_an_unknown_licence_is_refused(b):
     with pytest.raises(SystemExit, match="unknown licence"):
         b.validate_licenses(
-            [{"text": "x", "category": "code", "language": "python", "source": "s", "license": "proprietary"}]
+            [
+                {
+                    "text": "x",
+                    "category": "code",
+                    "language": "python",
+                    "source": "s",
+                    "license": "proprietary",
+                }
+            ]
         )
 
 

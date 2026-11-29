@@ -55,9 +55,9 @@ from .cache import StatsView
 from .calibrate import Config
 from .format import dequantize
 from .layerwise import (
-    _Stop,
     _layer_linears,
     _rss_gib,
+    _Stop,
     find_layers,
     to_device,
 )
@@ -123,10 +123,11 @@ def _layout(calls, layers, cfg) -> _Layout:
         if layers[c.layer].is_block_boundary:
             blocks.append(ci)
         nxt = calls[ci + 1] if ci + 1 < len(calls) else None
-        if nxt is None or nxt.layer != c.layer + 1:
-            if a <= c.layer < b:  # a pass of the span ends here
-                pass_end.append(ci)
-                blocks_after[ci] = list(blocks)
+        if (
+            nxt is None or nxt.layer != c.layer + 1
+        ) and a <= c.layer < b:  # a pass of the span ends here
+            pass_end.append(ci)
+            blocks_after[ci] = list(blocks)
     n_pre = len(pre or [])
     prev_blocks = {}
     for ci, c in enumerate(calls):
@@ -217,7 +218,9 @@ class _Teacher:
         self.slots.clear()
 
 
-def _capture(prog: _Program, selected: list[int], qc: QadConfig, qdir: Path, fp: str, log):
+def _capture(
+    prog: _Program, selected: list[int], qc: QadConfig, qdir: Path, fp: str, log
+):
     """Run the unquantized layer program once and record the states the selected layers
     need. Returns the :class:`_Teacher` (or None when no layer is selected)."""
     if not selected:
@@ -339,7 +342,9 @@ class _Samples:
     def _messages(self, ci: int, w: int, dev, dtype):
         lay = self.layout
         end = lay.pass_end[lay.pass_of[ci] - 1]
-        prev = self.stager.to_device(self.teacher.slots[self.teacher.outputs[end]][w], dev)
+        prev = self.stager.to_device(
+            self.teacher.slots[self.teacher.outputs[end]][w], dev
+        )
         parts = [
             self.stager.to_device(
                 self.teacher.slots[self.teacher.inputs[s]][w], dev
@@ -365,7 +370,9 @@ class _Samples:
         return kw
 
 
-def _samples_for(teacher: _Teacher, layout: _Layout, li: int, qc: QadConfig, n_seq: int):
+def _samples_for(
+    teacher: _Teacher, layout: _Layout, li: int, qc: QadConfig, n_seq: int
+):
     """``(samples, xs, ys, train_idx, val_idx, groups)`` of one layer: one sample per
     window for a single-call layer, one per (window, pass) for a loop layer."""
     calls = layout.calls_of[li]
@@ -422,9 +429,7 @@ def _merge_infos(infos: list[dict]) -> dict:
     first, last = infos[0], infos[-1]
     out = {k: v for k, v in first.items() if k not in ("trace", "step_trace")}
     out["trace"] = [row for i in infos for row in i.get("trace", [])]
-    out["step_trace"] = [
-        row for i in infos for row in i.get("step_trace", [])
-    ]
+    out["step_trace"] = [row for i in infos for row in i.get("step_trace", [])]
     out["group_records"] = [
         {
             "group": i.get("group", gi),
@@ -581,9 +586,7 @@ def _train_groups(
     shares[-1] += steps % len(groups)
     orig = {n: layer.get_submodule(n).weight.data for n in linears}
     orig_norms = {}
-    current = {
-        n: dequantize(inits[n]).to(orig[n].dtype) for n in linears
-    }
+    current = {n: dequantize(inits[n]).to(orig[n].dtype) for n in linears}
     dense: dict[str, torch.Tensor] = {}
     infos = []
     try:

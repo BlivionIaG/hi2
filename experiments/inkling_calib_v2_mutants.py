@@ -103,7 +103,9 @@ class _Tok2048:
         return {"input_ids": rng.integers(0, 250, 2048).tolist()}
 
 
-def _stage_small(root: Path, groups: dict[str, list[tuple[str, str, str, int]]]) -> None:
+def _stage_small(
+    root: Path, groups: dict[str, list[tuple[str, str, str, int]]]
+) -> None:
     """``groups``: category -> [(language, source, licence, documents)]."""
     src = root / "src"
     src.mkdir(parents=True, exist_ok=True)
@@ -164,7 +166,9 @@ def _check_document_id(b):
     ]
     _, meta = b._windowize(recs, _CharTok(), {"general_chat": (60,)})
     row = meta["general_chat__en__60"][0]
-    assert row["document_records"][0]["id"] == b.sha256_text("a" * 120), row["document_records"]
+    assert row["document_records"][0]["id"] == b.sha256_text("a" * 120), row[
+        "document_records"
+    ]
 
 
 def _check_agentic_floor(b):
@@ -172,7 +176,9 @@ def _check_agentic_floor(b):
         root = Path(d) / "agentic"
         _stage_small(root, {"agentic": [("en", "bench", "apache-2.0", 250)]})
         m = b.build(root, _Tok2048())
-    assert m["gates"]["heldout_windows:agentic_floor"]["ok"] is False, m["gates"]["heldout_windows:agentic_floor"]
+    assert m["gates"]["heldout_windows:agentic_floor"]["ok"] is False, m["gates"][
+        "heldout_windows:agentic_floor"
+    ]
 
 
 def _check_small_code_floor(b):
@@ -180,7 +186,9 @@ def _check_small_code_floor(b):
         root = Path(d) / "shell"
         _stage_small(root, {"code": [("shell", "repo", "apache-2.0", 20)]})
         m = b.build(root, _Tok2048())
-    assert m["gates"]["heldout_windows:code__shell__2048"]["ok"] is False, m["gates"]["heldout_windows:code__shell__2048"]
+    assert m["gates"]["heldout_windows:code__shell__2048"]["ok"] is False, m["gates"][
+        "heldout_windows:code__shell__2048"
+    ]
 
 
 def _check_bucket(kl):

@@ -54,8 +54,10 @@ def test_jsonl_reader_splits_only_on_line_feed(tmp_path):
     text = "code\x85with\u2028separators"
     path = tmp_path / "separators.jsonl"
     path.write_text(
-        json.dumps({"text": text}, ensure_ascii=False) + "\n"
-        + json.dumps({"text": "second"}) + "\n",
+        json.dumps({"text": text}, ensure_ascii=False)
+        + "\n"
+        + json.dumps({"text": "second"})
+        + "\n",
         encoding="utf-8",
     )
     assert read_calibration_text(path) == text + "\n\nsecond"

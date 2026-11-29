@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "experiments"))
 
 import eval_suite as es  # noqa: E402
+
 from hi2.calibrate import Config, build_table, encode_with_picks  # noqa: E402
 from hi2.encode_v4 import quantize_linear_v4  # noqa: E402
 from hi2.executor import Executor  # noqa: E402
@@ -164,18 +165,32 @@ REF_SOLUTIONS = {
 def test_code_tasks_reference_solutions_pass_and_bad_code_fails():
     assert len(es.CODE_TASKS) == 16
     for task in es.CODE_TASKS:
-        r = es.run_code_task(task["prompt"], task["fn_name"], REF_SOLUTIONS[task["id"]], task["tests"])
+        r = es.run_code_task(
+            task["prompt"], task["fn_name"], REF_SOLUTIONS[task["id"]], task["tests"]
+        )
         assert r["syntax_ok"] and r["passed"], f"{task['id']} failed: {r}"
 
     t0 = es.CODE_TASKS[0]
-    syn_fail = es.run_code_task(t0["prompt"], t0["fn_name"], "    if n < 2\n        return n\n", t0["tests"])
+    syn_fail = es.run_code_task(
+        t0["prompt"], t0["fn_name"], "    if n < 2\n        return n\n", t0["tests"]
+    )
     assert not syn_fail["syntax_ok"] and not syn_fail["passed"]
 
-    wrong = es.run_code_task(t0["prompt"], t0["fn_name"], "    return 42\n", t0["tests"])
+    wrong = es.run_code_task(
+        t0["prompt"], t0["fn_name"], "    return 42\n", t0["tests"]
+    )
     assert wrong["syntax_ok"] and not wrong["passed"]
 
-    loop = es.run_code_task(t0["prompt"], t0["fn_name"], "    while True:\n        pass\n", t0["tests"], timeout=0.3)
-    assert loop["syntax_ok"] and not loop["passed"] and loop["error"] == "TimeoutExpired"
+    loop = es.run_code_task(
+        t0["prompt"],
+        t0["fn_name"],
+        "    while True:\n        pass\n",
+        t0["tests"],
+        timeout=0.3,
+    )
+    assert (
+        loop["syntax_ok"] and not loop["passed"] and loop["error"] == "TimeoutExpired"
+    )
 
 
 def test_extract_function_handles_raw_and_fenced_completions():
@@ -184,9 +199,15 @@ def test_extract_function_handles_raw_and_fenced_completions():
     assert "return x + 1" in raw and "assert False" not in raw
 
     fenced = es.extract_function_code(
-        prompt, "```python\ndef foo(x: int) -> int:\n    return x * 2\n```\nextra", "foo"
+        prompt,
+        "```python\ndef foo(x: int) -> int:\n    return x * 2\n```\nextra",
+        "foo",
     )
-    assert fenced.startswith("def foo(") and "return x * 2" in fenced and "extra" not in fenced
+    assert (
+        fenced.startswith("def foo(")
+        and "return x * 2" in fenced
+        and "extra" not in fenced
+    )
 
 
 def test_eval_suite_compare_table_and_mismatch_warning():
@@ -275,7 +296,9 @@ def test_eval_text_sets_batched_parity_and_batched_gen_order():
 
         def generate(self, input_ids, attention_mask=None, max_new_tokens=4, **kwargs):
             last = input_ids[:, -1:]
-            ext = torch.cat([(last + k) % 32 for k in range(1, max_new_tokens + 1)], dim=1)
+            ext = torch.cat(
+                [(last + k) % 32 for k in range(1, max_new_tokens + 1)], dim=1
+            )
             return torch.cat([input_ids, ext], dim=1)
 
     class _DummyTok:
@@ -292,14 +315,25 @@ def test_eval_text_sets_batched_parity_and_batched_gen_order():
                 return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
             seqs = [self.encode(t) for t in texts]
             mx = max(len(s) for s in seqs)
-            pad = self.pad_token_id if self.pad_token_id is not None else self.eos_token_id
+            pad = (
+                self.pad_token_id
+                if self.pad_token_id is not None
+                else self.eos_token_id
+            )
             out = []
             mask = []
             for s in seqs:
                 p = [pad] * (mx - len(s))
                 out.append(p + s if self.padding_side == "left" else s + p)
-                mask.append(([0] * len(p) + [1] * len(s)) if self.padding_side == "left" else ([1] * len(s) + [0] * len(p)))
-            return {"input_ids": torch.tensor(out, dtype=torch.long), "attention_mask": torch.tensor(mask, dtype=torch.long)}
+                mask.append(
+                    ([0] * len(p) + [1] * len(s))
+                    if self.padding_side == "left"
+                    else ([1] * len(s) + [0] * len(p))
+                )
+            return {
+                "input_ids": torch.tensor(out, dtype=torch.long),
+                "attention_mask": torch.tensor(mask, dtype=torch.long),
+            }
 
         def decode(self, ids, skip_special_tokens=True):
             return ",".join(str(int(x)) for x in ids)
@@ -318,14 +352,22 @@ def test_eval_text_sets_batched_parity_and_batched_gen_order():
     # Perturb model slightly and check batched KL matches unbatched KL
     with torch.no_grad():
         lm.head.weight.add_(0.05)
-    s1, _ = es.eval_text_sets(lm, sets, torch.device("cpu"), teacher_cache=cache1, batch_size=1)
-    sb, _ = es.eval_text_sets(lm, sets, torch.device("cpu"), teacher_cache=cacheb, batch_size=2)
+    s1, _ = es.eval_text_sets(
+        lm, sets, torch.device("cpu"), teacher_cache=cache1, batch_size=1
+    )
+    sb, _ = es.eval_text_sets(
+        lm, sets, torch.device("cpu"), teacher_cache=cacheb, batch_size=2
+    )
     assert abs(s1["d"]["kl_nats"] - sb["d"]["kl_nats"]) < 1e-4
     assert s1["d"]["top1"] == sb["d"]["top1"]
 
     tok = _DummyTok()
     prompts = ["a", "much longer prompt", "bb", "xyz123"]
-    g1 = es._batched_generate(lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=1)
-    g2 = es._batched_generate(lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=2)
+    g1 = es._batched_generate(
+        lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=1
+    )
+    g2 = es._batched_generate(
+        lm, tok, prompts, torch.device("cpu"), max_new_tokens=3, batch_size=2
+    )
     assert g1 == g2
     assert tok.padding_side == "right" and tok.pad_token_id is None

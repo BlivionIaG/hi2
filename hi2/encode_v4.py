@@ -24,7 +24,6 @@ from .format_v4 import (
     HI2V4Tensor,
     assemble_v4,
     codebook_fp16,
-    metadata_bits_v4,
     row_bits_v4,
 )
 from .hessian import BLOCK_COLUMNS, inverse_factor
@@ -41,7 +40,7 @@ def transform_sigma_v4(
     work = torch.float64 if sigma.dtype == torch.float64 else torch.float32
     s = sigma.to(work)
     if col_scale is not None:
-        inv = (1.0 / col_scale.to(s.device, dtype=work))
+        inv = 1.0 / col_scale.to(s.device, dtype=work)
         s = s * inv[:, None] * inv[None, :]
     s = rot_1d(s, col_seed=col_seed, col_off=col_off)
     s = rot_1d(s.T, col_seed=col_seed, col_off=col_off).T
@@ -196,14 +195,18 @@ def encode_rows_v4_gptq(
 
     best_sc = fit_row_scale_v4(wb, df, nbits, codebook, ls_steps)
     best_codes = _gptq_pass(wb, best_sc.float(), cb, bounds, u_dev, perm)
-    best_rec = (best_sc.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+    best_rec = (
+        (best_sc.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+    )
 
     if refine_passes > 0:
         best_err = _row_err(best_rec, wb, df, hs_dev)
         for _ in range(refine_passes):
             sc_new = _fit_scale_from_codes(wb, df, cb[best_codes], best_sc)
             codes_new = _gptq_pass(wb, sc_new.float(), cb, bounds, u_dev, perm)
-            rec_new = (sc_new.float().unsqueeze(-1) * cb[codes_new]).to(torch.float16).float()
+            rec_new = (
+                (sc_new.float().unsqueeze(-1) * cb[codes_new]).to(torch.float16).float()
+            )
             err_new = _row_err(rec_new, wb, df, hs_dev)
             keep = (sc_new > 0) & (err_new < best_err)
             best_sc = torch.where(keep, sc_new, best_sc)
@@ -212,7 +215,9 @@ def encode_rows_v4_gptq(
             best_err = torch.where(keep, err_new, best_err)
 
         sc_pol = _fit_scale_from_codes(wb, df, cb[best_codes], best_sc)
-        rec_pol = (sc_pol.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+        rec_pol = (
+            (sc_pol.float().unsqueeze(-1) * cb[best_codes]).to(torch.float16).float()
+        )
         err_pol = _row_err(rec_pol, wb, df, hs_dev)
         keep_p = (sc_pol > 0) & (err_pol < best_err)
         best_sc = torch.where(keep_p, sc_pol, best_sc)
@@ -284,11 +289,21 @@ def encode_rows_v4_gptq_mixed(
     """Lazy-block GPTQ rounding across rows with mixed bit widths in a single K-loop."""
     wb = w_rot.float()
     if row_nbits.numel() != wb.shape[0]:
-        raise ValueError(f"row_nbits has {row_nbits.numel()} entries, expected {wb.shape[0]}")
-    widths = sorted(set(int(x) for x in row_nbits.tolist()))
+        raise ValueError(
+            f"row_nbits has {row_nbits.numel()} entries, expected {wb.shape[0]}"
+        )
+    widths = sorted({int(x) for x in row_nbits.tolist()})
     if len(widths) == 1:
         return encode_rows_v4_gptq(
-            wb, d, u, widths[0], codebook=codebook, ls_steps=ls_steps, perm=perm, refine_passes=refine_passes, hs=hs
+            wb,
+            d,
+            u,
+            widths[0],
+            codebook=codebook,
+            ls_steps=ls_steps,
+            perm=perm,
+            refine_passes=refine_passes,
+            hs=hs,
         )
 
     df = d.to(wb.device, dtype=torch.float32)
@@ -371,7 +386,11 @@ def _lookup_cb_batched(
                 c = torch.where(zero_mask & is1, cbs[nb1][0], c)
             return q, c
         ci = codes_or_v.to(torch.int64)
-        return None, torch.where(is1, cbs[nb1][ci.clamp_max(cbs[nb1].numel() - 1)], cbs[nb0][ci.clamp_max(cbs[nb0].numel() - 1)])
+        return None, torch.where(
+            is1,
+            cbs[nb1][ci.clamp_max(cbs[nb1].numel() - 1)],
+            cbs[nb0][ci.clamp_max(cbs[nb0].numel() - 1)],
+        )
 
     # General >= 3 widths fallback
     nb0 = widths[0]
@@ -430,7 +449,9 @@ def _gptq_pass_batched(
         for i in range(i2 - i1):
             col = w1[:, :, i]
             v = col / safe_sc
-            q, c = _lookup_cb_batched(v, nb_dev, widths, cbs, bounds_map, zero_mask, is_values=True)
+            q, c = _lookup_cb_batched(
+                v, nb_dev, widths, cbs, bounds_map, zero_mask, is_values=True
+            )
             wq = (sc * c).to(torch.float16).float()
             codes_work[:, :, i1 + i] = q.to(torch.uint8)
             e = (col - wq) / u1[:, i, i].unsqueeze(1)
@@ -450,7 +471,10 @@ def _gptq_pass_batched(
 
 
 def _row_err_batched(
-    rec: torch.Tensor, wb: torch.Tensor, d_exp: torch.Tensor, hs_dev: torch.Tensor | None
+    rec: torch.Tensor,
+    wb: torch.Tensor,
+    d_exp: torch.Tensor,
+    hs_dev: torch.Tensor | None,
 ) -> torch.Tensor:
     diff = rec - wb
     if hs_dev is not None:
@@ -497,7 +521,7 @@ def encode_rows_v4_gptq_batched(
     perm_dev = perm.to(wb.device, dtype=torch.int64) if perm is not None else None
     nb_dev = row_nbits.to(wb.device, dtype=torch.int64)
 
-    widths = sorted(set(int(x) for x in nb_dev.reshape(-1).tolist()))
+    widths = sorted({int(x) for x in nb_dev.reshape(-1).tolist()})
     cbs = {nb: codebook_fp16(nb, codebook, wb.device).float() for nb in widths}
     bounds_map = {nb: 0.5 * (cbs[nb][:-1] + cbs[nb][1:]) for nb in widths}
 
@@ -507,7 +531,9 @@ def encode_rows_v4_gptq_batched(
     best_sc_flat = torch.empty(bsz * r, dtype=torch.float16, device=wb.device)
     for nb in widths:
         mask = nb_flat == nb
-        best_sc_flat[mask] = fit_row_scale_v4(wb_flat[mask], d_flat[mask], nb, codebook, ls_steps)
+        best_sc_flat[mask] = fit_row_scale_v4(
+            wb_flat[mask], d_flat[mask], nb, codebook, ls_steps
+        )
     best_sc = best_sc_flat.reshape(bsz, r)
 
     best_codes, c_best = _gptq_pass_batched(
@@ -589,7 +615,9 @@ def allocate_global_v4(
         k = t.shape[1]
         s = sens.get(t.name, 1.0)
         cost = ((s / max(t.energy, 1e-30)) * t.sse).double()
-        bits = torch.tensor([row_bits_v4(nb, k) for nb in t.candidates], dtype=torch.float64)
+        bits = torch.tensor(
+            [row_bits_v4(nb, k) for nb in t.candidates], dtype=torch.float64
+        )
         data.append((t, cost, bits))
 
     total_w = sum(t.shape[0] * t.shape[1] for t in tables)
@@ -606,7 +634,9 @@ def allocate_global_v4(
             bits_total += float(bits[p].sum().item())
         return picks, bits_total
 
-    def finish(picks: dict[str, torch.Tensor], bits_total: float, lam: float, ok: bool) -> AllocationV4:
+    def finish(
+        picks: dict[str, torch.Tensor], bits_total: float, lam: float, ok: bool
+    ) -> AllocationV4:
         counts: dict[int, int] = {}
         rows = 0
         for t, _, _ in data:
@@ -625,7 +655,10 @@ def allocate_global_v4(
     lam_hi = 1.0
     for _, cost, bits in data:
         span_b = (bits.max() - bits.min()).clamp_min(1e-9)
-        lam_hi = max(lam_hi, 2.0 * float(((cost.max(0).values - cost.min(0).values) / span_b).max()))
+        lam_hi = max(
+            lam_hi,
+            2.0 * float(((cost.max(0).values - cost.min(0).values) / span_b).max()),
+        )
     lo, hi = lam_hi * 1e-12, lam_hi
     picks_min, min_bits = solve(hi)
     if min_bits > budget:
@@ -675,7 +708,9 @@ def quantize_linear_v4(
     w_rot = rot_1d(wf, col_seed=col_seed, col_off=col_off)
 
     if sigma is not None:
-        hs_orig = transform_sigma_v4(sigma.to(wf.device), cs16, col_seed=col_seed, col_off=col_off)
+        hs_orig = transform_sigma_v4(
+            sigma.to(wf.device), cs16, col_seed=col_seed, col_off=col_off
+        )
         d = hs_orig.diagonal().clone()
         perm = torch.argsort(d, descending=True) if act_order else None
         hs_perm = hs_orig[perm][:, perm] if perm is not None else hs_orig
@@ -767,7 +802,11 @@ def probe_sensitivity_v4(
 
     model.to(dev)
     model.eval()
-    params = {f"{n}.weight": m.weight for n, m in model.named_modules() if hasattr(m, "weight") and f"{n}.weight" in tables}
+    params = {
+        f"{n}.weight": m.weight
+        for n, m in model.named_modules()
+        if hasattr(m, "weight") and f"{n}.weight" in tables
+    }
     ids_d = ids.to(dev)
     chunks = [ids_d[i : i + batch] for i in range(0, ids_d.shape[0], batch)]
     try:
@@ -845,7 +884,9 @@ def probe_sensitivity_v4(
         rel = float(tbl.sse[ci].sum().item()) / max(tbl.energy, 1e-30)
         raw.append((name, dkl, rel))
         if (k_i + 1) % 40 == 0 or k_i + 1 == len(t_names):
-            log(f"sensitivity v4 {k_i + 1}/{len(t_names)}: {name} dKL={dkl:.2e} rel_err={rel:.3f}")
+            log(
+                f"sensitivity v4 {k_i + 1}/{len(t_names)}: {name} dKL={dkl:.2e} rel_err={rel:.3f}"
+            )
 
     s_raw = [dkl / max(rel, 1e-12) for _, dkl, rel in raw]
     vals = sorted(v for v in s_raw if v > 0)

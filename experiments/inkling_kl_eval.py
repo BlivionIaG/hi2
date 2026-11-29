@@ -491,7 +491,9 @@ def parse_position_buckets(spec: str) -> list[tuple[int, int | None]]:
                 f"position bucket {part!r} does not start where the previous one ended"
             )
         if hi is not None and hi <= lo:
-            raise SystemExit(f"position bucket {part!r}: the upper bound is not above the lower")
+            raise SystemExit(
+                f"position bucket {part!r}: the upper bound is not above the lower"
+            )
         out.append((lo, hi))
     return out
 
@@ -559,7 +561,9 @@ def load_eval_set(
         raise SystemExit(f"{mpath}: missing (a directory --ids needs the v2 manifest)")
     manifest = json.loads(mpath.read_text())
     if manifest.get("schema") != "hi2.inkling-calib-v2/1":
-        raise SystemExit(f"{mpath}: schema {manifest.get('schema')!r} is not the v2 set")
+        raise SystemExit(
+            f"{mpath}: schema {manifest.get('schema')!r} is not the v2 set"
+        )
     if manifest.get("ok") is not True:
         raise SystemExit(f"{mpath}: the build recorded a failed gate")
     if not isinstance(manifest.get("gates"), dict):
@@ -574,7 +578,9 @@ def load_eval_set(
             raise SystemExit(f"{name}: sha256/size differ from the manifest")
         ids = np.load(path)
         if ids.ndim != 2 or ids.dtype.kind != "i":
-            raise SystemExit(f"{name}: expected an integer [n, T] array, got {ids.dtype} {ids.shape}")
+            raise SystemExit(
+                f"{name}: expected an integer [n, T] array, got {ids.dtype} {ids.shape}"
+            )
         if limit:
             ids = ids[:limit]
         entries.append(
@@ -895,7 +901,7 @@ def main(argv=None) -> int:
                     f"install_teacher:{key}",
                     lambda: experts.set(experts.all("teacher")),
                 )
-                ht = timed(f"teacher_program:{key}", lambda: program(ids))
+                ht = timed(f"teacher_program:{key}", lambda _ids=ids: program(_ids))
                 gate(
                     f"teacher_finite:{key}",
                     torch.isfinite(ht).all(),
@@ -913,7 +919,7 @@ def main(argv=None) -> int:
                         f"install_student:{key}",
                         lambda: experts.set(experts.all("student")),
                     )
-                hs = timed(f"student_program:{key}", lambda: program(ids))
+                hs = timed(f"student_program:{key}", lambda _ids=ids: program(_ids))
                 gate(
                     f"student_finite:{key}",
                     torch.isfinite(hs).all(),
@@ -921,7 +927,9 @@ def main(argv=None) -> int:
                 )
                 stats = timed(
                     f"metrics:{key}",
-                    lambda: kl_stats(lm, hs, ht, ids, head_dev, **head),
+                    lambda _hs=hs, _ht=ht, _ids=ids: kl_stats(
+                        lm, _hs, _ht, _ids, head_dev, **head
+                    ),
                 )
                 per.append(
                     {
@@ -999,7 +1007,9 @@ def main(argv=None) -> int:
             fp = fingerprint(a.src, ids_np, a.compute_dtype)
             ht = None
             if a.teacher_cache is not None and a.teacher_cache.exists():
-                blob = torch.load(a.teacher_cache, map_location="cpu", weights_only=True)
+                blob = torch.load(
+                    a.teacher_cache, map_location="cpu", weights_only=True
+                )
                 if blob.get("fingerprint") == fp:
                     ht = blob["heads"]
                     log(f"teacher head inputs from {a.teacher_cache}")
@@ -1059,7 +1069,9 @@ def main(argv=None) -> int:
                 if routing is not None:
                     routing.close()
             gate("student_finite", torch.isfinite(hs).all(), tuple(hs.shape))
-            stats = timed("metrics", lambda: kl_stats(lm, hs, ht, ids, head_dev, **head))
+            stats = timed(
+                "metrics", lambda: kl_stats(lm, hs, ht, ids, head_dev, **head)
+            )
             result["student"] = summarize(stats)
             if buckets:
                 result["student"]["position_buckets"] = kl_position_buckets(

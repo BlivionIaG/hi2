@@ -5,8 +5,6 @@
 import json
 from pathlib import Path
 
-import numpy as np
-
 from experiments.inkling_v2_compare import compare, update_run_json
 
 

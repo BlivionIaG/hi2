@@ -25,7 +25,7 @@ from transformers import AutoTokenizer
 
 from hi2.checkpoint import make_resolver, source_map
 from hi2.executor import Executor
-from hi2.layerwise import _layer_linears, find_layers
+from hi2.layerwise import find_layers
 from hi2.looped import _Program
 from hi2.pipeline import RunConfig, _load_model, sample_calibration_windows
 from hi2.qad import QadConfig, QadResult, parse_layers, split_indices
@@ -56,7 +56,11 @@ def _summarize_layers(layers: list[dict], selected: list[int]) -> dict:
         "improved": improved,
         "seconds": round(sum(float(x.get("seconds", 0.0)) for x in recs), 1),
         "gpu_peak_gib": max(
-            (float(x["gpu_peak_gib"]) for x in recs if x.get("gpu_peak_gib") is not None),
+            (
+                float(x["gpu_peak_gib"])
+                for x in recs
+                if x.get("gpu_peak_gib") is not None
+            ),
             default=None,
         ),
         "layers": [
@@ -86,22 +90,42 @@ def _rss_gib() -> float:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini"))
+    ap.add_argument(
+        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
+    )
     ap.add_argument("--ptq-dir", type=Path, required=True)
     ap.add_argument(
         "--calib",
         type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/prepared/calib_union_50_50.txt"),
+        default=Path(
+            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/prepared/calib_union_50_50.txt"
+        ),
     )
     ap.add_argument("--workdir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--dst", type=Path, default=None, help="export directory (final_kl/all mode)")
+    ap.add_argument(
+        "--dst",
+        type=Path,
+        default=None,
+        help="export directory (export_lw/final_kl/all mode)",
+    )
     ap.add_argument(
         "--phase",
-        choices=("pilot", "layerwise", "smoke_final_kl", "final_kl", "all"),
+        choices=(
+            "pilot",
+            "layerwise",
+            "smoke_final_kl",
+            "export_lw",
+            "final_kl",
+            "all",
+        ),
         default=None,
     )
-    ap.add_argument("--pilot", action="store_true", help="compare continuous vs full_ptq on --layers")
+    ap.add_argument(
+        "--pilot",
+        action="store_true",
+        help="compare continuous vs full_ptq on --layers",
+    )
     ap.add_argument("--mode", choices=("continuous", "full"), default="continuous")
     ap.add_argument("--layers", default="0,12,18")
     ap.add_argument("--chunk-layers", type=int, default=4)
@@ -114,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lr-p", type=float, default=1e-3)
     ap.add_argument("--expert-groups", type=int, default=2)
     ap.add_argument("--train-norms", action="store_true", default=False)
-    ap.add_argument("--final-kl", type=int, default=30)
+    ap.add_argument("--final-kl", type=int, default=0)
     ap.add_argument("--final-batch", type=int, default=2)
     ap.add_argument("--final-evals", type=int, default=5)
     ap.add_argument("--final-lr-p", type=float, default=2e-4)
@@ -122,7 +146,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--final-lr-cs", type=float, default=2e-4)
     ap.add_argument("--final-lr-norm", type=float, default=5e-5)
     ap.add_argument("--warmup", type=float, default=0.15)
-    ap.add_argument("--final-norms", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--final-norms", action=argparse.BooleanOptionalAction, default=True
+    )
     ap.add_argument("--devices", default="cuda:0,cuda:1")
     ap.add_argument("--compute-dtype", default="float32")
     ap.add_argument("--qad-dtype", default="float32")
@@ -134,24 +160,6 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(args.transformers))
 
     log = lambda *m: print(*m, flush=True)  # noqa: E731
-    ex = Executor(args.devices)
-    n_seq = 6 if phase == "smoke_final_kl" else (args.samples + args.val)
-    tok = AutoTokenizer.from_pretrained(args.src, trust_remote_code=False)
-    ids = sample_calibration_windows(args.calib, tok, n_seq, args.seq_len, seed=0, balanced=False)
-    log(f"Loaded {tuple(ids.shape)} QAD calibration windows from {args.calib} (phase={phase})")
-
-    rc = RunConfig(
-        src=args.src,
-        dst=args.workdir / "unused",
-        workdir=args.workdir,
-        include=r"\.mlp\.experts\.",
-        compute_dtype=args.compute_dtype,
-        devices=args.devices.split(","),
-    )
-    model = _load_model(rc, log)
-    _, layers_mod = find_layers(model)
-    resolve = make_resolver(source_map(args.src))
-    selected = sorted(parse_layers(args.layers, len(layers_mod)))
     opts = dataclasses.replace(
         v41_default_options(),
         final_lr_cb=args.final_lr_cb,
@@ -165,13 +173,88 @@ def main(argv: list[str] | None = None) -> int:
     args.workdir.mkdir(parents=True, exist_ok=True)
     qdir = args.workdir / "qad_v4"
 
+    if phase == "export_lw":
+        if args.dst is None:
+            raise SystemExit("--dst is required for --phase export_lw")
+        t0 = time.time()
+        tensors, dense = load_tensors_with_deltas_v4(args.ptq_dir, qdir)
+        res = QadResult(tensors=tensors, dense=dense)
+        ptq_cfg = json.loads((args.ptq_dir / "config.json").read_text()).get(
+            "quantization_config", {}
+        )
+        ptq_cfg = {
+            k: v
+            for k, v in ptq_cfg.items()
+            if k not in ("stats_dir", "workdir", "ptq_dir", "calib")
+        }
+        quant_meta = {
+            **ptq_cfg,
+            "qad_v4_mode": args.mode,
+            "qad_steps": args.steps,
+            "qad_samples": args.samples,
+            "qad_lr": [args.lr_w, args.lr_p],
+            "qad_train_codebook": opts.train_codebook,
+            "qad_train_col_scale": opts.train_col_scale,
+            "qad_final_kl_steps": 0,
+        }
+        summ = {
+            "phase": "export_lw",
+            "export": export_qad_v4_checkpoint(
+                args.src,
+                args.dst,
+                res,
+                n_layers=n_layers,
+                n_experts=n_experts,
+                quant_meta=quant_meta,
+                log=log,
+            ),
+            "wall_seconds": round(time.time() - t0, 1),
+            "rss_gib": _rss_gib(),
+        }
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(summ, indent=2))
+        log(f"[export_lw] saved {args.out}")
+        return 0
+
+    ex = Executor(args.devices)
+    n_seq = 6 if phase == "smoke_final_kl" else (args.samples + args.val)
+    tok = AutoTokenizer.from_pretrained(args.src, trust_remote_code=False)
+    ids = sample_calibration_windows(
+        args.calib, tok, n_seq, args.seq_len, seed=0, balanced=False
+    )
+    log(
+        f"Loaded {tuple(ids.shape)} QAD calibration windows from {args.calib} (phase={phase})"
+    )
+
+    rc = RunConfig(
+        src=args.src,
+        dst=args.workdir / "unused",
+        workdir=args.workdir,
+        include=r"\.mlp\.experts\.",
+        compute_dtype=args.compute_dtype,
+        devices=args.devices.split(","),
+    )
+    model = _load_model(rc, log)
+    _, layers_mod = find_layers(model)
+    resolve = make_resolver(source_map(args.src))
+    selected = sorted(parse_layers(args.layers, len(layers_mod)))
+
     if phase == "smoke_final_kl":
         smoke_dir = args.workdir / "smoke_fkl"
         smoke_dir.mkdir(parents=True, exist_ok=True)
         smoke_head_path = smoke_dir / "head_inputs.pt"
-        smoke_fp = _fingerprint({"smoke_fkl": True, "n_seq": n_seq, "seq_len": args.seq_len, "compute_dtype": args.compute_dtype})
+        smoke_fp = _fingerprint(
+            {
+                "smoke_fkl": True,
+                "n_seq": n_seq,
+                "seq_len": args.seq_len,
+                "compute_dtype": args.compute_dtype,
+            }
+        )
         prog = _Program(model, ids, ex, log)
-        qc_cap = QadConfig(samples=4, val=2, layers=str(n_layers - 1), final_kl=2, dtype=args.qad_dtype)
+        qc_cap = QadConfig(
+            samples=4, val=2, layers=str(n_layers - 1), final_kl=2, dtype=args.qad_dtype
+        )
         teacher = _capture(prog, [n_layers - 1], qc_cap, smoke_dir, smoke_fp, log)
         del prog, teacher
         gc.collect()
@@ -235,8 +318,18 @@ def main(argv: list[str] | None = None) -> int:
     if phase == "pilot":
         prog = _Program(model, ids, ex, log)
         layout = _layout(prog.calls, prog.layers, prog.text.config)
-        qc_cap = QadConfig(samples=args.samples, val=args.val, layers=args.layers, dtype=args.qad_dtype)
-        cap_fp = _fingerprint({"pilot": True, "layers": selected, "n_seq": n_seq, "seq_len": args.seq_len, "compute_dtype": args.compute_dtype})
+        qc_cap = QadConfig(
+            samples=args.samples, val=args.val, layers=args.layers, dtype=args.qad_dtype
+        )
+        cap_fp = _fingerprint(
+            {
+                "pilot": True,
+                "layers": selected,
+                "n_seq": n_seq,
+                "seq_len": args.seq_len,
+                "compute_dtype": args.compute_dtype,
+            }
+        )
         teacher = _capture(prog, selected, qc_cap, args.workdir / "cap", cap_fp, log)
         pre = (prog, layout, teacher)
 
@@ -291,7 +384,16 @@ def main(argv: list[str] | None = None) -> int:
         }
         for label, mode, qc in configs:
             t0 = time.time()
-            fp = _fingerprint({"label": label, "mode": mode, "steps": qc.steps, "lr_w": qc.lr_w, "lr_p": qc.lr_p, "n_seq": n_seq})
+            fp = _fingerprint(
+                {
+                    "label": label,
+                    "mode": mode,
+                    "steps": qc.steps,
+                    "lr_w": qc.lr_w,
+                    "lr_p": qc.lr_p,
+                    "n_seq": n_seq,
+                }
+            )
             qdir = args.workdir / label
             res = qad_looped_v4(
                 model,
@@ -425,9 +527,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             summ["final_kl"] = fk_info
 
+    if phase == "final_kl" and qc.final_kl <= 0:
+        tensors, dense = load_tensors_with_deltas_v4(args.ptq_dir, qdir)
+        res = QadResult(tensors=tensors, dense=dense)
+        summ = {"phase": "export_lw"}
+
     assert res is not None
     if args.dst is not None:
-        ptq_cfg = json.loads((args.ptq_dir / "config.json").read_text()).get("quantization_config", {})
+        ptq_cfg = json.loads((args.ptq_dir / "config.json").read_text()).get(
+            "quantization_config", {}
+        )
+        ptq_cfg = {
+            k: v
+            for k, v in ptq_cfg.items()
+            if k not in ("stats_dir", "workdir", "ptq_dir", "calib")
+        }
         quant_meta = {
             **ptq_cfg,
             "qad_v4_mode": args.mode,
@@ -437,10 +551,22 @@ def main(argv: list[str] | None = None) -> int:
             "qad_train_codebook": opts.train_codebook,
             "qad_train_col_scale": opts.train_col_scale,
             "qad_final_kl_steps": qc.final_kl,
-            "qad_final_lr": [qc.final_lr_p, opts.final_lr_cb, opts.final_lr_cs, qc.final_lr_norm],
         }
+        if qc.final_kl > 0:
+            quant_meta["qad_final_lr"] = [
+                qc.final_lr_p,
+                opts.final_lr_cb,
+                opts.final_lr_cs,
+                qc.final_lr_norm,
+            ]
         summ["export"] = export_qad_v4_checkpoint(
-            args.src, args.dst, res, n_layers=n_layers, n_experts=n_experts, quant_meta=quant_meta, log=log
+            args.src,
+            args.dst,
+            res,
+            n_layers=n_layers,
+            n_experts=n_experts,
+            quant_meta=quant_meta,
+            log=log,
         )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summ, indent=2))

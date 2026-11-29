@@ -17,7 +17,6 @@ Optionally exports the best PTQ state into a workdir ``final_kl.pt`` for ``eval_
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import sys
 import time
@@ -100,7 +99,9 @@ def _collect_hessians(
 
         return hook
 
-    handles = [mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig]
+    handles = [
+        mod.register_forward_pre_hook(make_hook(n, mod.in_features)) for n, mod in elig
+    ]
     for b in range(calib_ids.shape[0]):
         model(calib_ids[b : b + 1].to(dev), use_cache=False)
         if recording:
@@ -137,7 +138,16 @@ def _run_ptq_arm(
     t0 = time.time()
     cands = list(bits)
     codebook = "gauss_lm"
-    factors: dict[str, tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
+    factors: dict[
+        str,
+        tuple[
+            torch.Tensor | None,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ],
+    ] = {}
     tables: dict[str, TensorTableV4] = {}
     diags: dict[str, torch.Tensor] = {}
     staged: dict[str, tuple[torch.Tensor, str]] = {}
@@ -146,7 +156,11 @@ def _run_ptq_arm(
         gid = name_to_gid[n]
         if gid not in factors:
             sigma = hess_stats[n].mean().to(dev)
-            cs16 = smoothing_scale_v4(sigma.diagonal(), smooth_alpha) if smooth_alpha > 0 else None
+            cs16 = (
+                smoothing_scale_v4(sigma.diagonal(), smooth_alpha)
+                if smooth_alpha > 0
+                else None
+            )
             hs_orig = transform_sigma_v4(sigma, cs16)
             d = hs_orig.diagonal().clone()
             perm = torch.argsort(d, descending=True) if act_order else None
@@ -157,7 +171,7 @@ def _run_ptq_arm(
             factors[gid] = (cs16, d, u, perm, hs_orig if refine_passes > 0 else None)
             del sigma
 
-    for n, mod in elig:
+    for n, _mod in elig:
         ck = f"{n}.weight"
         gid = name_to_gid[n]
         cs16, d, _, _, _ = factors[gid]
@@ -165,8 +179,10 @@ def _run_ptq_arm(
         if cs16 is not None:
             wf = wf * cs16.to(dev, dtype=torch.float32)
         w_rot = rot_1d(wf)
-        sses = torch.stack([encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands]).cpu()
-        energy = float((d * (w_rot ** 2)).sum())
+        sses = torch.stack(
+            [encode_rows_v4(w_rot, d, nb, codebook).sse for nb in cands]
+        ).cpu()
+        energy = float((d * (w_rot**2)).sum())
         tables[ck] = TensorTableV4(
             name=ck,
             shape=tuple(w_rot.shape),
@@ -195,7 +211,9 @@ def _run_ptq_arm(
         )
         model.to(dev)
 
-    alloc = allocate_global_v4(list(tables.values()), target_bpw=target_bpw, sensitivity=sens)
+    alloc = allocate_global_v4(
+        list(tables.values()), target_bpw=target_bpw, sensitivity=sens
+    )
     ptq_map: dict[str, HI2V4Tensor] = {}
     for ck, (w_rot, gid) in staged.items():
         cs16, d, u, perm, hs_ref = factors[gid]
@@ -295,18 +313,24 @@ def main() -> None:
         args.seq_len,
     )
 
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(dev)
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(
+        dev
+    )
     model.eval()
     elig = _eligible(model)
     orig_weights = {f"{n}.weight": m.weight.detach().cpu().clone() for n, m in elig}
 
-    print(f"Collecting Hessians + FP32 teacher logits ({len(elig)} eligible, dev={dev})...", flush=True)
+    print(
+        f"Collecting Hessians + FP32 teacher logits ({len(elig)} eligible, dev={dev})...",
+        flush=True,
+    )
     hess_stats, name_to_gid = _collect_hessians(model, elig, calib_ids, dev)
     teacher_text, teacher_cache = es.eval_text_sets(
         model, text_sets, dev, teacher_cache=None, batch_size=args.text_batch_size
     )
     print(
-        "FP32 teacher: " + ", ".join(f"{k}={v['ppl']:.3f}" for k, v in teacher_text.items()),
+        "FP32 teacher: "
+        + ", ".join(f"{k}={v['ppl']:.3f}" for k, v in teacher_text.items()),
         flush=True,
     )
 
@@ -320,34 +344,116 @@ def main() -> None:
     }
 
     specs = [
-        ("v40_base", dict(smooth_alpha=0.0, act_order=False, refine_passes=0, use_sensitivity=False, bits=(2, 3, 4))),
-        ("v41_smooth05", dict(smooth_alpha=0.5, act_order=False, refine_passes=0, use_sensitivity=False, bits=(2, 3, 4))),
-        ("v41_act_order", dict(smooth_alpha=0.0, act_order=True, refine_passes=0, use_sensitivity=False, bits=(2, 3, 4))),
-        ("v41_refine2", dict(smooth_alpha=0.0, act_order=False, refine_passes=2, use_sensitivity=False, bits=(2, 3, 4))),
-        ("v41_sens", dict(smooth_alpha=0.0, act_order=False, refine_passes=0, use_sensitivity=True, bits=(2, 3, 4))),
-        ("v41_bits34", dict(smooth_alpha=0.0, act_order=False, refine_passes=0, use_sensitivity=False, bits=(3, 4))),
+        (
+            "v40_base",
+            dict(
+                smooth_alpha=0.0,
+                act_order=False,
+                refine_passes=0,
+                use_sensitivity=False,
+                bits=(2, 3, 4),
+            ),
+        ),
+        (
+            "v41_smooth05",
+            dict(
+                smooth_alpha=0.5,
+                act_order=False,
+                refine_passes=0,
+                use_sensitivity=False,
+                bits=(2, 3, 4),
+            ),
+        ),
+        (
+            "v41_act_order",
+            dict(
+                smooth_alpha=0.0,
+                act_order=True,
+                refine_passes=0,
+                use_sensitivity=False,
+                bits=(2, 3, 4),
+            ),
+        ),
+        (
+            "v41_refine2",
+            dict(
+                smooth_alpha=0.0,
+                act_order=False,
+                refine_passes=2,
+                use_sensitivity=False,
+                bits=(2, 3, 4),
+            ),
+        ),
+        (
+            "v41_sens",
+            dict(
+                smooth_alpha=0.0,
+                act_order=False,
+                refine_passes=0,
+                use_sensitivity=True,
+                bits=(2, 3, 4),
+            ),
+        ),
+        (
+            "v41_bits34",
+            dict(
+                smooth_alpha=0.0,
+                act_order=False,
+                refine_passes=0,
+                use_sensitivity=False,
+                bits=(3, 4),
+            ),
+        ),
     ]
 
     best_map: dict[str, HI2V4Tensor] | None = None
     for name, kw in specs:
         arm_res, _ = _run_ptq_arm(
-            name, model, elig, orig_weights, hess_stats, name_to_gid, text_sets, teacher_cache,
-            calib_ids, args.target_bpw, dev, text_batch_size=args.text_batch_size, **kw,
+            name,
+            model,
+            elig,
+            orig_weights,
+            hess_stats,
+            name_to_gid,
+            text_sets,
+            teacher_cache,
+            calib_ids,
+            args.target_bpw,
+            dev,
+            text_batch_size=args.text_batch_size,
+            **kw,
         )
         results["arms"][name] = arm_res
 
     base_kl = results["arms"]["v40_base"]["mean_kl"]
     combo_kw = {
-        "smooth_alpha": 0.5 if results["arms"]["v41_smooth05"]["mean_kl"] < base_kl else 0.0,
+        "smooth_alpha": 0.5
+        if results["arms"]["v41_smooth05"]["mean_kl"] < base_kl
+        else 0.0,
         "act_order": results["arms"]["v41_act_order"]["mean_kl"] < base_kl,
-        "refine_passes": 2 if results["arms"]["v41_refine2"]["mean_kl"] < base_kl else 0,
+        "refine_passes": 2
+        if results["arms"]["v41_refine2"]["mean_kl"] < base_kl
+        else 0,
         "use_sensitivity": results["arms"]["v41_sens"]["mean_kl"] < base_kl,
-        "bits": (3, 4) if results["arms"]["v41_bits34"]["mean_kl"] < base_kl else (2, 3, 4),
+        "bits": (3, 4)
+        if results["arms"]["v41_bits34"]["mean_kl"] < base_kl
+        else (2, 3, 4),
     }
     print(f"Selected combo knobs vs base ({base_kl:.4f}): {combo_kw}", flush=True)
     combo_res, best_map = _run_ptq_arm(
-        "v41_ptq_combo", model, elig, orig_weights, hess_stats, name_to_gid, text_sets, teacher_cache,
-        calib_ids, args.target_bpw, dev, text_batch_size=args.text_batch_size, **combo_kw,
+        "v41_ptq_combo",
+        model,
+        elig,
+        orig_weights,
+        hess_stats,
+        name_to_gid,
+        text_sets,
+        teacher_cache,
+        calib_ids,
+        args.target_bpw,
+        dev,
+        text_batch_size=args.text_batch_size,
+        **combo_kw,
     )
     results["arms"]["v41_ptq_combo"] = combo_res
     results["selected_combo"] = combo_kw
@@ -359,8 +465,13 @@ def main() -> None:
 
     if args.save_best_ptq and best_map is not None:
         args.save_best_ptq.mkdir(parents=True, exist_ok=True)
-        torch.save({"tensors": best_map, "dense": {}}, args.save_best_ptq / "final_kl.pt")
-        print(f"Saved best PTQ workdir to {args.save_best_ptq / 'final_kl.pt'}", flush=True)
+        torch.save(
+            {"tensors": best_map, "dense": {}}, args.save_best_ptq / "final_kl.pt"
+        )
+        print(
+            f"Saved best PTQ workdir to {args.save_best_ptq / 'final_kl.pt'}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

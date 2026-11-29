@@ -211,7 +211,9 @@ def _output_norms(dst):
     return out
 
 
-def test_frozen_norms_are_not_in_the_final_kl_optimizer(world, fk, ids, tmp_path, monkeypatch):
+def test_frozen_norms_are_not_in_the_final_kl_optimizer(
+    world, fk, ids, tmp_path, monkeypatch
+):
     """The switch removes the RMSNorm group; this is the direct check the output writer
     cannot give while ``final_norms`` is false."""
     seen = []
@@ -222,8 +224,12 @@ def test_frozen_norms_are_not_in_the_final_kl_optimizer(world, fk, ids, tmp_path
         return real(params, **kw)
 
     monkeypatch.setattr(torch.optim, "AdamW", spy)
-    monkeypatch.setattr(P, "_qad_encode", functools.partial(fk.qad_from_output, world["ns"]))
-    qc = make_config("fast", {**PHASE, "final_kl": 1, "final_evals": 1, "final_norms": False})
+    monkeypatch.setattr(
+        P, "_qad_encode", functools.partial(fk.qad_from_output, world["ns"])
+    )
+    qc = make_config(
+        "fast", {**PHASE, "final_kl": 1, "final_evals": 1, "final_norms": False}
+    )
     run(_rc(world["ptq"].src, tmp_path, "frozen_opt", ids, qad=qc), log=lambda *_: None)
     assert len(seen) == 1 and len(seen[0]) == 1  # ladder bytes only
 
