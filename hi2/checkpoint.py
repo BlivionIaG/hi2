@@ -787,6 +787,10 @@ def validate_checkpoint(
     dst = Path(dst)
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config")
+    if isinstance(qc, dict) and qc.get("quant_method") == "rdna_hint_flex_v4":
+        from .export_v4 import validate_v4_checkpoint
+
+        return validate_v4_checkpoint(dst, log=log)
     if (
         not isinstance(qc, dict)
         or qc.get("quant_method") != "rdna_hint_flex"

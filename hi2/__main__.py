@@ -717,6 +717,47 @@ def build_parser() -> argparse.ArgumentParser:
         "Examples: docs/usage.md. Training cost and recovery boundaries: docs/qad.md."
     )
 
+    qv4 = command(
+        "quantize-v4",
+        "HF checkpoint -> HI2 v4.1 checkpoint (1D FWHT-128, gauss_lm, optional QAD)",
+    )
+    qv4.add_argument("src", type=Path, help="source HF model directory")
+    qv4.add_argument("dst", type=Path, help="output checkpoint directory")
+    qv4.add_argument("--target-bpw", type=float, default=3.5)
+    qv4.add_argument("--calib", type=Path, default=None)
+    qv4.add_argument("--calib-seqs", type=int, default=16)
+    qv4.add_argument("--seq-len", type=int, default=512)
+    qv4.add_argument(
+        "--codebook", choices=("gauss_lm", "uniform_sym"), default="gauss_lm"
+    )
+    qv4.add_argument("--bits", type=int, nargs="+", default=None)
+    qv4.add_argument("--smooth", type=float, default=0.0)
+    qv4.add_argument("--damp", type=float, default=0.01)
+    qv4.add_argument(
+        "--act-order", action=argparse.BooleanOptionalAction, default=True
+    )
+    qv4.add_argument("--refine-passes", type=int, default=2)
+    qv4.add_argument(
+        "--sensitivity", action=argparse.BooleanOptionalAction, default=True
+    )
+    qv4.add_argument("--qad", action=argparse.BooleanOptionalAction, default=True)
+    qv4.add_argument("--qad-steps", type=int, default=200)
+    qv4.add_argument("--qad-batch", type=int, default=4)
+    qv4.add_argument("--qad-val", type=int, default=8)
+    qv4.add_argument("--qad-lr-w", type=float, default=2e-3)
+    qv4.add_argument("--qad-lr-p", type=float, default=1e-3)
+    qv4.add_argument(
+        "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
+    )
+    qv4.add_argument("--qad-kl-layers", type=int, default=0)
+    qv4.add_argument("--final-kl", type=int, default=0)
+    qv4.add_argument("--final-batch", type=int, default=2)
+    qv4.add_argument("--eval", type=Path, default=None)
+    qv4.add_argument("--eval-seqs", type=int, default=8)
+    qv4.add_argument("--device", default="cpu")
+    qv4.add_argument("--workdir", type=Path, default=None)
+    qv4.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True)
+
     v = command(
         "verify",
         "reload an HI2 checkpoint and compare (sampled numerical verification)",
@@ -1161,6 +1202,40 @@ def dispatch_command(a) -> dict:
             if a.dry_run:
                 return rc
         out = plan(rc, log=progress) if a.dry_run else run(rc, log=progress)
+    elif a.cmd == "quantize-v4":
+        from .export_v4 import default_bits_v4, quantize_v41, v41_default_config
+
+        cfg_v4 = v41_default_config(a.target_bpw)
+        cfg_v4.codebook = a.codebook
+        cfg_v4.bits = tuple(a.bits) if a.bits else default_bits_v4(a.target_bpw)
+        cfg_v4.smooth = a.smooth
+        cfg_v4.damp = a.damp
+        cfg_v4.act_order = a.act_order
+        cfg_v4.refine_passes = a.refine_passes
+        cfg_v4.use_sensitivity = a.sensitivity
+        cfg_v4.qad = a.qad
+        cfg_v4.qad_steps = a.qad_steps
+        cfg_v4.qad_batch = a.qad_batch
+        cfg_v4.qad_val = a.qad_val
+        cfg_v4.qad_lr_w = a.qad_lr_w
+        cfg_v4.qad_lr_p = a.qad_lr_p
+        cfg_v4.qad_train_norms = a.qad_train_norms
+        cfg_v4.qad_kl_layers = a.qad_kl_layers
+        cfg_v4.final_kl = a.final_kl
+        cfg_v4.final_batch = a.final_batch
+        out = quantize_v41(
+            src=a.src,
+            dst=a.dst,
+            config=cfg_v4,
+            calib_path=a.calib,
+            calib_seqs=a.calib_seqs,
+            seq_len=a.seq_len,
+            eval_path=a.eval,
+            eval_seqs=a.eval_seqs,
+            device=a.device,
+            workdir=a.workdir,
+            verify=a.verify,
+        )
     elif a.cmd == "verify":
         from .checkpoint import verify_checkpoint
 
@@ -1180,6 +1255,8 @@ def _artifacts(a, out=None) -> list[dict]:
                 artifacts.append({"kind": "holdout", "path": str(a.holdout)})
         elif a.cmd in ("export-dense", "export-portable", "restack"):
             artifacts.append({"kind": "checkpoint", "path": str(a.out)})
+        elif a.cmd == "quantize-v4":
+            artifacts.append({"kind": "checkpoint", "path": str(a.dst)})
         elif a.cmd == "quantize" and not a.dry_run:
             artifacts.extend(
                 {"kind": "checkpoint", "path": path}

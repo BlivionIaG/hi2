@@ -27,6 +27,8 @@ from .format import pack_codes, unpack_codes
 from .transform import SEED_COL, TILE, gauss_levels, rot_activation, unrot_1d
 
 SPEC_VERSION_V4 = "4.0"
+FORMAT_VERSION_V41 = "4.1"
+SUPPORTED_V4_VERSIONS = (SPEC_VERSION_V4, FORMAT_VERSION_V41)
 SUPPORTED_NBITS = (2, 3, 4)
 CODEBOOKS = ("gauss_lm", "uniform_sym")
 # Max's MSE-optimal symmetric uniform step sizes for N(0, 1) at 2, 3, 4 bits.
@@ -312,14 +314,22 @@ def from_tensors_v4(
     for nb_c in SUPPORTED_NBITS:
         key = f"{base}.{TENSOR_PREFIX_V4}cb{nb_c}"
         if key in d:
-            cbt[nb_c] = d[key].to(torch.float16)
+            cb = d[key].to(torch.float16)
+            if cb.shape != (1 << nb_c,):
+                raise ValueError(
+                    f"{key}: shape {tuple(cb.shape)}, expected {(1 << nb_c,)}"
+                )
+            cbt[nb_c] = cb
+    cs = d.get(f"{base}.{TENSOR_PREFIX_V4}col_scale")
+    if cs is not None and cs.shape != (k,):
+        raise ValueError(f"{base}.{TENSOR_PREFIX_V4}col_scale: shape {tuple(cs.shape)}, expected {(k,)}")
     return HI2V4Tensor(
         **g,
         shape=(r, k),
         codebook=codebook,
         col_seed=col_seed,
         col_off=col_off,
-        col_scale=d.get(f"{base}.{TENSOR_PREFIX_V4}col_scale"),
+        col_scale=cs,
         codebook_tables=cbt or None,
     )
 
@@ -389,7 +399,17 @@ def split_stack_v4(
     nb0 = int(d["row_nbits"][0])
     k = (int(co[1] - co[0]) * 32) // nb0
     has_cs = "col_scale" in d
+    if has_cs and d["col_scale"].shape != (e_count, k):
+        raise ValueError(
+            f"col_scale shape {tuple(d['col_scale'].shape)}, expected {(e_count, k)}"
+        )
     cb_bits = [nb for nb in SUPPORTED_NBITS if f"cb{nb}" in d]
+    for nb in cb_bits:
+        expected_cb_shape = (e_count * nparts, 1 << nb)
+        if d[f"cb{nb}"].shape != expected_cb_shape:
+            raise ValueError(
+                f"cb{nb} shape {tuple(d[f'cb{nb}'].shape)}, expected {expected_cb_shape}"
+            )
     out: list[list[HI2V4Tensor]] = []
     idx = 0
     for e in range(e_count):

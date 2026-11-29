@@ -568,6 +568,7 @@ def _export_stacked_checkpoint(
     cfgj = json.loads((src / "config.json").read_text())
     cfgj["quantization_config"] = {
         "quant_method": "rdna_hint_flex_v4",
+        "format_version": "4.1",
         "version": "4.1",
         "spec_version": SPEC_VERSION_V4,
         **quant_meta,
