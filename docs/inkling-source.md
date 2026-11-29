@@ -58,12 +58,14 @@ identical on any device.
 from hi2.inkling_source import InklingSource
 
 with InklingSource("/path/to/inkling2-mini", device="cuda:0") as src:
-    src.formats()                       # ['nvfp4'] * 20 + ['mxfp8'] * 4
-    gate, up = src.gate_up(3, experts=[0, 17])      # float32 [2, 1152, 2304] each
-    down = src.down(3, experts=[0, 17])             # float32 [2, 2304, 1152]
+    src.formats()  # ['nvfp4'] * 20 + ['mxfp8'] * 4
+    gate, up = src.gate_up(3, experts=[0, 17])  # float32 [2, 1152, 2304] each
+    down = src.down(3, experts=[0, 17])  # float32 [2, 2304, 1152]
     for e, g, u, d in src.iter_experts(20, chunk=16):
-        ...                             # streams a layer, 16 experts decoded at a time
-    gate_up, down = src.fused_layer(0, chunk=16, dtype=torch.float16)  # fused 3-D layout
+        ...  # streams a layer, 16 experts decoded at a time
+    gate_up, down = src.fused_layer(
+        0, chunk=16, dtype=torch.float16
+    )  # fused 3-D layout
     w = src.load("model.language_model.layers.5.self_attn.q_proj.linear.weight")
     w = src.load("model.language_model.layers.3.mlp.experts.17.gate_proj.weight")
 ```
