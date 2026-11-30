@@ -441,6 +441,7 @@ def _gptq_pass_batched(
         wc = wb.clone()
 
     codes_work = torch.empty((bsz, r, k), dtype=torch.uint8, device=wb.device)
+    nb_expand = nb_dev.unsqueeze(-1)
     hip_fn = (
         get_gptq_block_v4()
         if wb.is_cuda and BLOCK_COLUMNS <= 128 and all(nb in (2, 3, 4) for nb in widths)
@@ -482,7 +483,6 @@ def _gptq_pass_batched(
             if i2 < k:
                 wc[:, :, i2:].baddbmm_(err1, u_c[:, i1:i2, i2:], alpha=-1.0)
     else:
-        nb_expand = nb_dev.unsqueeze(-1)
         for i1 in range(0, k, BLOCK_COLUMNS):
             i2 = min(i1 + BLOCK_COLUMNS, k)
             w1 = wc[:, :, i1:i2].clone()
