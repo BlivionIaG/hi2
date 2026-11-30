@@ -29,9 +29,11 @@ from .format_v4 import (
 from .paths import check_output_paths
 from .runtime import file_digest
 
-# Embeddings, the output head, norms, routers and indexer projections stay dense.
+# Embeddings, output heads, norms, routers, indexers, vision towers, drafters, and iHC stay dense.
 DEFAULT_EXCLUDE = (
-    r"(embed|lm_head|norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d|\.bias$)"
+    r"(embed|lm_head|norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"
+    r"|engram_layer\.multi_head_embedding|(^|\.)vit\.|(^|\.)vision_tower\.|(^|\.)dfly_layers\."
+    r"|hc_(attn|mlp)_layer|(attn|ffn)_hc|hc_head|\.bias$)"
 )
 SPEC_VERSION = FORMAT_VERSION_V41
 
@@ -120,8 +122,10 @@ def open_source(d: Path, shard: str):
 _LAYER_KEY = re.compile(r"^(?:.*\.)?layers\.(\d+)\.(.*)$")
 
 
-def make_resolver(wmap: dict[str, str]):
+def make_resolver(wmap: dict[str, str], model_type: str | None = None):
     """Map a module's weight name to the checkpoint's tensor name."""
+    from .model_loader import candidate_checkpoint_keys
+
     index: dict[tuple[int, str], list[str]] = {}
     for key in wmap:
         m = _LAYER_KEY.match(key)
@@ -129,11 +133,7 @@ def make_resolver(wmap: dict[str, str]):
             index.setdefault((int(m.group(1)), m.group(2)), []).append(key)
 
     def resolve(name: str) -> str | None:
-        for cand in (
-            name,
-            name.replace("model.", "model.language_model.", 1),
-            "language_model." + name,
-        ):
+        for cand in candidate_checkpoint_keys(name, model_type=model_type):
             if cand in wmap:
                 return cand
         m = _LAYER_KEY.match(name)
@@ -281,16 +281,53 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
             _validate_report_tensors(
                 dst, report_path, rep, ck, set(logical), sample=sampled
             )
+    from .moe import read_fused_expert_slice
+
     wsrc = source_map(src)
+    unresolved = []
+    fused_cache: dict[str, torch.Tensor] = {}
     missing = set(logical) - set(wsrc)
-    if missing:
-        raise ValueError(f"{src}: missing expected source tensors {sorted(missing)}")
+    for name in sorted(missing):
+        # Verify missing logical keys exist as slices of fused 3-D expert tensors.
+        t_slice = read_fused_expert_slice(src, wsrc, name) if name in sampled else None
+        if name in sampled:
+            if t_slice is None:
+                unresolved.append(name)
+            else:
+                fused_cache[name] = t_slice
+        else:
+            from .model_loader import candidate_checkpoint_keys
+            from .moe import expert_parts
+
+            p = expert_parts(name)
+            if p is None:
+                unresolved.append(name)
+                continue
+            pre, _e, proj = p
+            kind = (
+                "gate_up_proj"
+                if proj in ("gate_proj", "up_proj", "w1", "w3")
+                else "down_proj"
+                if proj in ("down_proj", "w2")
+                else None
+            )
+            if kind is None or not any(
+                c in wsrc
+                for base in (f"{pre}.{kind}", f"{pre}.{kind}.weight")
+                for c in candidate_checkpoint_keys(base)
+            ):
+                unresolved.append(name)
+    if unresolved:
+        raise ValueError(f"{src}: missing expected source tensors {unresolved}")
 
     worst, checked = 0.0, 0
     for name in sampled:
         t = ck.get(name.removesuffix(".weight"))
-        with open_source(src, wsrc[name]) as f:
-            w = f.get_tensor(name).double()
+        if name in wsrc:
+            with open_source(src, wsrc[name]) as f:
+                w = f.get_tensor(name).double()
+        else:
+            w = fused_cache[name].double()
         if tuple(w.shape) != t.shape:
             raise ValueError(
                 f"{name}: source shape {tuple(w.shape)} != checkpoint {t.shape}"

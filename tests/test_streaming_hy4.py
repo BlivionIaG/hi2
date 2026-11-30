@@ -1,0 +1,420 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the hi2 project
+"""End-to-end streaming HI2 v4.1 tests on a tiny synthetic HYV4Flash-like BF16 model."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import save_file
+from torch import nn
+
+from hi2.checkpoint import (
+    DEFAULT_EXCLUDE,
+    validate_checkpoint,
+    verify_checkpoint,
+    weight_map,
+)
+from hi2.format_v4 import HI2V4Checkpoint
+from hi2.pipeline import RunConfig, plan
+from hi2.streaming_v4 import probe_activation_ranges, quantize_streaming_v4
+
+H = 128
+INTER = 128
+N_EXP = 4
+TOP_K = 2
+HC_MULT = 4
+VOCAB = 64
+ENGRAM_VOCAB = 128
+ENGRAM_DIM = 32
+
+
+class _TinyClampedExperts(nn.Module):
+    def __init__(self, swiglu_limit: float = 10.0):
+        super().__init__()
+        self.num_experts = N_EXP
+        self.swiglu_limit = swiglu_limit
+        self.gate_up_proj = nn.Parameter(
+            torch.empty(N_EXP, 2 * INTER, H, dtype=torch.bfloat16)
+        )
+        self.down_proj = nn.Parameter(
+            torch.empty(N_EXP, H, INTER, dtype=torch.bfloat16)
+        )
+
+    def forward(
+        self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ):
+        out = torch.zeros_like(x)
+        for e in range(N_EXP):
+            tok, pos = torch.where(top_k_index == e)
+            if tok.numel() == 0:
+                continue
+            g, u = F.linear(x[tok], self.gate_up_proj[e]).chunk(2, dim=-1)
+            g = g.clamp(max=self.swiglu_limit)
+            u = u.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            y = (
+                F.linear(F.silu(g) * u, self.down_proj[e])
+                * top_k_weights[tok, pos, None]
+            )
+            out.index_add_(0, tok, y.to(out.dtype))
+        return out
+
+
+class _TinyEngram(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Embedding(ENGRAM_VOCAB, ENGRAM_DIM, dtype=torch.bfloat16)
+
+
+class _TinyEngramLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.multi_head_embedding = _TinyEngram()
+        self.value_proj = nn.Linear(ENGRAM_DIM, H, bias=False, dtype=torch.bfloat16)
+
+    def forward(
+        self, h_streams: torch.Tensor, ngram_tokens: torch.Tensor | None = None
+    ):
+        if ngram_tokens is None:
+            return torch.zeros_like(h_streams)
+        emb = self.multi_head_embedding.embedding(ngram_tokens % ENGRAM_VOCAB).to(
+            h_streams.dtype
+        )
+        return self.value_proj(emb)[:, :, None, :] * 0.05
+
+
+class _TinyDecoderLayer(nn.Module):
+    def __init__(self, sparse: bool, attention_type: str):
+        super().__init__()
+        self.attention_type = attention_type
+        self.q_proj = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        self.o_proj = nn.Linear(H, H, bias=False, dtype=torch.bfloat16)
+        self.engram_layer = _TinyEngramLayer() if sparse else None
+        if sparse:
+            self.mlp = nn.Module()
+            self.mlp.routed_expert_down_proj = nn.Linear(
+                H, H, bias=False, dtype=torch.bfloat16
+            )
+            self.mlp.routed_expert_up_proj = nn.Linear(
+                H, H, bias=False, dtype=torch.bfloat16
+            )
+            self.mlp.gate = nn.Linear(H, N_EXP, bias=False, dtype=torch.float32)
+            self.mlp.experts = _TinyClampedExperts(swiglu_limit=10.0)
+            self.mlp.shared_experts = nn.Module()
+            self.mlp.shared_experts.gate_proj = nn.Linear(
+                H, INTER, bias=False, dtype=torch.bfloat16
+            )
+            self.mlp.shared_experts.up_proj = nn.Linear(
+                H, INTER, bias=False, dtype=torch.bfloat16
+            )
+            self.mlp.shared_experts.down_proj = nn.Linear(
+                INTER, H, bias=False, dtype=torch.bfloat16
+            )
+        else:
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(H, INTER, bias=False, dtype=torch.bfloat16)
+            self.mlp.up_proj = nn.Linear(H, INTER, bias=False, dtype=torch.bfloat16)
+            self.mlp.down_proj = nn.Linear(INTER, H, bias=False, dtype=torch.bfloat16)
+
+    def forward(self, hidden_states, attention_mask=None, ngram_tokens=None, **_):
+        if self.engram_layer is not None:
+            assert (
+                self.engram_layer.multi_head_embedding.embedding.weight.device.type
+                == "cpu"
+            )
+            hidden_states = hidden_states + self.engram_layer(
+                hidden_states, ngram_tokens
+            )
+        x = hidden_states[:, :, 0, :]
+        h = x + 0.05 * self.o_proj(self.q_proj(x))
+        if hasattr(self.mlp, "experts"):
+            # Force expert 3 to get 0 tokens so fallback is always exercised.
+            scores = self.mlp.gate(h.float().reshape(-1, H))
+            scores[:, 3] = -1e9
+            wts, idx = torch.topk(scores.softmax(dim=-1), TOP_K, dim=-1)
+            r_in = self.mlp.routed_expert_down_proj(h.reshape(-1, H))
+            r_out = self.mlp.experts(r_in, idx, wts.to(h.dtype))
+            r_out = self.mlp.routed_expert_up_proj(r_out).reshape_as(h)
+            sh = self.mlp.shared_experts.down_proj(
+                F.silu(self.mlp.shared_experts.gate_proj(h))
+                * self.mlp.shared_experts.up_proj(h)
+            )
+            mlp_out = r_out + sh
+        else:
+            mlp_out = self.mlp.down_proj(
+                F.silu(self.mlp.gate_proj(h)) * self.mlp.up_proj(h)
+            )
+        return hidden_states + 0.05 * mlp_out[:, :, None, :].expand(-1, -1, HC_MULT, -1)
+
+
+class _TinyHY4TextModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(VOCAB, H, dtype=torch.bfloat16)
+        self.layers = nn.ModuleList(
+            [
+                _TinyDecoderLayer(sparse=False, attention_type="sliding_attention"),
+                _TinyDecoderLayer(sparse=True, attention_type="indexed_attention"),
+            ]
+        )
+
+    def forward(self, input_ids, **_):
+        h = (
+            self.embed_tokens(input_ids)
+            .unsqueeze(2)
+            .expand(-1, -1, HC_MULT, -1)
+            .contiguous()
+        )
+        for layer in self.layers:
+            h = layer(h, ngram_tokens=input_ids)
+        return h
+
+
+class _TinyHY4Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.language_model = _TinyHY4TextModel()
+
+    def forward(self, input_ids, **_):
+        return self.model.language_model(input_ids)
+
+
+def _build_synthetic_hy4_checkpoint(root: Path) -> tuple[Path, torch.Tensor]:
+    root.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(11)
+    model = _TinyHY4Model()
+    with torch.no_grad():
+        for _name, prm in model.named_parameters():
+            if prm.is_floating_point():
+                prm.copy_(
+                    (torch.randn_like(prm, dtype=torch.float32) * 0.02).to(prm.dtype)
+                )
+
+    sd = {
+        k.replace("model.language_model.", "model."): v.detach().cpu()
+        for k, v in model.state_dict().items()
+    }
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    engram_ref = sd[engram_key].clone()
+
+    # Shard 1 holds only the huge Engram table (untouched during quantization -> file-copied).
+    # Shard 2 holds L0 + L1 model weights.
+    shard1 = "model-00001-of-00002.safetensors"
+    shard2 = "model-00002-of-00002.safetensors"
+    s1_tensors = {engram_key: sd.pop(engram_key)}
+    s2_tensors = sd
+    save_file(s1_tensors, root / shard1)
+    save_file(s2_tensors, root / shard2)
+
+    wmap = dict.fromkeys(s1_tensors, shard1)
+    wmap.update(dict.fromkeys(s2_tensors, shard2))
+    total_size = sum(t.numel() * t.element_size() for t in s1_tensors.values()) + sum(
+        t.numel() * t.element_size() for t in s2_tensors.values()
+    )
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {"metadata": {"total_size": total_size}, "weight_map": wmap}, indent=2
+        )
+    )
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "hy_v4_flash_text",
+                    "hidden_size": H,
+                    "num_hidden_layers": 2,
+                    "num_local_experts": N_EXP,
+                },
+            },
+            indent=2,
+        )
+    )
+    return root, engram_ref
+
+
+def test_hy4_plan_auto_selects_streaming_and_stacked(tmp_path):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src")
+    rc = RunConfig(src=src, dst=tmp_path / "dst", workdir=tmp_path / "work")
+    out = plan(rc, log=lambda *_: None)
+    assert out["execution_mode"] == "streaming"
+    assert out["moe_layout"] == "stacked"
+    assert out["model_dtype"] == "auto"
+    assert out["eligible"]["fused_expert_tensors"] == 2
+    assert out["eligible"]["fused_logical_tensors"] == N_EXP * 3
+    assert out["resource_estimates"]["full_model_stages"] == []
+
+
+def test_streaming_hy4_datafree_sharded_and_engram_passthrough(tmp_path):
+    src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / "src")
+    dst = tmp_path / "dst"
+    rep = quantize_streaming_v4(
+        src,
+        dst,
+        target_bpw=3.5,
+        moe_layout="stacked",
+        max_shard_mb=1,  # force sharded index output
+        workdir=tmp_path / "work",
+        verify=True,
+        log=lambda *_: None,
+    )
+    assert rep["mode"] == "streaming"
+    assert rep["quantized_layers"] > 0
+    assert (dst / "model.safetensors.index.json").is_file()
+    wout = weight_map(dst)
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    assert engram_key in wout
+    with safe_open(dst / wout[engram_key], "pt") as f:
+        got_engram = f.get_tensor(engram_key)
+        assert got_engram.dtype == torch.bfloat16
+        assert torch.equal(got_engram, engram_ref)
+    assert "model.layers.1.mlp.experts.gate_up.hi2v4_part_off" in wout
+    assert "model.layers.1.mlp.experts.down.hi2v4_part_off" in wout
+    assert rep["verification"]["structural"]["ok"] is True
+    assert rep["verification"]["numerical"]["checked"] > 0
+
+
+def test_streaming_hy4_calibrated_bf16_mmap_and_expert_fallback(tmp_path):
+    src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / "src")
+    dst = tmp_path / "dst_cal"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    calib_ids = torch.randint(0, VOCAB, (4, 16))
+    rep = quantize_streaming_v4(
+        src,
+        dst,
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        expert_min_tokens=32,
+        moe_layout="stacked",
+        model_dtype="auto",
+        workdir=tmp_path / "work_cal",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    cal = rep["calibration"]
+    assert cal["calibrated"] is True
+    # 4 experts * 2 projections mapped (gate_proj/up_proj + down_proj -> 3 per expert = 12)
+    assert cal["total_experts"] == N_EXP * 3
+    # Expert 3 was forced to 0 routed tokens across all projections
+    assert cal["zero_token_experts"] >= 3
+    assert cal["fallback_experts"] >= 3
+    assert rep["quantization_config"]["rounding"] == "gptq"
+    assert rep["quantization_config"]["moe_layout"] == "stacked"
+
+    val = validate_checkpoint(dst, log=lambda *_: None)
+    assert val["ok"] is True
+    assert val["stacks"] == 2
+    num = verify_checkpoint(src, dst, max_tensors=12, log=lambda *_: None)
+    assert num["checked"] == 12
+
+    ck = HI2V4Checkpoint(dst)
+    assert "model.layers.1.mlp.experts.gate_up" in ck.stacked
+    assert "model.layers.1.mlp.experts.down" in ck.stacked
+    # Verify DEFAULT_EXCLUDE kept routers and engram tables out of quantized tensors.
+    import regex as re_mod
+
+    exc = re_mod.compile(DEFAULT_EXCLUDE)
+    assert exc.search("model.layers.1.mlp.gate.weight") is not None
+    assert (
+        exc.search("model.layers.1.engram_layer.multi_head_embedding.embedding.weight")
+        is not None
+    )
+    # Verify Engram table survived unchanged.
+    wout = weight_map(dst)
+    with safe_open(
+        dst / wout["model.layers.1.engram_layer.multi_head_embedding.embedding.weight"],
+        "pt",
+    ) as f:
+        assert torch.equal(
+            f.get_tensor(
+                "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+            ),
+            engram_ref,
+        )
+
+
+def test_hy4_dense_dtype_fp16_and_hardlink_engram(tmp_path):
+    src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / "src_fp16")
+    dst = tmp_path / "dst_fp16"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    calib_ids = torch.randint(0, VOCAB, (2, 16))
+    rep = quantize_streaming_v4(
+        src,
+        dst,
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        expert_min_tokens=16,
+        moe_layout="stacked",
+        model_dtype="auto",
+        dense_dtype="float16",
+        hardlink_untouched=True,
+        include=r"\.mlp\.experts\.",
+        workdir=tmp_path / "work_fp16",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    assert rep["dense_dtype"] == "float16"
+    assert rep["quantization_config"]["dense_dtype"] == "float16"
+
+    cfg = json.loads((dst / "config.json").read_text())
+    assert cfg["torch_dtype"] == "float16"
+
+    wout = weight_map(dst)
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    engram_shard = dst / wout[engram_key]
+    src_engram_shard = src / "model-00001-of-00002.safetensors"
+    assert engram_shard.stat().st_ino == src_engram_shard.stat().st_ino
+    with safe_open(engram_shard, "pt") as f:
+        t_eng = f.get_tensor(engram_key)
+        assert t_eng.dtype == torch.bfloat16
+        assert torch.equal(t_eng, engram_ref)
+
+    with safe_open(dst / wout["model.layers.0.q_proj.weight"], "pt") as f:
+        assert f.get_tensor("model.layers.0.q_proj.weight").dtype == torch.float16
+    with safe_open(dst / wout["model.embed_tokens.weight"], "pt") as f:
+        assert f.get_tensor("model.embed_tokens.weight").dtype == torch.float16
+    with safe_open(dst / wout["model.layers.1.mlp.gate.weight"], "pt") as f:
+        assert f.get_tensor("model.layers.1.mlp.gate.weight").dtype == torch.float32
+
+
+def test_hy4_probe_activation_ranges(tmp_path):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src_probe")
+    probe_json = tmp_path / "probe.json"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    calib_ids = torch.randint(0, VOCAB, (4, 16))
+    rep = probe_activation_ranges(
+        src,
+        calib_ids=calib_ids,
+        device="cpu",
+        out_path=probe_json,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    assert probe_json.is_file()
+    assert rep["n_layers"] == 2
+    assert rep["calib_tokens"] == 64
+    assert rep["fp16_overflow_risk"] == []
+    assert rep["nonfinite_modules"] == []
+    assert "layer" in rep["global_by_module"]
+    assert rep["global_by_module"]["layer"]["out_max"] > 0.0
+    assert len(rep["per_layer"]) == 2

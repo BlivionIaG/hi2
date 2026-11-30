@@ -27,6 +27,7 @@ from .format_v4 import (
     row_bits_v4,
 )
 from .hessian import BLOCK_COLUMNS, inverse_factor
+from .hip_ext import get_gptq_block_v4
 from .transform import SEED_COL, rot_1d
 
 
@@ -440,25 +441,68 @@ def _gptq_pass_batched(
         wc = wb.clone()
 
     codes_work = torch.empty((bsz, r, k), dtype=torch.uint8, device=wb.device)
-    nb_expand = nb_dev.unsqueeze(-1)
-    for i1 in range(0, k, BLOCK_COLUMNS):
-        i2 = min(i1 + BLOCK_COLUMNS, k)
-        w1 = wc[:, :, i1:i2].clone()
-        err1 = torch.empty_like(w1)
-        u1 = u_dev[:, i1:i2, i1:i2]
-        for i in range(i2 - i1):
-            col = w1[:, :, i]
-            v = col / safe_sc
-            q, c = _lookup_cb_batched(
-                v, nb_dev, widths, cbs, bounds_map, zero_mask, is_values=True
+    hip_fn = (
+        get_gptq_block_v4()
+        if wb.is_cuda and BLOCK_COLUMNS <= 128 and all(nb in (2, 3, 4) for nb in widths)
+        else None
+    )
+    if hip_fn is not None and k > 0 and r > 0 and bsz > 0:
+        if not wc.is_contiguous():
+            wc = wc.contiguous()
+        sc_c = sc.contiguous()
+        nb_u8 = nb_dev.to(torch.uint8).contiguous()
+        u_c = u_dev.contiguous()
+        cb2 = (
+            cbs[2].contiguous()
+            if 2 in cbs
+            else torch.zeros(4, dtype=torch.float32, device=wb.device)
+        )
+        cb3 = (
+            cbs[3].contiguous()
+            if 3 in cbs
+            else torch.zeros(8, dtype=torch.float32, device=wb.device)
+        )
+        cb4 = (
+            cbs[4].contiguous()
+            if 4 in cbs
+            else torch.zeros(16, dtype=torch.float32, device=wb.device)
+        )
+        err1_full = torch.empty(
+            (bsz, r, min(BLOCK_COLUMNS, k)), dtype=torch.float32, device=wb.device
+        )
+        for i1 in range(0, k, BLOCK_COLUMNS):
+            i2 = min(i1 + BLOCK_COLUMNS, k)
+            blk = i2 - i1
+            err1 = (
+                err1_full
+                if blk == err1_full.size(2)
+                else torch.empty((bsz, r, blk), dtype=torch.float32, device=wb.device)
             )
-            wq = (sc * c).to(torch.float16).float()
-            codes_work[:, :, i1 + i] = q.to(torch.uint8)
-            e = (col - wq) / u1[:, i, i].unsqueeze(1)
-            w1[:, :, i:].baddbmm_(e.unsqueeze(2), u1[:, i, i:].unsqueeze(1), alpha=-1.0)
-            err1[:, :, i] = e
-        if i2 < k:
-            wc[:, :, i2:].baddbmm_(err1, u_dev[:, i1:i2, i2:], alpha=-1.0)
+            hip_fn(wc, i1, blk, sc_c, nb_u8, u_c, cb2, cb3, cb4, codes_work, err1)
+            if i2 < k:
+                wc[:, :, i2:].baddbmm_(err1, u_c[:, i1:i2, i2:], alpha=-1.0)
+    else:
+        nb_expand = nb_dev.unsqueeze(-1)
+        for i1 in range(0, k, BLOCK_COLUMNS):
+            i2 = min(i1 + BLOCK_COLUMNS, k)
+            w1 = wc[:, :, i1:i2].clone()
+            err1 = torch.empty_like(w1)
+            u1 = u_dev[:, i1:i2, i1:i2]
+            for i in range(i2 - i1):
+                col = w1[:, :, i]
+                v = col / safe_sc
+                q, c = _lookup_cb_batched(
+                    v, nb_dev, widths, cbs, bounds_map, zero_mask, is_values=True
+                )
+                wq = (sc * c).to(torch.float16).float()
+                codes_work[:, :, i1 + i] = q.to(torch.uint8)
+                e = (col - wq) / u1[:, i, i].unsqueeze(1)
+                w1[:, :, i:].baddbmm_(
+                    e.unsqueeze(2), u1[:, i, i:].unsqueeze(1), alpha=-1.0
+                )
+                err1[:, :, i] = e
+            if i2 < k:
+                wc[:, :, i2:].baddbmm_(err1, u_dev[:, i1:i2, i2:], alpha=-1.0)
 
     del wc
     if p_idx is not None:

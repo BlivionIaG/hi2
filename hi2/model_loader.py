@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the hi2 project
+"""Checkpoint-native dtype resolution, multimodal/Hy4 loader, and single-module materialization."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+_DTYPE_ALIASES: dict[str, str | torch.dtype] = {
+    "auto": "auto",
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+_MULTIMODAL_MODEL_TYPES = frozenset(
+    {"hy_v4_flash", "hy_v4_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe"}
+)
+
+_MULTIMODAL_ARCH_SUFFIXES = (
+    "ForConditionalGeneration",
+    "ForVision2Seq",
+    "ForImageTextToText",
+)
+
+# Bidirectional module-path <-> checkpoint-key renames matching transformers PR #50903 (`hy_v4_flash`).
+# Stored as (module_fragment, checkpoint_fragment) pairs.
+HY_V4_FLASH_KEY_RENAMES: tuple[tuple[str, str], ...] = (
+    (".self_attn.sinks", ".self_attn.learnable_sink_param"),
+    (".self_attn.gate_proj.", ".self_attn.linear_gate."),
+    (".post_self_attn_layernorm.", ".self_attn.post_proj_norm."),
+    (".post_mlp_layernorm.", ".mlp.post_fc2_norm."),
+    (".mlp.pre_expert_proj.", ".mlp.routed_expert_down_proj."),
+    (".mlp.post_expert_proj.", ".mlp.routed_expert_up_proj."),
+    (".attn_hc.fn", ".hc_attn_layer.hc_pre.hc_fn"),
+    (".attn_hc.base", ".hc_attn_layer.hc_pre.hc_base"),
+    (".attn_hc.scale", ".hc_attn_layer.hc_pre.hc_scale"),
+    (".ffn_hc.fn", ".hc_mlp_layer.hc_pre.hc_fn"),
+    (".ffn_hc.base", ".hc_mlp_layer.hc_pre.hc_base"),
+    (".ffn_hc.scale", ".hc_mlp_layer.hc_pre.hc_scale"),
+    (".hc_head.hc_fn", ".hc_head.hc_head_fn"),
+    (".hc_head.hc_base", ".hc_head.hc_head_base"),
+    (".hc_head.hc_scale", ".hc_head.hc_head_scale"),
+)
+
+DEFAULT_MMAP_PATTERNS: tuple[str, ...] = (
+    r"engram_layer\.multi_head_embedding\.embedding\.weight$",
+)
+
+
+def resolve_torch_dtype(model_dtype: str = "auto") -> str | torch.dtype:
+    """Resolve CLI/config ``model_dtype``; ``'auto'`` preserves native checkpoint dtypes."""
+    key = str(model_dtype).strip().lower()
+    if key not in _DTYPE_ALIASES:
+        raise ValueError(
+            f"unsupported model_dtype {model_dtype!r}; "
+            "expected 'auto', 'bfloat16', 'float16', or 'float32'"
+        )
+    return _DTYPE_ALIASES[key]
+
+
+def read_config_dict(src: Path) -> dict[str, Any]:
+    cfg_path = Path(src) / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def is_multimodal_config(cfg: dict[str, Any]) -> bool:
+    """True when ``cfg`` requires ``AutoModelForImageTextToText`` instead of ``AutoModelForCausalLM``."""
+    model_type = str(cfg.get("model_type") or "").lower()
+    if model_type in _MULTIMODAL_MODEL_TYPES:
+        return True
+    archs = cfg.get("architectures") or []
+    return any(
+        isinstance(a, str) and a.endswith(_MULTIMODAL_ARCH_SUFFIXES) for a in archs
+    )
+
+
+def _auto_model_class(cfg: dict[str, Any]):
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+
+    return (
+        AutoModelForImageTextToText
+        if is_multimodal_config(cfg)
+        else AutoModelForCausalLM
+    )
+
+
+def _re_raise_if_hy_v4_flash_missing(exc: Exception, cfg: dict[str, Any]) -> None:
+    model_type = str(cfg.get("model_type") or "")
+    if model_type == "hy_v4_flash" or "hy_v4_flash" in str(exc):
+        raise RuntimeError(
+            "installed `transformers` does not recognize model_type='hy_v4_flash'; "
+            "install transformers PR #50903 "
+            "(git+https://github.com/huggingface/transformers.git@refs/pull/50903/head)"
+        ) from exc
+
+
+def load_hf_model(
+    src: Path,
+    *,
+    model_dtype: str = "auto",
+    low_cpu_mem_usage: bool = True,
+    trust_remote_code: bool = False,
+):
+    """Load an HF model in its native checkpoint dtype by default (never forced fp32)."""
+    from transformers import AutoModelForImageTextToText
+
+    src = Path(src)
+    cfg = read_config_dict(src)
+    dtype = resolve_torch_dtype(model_dtype)
+    auto_cls = _auto_model_class(cfg)
+    try:
+        return auto_cls.from_pretrained(
+            src,
+            dtype=dtype,
+            low_cpu_mem_usage=low_cpu_mem_usage,
+            trust_remote_code=trust_remote_code,
+        )
+    except ValueError as exc:
+        if auto_cls is not AutoModelForImageTextToText:
+            try:
+                return AutoModelForImageTextToText.from_pretrained(
+                    src,
+                    dtype=dtype,
+                    low_cpu_mem_usage=low_cpu_mem_usage,
+                    trust_remote_code=trust_remote_code,
+                )
+            except (KeyError, ValueError) as exc2:
+                _re_raise_if_hy_v4_flash_missing(exc2, cfg)
+                raise
+        _re_raise_if_hy_v4_flash_missing(exc, cfg)
+        raise
+    except KeyError as exc:
+        _re_raise_if_hy_v4_flash_missing(exc, cfg)
+        raise
+
+
+def build_meta_model(src: Path, *, trust_remote_code: bool = False):
+    """Instantiate the model architecture on ``meta`` device (zero weight RAM allocated)."""
+    from transformers import (
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+    )
+
+    src = Path(src)
+    raw_cfg = read_config_dict(src)
+    try:
+        cfg = AutoConfig.from_pretrained(src, trust_remote_code=trust_remote_code)
+    except (KeyError, ValueError) as exc:
+        _re_raise_if_hy_v4_flash_missing(exc, raw_cfg)
+        raise
+
+    auto_cls = _auto_model_class(raw_cfg)
+    with torch.device("meta"):
+        try:
+            return auto_cls.from_config(cfg, trust_remote_code=trust_remote_code)
+        except ValueError:
+            if auto_cls is not AutoModelForImageTextToText and type(cfg) in getattr(
+                AutoModelForImageTextToText, "_model_mapping", ()
+            ):
+                return AutoModelForImageTextToText.from_config(
+                    cfg, trust_remote_code=trust_remote_code
+                )
+            if auto_cls is not AutoModelForCausalLM and type(cfg) in getattr(
+                AutoModelForCausalLM, "_model_mapping", ()
+            ):
+                return AutoModelForCausalLM.from_config(
+                    cfg, trust_remote_code=trust_remote_code
+                )
+            raise
+
+
+def candidate_checkpoint_keys(name: str, model_type: str | None = None) -> list[str]:
+    """Generate candidate checkpoint keys matching HF module path ``name``."""
+    prefixes = [name]
+    if name.startswith("model.language_model."):
+        prefixes.append(name.replace("model.language_model.", "model.", 1))
+        prefixes.append(name.removeprefix("model.language_model."))
+    elif name.startswith("language_model."):
+        prefixes.append(name.removeprefix("language_model."))
+        prefixes.append("model." + name.removeprefix("language_model."))
+    elif name.startswith("model."):
+        prefixes.append(name.replace("model.", "model.language_model.", 1))
+    else:
+        prefixes.append("model." + name)
+        prefixes.append("model.language_model." + name)
+
+    if name.startswith("model.vision_tower."):
+        prefixes.append(name.replace("model.vision_tower.", "vit.", 1))
+    elif name.startswith("vit."):
+        prefixes.append(name.replace("vit.", "model.vision_tower.", 1))
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(cand: str) -> None:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+
+    for base in prefixes:
+        push(base)
+        for mod_frag, ckpt_frag in HY_V4_FLASH_KEY_RENAMES:
+            if mod_frag in base:
+                push(base.replace(mod_frag, ckpt_frag))
+            if ckpt_frag in base:
+                push(base.replace(ckpt_frag, mod_frag))
+    return out
+
+
+class _MmapEmbeddingTable(nn.Module):
+    """Disk-mmap'd embedding table kept on CPU; never deep-copied or moved to GPU."""
+
+    def __init__(self, table: torch.Tensor, handle: object, weight_name: str = ""):
+        super().__init__()
+        self._table = table
+        self._handle = handle
+        self.weight_name = weight_name
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._table
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return F.embedding(ids.to(self._table.device), self._table).to(ids.device)
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def _apply(self, fn, recurse=True):
+        # Keep the mmap table on CPU in its native checkpoint dtype when parent moves to GPU.
+        return self
+
+
+def _reinit_non_persistent_buffers(
+    module: nn.Module, target_device: torch.device | str
+) -> None:
+    """Recompute non-persistent buffers on modules moved off ``meta``."""
+    target_dev = torch.device(target_device)
+    for sub in module.modules():
+        if (
+            hasattr(sub, "head_offsets")
+            and callable(sub.head_offsets)
+            and hasattr(sub, "offsets")
+        ):
+            sub.offsets = sub.head_offsets().to(target_dev)
+        if hasattr(sub, "config_head_vocab_sizes") and hasattr(sub, "head_vocab_sizes"):
+            sub.head_vocab_sizes = torch.tensor(
+                sub.config_head_vocab_sizes, device=target_dev
+            )
+        if hasattr(sub, "draw_hash_multipliers") and hasattr(sub, "hash_multipliers"):
+            size = (
+                int(sub.lookup_table.shape[0])
+                if hasattr(sub, "lookup_table")
+                and sub.lookup_table.device.type != "meta"
+                else int(sub.hash_multipliers.shape[0])
+            )
+            sub.hash_multipliers = sub.draw_hash_multipliers(size).to(target_dev)
+        has_meta_buf = any(
+            buf.device.type == "meta" for buf in sub.buffers(recurse=False)
+        )
+        if (
+            has_meta_buf
+            and hasattr(sub, "config")
+            and (hasattr(sub, "rope_type") or hasattr(sub, "rope_init_fn"))
+        ):
+            try:
+                fresh = type(sub)(sub.config, device=target_dev)
+            except TypeError:
+                fresh = type(sub)(sub.config)
+            for bname, buf in fresh.named_buffers(recurse=False):
+                sub.register_buffer(bname, buf.to(target_dev), persistent=False)
+
+
+def materialize_module_from_safetensors(
+    module: nn.Module,
+    module_prefix: str,
+    src: Path,
+    wmap: dict[str, str],
+    *,
+    model_type: str | None = None,
+    target_dtype: torch.dtype | None = None,
+    mmap_patterns: tuple[str, ...] = DEFAULT_MMAP_PATTERNS,
+    device: torch.device | str = "cpu",
+    open_handles: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Load only ``module``'s weights/buffers from safetensors, mmap-backing large embeddings.
+
+    Parameters are loaded in their checkpoint dtype unless ``target_dtype`` is given.
+    """
+    from safetensors import safe_open
+
+    src = Path(src)
+    local_handles: dict[str, Any] = {} if open_handles is None else open_handles
+    mmap_res = [re.compile(pat) for pat in mmap_patterns]
+    kept_handles: list[Any] = []
+    target_dev = torch.device(device)
+
+    def get_handle(shard: str):
+        h = local_handles.get(shard)
+        if h is None:
+            h = safe_open(src / shard, framework="pt", device="cpu")
+            local_handles[shard] = h
+        return h
+
+    def resolve_key(full_name: str) -> str | None:
+        for cand in candidate_checkpoint_keys(full_name, model_type=model_type):
+            if cand in wmap:
+                return cand
+        return None
+
+    def make_param_or_buffer(tensor: torch.Tensor, is_param: bool, req_grad: bool):
+        if target_dtype is not None and tensor.is_floating_point():
+            tensor = tensor.to(target_dtype)
+        return tensor.to(target_dev)
+
+    # Materialize parameters
+    mmap_replacements: list[tuple[str, _MmapEmbeddingTable]] = []
+    for rel_name, prm in list(module.named_parameters(recurse=True)):
+        full_name = f"{module_prefix}.{rel_name}" if module_prefix else rel_name
+        ckpt_key = resolve_key(full_name)
+        if ckpt_key is None:
+            continue
+        handle = get_handle(wmap[ckpt_key])
+        if any(rx.search(full_name) or rx.search(ckpt_key) for rx in mmap_res):
+            tensor = handle.get_tensor(ckpt_key)
+            parent_path, _, attr = rel_name.rpartition(".")
+            if attr == "weight" and parent_path:
+                mmap_replacements.append(
+                    (
+                        parent_path,
+                        _MmapEmbeddingTable(tensor, handle, ckpt_key),
+                    )
+                )
+                kept_handles.append(handle)
+                continue
+        tensor = handle.get_tensor(ckpt_key).clone()
+        t = make_param_or_buffer(tensor, True, prm.requires_grad)
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        setattr(parent, attr, nn.Parameter(t, requires_grad=False))
+
+    # Materialize persistent buffers
+    for rel_name, buf in list(module.named_buffers(recurse=True)):
+        if buf.device.type != "meta":
+            continue
+        full_name = f"{module_prefix}.{rel_name}" if module_prefix else rel_name
+        ckpt_key = resolve_key(full_name)
+        if ckpt_key is not None:
+            handle = get_handle(wmap[ckpt_key])
+            tensor = handle.get_tensor(ckpt_key).clone()
+            t = (
+                tensor.to(target_dtype)
+                if (target_dtype is not None and tensor.is_floating_point())
+                else tensor
+            ).to(target_dev)
+        else:
+            t = torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        parent.register_buffer(attr, t, persistent=True)
+
+    # Swap mmap-backed embedding modules (e.g. Engram multi_head_embedding.embedding)
+    for mod_rel_path, wrapper in mmap_replacements:
+        grand_path, _, mod_attr = mod_rel_path.rpartition(".")
+        grand = module.get_submodule(grand_path) if grand_path else module
+        setattr(grand, mod_attr, wrapper)
+
+    # Materialize tied outputs such as lm_head.weight from embed_tokens if missing directly
+    for rel_name, prm in list(module.named_parameters(recurse=True)):
+        if prm.device.type != "meta":
+            continue
+        if rel_name == "lm_head.weight" or rel_name.endswith(".lm_head.weight"):
+            for cand in (
+                "model.embed_tokens.weight",
+                "model.language_model.embed_tokens.weight",
+            ):
+                if cand in wmap:
+                    handle = get_handle(wmap[cand])
+                    tensor = handle.get_tensor(cand).clone()
+                    t = make_param_or_buffer(tensor, True, False)
+                    parent_path, _, attr = rel_name.rpartition(".")
+                    parent = (
+                        module.get_submodule(parent_path) if parent_path else module
+                    )
+                    setattr(parent, attr, nn.Parameter(t, requires_grad=False))
+                    break
+
+    _reinit_non_persistent_buffers(module, target_dev)
+    return kept_handles
+
+
+def release_module_to_meta(module: nn.Module) -> None:
+    """Drop materialized weights of a single module/layer back to ``meta`` to free host RAM."""
+    for rel_name, prm in list(module.named_parameters(recurse=True)):
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        setattr(
+            parent,
+            attr,
+            nn.Parameter(
+                torch.empty(prm.shape, dtype=prm.dtype, device="meta"),
+                requires_grad=False,
+            ),
+        )
+    for rel_name, buf in list(module.named_buffers(recurse=True)):
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        parent.register_buffer(
+            attr,
+            torch.empty(buf.shape, dtype=buf.dtype, device="meta"),
+            persistent=True,
+        )

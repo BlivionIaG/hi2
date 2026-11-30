@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
 
 from .checkpoint import DEFAULT_EXCLUDE, is_eligible, make_resolver, weight_map
 from .encode_v4 import (
@@ -56,6 +56,7 @@ from .format_v4 import (
     to_tensors_v4,
 )
 from .hessian import HessianStats, inverse_factor
+from .model_loader import load_hf_model
 from .transform import SEED_COL, TILE, rot_1d
 
 DEFAULT_PROMPTS = (
@@ -311,6 +312,7 @@ def quantize_and_export_v4(
     verify: bool = True,
     include: str | None = None,
     exclude: str | None = None,
+    model_dtype: str = "auto",
 ) -> dict:
     """Quantise ``src`` into an HI2 v4.0/v4.1 safetensors checkpoint at ``dst`` and verify it."""
     from .executor import Executor
@@ -330,7 +332,7 @@ def quantize_and_export_v4(
         if (calib_path is not None or eval_path is not None or prompts)
         else None
     )
-    model = AutoModelForCausalLM.from_pretrained(src, dtype=torch.float32)
+    model = load_hf_model(src, model_dtype=model_dtype)
     model.eval()
     from .moe import unfuse_experts
 
@@ -740,6 +742,7 @@ def quantize_v41(
     device: str = "cpu",
     workdir: Path | None = None,
     verify: bool = True,
+    model_dtype: str = "auto",
 ) -> dict:
     """Run the locked HI2 v4.1 + QAD pipeline using :class:`V41Config` defaults."""
     cfg = config or v41_default_config()
@@ -777,6 +780,7 @@ def quantize_v41(
         eval_path=eval_path,
         eval_seqs=eval_seqs,
         verify=verify,
+        model_dtype=model_dtype,
     )
 
 
@@ -1147,6 +1151,7 @@ def verify_v4_checkpoint(
     seq_len: int = 512,
     prompts: tuple[str, ...] = DEFAULT_PROMPTS,
     modified_dense: set[str] | None = None,
+    model_dtype: str = "auto",
 ) -> dict:
     """Reload ``ckpt_dir`` from disk, verify every tensor, and score vs ``src_dir``."""
     t0 = time.time()
@@ -1234,7 +1239,7 @@ def verify_v4_checkpoint(
         if (eval_path is not None or prompts)
         else None
     )
-    model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=torch.float32)
+    model = load_hf_model(src_dir, model_dtype=model_dtype)
     model.eval()
 
     eval_ids = (

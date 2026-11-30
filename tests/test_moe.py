@@ -484,3 +484,146 @@ def test_olmoe_restack_roundtrip_is_bit_identical(olmoe, tmp_path):
     for k in wpe:
         with safe_open(pe / wpe[k], "pt") as f, safe_open(pe2 / wpe2[k], "pt") as g:
             assert torch.equal(f.get_tensor(k), g.get_tensor(k)), k
+
+
+class ClampedFusedExperts(nn.Module):
+    """HYV4Flash-style fused 3-D experts: no ``act_fn``, clamped SwiGLU (``swiglu_limit``)."""
+
+    def __init__(self, limit: float = 10.0, dtype: torch.dtype = torch.float32):
+        super().__init__()
+        self.num_experts = E
+        self.swiglu_limit = limit
+        self.gate_up_proj = nn.Parameter((torch.randn(E, 2 * INTER, H) * 2.0).to(dtype))
+        self.down_proj = nn.Parameter((torch.randn(E, H, INTER) / INTER**0.5).to(dtype))
+
+    def forward(self, x, idx, wts):
+        out = torch.zeros_like(x)
+        for e in range(E):
+            tok, pos = torch.where(idx == e)
+            if tok.numel() == 0:
+                continue
+            g, u = nn.functional.linear(x[tok], self.gate_up_proj[e]).chunk(2, dim=-1)
+            g = g.clamp(min=None, max=self.swiglu_limit)
+            u = u.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            h = nn.functional.silu(g) * u
+            y = nn.functional.linear(h, self.down_proj[e]) * wts[tok, pos, None]
+            out.index_add_(0, tok, y.to(out.dtype))
+        return out
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hy4_clamped_swiglu_unfused_matches_fused(dtype):
+    from hi2.moe import is_fused_experts
+
+    torch.manual_seed(7)
+    fused = ClampedFusedExperts(limit=10.0, dtype=dtype)
+    assert is_fused_experts(fused)
+    unfused = UnfusedExperts(fused)
+    assert unfused.acc_fp32 is False
+    # Scale inputs so values exceed ±10.0 and actually exercise the SwiGLU clamps.
+    x = (torch.randn(12, H) * 4.0).to(dtype)
+    idx = torch.randint(0, E, (12, TOPK))
+    w = torch.rand(12, TOPK, dtype=dtype)
+    assert torch.allclose(fused(x, idx, w), unfused(x, idx, w), atol=1e-2, rtol=1e-2)
+    if dtype == torch.float32:
+        assert torch.allclose(
+            fused(x, idx, w), unfused(x, idx, w), atol=5e-4, rtol=1e-5
+        )
+
+
+def test_apply_expert_hessian_fallback_blends_to_layer_average():
+    from hi2.hessian import HessianStats
+    from hi2.moe import apply_expert_hessian_fallback
+
+    pre = "model.layers.0.mlp.experts"
+    h0 = HessianStats(4)
+    h0.S = torch.eye(4) * 200.0
+    h0.n = 200  # above min_tokens=100
+
+    h1 = HessianStats(4)
+    h1.S = torch.eye(4) * 50.0 * 4.0  # mean = 4 * I
+    h1.n = 50  # half min_tokens
+
+    h2 = HessianStats(4)  # 0 tokens
+    h2.n = 0
+
+    sigmas, stats = apply_expert_hessian_fallback(
+        {
+            f"{pre}.0.down_proj.weight": h0,
+            f"{pre}.1.down_proj.weight": h1,
+            f"{pre}.2.down_proj.weight": h2,
+        },
+        min_tokens=100,
+    )
+    avg = (h0.S + h1.S) / 250.0
+    assert torch.allclose(sigmas[f"{pre}.0.down_proj.weight"], torch.eye(4))
+    assert torch.allclose(sigmas[f"{pre}.2.down_proj.weight"], avg)
+    assert torch.allclose(
+        sigmas[f"{pre}.1.down_proj.weight"], 0.5 * (4.0 * torch.eye(4)) + 0.5 * avg
+    )
+    assert stats["total_experts"] == 3
+    assert stats["zero_token_experts"] == 1
+    assert stats["fallback_experts"] == 2
+    assert stats["min_tokens_seen"] == 0
+    assert stats["max_tokens_seen"] == 200
+
+
+def test_fused_3d_safetensor_helpers_and_slice_read(tmp_path):
+    import regex as re_mod
+    from safetensors.torch import save_file
+
+    from hi2.checkpoint import DEFAULT_EXCLUDE, weight_map
+    from hi2.moe import (
+        fused_expert_logical_names,
+        is_fused_expert_tensor,
+        read_fused_expert_slice,
+    )
+
+    exc = re_mod.compile(DEFAULT_EXCLUDE)
+    assert is_fused_expert_tensor(
+        "model.layers.1.mlp.experts.gate_up_proj",
+        (4, 128, 128),
+        torch.bfloat16,
+        None,
+        exc,
+    )
+    assert not is_fused_expert_tensor(
+        "model.layers.1.mlp.experts.down_proj", (4, 128, 96), torch.bfloat16, None, exc
+    )
+    logical = fused_expert_logical_names(
+        "model.layers.1.mlp.experts.gate_up_proj", (2, 128, 256)
+    )
+    assert [n for n, _ in logical] == [
+        "model.layers.1.mlp.experts.0.gate_proj.weight",
+        "model.layers.1.mlp.experts.0.up_proj.weight",
+        "model.layers.1.mlp.experts.1.gate_proj.weight",
+        "model.layers.1.mlp.experts.1.up_proj.weight",
+    ]
+    gu = torch.randn(2, 128, 256, dtype=torch.bfloat16)
+    dn = torch.randn(2, 256, 64, dtype=torch.bfloat16)
+    save_file(
+        {
+            "model.layers.1.mlp.experts.gate_up_proj": gu,
+            "model.layers.1.mlp.experts.down_proj": dn,
+        },
+        tmp_path / "model.safetensors",
+    )
+    wmap = weight_map(tmp_path)
+    assert torch.equal(
+        read_fused_expert_slice(
+            tmp_path, wmap, "model.layers.1.mlp.experts.1.gate_proj.weight"
+        ),
+        gu[1, :64, :],
+    )
+    assert torch.equal(
+        read_fused_expert_slice(
+            tmp_path, wmap, "model.layers.1.mlp.experts.1.up_proj.weight"
+        ),
+        gu[1, 64:, :],
+    )
+    assert torch.equal(
+        read_fused_expert_slice(
+            tmp_path, wmap, "model.layers.1.mlp.experts.0.down_proj.weight"
+        ),
+        dn[0],
+    )

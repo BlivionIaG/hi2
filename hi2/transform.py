@@ -154,6 +154,14 @@ def _col_signs(
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _h128_cached(dtype: torch.dtype, dev_str: str) -> torch.Tensor:
+    """Cached 128x128 orthonormal Walsh-Hadamard matrix for fast matmul."""
+    return fwht_ortho(
+        torch.eye(TILE, dtype=dtype, device=torch.device(dev_str)), axis=-1
+    )
+
+
 def rot_1d(
     w: torch.Tensor,
     col_seed: int = SEED_COL,
@@ -173,7 +181,7 @@ def rot_1d(
     work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
     z = w.to(work).reshape(*w.shape[:-1], ct, TILE)
     dr = _col_signs(ct, col_seed, col_off, work, w.device)
-    z = fwht_ortho(z * dr, axis=-1)
+    z = torch.matmul(z * dr, _h128_cached(work, str(w.device)))
     return z.reshape(w.shape).to(w.dtype)
 
 
@@ -194,7 +202,7 @@ def unrot_1d(
     )
     z = w_rot.to(work).reshape(*w_rot.shape[:-1], ct, TILE)
     dr = _col_signs(ct, col_seed, col_off, work, w_rot.device)
-    z = fwht_ortho(z, axis=-1) * dr
+    z = torch.matmul(z, _h128_cached(work, str(w_rot.device))) * dr
     return z.reshape(w_rot.shape).to(w_rot.dtype)
 
 

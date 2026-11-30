@@ -101,6 +101,51 @@ def _add_quantize_args(
         help="HI2 v4 checkpoint format version",
     )
     common.add_argument(
+        "--mode",
+        choices=("auto", "in_memory", "streaming"),
+        default="auto",
+        help="execution mode: auto selects streaming for fused 3-D MoE or large (>=8 GiB) models",
+    )
+    common.add_argument(
+        "--dtype",
+        dest="model_dtype",
+        choices=("auto", "bfloat16", "float16", "float32"),
+        default="auto",
+        help="model load dtype during calibration (auto keeps native checkpoint dtype, never fp32)",
+    )
+    common.add_argument(
+        "--dense-dtype",
+        dest="dense_dtype",
+        choices=("preserve", "float16"),
+        default="preserve",
+        help="cast non-quantized BF16 tensors (except Engram lookup tables) to float16 on export",
+    )
+    common.add_argument(
+        "--no-hardlink",
+        dest="hardlink_untouched",
+        action="store_false",
+        default=True,
+        help="copy untouched shards instead of hardlinking when exporting",
+    )
+    common.add_argument(
+        "--moe-layout",
+        choices=("auto", "stacked", "per-expert"),
+        default="auto",
+        help="routed expert export layout: stacked uses hi2v4_part_off",
+    )
+    common.add_argument(
+        "--expert-min-tokens",
+        type=int,
+        default=128,
+        help="minimum calibration tokens per expert before blending layer-average Hessian",
+    )
+    common.add_argument(
+        "--max-shard-mb",
+        type=int,
+        default=4096,
+        help="maximum shard size in MiB for streaming multi-shard export",
+    )
+    common.add_argument(
         "--codebook",
         choices=("gauss_lm", "uniform_sym"),
         default="gauss_lm",
@@ -759,6 +804,13 @@ def dispatch_command(a) -> dict:
             workdir=a.workdir or Path(f"{a.dst}.work"),
             cache_dir=cache_dir,
             format_version=a.format_version,
+            mode=a.mode,
+            model_dtype=a.model_dtype,
+            dense_dtype=a.dense_dtype,
+            hardlink_untouched=a.hardlink_untouched,
+            moe_layout=a.moe_layout,
+            expert_min_tokens=a.expert_min_tokens,
+            max_shard_mb=a.max_shard_mb,
             target_bpw=a.target_bpw,
             codebook=a.codebook,
             bits=_parse_bits(a.bits),
