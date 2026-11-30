@@ -155,6 +155,8 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         )
     if rc.dense_dtype not in ("preserve", "float16"):
         raise ValueError("dense_dtype must be 'preserve' or 'float16'")
+    if rc.qad_mode not in ("auto", "ste", "scales"):
+        raise ValueError("qad_mode must be 'auto', 'ste', or 'scales'")
     if rc.moe_layout not in ("auto", "stacked", "per-expert"):
         raise ValueError("moe_layout must be 'auto', 'stacked', or 'per-expert'")
     _positive("expert_min_tokens", rc.expert_min_tokens, zero=True)

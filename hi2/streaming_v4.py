@@ -1539,13 +1539,15 @@ def _export_sharded_checkpoint(
 
         for tag in sorted(tags_here):
             emitted_tags.add(tag)
-            st_file = enc_dir / layer_meta_by_tag[tag]["file"]
+            st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
+            st_file = st_dir / layer_meta_by_tag[tag]["file"]
             with safe_open(st_file, framework="pt", device="cpu") as ef:
                 for k in ef.keys():  # noqa: SIM118
                     add_tensor(k, ef.get_tensor(k))
 
     for tag in sorted(set(layer_meta_by_tag) - emitted_tags):
-        st_file = enc_dir / layer_meta_by_tag[tag]["file"]
+        st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
+        st_file = st_dir / layer_meta_by_tag[tag]["file"]
         with safe_open(st_file, framework="pt", device="cpu") as ef:
             for k in ef.keys():  # noqa: SIM118
                 add_tensor(k, ef.get_tensor(k))
@@ -1612,6 +1614,16 @@ def quantize_streaming_v4(
     model_dtype: str = "auto",
     dense_dtype: str = "preserve",
     hardlink_untouched: bool = True,
+    qad: bool = False,
+    qad_mode: str = "auto",
+    qad_steps: int = 100,
+    qad_batch: int = 4,
+    qad_val: int = 8,
+    qad_lr_w: float = 2e-3,
+    qad_lr_p: float = 1e-3,
+    qad_lr_cb: float = 5e-3,
+    qad_lr_cs: float = 1e-3,
+    qad_layers: str | None = None,
     devices: list[str] | tuple[str, ...] = ("cpu",),
     workdir: Path | None = None,
     verify: bool = True,
@@ -1786,6 +1798,37 @@ def quantize_streaming_v4(
             for fut in futs:
                 layer_metas.update(fut.result())
 
+    qad_summary: dict[str, Any] | None = None
+    if qad and calibrated:
+        from .qad_streaming_v4 import qad_streaming_layerwise_v4
+
+        layer_metas, qad_summary = qad_streaming_layerwise_v4(
+            src=src,
+            workdir=workdir,
+            wmap=wmap,
+            calib_ids=calib_ids,  # type: ignore[arg-type]
+            layer_metas=layer_metas,
+            bits=bits,
+            codebook=codebook,
+            moe_layout=moe_layout,
+            model_dtype=model_dtype,
+            ex=ex,
+            fp=fp,
+            qad_mode=qad_mode,
+            qad_steps=qad_steps,
+            qad_batch=qad_batch,
+            qad_val=qad_val,
+            qad_lr_w=qad_lr_w,
+            qad_lr_p=qad_lr_p,
+            qad_lr_cb=qad_lr_cb,
+            qad_lr_cs=qad_lr_cs,
+            qad_layers=qad_layers,
+            include=include,
+            exclude=excl_str,
+            model_factory=model_factory,
+            log=log,
+        )
+
     q_count = sum(m["quantized_layers"] for m in layer_metas.values())
     q_bytes = sum(m["quant_bytes"] for m in layer_metas.values())
     q_weights = sum(m["quant_weights"] for m in layer_metas.values())
@@ -1815,7 +1858,7 @@ def quantize_streaming_v4(
         "refine_passes": refine_passes,
         "target_bpw": target_bpw,
         "rounding": "gptq" if calibrated else "nearest",
-        "qad": False,
+        "qad": qad_summary is not None,
         "moe_layout": moe_layout,
     }
     if moe_layout == "stacked" and groups_used:
@@ -1856,6 +1899,7 @@ def quantize_streaming_v4(
         "total_linear_weights": q_weights,
         "calib_tokens": calib_tokens,
         "calibration": cov_summary,
+        "qad": qad_summary,
         "modeled_bpw": modeled_sum / max(q_weights, 1),
         "actual_quant_bytes": q_bytes,
         "actual_quant_bpw": (q_bytes * 8.0) / max(q_weights, 1),

@@ -76,9 +76,34 @@ def _sha256_file(path: Path) -> str:
 def _load_token_windows(
     path: Path, tokenizer, n_seq: int, seq_len: int
 ) -> torch.Tensor:
+    need = n_seq * seq_len
+    if path.suffix in (".jsonl", ".json"):
+        from .calib import _iter_documents
+
+        chunks: list[torch.Tensor] = []
+        total = 0
+        for doc in _iter_documents(path):
+            # Tokenize very long docs in slices so tokenizer memory stays bounded.
+            for start in range(0, len(doc), 200_000):
+                piece = doc[start : start + 200_000]
+                t = tokenizer(
+                    piece, return_tensors="pt", add_special_tokens=False
+                ).input_ids[0]
+                if t.numel() == 0:
+                    continue
+                chunks.append(t)
+                total += int(t.numel())
+                if total >= need:
+                    break
+            if total >= need:
+                break
+        if total < need:
+            raise ValueError(f"{path}: {total} tokens < {need}")
+        ids = torch.cat(chunks)[:need]
+        return ids.reshape(n_seq, seq_len)
+
     text = path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
-    need = n_seq * seq_len
     if ids.numel() < need:
         raise ValueError(f"{path}: {ids.numel()} tokens < {need}")
     return ids[:need].reshape(n_seq, seq_len)

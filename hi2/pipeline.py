@@ -42,6 +42,8 @@ class RunConfig:
     calib_seqs: int = 16
     seq_len: int = 512
     qad: bool = True
+    qad_mode: str = "auto"
+    qad_layers: str | None = None
     qad_steps: int = 200
     qad_batch: int = 4
     qad_val: int = 8
@@ -167,7 +169,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
-    will_qad = bool(resolved.qad and calibrated and exec_mode == "in_memory")
+    will_qad = bool(resolved.qad and calibrated)
     phases = [
         "preflight",
         "ptq",
@@ -275,6 +277,14 @@ def run(rc: RunConfig, log=print) -> dict:
                 model_dtype=resolved.model_dtype,
                 dense_dtype=resolved.dense_dtype,
                 hardlink_untouched=resolved.hardlink_untouched,
+                qad=bool(resolved.qad and calib_file is not None),
+                qad_mode=resolved.qad_mode,
+                qad_steps=resolved.qad_steps,
+                qad_batch=resolved.qad_batch,
+                qad_val=resolved.qad_val,
+                qad_lr_w=resolved.qad_lr_w,
+                qad_lr_p=resolved.qad_lr_p,
+                qad_layers=resolved.qad_layers,
                 devices=resolved.devices,
                 workdir=resolved.workdir / "v4_work",
                 verify=resolved.verify,

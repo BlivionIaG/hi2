@@ -418,3 +418,76 @@ def test_hy4_probe_activation_ranges(tmp_path):
     assert "layer" in rep["global_by_module"]
     assert rep["global_by_module"]["layer"]["out_max"] > 0.0
     assert len(rep["per_layer"]) == 2
+
+
+def test_load_token_windows_streaming_chat_jsonl(tmp_path):
+    from types import SimpleNamespace
+
+    from hi2.export_v4 import _load_token_windows
+
+    p = tmp_path / "mix.jsonl"
+    recs = [
+        {"messages": [{"role": "user", "content": "one two three four five"}]},
+        {"text": "six seven eight nine ten eleven twelve"},
+        {
+            "messages": [
+                {"role": "user", "content": "thirteen fourteen fifteen sixteen"}
+            ]
+        },
+    ]
+    p.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    class _FakeTok:
+        def __call__(self, text: str, return_tensors=None, add_special_tokens=False):
+            toks = [len(w) for w in text.split()]
+            return SimpleNamespace(input_ids=torch.tensor([toks], dtype=torch.long))
+
+    win = _load_token_windows(p, _FakeTok(), n_seq=2, seq_len=6)
+    assert win.shape == (2, 6)
+
+
+def test_hy4_streaming_qad_ste_and_scales_end_to_end(tmp_path):
+    import pytest
+
+    for mode in ("ste", "scales"):
+        src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / f"src_{mode}")
+        dst = tmp_path / f"dst_{mode}"
+
+        def meta_factory():
+            with torch.device("meta"):
+                return _TinyHY4Model()
+
+        calib_ids = torch.randint(0, VOCAB, (6, 16))
+        rep = quantize_streaming_v4(
+            src,
+            dst,
+            target_bpw=3.5,
+            calib_ids=calib_ids,
+            expert_min_tokens=16,
+            moe_layout="stacked",
+            model_dtype="auto",
+            dense_dtype="float16",
+            include=r"\.mlp\.experts\.",
+            qad=True,
+            qad_mode=mode,
+            qad_steps=4,
+            qad_batch=2,
+            qad_val=2,
+            workdir=tmp_path / f"work_{mode}",
+            verify=True,
+            model_factory=meta_factory,
+            log=lambda *_: None,
+        )
+        assert rep["quantization_config"]["qad"] is True
+        assert rep["qad"]["enabled"] is True
+        assert rep["qad"]["mode"] == mode
+        assert len(rep["qad"]["layers"]) == 1
+        qinfo = rep["qad"]["layers"][0]
+        assert qinfo["layer"] == 1
+        assert qinfo["val_after"] <= qinfo["val_before"]
+        val = validate_checkpoint(dst, log=lambda *_: None)
+        assert val["ok"] is True
+        num = verify_checkpoint(src, dst, max_tensors=8, log=lambda *_: None)
+        assert num["checked"] == 8
+        assert isinstance(engram_ref, torch.Tensor)
+        _ = pytest
