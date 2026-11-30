@@ -533,6 +533,26 @@ def _tabulate_datafree(
     return tables, logical_to_source, col_scales, {"calibrated": False}
 
 
+def _layer_activation_dtype(
+    layer: torch.nn.Module, fallback: torch.dtype
+) -> torch.dtype:
+    """Return compute dtype of the layer's projections (ignoring fp32 sinks/HC/routers)."""
+    lin = next(
+        (
+            m.weight
+            for m in layer.modules()
+            if isinstance(m, torch.nn.Linear) and m.weight.device.type != "meta"
+        ),
+        None,
+    )
+    if lin is not None:
+        return lin.dtype
+    norm = getattr(getattr(layer, "input_layernorm", None), "weight", None)
+    if norm is not None and norm.device.type != "meta":
+        return norm.dtype
+    return fallback
+
+
 def _collect_layer_hessians(
     layer: torch.nn.Module,
     mod_info: dict[str, tuple[str, _SourceEntry, int]],
@@ -590,8 +610,7 @@ def _collect_layer_hessians(
 
     lt = getattr(layer, "attention_type", None)
     override_mask = mask_by_type.get(lt) if lt is not None else None
-    first_p = next((p for p in layer.parameters() if p.device.type != "meta"), None)
-    ldtype = first_p.dtype if first_p is not None else hidden[0].dtype
+    ldtype = _layer_activation_dtype(layer, hidden[0].dtype)
 
     with torch.no_grad():
         for bi in range(len(hidden)):
@@ -1998,8 +2017,7 @@ def probe_activation_ranges(
 
         lt = getattr(layer, "attention_type", None)
         override_mask = mask_by_type.get(lt) if lt is not None else None
-        first_p = next((p for p in layer.parameters() if p.device.type != "meta"), None)
-        ldtype = first_p.dtype if first_p is not None else hidden[0].dtype
+        ldtype = _layer_activation_dtype(layer, hidden[0].dtype)
 
         with torch.no_grad():
             for bi in range(len(hidden)):
