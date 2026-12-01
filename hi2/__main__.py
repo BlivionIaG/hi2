@@ -282,6 +282,12 @@ def _add_quantize_args(
         default=None,
         help="subset of layers for streaming QAD (e.g. '1' or '1-5'); default all",
     )
+    qad_group.add_argument(
+        "--qad-cleanup-encoded",
+        action="store_true",
+        default=False,
+        help="unlink intermediate workdir/encoded layer safetensors once qad_encoded commits",
+    )
     qad_group.add_argument("--qad-steps", type=int, default=200)
     qad_group.add_argument("--qad-batch", type=int, default=4)
     qad_group.add_argument("--qad-val", type=int, default=8)
@@ -836,6 +842,7 @@ def dispatch_command(a) -> dict:
             qad=a.qad,
             qad_mode=a.qad_mode,
             qad_layers=a.qad_layers,
+            qad_cleanup_encoded=a.qad_cleanup_encoded,
             qad_steps=a.qad_steps,
             qad_batch=a.qad_batch,
             qad_val=a.qad_val,

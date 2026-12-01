@@ -44,6 +44,7 @@ class RunConfig:
     qad: bool = True
     qad_mode: str = "auto"
     qad_layers: str | None = None
+    qad_cleanup_encoded: bool = False
     qad_steps: int = 200
     qad_batch: int = 4
     qad_val: int = 8
@@ -285,6 +286,7 @@ def run(rc: RunConfig, log=print) -> dict:
                 qad_lr_w=resolved.qad_lr_w,
                 qad_lr_p=resolved.qad_lr_p,
                 qad_layers=resolved.qad_layers,
+                qad_cleanup_encoded=resolved.qad_cleanup_encoded,
                 devices=resolved.devices,
                 workdir=resolved.workdir / "v4_work",
                 verify=resolved.verify,

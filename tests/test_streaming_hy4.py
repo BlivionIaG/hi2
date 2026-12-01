@@ -19,8 +19,15 @@ from hi2.checkpoint import (
     verify_checkpoint,
     weight_map,
 )
-from hi2.format_v4 import HI2V4Checkpoint
+from hi2.encode_v4 import quantize_linear_v4
+from hi2.format_v4 import (
+    HI2V4Checkpoint,
+    build_stack_v4,
+    dequantize_v4,
+)
 from hi2.pipeline import RunConfig, plan
+from hi2.qad_streaming_v4 import FakeQuantFusedExpertsV4
+from hi2.qad_v4 import v41_default_options
 from hi2.streaming_v4 import probe_activation_ranges, quantize_streaming_v4
 
 H = 128
@@ -447,8 +454,6 @@ def test_load_token_windows_streaming_chat_jsonl(tmp_path):
 
 
 def test_hy4_streaming_qad_ste_and_scales_end_to_end(tmp_path):
-    import pytest
-
     for mode in ("ste", "scales"):
         src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / f"src_{mode}")
         dst = tmp_path / f"dst_{mode}"
@@ -490,4 +495,100 @@ def test_hy4_streaming_qad_ste_and_scales_end_to_end(tmp_path):
         num = verify_checkpoint(src, dst, max_tensors=8, log=lambda *_: None)
         assert num["checked"] == 8
         assert isinstance(engram_ref, torch.Tensor)
-        _ = pytest
+
+
+def test_hy4_qad_unvisited_expert_col_scale_consistency():
+    torch.manual_seed(0)
+    mod = _TinyClampedExperts(swiglu_limit=10.0)
+    nn.init.normal_(mod.gate_up_proj, std=0.05)
+    nn.init.normal_(mod.down_proj, std=0.05)
+
+    nb_gu = torch.full((INTER,), 4, dtype=torch.uint8)
+    nb_dn = torch.full((H,), 3, dtype=torch.uint8)
+    gu_orig = []
+    dn_orig = []
+    for e in range(N_EXP):
+        g_w, u_w = mod.gate_up_proj[e].detach().float().chunk(2, dim=0)
+        d_w = mod.down_proj[e].detach().float()
+        qt_g = quantize_linear_v4(g_w, nb_gu, codebook="gauss_lm", col_scale=None)
+        qt_u = quantize_linear_v4(u_w, nb_gu, codebook="gauss_lm", col_scale=None)
+        qt_d = quantize_linear_v4(d_w, nb_dn, codebook="gauss_lm", col_scale=None)
+        assert qt_g.col_scale is None
+        gu_orig.append([qt_g, qt_u])
+        dn_orig.append(qt_d)
+
+    fq = FakeQuantFusedExpertsV4(
+        mod,
+        gu_orig,
+        dn_orig,
+        devs=[torch.device("cpu")],
+        ste_latents=True,
+        v4_opts=v41_default_options(),
+    )
+    opts = fq.make_optimizers(lr_w=1e-2, lr_p=1e-2, lr_cb=1e-2, lr_cs=1e-2)
+    x = torch.randn(6, H, dtype=torch.float32)
+    top_k_idx = torch.tensor([[0, 1], [1, 2], [2, 0], [0, 1], [1, 2], [2, 0]])
+    top_k_w = torch.full((6, 2), 0.5, dtype=torch.float32)
+
+    for opt in opts:
+        opt.zero_grad()
+    y = fq(x, top_k_idx, top_k_w)
+    y.pow(2).mean().backward()
+    for opt in opts:
+        opt.step()
+    fq.project()
+
+    gu_all, dn_all = fq.export_stacks(only_visited=True)
+    fq.close()
+
+    # Both stacks must pass build_stack_v4 despite expert 3 being unvisited and PTQ smooth=0.0.
+    st_gu = build_stack_v4(gu_all)
+    st_dn = build_stack_v4(dn_all)
+    assert "col_scale" in st_gu
+    assert "col_scale" in st_dn
+    assert torch.equal(gu_all[3][0].col_scale, torch.ones(H, dtype=torch.float16))
+    assert torch.equal(gu_all[3][1].col_scale, torch.ones(H, dtype=torch.float16))
+    assert torch.equal(dn_all[3][0].col_scale, torch.ones(INTER, dtype=torch.float16))
+    assert torch.equal(dequantize_v4(gu_all[3][0]), dequantize_v4(gu_orig[3][0]))
+    assert torch.equal(dequantize_v4(gu_all[3][1]), dequantize_v4(gu_orig[3][1]))
+    assert torch.equal(dequantize_v4(dn_all[3][0]), dequantize_v4(dn_orig[3]))
+
+
+def test_hy4_streaming_qad_cleanup_encoded(tmp_path):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src_clean")
+    dst = tmp_path / "dst_clean"
+    workdir = tmp_path / "work_clean"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    calib_ids = torch.randint(0, VOCAB, (6, 16))
+    rep = quantize_streaming_v4(
+        src,
+        dst,
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        expert_min_tokens=16,
+        moe_layout="stacked",
+        model_dtype="auto",
+        dense_dtype="float16",
+        include=r"\.mlp\.experts\.",
+        qad=True,
+        qad_mode="ste",
+        qad_steps=2,
+        qad_batch=2,
+        qad_val=2,
+        qad_cleanup_encoded=True,
+        workdir=workdir,
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    assert rep["qad"]["enabled"] is True
+    assert not (workdir / "encoded" / "layer_001.safetensors").exists()
+    assert (workdir / "qad_encoded" / "layer_001.safetensors").is_file()
+    assert validate_checkpoint(dst, log=lambda *_: None)["ok"] is True
+    assert (
+        verify_checkpoint(src, dst, max_tensors=8, log=lambda *_: None)["checked"] == 8
+    )
