@@ -865,3 +865,42 @@ def test_hy4_engram_int8_streaming_and_post_export(tmp_path):
         assert f.get_tensor(scale_key).dtype == torch.float16
     assert validate_checkpoint(dst_post, log=lambda *_: None)["ok"] is True
     _ = build_meta_model
+
+
+def test_hy4_shard_boundary_never_splits_hi2v4_or_engram_groups(tmp_path):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src_split")
+    dst = tmp_path / "dst_split"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    rep = quantize_streaming_v4(
+        src,
+        dst,
+        target_bpw=3.5,
+        dense_dtype="float16",
+        engram_quant="int8",
+        moe_layout="stacked",
+        max_shard_mb=0.05,  # type: ignore[arg-type]
+        include=r"\.mlp\.experts\.",
+        workdir=tmp_path / "work_split",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    assert rep["shards"] > 2
+    assert validate_checkpoint(dst, log=lambda *_: None)["ok"] is True
+
+    wmap = weight_map(dst)
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    scale_key = (
+        "model.layers.1.engram_layer.multi_head_embedding.embedding.weight_scale_inv"
+    )
+    assert wmap[engram_key] == wmap[scale_key]
+    for base in (
+        "model.layers.1.mlp.experts.gate_up",
+        "model.layers.1.mlp.experts.down",
+    ):
+        shards_for_base = {v for k, v in wmap.items() if k.startswith(base + ".hi2v4_")}
+        assert len(shards_for_base) == 1

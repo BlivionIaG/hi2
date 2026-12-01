@@ -55,6 +55,7 @@ from .encode_v4 import (
 )
 from .executor import Executor, activate
 from .export_v4 import (
+    TENSOR_PREFIX_V4,
     _copy_auxiliary_files,
     _load_token_windows,
     _smoothing_from_diag,
@@ -1727,16 +1728,34 @@ def _export_sharded_checkpoint(
         buf.clear()
         buf_bytes = 0
 
-    def add_tensor(name: str, tensor: torch.Tensor) -> None:
+    def add_group(tensors: dict[str, torch.Tensor]) -> None:
         nonlocal buf_bytes, total_tensor_bytes
-        nb = int(tensor.numel() * tensor.element_size())
+        if not tensors:
+            return
+        nb = sum(int(t.numel() * t.element_size()) for t in tensors.values())
         if buf and buf_bytes + nb > max_shard_bytes:
             flush_buf()
-        buf[name] = tensor
+        for name, tensor in tensors.items():
+            buf[name] = tensor
         buf_bytes += nb
         total_tensor_bytes += nb
         if buf_bytes >= max_shard_bytes:
             flush_buf()
+
+    def add_tensor(name: str, tensor: torch.Tensor) -> None:
+        add_group({name: tensor})
+
+    def emit_encoded_file(st_file: Path) -> None:
+        mark = f".{TENSOR_PREFIX_V4}"
+        with safe_open(st_file, framework="pt", device="cpu") as ef:
+            groups: dict[str, list[str]] = {}
+            for k in ef.keys():  # noqa: SIM118
+                base = k.rsplit(mark, 1)[0] if mark in k else k
+                groups.setdefault(base, []).append(k)
+            for keys_in_group in groups.values():
+                grp = {k: ef.get_tensor(k) for k in keys_in_group}
+                add_group(grp)
+                grp.clear()
 
     engram_metrics: list[dict[str, Any]] = []
     eq_dev = Executor(",".join(devices) if devices else "cpu").primary
@@ -1861,9 +1880,8 @@ def _export_sharded_checkpoint(
                         src_shard, k, device=eq_dev
                     )
                     engram_metrics.append(m)
-                    for qk, qv in qt_pair.items():
-                        add_tensor(qk, qv)
-                        non_quant_count += 1
+                    add_group(qt_pair)
+                    non_quant_count += len(qt_pair)
                     continue
                 t = f.get_tensor(k)
                 if (
@@ -1879,16 +1897,12 @@ def _export_sharded_checkpoint(
             emitted_tags.add(tag)
             st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
             st_file = st_dir / layer_meta_by_tag[tag]["file"]
-            with safe_open(st_file, framework="pt", device="cpu") as ef:
-                for k in ef.keys():  # noqa: SIM118
-                    add_tensor(k, ef.get_tensor(k))
+            emit_encoded_file(st_file)
 
     for tag in sorted(set(layer_meta_by_tag) - emitted_tags):
         st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
         st_file = st_dir / layer_meta_by_tag[tag]["file"]
-        with safe_open(st_file, framework="pt", device="cpu") as ef:
-            for k in ef.keys():  # noqa: SIM118
-                add_tensor(k, ef.get_tensor(k))
+        emit_encoded_file(st_file)
     flush_buf()
 
     # Remove any old shards from previous interrupted exports before renaming final shards.
