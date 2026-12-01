@@ -688,3 +688,81 @@ def test_stacked_proj_v4_matches_part_v4_grads():
                     atol=1e-5,
                     rtol=1e-4,
                 )
+
+
+def test_hy4_export_hardlinks_hf_symlink_snapshots_and_resumes_after_qad_cleanup(
+    tmp_path,
+):
+    import shutil
+
+    raw_src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / "raw_src")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir(parents=True, exist_ok=True)
+    snap = tmp_path / "snapshots" / "rev1"
+    snap.mkdir(parents=True, exist_ok=True)
+
+    for item in raw_src.iterdir():
+        if item.suffix == ".safetensors":
+            blob_target = blobs / f"blob_{item.name}"
+            shutil.move(str(item), str(blob_target))
+            (snap / item.name).symlink_to(Path("../..") / "blobs" / blob_target.name)
+        else:
+            shutil.copy2(item, snap / item.name)
+
+    dst = tmp_path / "dst_hf"
+    workdir = tmp_path / "work_hf"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    calib_ids = torch.randint(0, VOCAB, (6, 16))
+    kwargs = dict(
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        expert_min_tokens=16,
+        moe_layout="stacked",
+        model_dtype="auto",
+        dense_dtype="float16",
+        hardlink_untouched=True,
+        include=r"\.mlp\.experts\.",
+        qad=True,
+        qad_mode="ste",
+        qad_steps=2,
+        qad_batch=2,
+        qad_val=2,
+        qad_cleanup_encoded=True,
+        workdir=workdir,
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    rep = quantize_streaming_v4(snap, dst, **kwargs)
+    assert rep["qad"]["enabled"] is True
+    assert not (workdir / "encoded" / "layer_001.safetensors").exists()
+
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    wout = weight_map(dst)
+    out_engram_shard = dst / wout[engram_key]
+    real_blob = blobs / "blob_model-00001-of-00002.safetensors"
+    assert not out_engram_shard.is_symlink()
+    assert out_engram_shard.is_file()
+    assert out_engram_shard.stat().st_ino == real_blob.stat().st_ino
+    with safe_open(out_engram_shard, "pt") as f:
+        assert torch.equal(f.get_tensor(engram_key), engram_ref)
+    assert validate_checkpoint(dst, log=lambda *_: None)["ok"] is True
+    assert (
+        verify_checkpoint(snap, dst, max_tensors=8, log=lambda *_: None)["checked"] == 8
+    )
+
+    # Simulate an interrupted prior export and verify QAD-cleanup resume succeeds cleanly.
+    stale_pending = dst / ".pending-shard-00099.safetensors"
+    stale_pending.write_bytes(b"stale")
+    rep2 = quantize_streaming_v4(snap, dst, **kwargs)
+    assert not stale_pending.exists()
+    assert rep2["qad"]["trained_layers"] == 1
+    assert rep2["qad"]["steps"] == 2
+    assert validate_checkpoint(dst, log=lambda *_: None)["ok"] is True
+    assert (
+        verify_checkpoint(snap, dst, max_tensors=8, log=lambda *_: None)["checked"] == 8
+    )

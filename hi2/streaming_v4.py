@@ -984,6 +984,7 @@ def _encode_layer_worker(
     dev: torch.device,
     fp: str,
     cleanup_sigma: bool = True,
+    qad_resume: bool = False,
     log=print,
 ) -> dict[str, Any]:
     """Encode all eligible tensors of one layer (fused 3-D batched + dense 2-D) on ``dev``."""
@@ -996,6 +997,18 @@ def _encode_layer_worker(
         meta = _read_json(out_meta)
         if meta.get("fp") == fp:
             return meta
+    if qad_resume:
+        qad_dir = workdir / "qad_encoded"
+        qad_st = qad_dir / f"{tag}.safetensors"
+        qad_meta = qad_dir / f"{tag}.json"
+        if qad_st.is_file() and qad_meta.is_file():
+            qmeta = _read_json(qad_meta)
+            if str(qmeta.get("fp", "")).startswith(f"{fp}|qad:"):
+                if out_meta.is_file():
+                    ometa = _read_json(out_meta)
+                    if ometa.get("fp") == fp:
+                        return ometa
+                return qmeta
 
     activate(dev)
     stager = PinnedWindow()
@@ -1432,6 +1445,10 @@ def _export_sharded_checkpoint(
         tag = f"layer_{li:03d}" if li is not None else "non_layer"
         attach_shard.setdefault(tag, wmap[ck_key])
 
+    # Remove stale temporary/pending shards from an interrupted prior export run.
+    for stale in dst.glob(".pending-shard-*.safetensors*"):
+        stale.unlink(missing_ok=True)
+
     pending_shards: list[tuple[Path, dict[str, int]]] = []
     emitted_tags: set[str] = set()
     non_quant_count = 0
@@ -1505,14 +1522,16 @@ def _export_sharded_checkpoint(
                 with suppress(FileNotFoundError):
                     tmp_path.unlink()
                 linked = False
+                src_shard = (src / sh).resolve()
                 if hardlink_untouched:
                     try:
-                        os.link(src / sh, tmp_path)
+                        # Dereference HF snapshot symlinks so hardlinking creates a real file link.
+                        os.link(src_shard, tmp_path)
                         linked = True
                     except OSError:
                         linked = False
                 if not linked:
-                    shutil.copy2(src / sh, tmp_path)
+                    shutil.copy2(src_shard, tmp_path)
                 os.replace(tmp_path, part_path)
                 total_tensor_bytes += sum(sizes.values())
                 non_quant_count += len(sh_keys)
@@ -1556,7 +1575,7 @@ def _export_sharded_checkpoint(
     # Remove any old shards from previous interrupted exports before renaming final shards.
     for old in dst.glob("model*.safetensors"):
         if not old.name.startswith(".pending-shard-"):
-            old.unlink()
+            old.unlink(missing_ok=True)
 
     total_shards = len(pending_shards)
     weight_map_out: dict[str, str] = {}
@@ -1757,6 +1776,7 @@ def quantize_streaming_v4(
                 calibrated=calibrated,
                 dev=ex.primary,
                 fp=fp,
+                qad_resume=bool(qad and calibrated),
                 log=log,
             )
     else:
@@ -1786,6 +1806,7 @@ def quantize_streaming_v4(
                     calibrated=calibrated,
                     dev=dev,
                     fp=fp,
+                    qad_resume=bool(qad and calibrated),
                     log=log,
                 )
             return out

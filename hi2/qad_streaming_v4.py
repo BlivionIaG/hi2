@@ -1637,6 +1637,12 @@ def qad_streaming_layerwise_v4(
         return updated_metas, {
             "enabled": True,
             "mode": qad_mode,
+            "requested_mode": qad_mode,
+            "steps": qad_steps,
+            "batch": qad_batch,
+            "val": eff_val,
+            "accepted_layers": sum(1 for r in per_layer_res if r.get("accepted")),
+            "trained_layers": len(per_layer_res),
             "layers": per_layer_res,
             "elapsed_sec": round(time.time() - t0, 2),
         }
@@ -1809,8 +1815,8 @@ def qad_streaming_layerwise_v4(
         if not accepted:
             out_st = qad_dir / f"{tag}.safetensors"
             # Preserve exact encoded weights if QAD did not improve validation.
-            src_st = Path(orig_meta.get("dir", enc_dir)) / orig_meta["file"]
-            if src_st.resolve() != out_st.resolve():
+            src_st = (Path(orig_meta.get("dir", enc_dir)) / orig_meta["file"]).resolve()
+            if src_st != out_st.resolve():
                 tmp_st = out_st.with_suffix(".safetensors.tmp")
                 with contextlib.suppress(FileNotFoundError):
                     tmp_st.unlink()
