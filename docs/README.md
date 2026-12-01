@@ -2,8 +2,9 @@
 
 Start with three concepts:
 
-1. **Inputs and quantization:** use eligible local model weights and calibration
-   text to produce a low-bit checkpoint.
+1. **Inputs and quantization:** use eligible local model weights (`K % 128 == 0`
+   for HI2 v4.1) and calibration text to produce a default-production HI2 v4.1
+   (`hi2v4_*`) or legacy v3.2 (`rdna_hint_flex`) low-bit checkpoint.
 2. **Validation scope:** check structure, dense numerical quality and native
    runtime behavior separately. One does not establish the others.
 3. **Execution and recovery:** choose devices, plan resources and keep the source,
@@ -33,7 +34,9 @@ they do not replace current help or guarantee installation compatibility.
 | [architecture.md](architecture.md) | Phases, module map, execution boundaries |
 | [architecture-evaluation-roadmap.md](architecture-evaluation-roadmap.md) | Dated architecture assessment, proposed integrated evaluation workflow, ranked tickets and format research gates; not implemented-feature documentation |
 | [overview.html](overview.html) | Interactive orientation, format anatomy and educational size estimate; not a quantization result |
-| [format-spec.md](format-spec.md) | Published v3.2 serialization reference: section 2 is normative for the tensor representation; experimental/runtime discussion is separately scoped |
+| [format-spec-v4.md](format-spec-v4.md) | **Default production** HI2 v4.0/v4.1 (`hi2v4_*`, `quant_method: "hi2"`) normative specification: `1D FWHT-128`, `gauss_lm`, `2+1` INT3, and RDNA2 execution contract |
+| [format-spec-v5.md](format-spec-v5.md) | **Future specification** (not yet implemented; `HI2 v4.1` remains the default production format) for HI2 v5.0 (`hi2v5_*` integer-native `sdot4`/`v_dot2`, closed-loop GPTQ/QAD contract) and gated `v5.1` research ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)) |
+| [format-spec.md](format-spec.md) | Legacy v3.2 (`rdna_hint_flex`) serialization reference: section 2 is normative for the v3.2 tensor representation; experimental/runtime discussion is separately scoped |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, current stacked layout, dated OLMoE measurements |
 | [inkling-source.md](inkling-source.md) | Optional reader of the stock Inkling-2-Mini NVFP4/MXFP8 checkpoint: layout, dequantization, exactness, a half-precision teacher, weight-only allocation, device decode cost, the decoded source view `hi2 quantize` reads, and what blocks a quantization run |
 | [qad.md](qad.md) | Quantization-aware distillation (QAD), exceptions, dated quality and runtime studies |
