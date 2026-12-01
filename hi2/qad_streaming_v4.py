@@ -566,49 +566,68 @@ class _StackedProjV4(nn.Module):
             self.cs_mult.clamp_(COL_SCALE_MIN / base, COL_SCALE_MAX / base)
 
     @torch.no_grad()
-    def dequant_forward(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Dequantize all experts on this shard in vectorized kernels."""
+    def dequant_forward(self, chunk_e: int = 8) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dequantize all experts on this shard in bounded-VRAM chunks."""
         r, k = self.shape
         sc_q, _ = self.scale_fp16_and_ste(False)
-        w_out = torch.zeros((self.count, r, k), dtype=torch.float32, device=self.dev)
+        w_out = torch.empty((self.count, r, k), dtype=torch.float32, device=self.dev)
+        cbs = {nb: self.codebook_fp16_and_ste(nb, False)[0] for nb in self.bitwidths}
         if self.latent is not None:
-            q_out = torch.zeros((self.count, r, k), dtype=torch.uint8, device=self.dev)
-            v_all = self.latent * self.unit
+            q_out = torch.empty((self.count, r, k), dtype=torch.uint8, device=self.dev)
             zero = sc_q == 0
             safe_sc = torch.where(zero, torch.ones_like(sc_q), sc_q)
-            z_all = v_all / safe_sc.unsqueeze(-1)
-            for nb in self.bitwidths:
-                ie = self._idx_e(nb)
-                ir = self._idx_r(nb)
-                cb_q, _ = self.codebook_fp16_and_ste(nb, False)
-                bounds = 0.5 * (cb_q[:, :-1] + cb_q[:, 1:])
-                q_nb = torch.searchsorted(
-                    bounds[ie].contiguous(), z_all[ie, ir].contiguous(), right=False
-                )
-                q_nb = torch.where(
-                    zero[ie, ir].unsqueeze(-1), torch.zeros_like(q_nb), q_nb
-                )
-                cb_vals = torch.gather(cb_q[ie], 1, q_nb)
-                w_out[ie, ir] = (
-                    (sc_q[ie, ir].unsqueeze(-1) * cb_vals).to(torch.float16).float()
-                )
-                q_out[ie, ir] = q_nb.to(torch.uint8)
+            bnds = {nb: 0.5 * (cb[:, :-1] + cb[:, 1:]) for nb, cb in cbs.items()}
+            for e0 in range(0, self.count, chunk_e):
+                e1 = min(self.count, e0 + chunk_e)
+                nb_c = self.row_nbits[e0:e1]
+                z_c = (self.latent[e0:e1] * self.unit[e0:e1]) / safe_sc[
+                    e0:e1
+                ].unsqueeze(-1)
+                zero_c = zero[e0:e1]
+                sc_c = sc_q[e0:e1]
+                for nb in self.bitwidths:
+                    ie_l, ir_l = (nb_c == nb).nonzero(as_tuple=True)
+                    if ie_l.numel() == 0:
+                        continue
+                    q_nb = torch.searchsorted(
+                        bnds[nb][e0:e1][ie_l].contiguous(),
+                        z_c[ie_l, ir_l].contiguous(),
+                        right=False,
+                        out_int32=True,
+                    )
+                    q_nb = torch.where(
+                        zero_c[ie_l, ir_l].unsqueeze(-1),
+                        torch.zeros_like(q_nb),
+                        q_nb,
+                    )
+                    cb_vals = torch.gather(cbs[nb][e0:e1][ie_l], 1, q_nb.long())
+                    w_out[e0 + ie_l, ir_l] = (
+                        (sc_c[ie_l, ir_l].unsqueeze(-1) * cb_vals)
+                        .to(torch.float16)
+                        .float()
+                    )
+                    q_out[e0 + ie_l, ir_l] = q_nb.to(torch.uint8)
             return w_out, q_out
 
         q_out = self.fixed_q
-        for nb in self.bitwidths:
-            ie = self._idx_e(nb)
-            ir = self._idx_r(nb)
-            cb_q, _ = self.codebook_fp16_and_ste(nb, False)
-            cb_vals = torch.gather(cb_q[ie], 1, q_out[ie, ir].long())
-            w_out[ie, ir] = (
-                (sc_q[ie, ir].unsqueeze(-1) * cb_vals).to(torch.float16).float()
-            )
+        for e0 in range(0, self.count, chunk_e):
+            e1 = min(self.count, e0 + chunk_e)
+            nb_c = self.row_nbits[e0:e1]
+            sc_c = sc_q[e0:e1]
+            q_c = q_out[e0:e1]
+            for nb in self.bitwidths:
+                ie_l, ir_l = (nb_c == nb).nonzero(as_tuple=True)
+                if ie_l.numel() == 0:
+                    continue
+                cb_vals = torch.gather(cbs[nb][e0:e1][ie_l], 1, q_c[ie_l, ir_l].long())
+                w_out[e0 + ie_l, ir_l] = (
+                    (sc_c[ie_l, ir_l].unsqueeze(-1) * cb_vals).to(torch.float16).float()
+                )
         return w_out, q_out
 
     @torch.no_grad()
     def _grads_from_dw(
-        self, dW: torch.Tensor, q_all: torch.Tensor
+        self, dW: torch.Tensor, q_all: torch.Tensor, chunk_e: int = 8
     ) -> tuple[torch.Tensor | None, torch.Tensor, dict[int, torch.Tensor]]:
         dW_f = dW.float()
         sc_q, _ = self.scale_fp16_and_ste(False)
@@ -616,50 +635,65 @@ class _StackedProjV4(nn.Module):
         safe_sc = torch.where(zero, torch.ones_like(sc_q), sc_q)
         d_sc = torch.zeros_like(sc_q)
         d_lat = torch.zeros_like(self.latent) if self.latent is not None else None
-        d_cbs: dict[int, torch.Tensor] = {}
-
-        if self.latent is not None:
-            v_all = self.latent * self.unit
-            z_all = v_all / safe_sc.unsqueeze(-1)
-        else:
-            z_all = None
-
-        for nb in self.bitwidths:
-            ie = self._idx_e(nb)
-            ir = self._idx_r(nb)
-            dW_nb = dW_f[ie, ir]
-            q_nb = q_all[ie, ir].long()
-            cb_q, _ = self.codebook_fp16_and_ste(nb, False)
-            cb_r = cb_q[ie]
-            cb_val = torch.gather(cb_r, 1, q_nb)
-
-            if self.latent is not None:
-                assert z_all is not None and d_lat is not None
-                z_nb = z_all[ie, ir]
-                in_range = (
-                    (~zero[ie, ir].unsqueeze(-1))
-                    & (z_nb > cb_r[:, :1])
-                    & (z_nb < cb_r[:, -1:])
+        cbs = {nb: self.codebook_fp16_and_ste(nb, False)[0] for nb in self.bitwidths}
+        d_cbs: dict[int, torch.Tensor] = (
+            {
+                nb: torch.zeros(
+                    (self.count, 1 << nb), dtype=torch.float32, device=self.dev
                 )
-                d_lat[ie, ir] = torch.where(
-                    in_range, dW_nb * self.unit[ie, ir], torch.zeros_like(dW_nb)
-                )
-                d_sc[ie, ir] = (
-                    dW_nb
-                    * (cb_val - torch.where(in_range, z_nb, torch.zeros_like(z_nb)))
-                ).sum(dim=-1)
-            else:
-                d_sc[ie, ir] = (dW_nb * cb_val).sum(dim=-1)
+                for nb in self.bitwidths
+            }
+            if self.train_codebook
+            else {}
+        )
 
-            if self.train_codebook:
-                n_c = 1 << nb
-                d_cb_flat = torch.zeros(
-                    self.count * n_c, dtype=torch.float32, device=self.dev
-                )
-                flat_idx = ie.unsqueeze(-1) * n_c + q_nb
-                src_vals = dW_nb * sc_q[ie, ir].unsqueeze(-1)
-                d_cb_flat.scatter_add_(0, flat_idx.reshape(-1), src_vals.reshape(-1))
-                d_cbs[nb] = d_cb_flat.view(self.count, n_c)
+        for e0 in range(0, self.count, chunk_e):
+            e1 = min(self.count, e0 + chunk_e)
+            nb_c = self.row_nbits[e0:e1]
+            zero_c = zero[e0:e1]
+            sc_c = sc_q[e0:e1]
+            dw_c = dW_f[e0:e1]
+            q_c = q_all[e0:e1]
+            z_c = (
+                (self.latent[e0:e1] * self.unit[e0:e1]) / safe_sc[e0:e1].unsqueeze(-1)
+                if self.latent is not None
+                else None
+            )
+            unit_c = self.unit[e0:e1] if self.latent is not None else None
+
+            for nb in self.bitwidths:
+                ie_l, ir_l = (nb_c == nb).nonzero(as_tuple=True)
+                if ie_l.numel() == 0:
+                    continue
+                q_nb_u8 = q_c[ie_l, ir_l]
+                cb_r = cbs[nb][e0:e1][ie_l]
+                cb_val = torch.gather(cb_r, 1, q_nb_u8.long())
+                dw_nb = dw_c[ie_l, ir_l]
+
+                if z_c is not None:
+                    assert d_lat is not None and unit_c is not None
+                    z_nb = z_c[ie_l, ir_l]
+                    in_range = (
+                        (~zero_c[ie_l, ir_l].unsqueeze(-1))
+                        & (z_nb > cb_r[:, :1])
+                        & (z_nb < cb_r[:, -1:])
+                    )
+                    d_lat[e0 + ie_l, ir_l] = torch.where(
+                        in_range, dw_nb * unit_c[ie_l, ir_l], torch.zeros_like(dw_nb)
+                    )
+                    d_sc[e0 + ie_l, ir_l] = (
+                        dw_nb
+                        * (cb_val - torch.where(in_range, z_nb, torch.zeros_like(z_nb)))
+                    ).sum(dim=-1)
+                else:
+                    d_sc[e0 + ie_l, ir_l] = (dw_nb * cb_val).sum(dim=-1)
+
+                if self.train_codebook:
+                    src_nb = dw_nb * sc_c[ie_l, ir_l].unsqueeze(-1)
+                    zero_v = src_nb.new_zeros(())
+                    for c in range(1 << nb):
+                        row_c = torch.where(q_nb_u8 == c, src_nb, zero_v).sum(dim=-1)
+                        d_cbs[nb][e0:e1, c].scatter_add_(0, ie_l, row_c)
 
         return d_lat, d_sc, d_cbs
 
@@ -872,8 +906,9 @@ class _ExpertShardV4(nn.Module):
         ):
             w_g, q_g = self.gate.dequant_forward()
             w_u, q_u = self.up.dequant_forward()
-            w_d, q_d = self.down.dequant_forward()
             w_gu = torch.cat([w_g, w_u], dim=1)
+            del w_g, w_u
+            w_d, q_d = self.down.dequant_forward()
             cs_gu = self.gate.col_scale_fp16_and_ste(False)[0]
             cs_dn = self.down.col_scale_fp16_and_ste(False)[0]
             if grad:
@@ -901,9 +936,15 @@ class _ExpertShardV4(nn.Module):
             if w_gu.grad is not None:
                 dg, du = w_gu.grad.chunk(2, dim=1)
                 self.gate.dequant_backward(dg, q_g)
+                del dg, q_g
                 self.up.dequant_backward(du, q_u)
+                del du, q_u
+                w_gu.grad = None
+            del w_gu
             if w_d.grad is not None:
                 self.down.dequant_backward(w_d.grad, q_d)
+                w_d.grad = None
+            del w_d, q_d
             if cs_gu is not None and cs_gu.grad is not None:
                 with torch.enable_grad():
                     _, cs_h = self.gate.col_scale_fp16_and_ste(True)
@@ -1169,7 +1210,7 @@ class FakeQuantFusedExpertsV4(nn.Module):
                     need_bytes = sum(p.numel() * p.element_size() for _, p in params)
                     try:
                         free_b, _ = torch.cuda.mem_get_info(sh.dev)
-                        to_cpu = int(free_b) < (need_bytes + (4 << 30))
+                        to_cpu = int(free_b) < (need_bytes + (8 << 30))
                     except Exception:
                         to_cpu = True
                 if to_cpu:
