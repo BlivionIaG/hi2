@@ -26,7 +26,11 @@ from hi2.format_v4 import (
     dequantize_v4,
 )
 from hi2.pipeline import RunConfig, plan
-from hi2.qad_streaming_v4 import FakeQuantFusedExpertsV4
+from hi2.qad_streaming_v4 import (
+    FakeQuantFusedExpertsV4,
+    _PartV4,
+    _StackedProjV4,
+)
 from hi2.qad_v4 import v41_default_options
 from hi2.streaming_v4 import probe_activation_ranges, quantize_streaming_v4
 
@@ -592,3 +596,95 @@ def test_hy4_streaming_qad_cleanup_encoded(tmp_path):
     assert (
         verify_checkpoint(src, dst, max_tensors=8, log=lambda *_: None)["checked"] == 8
     )
+
+
+def test_stacked_proj_v4_matches_part_v4_grads():
+    torch.manual_seed(42)
+    r, k = 12, H
+    # Include bitwidths {2, 3, 4} and an exact zero-scale row across both smooth=0 and smooth=0.5.
+    row_nbits = torch.tensor([2, 3, 4, 2, 3, 4, 2, 3, 4, 2, 3, 4], dtype=torch.uint8)
+    opts = v41_default_options()
+    for ste_latents in (True, False):
+        for col_smooth in (False, True):
+            qts = []
+            for _ in range(4):
+                w = torch.randn(r, k, dtype=torch.float32) * 0.05
+                w[0].zero_()
+                cs = (0.5 + torch.rand(k, dtype=torch.float16)) if col_smooth else None
+                qt = quantize_linear_v4(w, row_nbits, codebook="gauss_lm", col_scale=cs)
+                qts.append(qt)
+
+            ref_parts = [
+                _PartV4(qt, ste_latents=ste_latents, v4_opts=opts) for qt in qts
+            ]
+            stacked_cached = _StackedProjV4(
+                qts,
+                dev=torch.device("cpu"),
+                ste_latents=ste_latents,
+                v4_opts=opts,
+            )
+            stacked_auto = _StackedProjV4(
+                qts,
+                dev=torch.device("cpu"),
+                ste_latents=ste_latents,
+                v4_opts=opts,
+            )
+
+            w_ref = torch.stack([p.stored_weight(True) for p in ref_parts], dim=0)
+            w_cached, q_all = stacked_cached.dequant_forward()
+            w_auto = stacked_auto.dequant_autograd()
+            assert torch.allclose(w_cached, w_ref, atol=1e-6)
+            assert torch.allclose(w_auto, w_ref, atol=1e-6)
+
+            dw = torch.randn_like(w_ref)
+            (w_ref * dw).sum().backward()
+            stacked_cached.dequant_backward(dw, q_all)
+            (w_auto * dw).sum().backward()
+
+            for stk in (stacked_cached, stacked_auto):
+                for e_i, p in enumerate(ref_parts):
+                    for g in p.groups:
+                        assert stk.scale_mult.grad is not None
+                        assert g.scale_mult.grad is not None
+                        assert torch.allclose(
+                            stk.scale_mult.grad[e_i, g.rows],
+                            g.scale_mult.grad,
+                            atol=1e-5,
+                            rtol=1e-4,
+                        )
+                        if g.cb_param is not None:
+                            cbp = stk._cb_param(g.nbits)
+                            assert cbp is not None and cbp.grad is not None
+                            assert g.cb_param.grad is not None
+                            assert torch.allclose(
+                                cbp.grad[e_i],
+                                g.cb_param.grad,
+                                atol=1e-5,
+                                rtol=1e-4,
+                            )
+                if ste_latents:
+                    assert stk.latent is not None and stk.latent.grad is not None
+                    lat_ref = torch.stack([p.latent.grad for p in ref_parts], dim=0)
+                    assert torch.allclose(
+                        stk.latent.grad, lat_ref, atol=1e-5, rtol=1e-4
+                    )
+
+            cs_ref = torch.stack(
+                [p.col_scale_fp16_and_ste(True)[1] for p in ref_parts], dim=0
+            )
+            cs_stk = stacked_cached.col_scale_fp16_and_ste(True)[1]
+            assert cs_ref is not None and cs_stk is not None
+            assert torch.allclose(cs_stk, cs_ref, atol=1e-6)
+            d_cs = torch.randn_like(cs_ref)
+            (cs_ref * d_cs).sum().backward()
+            (cs_stk * d_cs).sum().backward()
+            for e_i, p in enumerate(ref_parts):
+                assert p.cs_mult is not None and p.cs_mult.grad is not None
+                assert stacked_cached.cs_mult is not None
+                assert stacked_cached.cs_mult.grad is not None
+                assert torch.allclose(
+                    stacked_cached.cs_mult.grad[e_i],
+                    p.cs_mult.grad,
+                    atol=1e-5,
+                    rtol=1e-4,
+                )

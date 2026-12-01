@@ -30,7 +30,6 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from .checkpoint import _read_json, make_resolver
 from .executor import Executor, activate
@@ -64,12 +63,15 @@ from .moe import (
 from .pinned import PinnedWindow, module_to_device
 from .qad import QadConfig, _nmse, _out, _sample_batches, split_indices
 from .qad_v4 import (
+    CODEBOOK_MAX,
     COL_SCALE_MAX,
     COL_SCALE_MIN,
+    FP16_MAX,
     FakeQuantLinearV4,
     ScaleLinearV4,
     V4QadOptions,
     _GroupV4,
+    _max_scale_mult,
     _ste,
     v41_default_options,
 )
@@ -322,6 +324,434 @@ class _PartV4(nn.Module):
         )
 
 
+class _StackedDequantFn(torch.autograd.Function):
+    """Differentiable stacked-projection dequantization outside step caching."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        proj: _StackedProjV4,
+        scale_mult: torch.Tensor,
+        latent: torch.Tensor | None,
+        *cb_params: torch.Tensor,
+    ) -> torch.Tensor:
+        w_q, q_all = proj.dequant_forward()
+        ctx.proj = proj
+        ctx.save_for_backward(q_all)
+        return w_q
+
+    @staticmethod
+    def backward(ctx, dW: torch.Tensor):
+        (q_all,) = ctx.saved_tensors
+        proj: _StackedProjV4 = ctx.proj
+        d_lat, d_sc, d_cbs = proj._grads_from_dw(dW, q_all)
+        with torch.enable_grad():
+            _, sc_h = proj.scale_fp16_and_ste(True)
+            g_scale_mult = torch.autograd.grad(
+                sc_h, proj.scale_mult, d_sc, allow_unused=True
+            )[0]
+            g_cbs: list[torch.Tensor | None] = []
+            for nb in proj.bitwidths:
+                cbp = proj._cb_param(nb)
+                if cbp is None:
+                    continue
+                _, cb_h = proj.codebook_fp16_and_ste(nb, True)
+                g_cbs.append(
+                    torch.autograd.grad(cb_h, cbp, d_cbs[nb], allow_unused=True)[0]
+                )
+        return (None, g_scale_mult, d_lat, *g_cbs)
+
+
+class _StackedProjV4(nn.Module):
+    """Vectorized stacked stored-domain HI2 v4.1 projection for all experts on one shard."""
+
+    def __init__(
+        self,
+        qts: list[HI2V4Tensor],
+        *,
+        dev: torch.device,
+        ste_latents: bool,
+        v4_opts: V4QadOptions,
+        shared_cs_owner: _StackedProjV4 | None = None,
+    ):
+        super().__init__()
+        if not qts:
+            raise ValueError("empty qts list")
+        self.count = len(qts)
+        self.dev = dev
+        r, k = qts[0].shape
+        if k % TILE:
+            raise ValueError(f"K={k} must be a multiple of {TILE}")
+        self.shape = (r, k)
+        self.codebook = qts[0].codebook
+        self.col_seed = int(qts[0].col_seed)
+        self.col_off = int(qts[0].col_off)
+        self.ste_latents = bool(ste_latents)
+        self.train_codebook = bool(v4_opts.train_codebook)
+        self.train_col_scale = (
+            False if shared_cs_owner is not None else bool(v4_opts.train_col_scale)
+        )
+        self._has_init_cbt = [t.codebook_tables is not None for t in qts]
+        self._orig_qts = list(qts)
+        self._cs_owner: list[_StackedProjV4] = (
+            [shared_cs_owner] if shared_cs_owner is not None else []
+        )
+
+        cs_any = any(t.col_scale is not None for t in qts)
+        self.has_scale = (
+            False if shared_cs_owner is not None else (cs_any or self.train_col_scale)
+        )
+        if self.has_scale:
+            cs_stack = torch.stack(
+                [
+                    t.col_scale.to(torch.float16)
+                    if t.col_scale is not None
+                    else torch.ones(k, dtype=torch.float16)
+                    for t in qts
+                ]
+            ).to(dev)
+            self.register_buffer("col_scale", cs_stack)
+            self.cs_mult: nn.Parameter | None = (
+                nn.Parameter(
+                    torch.ones((self.count, k), dtype=torch.float32, device=dev)
+                )
+                if self.train_col_scale
+                else None
+            )
+        else:
+            self.register_buffer(
+                "col_scale", torch.ones(0, dtype=torch.float16, device=dev)
+            )
+            self.cs_mult = None
+
+        row_nb = torch.stack([t.row_nbits.to(torch.uint8) for t in qts]).to(dev)
+        base_scale = torch.stack([t.row_scale for t in qts]).to(
+            dev, dtype=torch.float32
+        )
+        self.register_buffer("row_nbits", row_nb)
+        self.register_buffer("base_scale", base_scale)
+        self.scale_mult = nn.Parameter(
+            torch.ones((self.count, r), dtype=torch.float32, device=dev)
+        )
+
+        bitwidths = sorted(set(row_nb.reshape(-1).tolist()))
+        self.bitwidths: tuple[int, ...] = tuple(int(b) for b in bitwidths)
+        for nb in self.bitwidths:
+            ie, ir = (row_nb == nb).nonzero(as_tuple=True)
+            self.register_buffer(f"idx_e_{nb}", ie.to(torch.int64))
+            self.register_buffer(f"idx_r_{nb}", ir.to(torch.int64))
+            cb_init = torch.stack([effective_codebook_fp16(t, nb) for t in qts]).to(
+                dev, dtype=torch.float32
+            )
+            self.register_buffer(f"cb_base_{nb}", cb_init)
+            if self.train_codebook:
+                init_p = cb_init[:, 4:].clone() if nb == 3 else cb_init.clone()
+                self.register_parameter(f"cb_param_{nb}", nn.Parameter(init_p))
+
+        q_init = torch.zeros((self.count, r, k), dtype=torch.uint8, device=dev)
+        for e_i, t in enumerate(qts):
+            nb_e = t.row_nbits.to(torch.int64)
+            for nb in sorted(set(nb_e.tolist())):
+                rows_e = (nb_e == nb).nonzero().flatten()
+                if rows_e.numel() == 0:
+                    continue
+                wr = (k * nb) // 32
+                widx = t.code_off[rows_e].to(torch.int64).unsqueeze(1) + torch.arange(
+                    wr
+                )
+                packed_e = t.codes[widx].contiguous().to(dev)
+                q_init[e_i, rows_e.to(dev)] = unpack_codes_v4(packed_e, nb).to(
+                    torch.uint8
+                )
+
+        if self.ste_latents:
+            v = torch.zeros((self.count, r, k), dtype=torch.float32, device=dev)
+            unit = torch.ones((self.count, r, 1), dtype=torch.float32, device=dev)
+            for nb in self.bitwidths:
+                ie = self._idx_e(nb)
+                ir = self._idx_r(nb)
+                cb_i = self._cb_base(nb)
+                q_nb = q_init[ie, ir].long()
+                cb_vals = torch.gather(cb_i[ie], 1, q_nb)
+                v[ie, ir] = self.base_scale[ie, ir].unsqueeze(-1) * cb_vals
+                mean_step = (cb_i[:, 1:] - cb_i[:, :-1]).mean(dim=-1)
+                u = self.base_scale[ie, ir] * mean_step[ie]
+                unit[ie, ir, 0] = torch.where(u > 0, u, torch.ones_like(u))
+            self.register_buffer("unit", unit)
+            self.register_buffer(
+                "fixed_q", torch.empty(0, dtype=torch.uint8, device=dev)
+            )
+            self.latent: nn.Parameter | None = nn.Parameter((v / unit).contiguous())
+        else:
+            self.register_buffer(
+                "unit", torch.empty(0, dtype=torch.float32, device=dev)
+            )
+            self.register_buffer("fixed_q", q_init.contiguous())
+            self.latent = None
+
+    def _idx_e(self, nb: int) -> torch.Tensor:
+        return getattr(self, f"idx_e_{nb}")
+
+    def _idx_r(self, nb: int) -> torch.Tensor:
+        return getattr(self, f"idx_r_{nb}")
+
+    def _cb_base(self, nb: int) -> torch.Tensor:
+        return getattr(self, f"cb_base_{nb}")
+
+    def _cb_param(self, nb: int) -> nn.Parameter | None:
+        return getattr(self, f"cb_param_{nb}", None)
+
+    def param_groups(
+        self,
+    ) -> tuple[
+        list[nn.Parameter], list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]
+    ]:
+        lat = [self.latent] if self.latent is not None else []
+        scales = [self.scale_mult]
+        cbs = [p for nb in self.bitwidths if (p := self._cb_param(nb)) is not None]
+        css = [self.cs_mult] if self.cs_mult is not None else []
+        return lat, scales, cbs, css
+
+    def scale_fp16_and_ste(self, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        sc_c = (self.base_scale * self.scale_mult).clamp(0.0, FP16_MAX)
+        sc_q = sc_c.detach().to(torch.float16).float()
+        sc_h = _ste(sc_q, sc_c) if grad else sc_q
+        return sc_q, sc_h
+
+    def codebook_fp16_and_ste(
+        self, nb: int, grad: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        p = self._cb_param(nb)
+        if p is None:
+            cb_b = self._cb_base(nb)
+            return cb_b, cb_b
+        if nb == 3:
+            pos = p.clamp(1e-4, CODEBOOK_MAX)
+            cb_c = torch.cat([-pos.flip(-1), pos], dim=-1)
+        else:
+            cb_c = p.clamp(-CODEBOOK_MAX, CODEBOOK_MAX)
+        cb_q = cb_c.detach().to(torch.float16).float()
+        cb_h = _ste(cb_q, cb_c) if grad else cb_q
+        return cb_q, cb_h
+
+    def col_scale_fp16_and_ste(
+        self, grad: bool
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self._cs_owner:
+            return self._cs_owner[0].col_scale_fp16_and_ste(grad)
+        if not self.has_scale:
+            return None, None
+        base = self.col_scale.float()
+        if self.cs_mult is None:
+            return base, base
+        cs_c = (base * self.cs_mult).clamp(COL_SCALE_MIN, COL_SCALE_MAX)
+        cs_q = cs_c.detach().to(torch.float16).float()
+        cs_h = _ste(cs_q, cs_c) if grad else cs_q
+        return cs_q, cs_h
+
+    @torch.no_grad()
+    def project(self) -> None:
+        max_mult = _max_scale_mult(self.base_scale)
+        self.scale_mult.clamp_(torch.zeros_like(max_mult), max_mult)
+        for nb in self.bitwidths:
+            p = self._cb_param(nb)
+            if p is not None:
+                if nb == 3:
+                    p.clamp_(1e-4, CODEBOOK_MAX)
+                else:
+                    p.clamp_(-CODEBOOK_MAX, CODEBOOK_MAX)
+                p.copy_(p.sort(dim=-1).values)
+        if self.cs_mult is not None:
+            base = self.col_scale.float().clamp_min(1e-12)
+            self.cs_mult.clamp_(COL_SCALE_MIN / base, COL_SCALE_MAX / base)
+
+    @torch.no_grad()
+    def dequant_forward(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dequantize all experts on this shard in vectorized kernels."""
+        r, k = self.shape
+        sc_q, _ = self.scale_fp16_and_ste(False)
+        w_out = torch.zeros((self.count, r, k), dtype=torch.float32, device=self.dev)
+        if self.latent is not None:
+            q_out = torch.zeros((self.count, r, k), dtype=torch.uint8, device=self.dev)
+            v_all = self.latent * self.unit
+            zero = sc_q == 0
+            safe_sc = torch.where(zero, torch.ones_like(sc_q), sc_q)
+            z_all = v_all / safe_sc.unsqueeze(-1)
+            for nb in self.bitwidths:
+                ie = self._idx_e(nb)
+                ir = self._idx_r(nb)
+                cb_q, _ = self.codebook_fp16_and_ste(nb, False)
+                bounds = 0.5 * (cb_q[:, :-1] + cb_q[:, 1:])
+                q_nb = torch.searchsorted(
+                    bounds[ie].contiguous(), z_all[ie, ir].contiguous(), right=False
+                )
+                q_nb = torch.where(
+                    zero[ie, ir].unsqueeze(-1), torch.zeros_like(q_nb), q_nb
+                )
+                cb_vals = torch.gather(cb_q[ie], 1, q_nb)
+                w_out[ie, ir] = (
+                    (sc_q[ie, ir].unsqueeze(-1) * cb_vals).to(torch.float16).float()
+                )
+                q_out[ie, ir] = q_nb.to(torch.uint8)
+            return w_out, q_out
+
+        q_out = self.fixed_q
+        for nb in self.bitwidths:
+            ie = self._idx_e(nb)
+            ir = self._idx_r(nb)
+            cb_q, _ = self.codebook_fp16_and_ste(nb, False)
+            cb_vals = torch.gather(cb_q[ie], 1, q_out[ie, ir].long())
+            w_out[ie, ir] = (
+                (sc_q[ie, ir].unsqueeze(-1) * cb_vals).to(torch.float16).float()
+            )
+        return w_out, q_out
+
+    @torch.no_grad()
+    def _grads_from_dw(
+        self, dW: torch.Tensor, q_all: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor, dict[int, torch.Tensor]]:
+        dW_f = dW.float()
+        sc_q, _ = self.scale_fp16_and_ste(False)
+        zero = sc_q == 0
+        safe_sc = torch.where(zero, torch.ones_like(sc_q), sc_q)
+        d_sc = torch.zeros_like(sc_q)
+        d_lat = torch.zeros_like(self.latent) if self.latent is not None else None
+        d_cbs: dict[int, torch.Tensor] = {}
+
+        if self.latent is not None:
+            v_all = self.latent * self.unit
+            z_all = v_all / safe_sc.unsqueeze(-1)
+        else:
+            z_all = None
+
+        for nb in self.bitwidths:
+            ie = self._idx_e(nb)
+            ir = self._idx_r(nb)
+            dW_nb = dW_f[ie, ir]
+            q_nb = q_all[ie, ir].long()
+            cb_q, _ = self.codebook_fp16_and_ste(nb, False)
+            cb_r = cb_q[ie]
+            cb_val = torch.gather(cb_r, 1, q_nb)
+
+            if self.latent is not None:
+                assert z_all is not None and d_lat is not None
+                z_nb = z_all[ie, ir]
+                in_range = (
+                    (~zero[ie, ir].unsqueeze(-1))
+                    & (z_nb > cb_r[:, :1])
+                    & (z_nb < cb_r[:, -1:])
+                )
+                d_lat[ie, ir] = torch.where(
+                    in_range, dW_nb * self.unit[ie, ir], torch.zeros_like(dW_nb)
+                )
+                d_sc[ie, ir] = (
+                    dW_nb
+                    * (cb_val - torch.where(in_range, z_nb, torch.zeros_like(z_nb)))
+                ).sum(dim=-1)
+            else:
+                d_sc[ie, ir] = (dW_nb * cb_val).sum(dim=-1)
+
+            if self.train_codebook:
+                n_c = 1 << nb
+                d_cb_flat = torch.zeros(
+                    self.count * n_c, dtype=torch.float32, device=self.dev
+                )
+                flat_idx = ie.unsqueeze(-1) * n_c + q_nb
+                src_vals = dW_nb * sc_q[ie, ir].unsqueeze(-1)
+                d_cb_flat.scatter_add_(0, flat_idx.reshape(-1), src_vals.reshape(-1))
+                d_cbs[nb] = d_cb_flat.view(self.count, n_c)
+
+        return d_lat, d_sc, d_cbs
+
+    def dequant_backward(self, dW: torch.Tensor, q_all: torch.Tensor) -> None:
+        d_lat, d_sc, d_cbs = self._grads_from_dw(dW, q_all)
+        if d_lat is not None and self.latent is not None:
+            if self.latent.grad is None:
+                self.latent.grad = d_lat
+            else:
+                self.latent.grad.add_(d_lat)
+
+        with torch.enable_grad():
+            outputs: list[torch.Tensor] = []
+            grad_outputs: list[torch.Tensor] = []
+            _, sc_h = self.scale_fp16_and_ste(True)
+            if sc_h.requires_grad:
+                outputs.append(sc_h)
+                grad_outputs.append(d_sc)
+            for nb in self.bitwidths:
+                if nb not in d_cbs:
+                    continue
+                _, cb_h = self.codebook_fp16_and_ste(nb, True)
+                if cb_h.requires_grad:
+                    outputs.append(cb_h)
+                    grad_outputs.append(d_cbs[nb])
+            if outputs:
+                torch.autograd.backward(outputs, grad_outputs)
+
+    def dequant_autograd(self) -> torch.Tensor:
+        cb_params = [
+            p for nb in self.bitwidths if (p := self._cb_param(nb)) is not None
+        ]
+        return _StackedDequantFn.apply(self, self.scale_mult, self.latent, *cb_params)  # type: ignore[return-value]
+
+    @torch.no_grad()
+    def export_all(
+        self, visited: set[int], only_visited: bool = True
+    ) -> list[HI2V4Tensor]:
+        has_cs = self._cs_owner[0].has_scale if self._cs_owner else self.has_scale
+        need_any = (not only_visited) or (len(visited) > 0)
+        if need_any:
+            _, q_all = self.dequant_forward()
+            sc_q, _ = self.scale_fp16_and_ste(False)
+            sc16_all = sc_q.to(torch.float16)
+            cb_map = {
+                nb: self.codebook_fp16_and_ste(nb, False)[0].to(torch.float16).cpu()
+                for nb in self.bitwidths
+            }
+            cs_q, _ = self.col_scale_fp16_and_ste(False)
+            cs16_cpu = cs_q.to(torch.float16).cpu() if cs_q is not None else None
+        else:
+            q_all = sc16_all = cs16_cpu = None
+            cb_map = {}
+
+        out: list[HI2V4Tensor] = []
+        k = self.shape[1]
+        for le in range(self.count):
+            if only_visited and le not in visited:
+                orig = self._orig_qts[le]
+                if has_cs and orig.col_scale is None:
+                    out.append(
+                        replace(orig, col_scale=torch.ones(k, dtype=torch.float16))
+                    )
+                else:
+                    out.append(orig)
+                continue
+            assert q_all is not None and sc16_all is not None
+            nb_row = self.row_nbits[le].cpu()
+            nb_set = sorted(set(nb_row.to(torch.int64).tolist()))
+            pieces = []
+            cbt: dict[int, torch.Tensor] = {}
+            keep_cbt = self.train_codebook or self._has_init_cbt[le]
+            for nb in nb_set:
+                rows_l = (self.row_nbits[le].to(torch.int64) == nb).nonzero().flatten()
+                pieces.append((rows_l, q_all[le, rows_l], sc16_all[le, rows_l]))
+                if keep_cbt:
+                    cbt[nb] = cb_map[nb][le]
+            out.append(
+                assemble_v4(
+                    pieces,
+                    row_nbits=nb_row,
+                    k=k,
+                    codebook=self.codebook,
+                    col_scale=cs16_cpu[le] if cs16_cpu is not None else None,
+                    col_seed=self.col_seed,
+                    col_off=self.col_off,
+                    codebook_tables=cbt or None,
+                )
+            )
+        return out
+
+
 class _ExpertShardV4(nn.Module):
     """Expert shard ``[e_start, e_end)`` residing on a single GPU or CPU."""
 
@@ -346,6 +776,19 @@ class _ExpertShardV4(nn.Module):
         self.gated = gated
         self.acc_fp32 = acc_fp32
         self.visited: set[int] = set()
+        self._step_cache: (
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                bool,
+            ]
+            | None
+        ) = None
 
         h128 = hadamard(TILE, dtype=torch.float32, device=dev)
         self.register_buffer("h128", h128)
@@ -376,37 +819,33 @@ class _ExpertShardV4(nn.Module):
             ).unsqueeze(0),
         )
 
-        gates, ups, downs = [], [], []
+        g_list = [pair[0] for pair in gu_slice]
+        u_list = [pair[1] for pair in gu_slice]
         with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
-            for (qt_g, qt_u), qt_d in zip(gu_slice, dn_slice):
-                pg = _PartV4(qt_g, ste_latents=ste_latents, v4_opts=v4_opts, dev=dev)
-                pu = _PartV4(
-                    qt_u,
-                    ste_latents=ste_latents,
-                    v4_opts=v4_opts,
-                    shared_cs_owner=pg,
-                    dev=dev,
-                )
-                pd = _PartV4(qt_d, ste_latents=ste_latents, v4_opts=v4_opts, dev=dev)
-                gates.append(pg)
-                ups.append(pu)
-                downs.append(pd)
-        self.gates = nn.ModuleList(gates)
-        self.ups = nn.ModuleList(ups)
-        self.downs = nn.ModuleList(downs)
-        self.to(dev)
+            self.gate = _StackedProjV4(
+                g_list, dev=dev, ste_latents=ste_latents, v4_opts=v4_opts
+            )
+            self.up = _StackedProjV4(
+                u_list,
+                dev=dev,
+                ste_latents=ste_latents,
+                v4_opts=v4_opts,
+                shared_cs_owner=self.gate,
+            )
+            self.down = _StackedProjV4(
+                dn_slice, dev=dev, ste_latents=ste_latents, v4_opts=v4_opts
+            )
 
     def param_groups(
         self, lr_w: float, lr_p: float, lr_cb: float, lr_cs: float
     ) -> list[dict[str, Any]]:
         lat, scs, cbs, css = [], [], [], []
-        for mods in (self.gates, self.ups, self.downs):
-            for m in mods:
-                a, b, c, d = m.param_groups()
-                lat.extend(a)
-                scs.extend(b)
-                cbs.extend(c)
-                css.extend(d)
+        for m in (self.gate, self.up, self.down):
+            a, b, c, d = m.param_groups()
+            lat.extend(a)
+            scs.extend(b)
+            cbs.extend(c)
+            css.extend(d)
         out: list[dict[str, Any]] = []
         if lat:
             out.append({"params": lat, "lr": lr_w})
@@ -420,72 +859,155 @@ class _ExpertShardV4(nn.Module):
 
     @torch.no_grad()
     def project(self) -> None:
-        for mods in (self.gates, self.ups, self.downs):
-            for m in mods:
-                m.project()
+        self.gate.project()
+        self.up.project()
+        self.down.project()
 
-    def _run_one(self, le: int, x: torch.Tensor, grad: bool) -> torch.Tensor:
-        pg = self.gates[le]
-        pu = self.ups[le]
-        pd = self.downs[le]
-        _, cs_gu = pg.col_scale_fp16_and_ste(grad)
-        x_rot = _rot_1d_diff(x, cs_gu, self.h128, self.dr_in)
-        w_g = pg.stored_weight(grad)
-        w_u = pu.stored_weight(grad)
-        g_out = F.linear(x_rot, w_g)
-        u_out = F.linear(x_rot, w_u)
-        h = self.act_fn(g_out, u_out) if self.gated else (self.act_fn(g_out) * u_out)
-        _, cs_dn = pd.col_scale_fp16_and_ste(grad)
-        h_rot = _rot_1d_diff(h, cs_dn, self.h128, self.dr_mid)
-        w_d = pd.stored_weight(grad)
-        y = F.linear(h_rot, w_d)
-        return y.float() if self.acc_fp32 else y.to(x.dtype)
+    @torch.no_grad()
+    def prepare_step(self, grad: bool = True) -> None:
+        with (
+            torch.cuda.device(self.dev)
+            if self.dev.type == "cuda"
+            else contextlib.nullcontext()
+        ):
+            w_g, q_g = self.gate.dequant_forward()
+            w_u, q_u = self.up.dequant_forward()
+            w_d, q_d = self.down.dequant_forward()
+            w_gu = torch.cat([w_g, w_u], dim=1)
+            cs_gu = self.gate.col_scale_fp16_and_ste(False)[0]
+            cs_dn = self.down.col_scale_fp16_and_ste(False)[0]
+            if grad:
+                w_gu = w_gu.detach().requires_grad_(True)
+                w_d = w_d.detach().requires_grad_(True)
+                if cs_gu is not None and self.gate.cs_mult is not None:
+                    cs_gu = cs_gu.detach().requires_grad_(True)
+                if cs_dn is not None and self.down.cs_mult is not None:
+                    cs_dn = cs_dn.detach().requires_grad_(True)
+            self._step_cache = (w_gu, w_d, cs_gu, cs_dn, q_g, q_u, q_d, grad)
+
+    def finish_step(self) -> None:
+        cache = self._step_cache
+        self._step_cache = None
+        if cache is None:
+            return
+        w_gu, w_d, cs_gu, cs_dn, q_g, q_u, q_d, grad = cache
+        if not grad:
+            return
+        with (
+            torch.cuda.device(self.dev)
+            if self.dev.type == "cuda"
+            else contextlib.nullcontext()
+        ):
+            if w_gu.grad is not None:
+                dg, du = w_gu.grad.chunk(2, dim=1)
+                self.gate.dequant_backward(dg, q_g)
+                self.up.dequant_backward(du, q_u)
+            if w_d.grad is not None:
+                self.down.dequant_backward(w_d.grad, q_d)
+            if cs_gu is not None and cs_gu.grad is not None:
+                with torch.enable_grad():
+                    _, cs_h = self.gate.col_scale_fp16_and_ste(True)
+                    assert cs_h is not None
+                    torch.autograd.backward(cs_h, cs_gu.grad)
+            if cs_dn is not None and cs_dn.grad is not None:
+                with torch.enable_grad():
+                    _, cs_h = self.down.col_scale_fp16_and_ste(True)
+                    assert cs_h is not None
+                    torch.autograd.backward(cs_h, cs_dn.grad)
+
+    def clear_cache(self) -> None:
+        self._step_cache = None
 
     def forward_shard(
         self,
         x_shard: torch.Tensor,
         tok_local: torch.Tensor,
         w_local: torch.Tensor,
+        exp_local: torch.Tensor,
         offsets: list[int],
         total_tokens: int,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        use_ckpt = torch.is_grad_enabled()
+        grad_enabled = torch.is_grad_enabled()
         acc_dtype = torch.float32 if self.acc_fp32 else out_dtype
         out = torch.zeros(
             (total_tokens, self.out_dim), dtype=acc_dtype, device=self.dev
         )
+        m_sh = x_shard.shape[0]
+        if m_sh == 0:
+            return out
+
         with (
             torch.cuda.device(self.dev)
             if self.dev.type == "cuda"
             else contextlib.nullcontext()
         ):
+            if self._step_cache is not None:
+                w_gu, w_d, cs_gu, cs_dn, _, _, _, _ = self._step_cache
+            elif grad_enabled:
+                w_g = self.gate.dequant_autograd()
+                w_u = self.up.dequant_autograd()
+                w_gu = torch.cat([w_g, w_u], dim=1)
+                w_d = self.down.dequant_autograd()
+                cs_gu = self.gate.col_scale_fp16_and_ste(True)[1]
+                cs_dn = self.down.col_scale_fp16_and_ste(True)[1]
+            else:
+                w_g, _ = self.gate.dequant_forward()
+                w_u, _ = self.up.dequant_forward()
+                w_gu = torch.cat([w_g, w_u], dim=1)
+                w_d, _ = self.down.dequant_forward()
+                cs_gu = self.gate.col_scale_fp16_and_ste(False)[0]
+                cs_dn = self.down.col_scale_fp16_and_ste(False)[0]
+
+            xf = (
+                x_shard.float() / cs_gu[exp_local].clamp_min(1e-12)
+                if cs_gu is not None
+                else x_shard.float()
+            )
+            x_rot = torch.matmul(
+                xf.reshape(m_sh, self.k_in // TILE, TILE) * self.dr_in, self.h128
+            ).reshape(m_sh, self.k_in)
+
+            h_chunks: list[torch.Tensor] = []
+            active: list[tuple[int, int, int]] = []
             for le in range(self.count):
                 s0, s1 = offsets[le], offsets[le + 1]
                 if s1 == s0:
                     continue
-                if use_ckpt:
+                if grad_enabled:
                     self.visited.add(le)
-                xe = x_shard[s0:s1]
-                if use_ckpt:
-                    ye = checkpoint(self._run_one, le, xe, True, use_reentrant=False)
-                else:
-                    ye = self._run_one(le, xe, False)
-                ye = ye.float() * w_local[s0:s1].float().unsqueeze(-1)
-                out.index_add_(0, tok_local[s0:s1], ye.to(out.dtype))
+                active.append((le, s0, s1))
+                gu_e = F.linear(x_rot[s0:s1], w_gu[le])
+                g_e, u_e = gu_e.chunk(2, dim=-1)
+                h_chunks.append(
+                    self.act_fn(g_e, u_e) if self.gated else (self.act_fn(g_e) * u_e)
+                )
+
+            h_all = torch.cat(h_chunks, dim=0)
+            hf = (
+                h_all.float() / cs_dn[exp_local].clamp_min(1e-12)
+                if cs_dn is not None
+                else h_all.float()
+            )
+            h_rot = torch.matmul(
+                hf.reshape(m_sh, self.k_mid // TILE, TILE) * self.dr_mid, self.h128
+            ).reshape(m_sh, self.k_mid)
+
+            y_chunks = [F.linear(h_rot[s0:s1], w_d[le]) for le, s0, s1 in active]
+            y_all = torch.cat(y_chunks, dim=0)
+            y_base = y_all.float() if self.acc_fp32 else y_all.to(x_shard.dtype).float()
+            y_w = y_base * w_local.float().unsqueeze(-1)
+            out.index_add_(0, tok_local, y_w.to(out.dtype))
         return out
 
     @torch.no_grad()
     def export_tensors(
         self, only_visited: bool = True
     ) -> tuple[list[list[HI2V4Tensor]], list[HI2V4Tensor]]:
-        gu_out: list[list[HI2V4Tensor]] = []
-        dn_out: list[HI2V4Tensor] = []
-        for le in range(self.count):
-            orig = only_visited and (le not in self.visited)
-            gu_out.append([self.gates[le].export(orig), self.ups[le].export(orig)])
-            dn_out.append(self.downs[le].export(orig))
-        return gu_out, dn_out
+        g_out = self.gate.export_all(self.visited, only_visited=only_visited)
+        u_out = self.up.export_all(self.visited, only_visited=only_visited)
+        d_out = self.down.export_all(self.visited, only_visited=only_visited)
+        return [[g, u] for g, u in zip(g_out, u_out)], d_out
 
 
 class FakeQuantFusedExpertsV4(nn.Module):
@@ -609,6 +1131,31 @@ class FakeQuantFusedExpertsV4(nn.Module):
                 _proj(sh)
 
     @torch.no_grad()
+    def prepare_step(self, grad: bool = True) -> None:
+        def _prep(sh: _ExpertShardV4) -> None:
+            sh.prepare_step(grad=grad)
+
+        if self._pool is not None:
+            list(self._pool.map(_prep, self.shards))
+        else:
+            for sh in self.shards:
+                _prep(sh)
+
+    def finish_step(self) -> None:
+        def _fin(sh: _ExpertShardV4) -> None:
+            sh.finish_step()
+
+        if self._pool is not None:
+            list(self._pool.map(_fin, self.shards))
+        else:
+            for sh in self.shards:
+                _fin(sh)
+
+    def clear_cache(self) -> None:
+        for sh in self.shards:
+            sh.clear_cache()
+
+    @torch.no_grad()
     def snapshot_params(self) -> list[dict[str, torch.Tensor]]:
         def _snap(sh: _ExpertShardV4) -> dict[str, torch.Tensor]:
             with (
@@ -684,7 +1231,13 @@ class FakeQuantFusedExpertsV4(nn.Module):
         # Partition routed selections per shard before launching parallel GPU workers.
         jobs: list[
             tuple[
-                int, _ExpertShardV4, torch.Tensor, torch.Tensor, torch.Tensor, list[int]
+                int,
+                _ExpertShardV4,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                list[int],
             ]
         ] = []
         pos = 0
@@ -699,8 +1252,19 @@ class FakeQuantFusedExpertsV4(nn.Module):
             sel = order[shard_start:pos]
             tok = sel // k_top
             w_loc = top_k_weights.reshape(-1)[sel]
+            exp_loc = flat_c[sel] - sh.e_start
             x_sh = hidden_states[tok].to(sh.dev)
-            jobs.append((si, sh, x_sh, tok.to(sh.dev), w_loc.to(sh.dev), offsets))
+            jobs.append(
+                (
+                    si,
+                    sh,
+                    x_sh,
+                    tok.to(sh.dev),
+                    w_loc.to(sh.dev),
+                    exp_loc.to(sh.dev),
+                    offsets,
+                )
+            )
 
         if not jobs:
             return torch.zeros(
@@ -708,13 +1272,17 @@ class FakeQuantFusedExpertsV4(nn.Module):
             )
 
         if len(jobs) == 1:
-            _, sh, x_sh, tok, w_loc, offsets = jobs[0]
-            part = sh.forward_shard(x_sh, tok, w_loc, offsets, orig_t, out_dtype)
+            _, sh, x_sh, tok, w_loc, exp_loc, offsets = jobs[0]
+            part = sh.forward_shard(
+                x_sh, tok, w_loc, exp_loc, offsets, orig_t, out_dtype
+            )
             return part.to(dev0, dtype=out_dtype)
 
         def run_job(item):
-            _, sh, x_sh, tok, w_loc, offsets = item
-            return sh.forward_shard(x_sh, tok, w_loc, offsets, orig_t, out_dtype)
+            _, sh, x_sh, tok, w_loc, exp_loc, offsets = item
+            return sh.forward_shard(
+                x_sh, tok, w_loc, exp_loc, offsets, orig_t, out_dtype
+            )
 
         if self._pool is not None:
             partials = list(self._pool.map(run_job, jobs))
@@ -1346,13 +1914,21 @@ def qad_streaming_layerwise_v4(
                             layer, li, cache_st, ste_latents=False
                         )
                         saved_fwds = install_linear_forwards(layer, fq_lins)
-                        with torch.no_grad():
-                            for bi in range(len(xs)):
-                                hs_in = stager.to_device(xs[bi], dev0, ldtype)
-                                os_t = _out(
-                                    layer(hs_in, **layer_call_kwargs(layer, bi, dev0))
-                                )
-                                xs[bi] = stager.to_host(os_t.detach())
+                        for fq_e in fq_exps:
+                            fq_e.prepare_step(grad=False)
+                        try:
+                            with torch.no_grad():
+                                for bi in range(len(xs)):
+                                    hs_in = stager.to_device(xs[bi], dev0, ldtype)
+                                    os_t = _out(
+                                        layer(
+                                            hs_in, **layer_call_kwargs(layer, bi, dev0)
+                                        )
+                                    )
+                                    xs[bi] = stager.to_host(os_t.detach())
+                        finally:
+                            for fq_e in fq_exps:
+                                fq_e.clear_cache()
                         for sub, orig_f in saved_fwds:
                             sub.forward = orig_f  # type: ignore[method-assign]
                         for fq_e in fq_exps:
@@ -1438,16 +2014,28 @@ def qad_streaming_layerwise_v4(
             saved_fwds = install_linear_forwards(layer, fq_lins)
 
             @torch.no_grad()
-            def eval_val(cur_layer=layer, cur_dt=ldtype, cur_xs=xs, cur_yt=yt) -> float:
+            def eval_val(
+                cur_layer=layer,
+                cur_dt=ldtype,
+                cur_xs=xs,
+                cur_yt=yt,
+                cur_fq_exps=fq_exps,
+            ) -> float:
+                for fq_e in cur_fq_exps:
+                    fq_e.prepare_step(grad=False)
                 loss_sum = 0.0
-                for i in val_idx:
-                    h_in = stager.to_device(cur_xs[i], dev0, cur_dt)
-                    out_s = _out(
-                        cur_layer(h_in, **layer_call_kwargs(cur_layer, i, dev0))
-                    )
-                    tgt = stager.to_device(cur_yt[i], dev0).float()
-                    loss_sum += float(_nmse(out_s.float(), tgt).item())
-                    del h_in, out_s, tgt
+                try:
+                    for i in val_idx:
+                        h_in = stager.to_device(cur_xs[i], dev0, cur_dt)
+                        out_s = _out(
+                            cur_layer(h_in, **layer_call_kwargs(cur_layer, i, dev0))
+                        )
+                        tgt = stager.to_device(cur_yt[i], dev0).float()
+                        loss_sum += float(_nmse(out_s.float(), tgt).item())
+                        del h_in, out_s, tgt
+                finally:
+                    for fq_e in cur_fq_exps:
+                        fq_e.clear_cache()
                 return loss_sum / max(len(val_idx), 1)
 
             val0 = eval_val()
@@ -1528,13 +2116,21 @@ def qad_streaming_layerwise_v4(
                 _zero_grad_optimizers(optimizers, opt_pool)
                 batches, order = _sample_batches(order, qad_batch, 1, train_idx, gen)
                 batch = batches[0]
-                for bi in batch:
-                    h_in = stager.to_device(xs[bi], dev0, ldtype)
-                    out_s = _out(layer(h_in, **layer_call_kwargs(layer, bi, dev0)))
-                    tgt = stager.to_device(yt[bi], dev0).float()
-                    loss = _nmse(out_s.float(), tgt) / len(batch)
-                    loss.backward()
-                    del h_in, out_s, tgt, loss
+                for fq_e in fq_exps:
+                    fq_e.prepare_step(grad=True)
+                try:
+                    for bi in batch:
+                        h_in = stager.to_device(xs[bi], dev0, ldtype)
+                        out_s = _out(layer(h_in, **layer_call_kwargs(layer, bi, dev0)))
+                        tgt = stager.to_device(yt[bi], dev0).float()
+                        loss = _nmse(out_s.float(), tgt) / len(batch)
+                        loss.backward()
+                        del h_in, out_s, tgt, loss
+                    for fq_e in fq_exps:
+                        fq_e.finish_step()
+                finally:
+                    for fq_e in fq_exps:
+                        fq_e.clear_cache()
                 _clip_grad_norm_multi_device(optimizers, 1.0, opt_pool)
                 _step_optimizers(optimizers, opt_pool)
                 for sc in schedulers:
@@ -1598,12 +2194,20 @@ def qad_streaming_layerwise_v4(
             t_prop0 = time.time()
             # Propagate student hidden states to next layer when downstream layers need QAD.
             if li < last_needed:
-                with torch.no_grad():
-                    for bi in range(len(xs)):
-                        hs_in = stager.to_device(xs[bi], dev0, ldtype)
-                        os_t = _out(layer(hs_in, **layer_call_kwargs(layer, bi, dev0)))
-                        xs[bi] = stager.to_host(os_t.detach())
-                        del hs_in, os_t
+                for fq_e in fq_exps:
+                    fq_e.prepare_step(grad=False)
+                try:
+                    with torch.no_grad():
+                        for bi in range(len(xs)):
+                            hs_in = stager.to_device(xs[bi], dev0, ldtype)
+                            os_t = _out(
+                                layer(hs_in, **layer_call_kwargs(layer, bi, dev0))
+                            )
+                            xs[bi] = stager.to_host(os_t.detach())
+                            del hs_in, os_t
+                finally:
+                    for fq_e in fq_exps:
+                        fq_e.clear_cache()
             prop_s = time.time() - t_prop0
 
             for mname, orig_mod in saved_children.items():
