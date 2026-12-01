@@ -24,7 +24,7 @@ RDNA2 has no native BF16 hardware ALU (`v_dot2_f32_f16` / `v_dot4_i32_i8` only) 
 | **kv_b_proj** | part of `6.06B` | **FP16** | **FP16** (`VLLM_RDNA_DENSE_INT8_EXCLUDE=kv_b_proj`) | Keeps `layer.weight` intact for MLA `W_UK_T` / `W_UV` absorption |
 | **Embeds, lm_head, norms, engram_projs, dfly** | `~2.1B` | **FP16** (`--dense-dtype float16`) | **FP16** | `max\|w\| <= 53.0` on weights; verified safe in FP16 |
 | **HC params, router `mlp.gate`, `sinks`, indexer pooling** | tiny | **FP32** (preserved untouched) | **FP32** | Hyper-connections and router require FP32 stability |
-| **Engram `lookup_table`** (L1/11/21/31) | `63.36B` (`118 GiB`) | **BF16** (untouched, hardlinked when shard-pure) | CPU mmap / UVM gather | Indexed lookup, no GPU matmul ALU required |
+| **Engram `lookup_table`** (L1/11/21/31) | `63.36B` (`118 GiB` BF16 -> **`60.2 GiB` INT8**) | **Per-row sym INT8** (`weight`) + **FP16** `weight_scale_inv` via `--engram-quant int8` (`NMSE = 3.93e-5`, `44.1 dB`, `min cos >= 0.999923`) | CPU mmap read-only gather -> FP16 | Separate `[N, 96] int8` + `[N] fp16` arrays halve cache lines/lookup (`2.0` vs `3.0`); also supports `--engram-quant none` stock BF16 |
 
 ## 3. Empirical Pre-Flight Verification (`tencent/Hy4-flash`)
 
@@ -36,6 +36,8 @@ RDNA2 has no native BF16 hardware ALU (`v_dot2_f32_f16` / `v_dot4_i32_i8` only) 
    - `fp16_headroom_warn` (`> 16384`): `[]`
    - Peak activations: `layer out_max = 402.00` (160x below FP16 max `65504`), `mlp out_max = 112.00`, `q_b_proj out_max = 42.75`, attention/shared linear `in_max <= 23.12`.
    - Note: `self_attn.compressed_indexer` reported `3.39e38` solely from the `bfloat16` causal mask fill sentinel (`torch.finfo(bfloat16).min`); its inner `token_key_projection` stayed at `in_max=15.06, out_max=3.20`. In FP16 inference, causal mask fills must use `torch.finfo(torch.float16).min` (`-65504`).
+3. **Engram per-row INT8 tail audit** (800,000 stratified rows across L1/11/21/31):
+   - Per-row symmetric INT8 + FP16 `weight_scale_inv`: `kurtosis ≈ 2.81-2.82`, `max|w| <= 4.94`, `p50 NMSE = 3.72e-5`, `p99.99 NMSE <= 1.20e-4`, worst observed single-row `NMSE = 1.59e-4`, **`min cosine similarity = 0.999923`** (vs `7.11e-4` NMSE for FP8 E4M3, `6.60e-4` for INT6, `9.43e-3` for INT4 group-32). Cuts Engram footprint from `118.02 GiB` to **`60.24 GiB`** (`59.01 GiB` `int8` + `1.23 GiB` `fp16` scales).
 
 ## 4. VRAM Sizing on 4x V620 (`TP4`, `128 GiB` Total)
 
@@ -72,6 +74,7 @@ hi2 quantize \
   --mode streaming \
   --dtype auto \
   --dense-dtype float16 \
+  --engram-quant int8 \
   --target-bpw 3.5 \
   --include '\.mlp\.experts\.' \
   --moe-layout stacked \

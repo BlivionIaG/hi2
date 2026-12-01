@@ -32,7 +32,11 @@ from hi2.qad_streaming_v4 import (
     _StackedProjV4,
 )
 from hi2.qad_v4 import v41_default_options
-from hi2.streaming_v4 import probe_activation_ranges, quantize_streaming_v4
+from hi2.streaming_v4 import (
+    probe_activation_ranges,
+    quantize_checkpoint_engrams_int8,
+    quantize_streaming_v4,
+)
 
 H = 128
 INTER = 128
@@ -766,3 +770,98 @@ def test_hy4_export_hardlinks_hf_symlink_snapshots_and_resumes_after_qad_cleanup
     assert (
         verify_checkpoint(snap, dst, max_tensors=8, log=lambda *_: None)["checked"] == 8
     )
+
+
+def test_hy4_engram_int8_streaming_and_post_export(tmp_path):
+    from hi2.model_loader import build_meta_model, materialize_module_from_safetensors
+
+    src, engram_ref = _build_synthetic_hy4_checkpoint(tmp_path / "src_eq")
+    engram_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    scale_key = (
+        "model.layers.1.engram_layer.multi_head_embedding.embedding.weight_scale_inv"
+    )
+
+    dst_direct = tmp_path / "dst_eq_direct"
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    rep_direct = quantize_streaming_v4(
+        src,
+        dst_direct,
+        target_bpw=3.5,
+        dense_dtype="float16",
+        engram_quant="int8",
+        include=r"\.mlp\.experts\.",
+        workdir=tmp_path / "work_eq_direct",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    assert rep_direct["engram_quant"]["scheme"] == "per_row_sym_int8"
+    assert rep_direct["engram_quant"]["tables"] == 1
+    assert rep_direct["engram_quant"]["max_nmse"] < 1e-4
+    cfg_d = json.loads((dst_direct / "config.json").read_text())
+    assert cfg_d["quantization_config"]["engram_quant"]["scheme"] == "per_row_sym_int8"
+    assert validate_checkpoint(dst_direct, log=lambda *_: None)["ok"] is True
+
+    wmap_d = weight_map(dst_direct)
+    assert engram_key in wmap_d and scale_key in wmap_d
+    with safe_open(dst_direct / wmap_d[engram_key], "pt") as f:
+        q_w = f.get_tensor(engram_key)
+        q_s = f.get_tensor(scale_key)
+        assert q_w.dtype == torch.int8
+        assert q_s.dtype == torch.float16
+        deq = q_w.float() * q_s.float().unsqueeze(-1)
+        nmse = (engram_ref.float() - deq).pow(2).sum() / engram_ref.float().pow(2).sum()
+        assert float(nmse) < 1e-4
+
+    # Verify _MmapEmbeddingTable dequantizes INT8 + scale cleanly
+    m = meta_factory()
+    layer1 = m.model.language_model.layers[1]
+    handles = materialize_module_from_safetensors(
+        layer1,
+        "model.language_model.layers.1",
+        dst_direct,
+        wmap_d,
+        target_dtype=torch.float16,
+    )
+    assert len(handles) >= 1
+    out_emb = layer1.engram_layer.multi_head_embedding.embedding(
+        torch.tensor([[0, 3, 7]])
+    )
+    assert out_emb.dtype == torch.float16
+    ref_emb = engram_ref[[0, 3, 7]].to(torch.float16)
+    assert torch.allclose(out_emb.float(), ref_emb.float(), atol=0.05)
+
+    # Post-export conversion on a checkpoint originally exported with stock BF16 Engram
+    dst_post = tmp_path / "dst_eq_post"
+    quantize_streaming_v4(
+        src,
+        dst_post,
+        target_bpw=3.5,
+        dense_dtype="float16",
+        hardlink_untouched=True,
+        engram_quant="none",
+        include=r"\.mlp\.experts\.",
+        workdir=tmp_path / "work_eq_post",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    engram_blob_inode = (src / "model-00001-of-00002.safetensors").stat().st_ino
+    eq_res = quantize_checkpoint_engrams_int8(
+        dst_post, chunk_rows=32, log=lambda *_: None
+    )
+    assert eq_res["tables"] == 1
+    assert eq_res["max_nmse"] < 1e-4
+    with safe_open(src / "model-00001-of-00002.safetensors", "pt") as f:
+        assert f.get_tensor(engram_key).dtype == torch.bfloat16
+    assert (src / "model-00001-of-00002.safetensors").stat().st_ino == engram_blob_inode
+    wmap_p = weight_map(dst_post)
+    with safe_open(dst_post / wmap_p[engram_key], "pt") as f:
+        assert f.get_tensor(engram_key).dtype == torch.int8
+        assert f.get_tensor(scale_key).dtype == torch.float16
+    assert validate_checkpoint(dst_post, log=lambda *_: None)["ok"] is True
+    _ = build_meta_model

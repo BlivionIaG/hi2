@@ -27,6 +27,7 @@ class RunConfig:
     model_dtype: str = "auto"
     dense_dtype: str = "preserve"
     hardlink_untouched: bool = True
+    engram_quant: str = "none"
     moe_layout: str = "auto"
     expert_min_tokens: int = 128
     max_shard_mb: int = 4096
@@ -185,6 +186,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         "model_dtype": resolved.model_dtype,
         "dense_dtype": resolved.dense_dtype,
         "hardlink_untouched": resolved.hardlink_untouched,
+        "engram_quant": resolved.engram_quant,
         "format_version": resolved.format_version,
         "codebook": resolved.codebook,
         "target_bpw": resolved.target_bpw,
@@ -278,6 +280,7 @@ def run(rc: RunConfig, log=print) -> dict:
                 model_dtype=resolved.model_dtype,
                 dense_dtype=resolved.dense_dtype,
                 hardlink_untouched=resolved.hardlink_untouched,
+                engram_quant=resolved.engram_quant,
                 qad=bool(resolved.qad and calib_file is not None),
                 qad_mode=resolved.qad_mode,
                 qad_steps=resolved.qad_steps,

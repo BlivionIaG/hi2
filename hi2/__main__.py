@@ -128,6 +128,12 @@ def _add_quantize_args(
         help="copy untouched shards instead of hardlinking when exporting",
     )
     common.add_argument(
+        "--engram-quant",
+        choices=("none", "int8"),
+        default="none",
+        help="quantize 2-D Engram embedding tables to per-row symmetric INT8 + FP16 scales",
+    )
+    common.add_argument(
         "--moe-layout",
         choices=("auto", "stacked", "per-expert"),
         default="auto",
@@ -573,6 +579,22 @@ def build_parser() -> argparse.ArgumentParser:
     portable.add_argument("src", type=Path)
     portable.add_argument("out", type=Path)
     portable.add_argument("--assets-from", type=Path)
+    qe = command(
+        "quantize-engram",
+        "quantize 2-D Engram embedding tables in an exported checkpoint to per-row INT8 + FP16 scales",
+    )
+    qe.add_argument("dst", type=Path, help="exported HI2 checkpoint directory")
+    qe.add_argument(
+        "--devices",
+        default="auto",
+        help="auto uses every visible GPU, else CPU; cpu or cuda:0,cuda:1...",
+    )
+    qe.add_argument(
+        "--chunk-rows",
+        type=int,
+        default=1_048_576,
+        help="rows processed per streaming chunk",
+    )
     quality = command(
         "quality", "measure final dense numerical quality and enforce acceptance gates"
     )
@@ -644,6 +666,15 @@ def dispatch_command(a) -> dict:
         from .checkpoint import export_portable
 
         return export_portable(a.src, a.out, assets_from=a.assets_from)
+    if a.cmd == "quantize-engram":
+        from .streaming_v4 import quantize_checkpoint_engrams_int8
+
+        return quantize_checkpoint_engrams_int8(
+            a.dst,
+            devices=resolve_devices(a.devices),
+            chunk_rows=a.chunk_rows,
+            log=progress,
+        )
     if a.cmd == "quality":
         from .quality import evaluate_quality
 
@@ -825,6 +856,7 @@ def dispatch_command(a) -> dict:
             model_dtype=a.model_dtype,
             dense_dtype=a.dense_dtype,
             hardlink_untouched=a.hardlink_untouched,
+            engram_quant=a.engram_quant,
             moe_layout=a.moe_layout,
             expert_min_tokens=a.expert_min_tokens,
             max_shard_mb=a.max_shard_mb,

@@ -224,10 +224,22 @@ def candidate_checkpoint_keys(name: str, model_type: str | None = None) -> list[
 class _MmapEmbeddingTable(nn.Module):
     """Disk-mmap'd embedding table kept on CPU; never deep-copied or moved to GPU."""
 
-    def __init__(self, table: torch.Tensor, handle: object, weight_name: str = ""):
+    def __init__(
+        self,
+        table: torch.Tensor,
+        handle: object,
+        weight_name: str = "",
+        *,
+        scale: torch.Tensor | None = None,
+        scale_handle: object | None = None,
+        out_dtype: torch.dtype | None = None,
+    ):
         super().__init__()
         self._table = table
         self._handle = handle
+        self._scale = scale
+        self._scale_handle = scale_handle
+        self._out_dtype = out_dtype or torch.bfloat16
         self.weight_name = weight_name
 
     @property
@@ -235,7 +247,12 @@ class _MmapEmbeddingTable(nn.Module):
         return self._table
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        return F.embedding(ids.to(self._table.device), self._table).to(ids.device)
+        ids_cpu = ids.to(self._table.device)
+        if self._scale is not None:
+            emb = self._table[ids_cpu].float()
+            sc = self._scale[ids_cpu.to(self._scale.device)].float().unsqueeze(-1)
+            return (emb * sc).to(self._out_dtype).to(ids.device)
+        return F.embedding(ids_cpu, self._table).to(ids.device)
 
     def __deepcopy__(self, memo):
         return self
@@ -339,10 +356,26 @@ def materialize_module_from_safetensors(
             tensor = handle.get_tensor(ckpt_key)
             parent_path, _, attr = rel_name.rpartition(".")
             if attr == "weight" and parent_path:
+                scale_tensor = None
+                scale_handle = None
+                if tensor.dtype == torch.int8:
+                    skey = f"{ckpt_key.removesuffix('.weight')}.weight_scale_inv"
+                    s_cand = resolve_key(skey) or (skey if skey in wmap else None)
+                    if s_cand is not None:
+                        scale_handle = get_handle(wmap[s_cand])
+                        scale_tensor = scale_handle.get_tensor(s_cand)
+                        kept_handles.append(scale_handle)
                 mmap_replacements.append(
                     (
                         parent_path,
-                        _MmapEmbeddingTable(tensor, handle, ckpt_key),
+                        _MmapEmbeddingTable(
+                            tensor,
+                            handle,
+                            ckpt_key,
+                            scale=scale_tensor,
+                            scale_handle=scale_handle,
+                            out_dtype=target_dtype,
+                        ),
                     )
                 )
                 kept_handles.append(handle)

@@ -31,6 +31,7 @@ from typing import Any
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -1404,6 +1405,257 @@ def _is_engram_table(name: str) -> bool:
     )
 
 
+def _is_engram_weight_tensor(name: str, shape: tuple[int, ...], dt_str: str) -> bool:
+    """True for 2-D float Engram embedding tables (excludes 1-D int32 token maps)."""
+    return (
+        _is_engram_table(name) and len(shape) == 2 and dt_str in ("BF16", "F16", "F32")
+    )
+
+
+def _engram_scale_key(weight_key: str) -> str:
+    return f"{weight_key.removesuffix('.weight')}.weight_scale_inv"
+
+
+def quantize_engram_table_int8_tensors(
+    src_path: Path,
+    key: str,
+    *,
+    chunk_rows: int = 1_048_576,
+    device: str | torch.device = "cpu",
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Stream-quantize a 2-D Engram table to per-row symmetric INT8 + FP16 scales."""
+    dev = torch.device(device)
+    activate(dev)
+    with safe_open(src_path, framework="pt", device="cpu") as f:
+        sl = f.get_slice(key)
+        shape = tuple(int(d) for d in sl.get_shape())
+        if len(shape) != 2:
+            raise ValueError(f"{key}: expected 2-D tensor, got shape {shape}")
+        n, d = shape
+        q_full = torch.empty((n, d), dtype=torch.int8, device="cpu")
+        sc_full = torch.empty((n,), dtype=torch.float16, device="cpu")
+
+        err_sq = 0.0
+        ref_sq = 0.0
+        min_cos = 1.0
+        max_row_nmse = 0.0
+
+        with torch.no_grad():
+            for s0 in range(0, n, chunk_rows):
+                s1 = min(n, s0 + chunk_rows)
+                row = sl[s0:s1].to(dev, dtype=torch.float32)
+                amax = row.abs().amax(dim=-1)
+                sc16 = (amax / 127.0).clamp_min(1e-12).to(torch.float16)
+                scf = sc16.float().unsqueeze(-1)
+                q = (row / scf).round().clamp(-127, 127).to(torch.int8)
+                deq = q.float() * scf
+
+                diff_sq = (row - deq).pow(2).sum(dim=-1)
+                row_sq = row.pow(2).sum(dim=-1)
+                err_sq += float(diff_sq.sum().item())
+                ref_sq += float(row_sq.sum().item())
+
+                zero_row = row_sq == 0
+                r_nmse = torch.where(
+                    zero_row,
+                    torch.zeros_like(diff_sq),
+                    diff_sq / row_sq.clamp_min(1e-30),
+                )
+                if r_nmse.numel():
+                    max_row_nmse = max(max_row_nmse, float(r_nmse.max().item()))
+                cos_c = torch.where(
+                    zero_row,
+                    torch.ones_like(diff_sq),
+                    F.cosine_similarity(row, deq, dim=-1),
+                )
+                if cos_c.numel():
+                    min_cos = min(min_cos, float(cos_c.min().item()))
+
+                q_full[s0:s1].copy_(q.cpu())
+                sc_full[s0:s1].copy_(sc16.cpu())
+                del row, amax, sc16, scf, q, deq, diff_sq, row_sq, r_nmse, cos_c
+
+    if dev.type == "cuda":
+        with torch.cuda.device(dev):
+            torch.cuda.empty_cache()
+
+    nmse = err_sq / max(ref_sq, 1e-30)
+    scale_key = _engram_scale_key(key)
+    metrics = {
+        "key": key,
+        "scale_key": scale_key,
+        "shape": list(shape),
+        "nmse": nmse,
+        "max_row_nmse": max_row_nmse,
+        "min_cosine": min_cos,
+        "int8_bytes": int(q_full.numel() * q_full.element_size()),
+        "scale_bytes": int(sc_full.numel() * sc_full.element_size()),
+    }
+    return {key: q_full, scale_key: sc_full}, metrics
+
+
+def quantize_checkpoint_engrams_int8(
+    ckpt_dir: Path,
+    *,
+    devices: list[str] | tuple[str, ...] = ("cpu",),
+    chunk_rows: int = 1_048_576,
+    log=print,
+) -> dict[str, Any]:
+    """Quantize BF16/FP16 2-D Engram tables inside an exported checkpoint to per-row INT8."""
+    t0 = time.time()
+    ckpt_dir = Path(ckpt_dir)
+    idx_path = ckpt_dir / "model.safetensors.index.json"
+    single_path = ckpt_dir / "model.safetensors"
+    if idx_path.is_file():
+        idx_doc = _read_json(idx_path)
+        wmap: dict[str, str] = dict(idx_doc["weight_map"])
+    elif single_path.is_file():
+        with safe_open(single_path, framework="pt", device="cpu") as f:
+            wmap = dict.fromkeys(f.keys(), "model.safetensors")  # noqa: SIM118
+        idx_doc = {"metadata": {}, "weight_map": wmap}
+    else:
+        raise FileNotFoundError(f"{ckpt_dir}: missing model safetensors")
+
+    by_shard: dict[str, list[str]] = {}
+    for k, sh in wmap.items():
+        by_shard.setdefault(sh, []).append(k)
+
+    target_shards: list[tuple[str, list[str]]] = []
+    for sh, sh_keys in sorted(by_shard.items()):
+        engram_keys: list[str] = []
+        with safe_open(ckpt_dir / sh, framework="pt", device="cpu") as f:
+            for k in sh_keys:
+                sl = f.get_slice(k)
+                shape = tuple(int(d) for d in sl.get_shape())
+                dt_str = str(sl.get_dtype())
+                if _is_engram_weight_tensor(k, shape, dt_str):
+                    engram_keys.append(k)
+        if engram_keys:
+            target_shards.append((sh, engram_keys))
+
+    dev_spec = ",".join(devices) if devices else "cpu"
+    ex = Executor(dev_spec)
+    devs = list(ex.devices) or [torch.device("cpu")]
+
+    def _process_one(
+        item: tuple[int, str, list[str]],
+    ) -> tuple[str, dict[str, int], list[dict[str, Any]]]:
+        ti, sh, ekeys = item
+        dev = devs[ti % len(devs)]
+        activate(dev)
+        sh_path = ckpt_dir / sh
+        resolved_sh = sh_path.resolve()
+        ekey_set = set(ekeys)
+        out_tensors: dict[str, torch.Tensor] = {}
+        metrics_list: list[dict[str, Any]] = []
+        with safe_open(resolved_sh, framework="pt", device="cpu") as f:
+            all_keys = list(f.keys())  # noqa: SIM118
+            for k in all_keys:
+                if k not in ekey_set:
+                    out_tensors[k] = f.get_tensor(k)
+        for k in ekeys:
+            qt_pair, m = quantize_engram_table_int8_tensors(
+                resolved_sh, k, chunk_rows=chunk_rows, device=dev
+            )
+            out_tensors.update(qt_pair)
+            metrics_list.append(m)
+            log(
+                f"[engram int8] {sh} {k} shape={tuple(m['shape'])} "
+                f"nmse={m['nmse']:.2e} min_cos={m['min_cosine']:.6f} (dev={dev})"
+            )
+        tmp_path = sh_path.with_suffix(".engram_int8.tmp")
+        with suppress(FileNotFoundError):
+            tmp_path.unlink()
+        save_file(
+            out_tensors,
+            str(tmp_path),
+            metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V41},
+        )
+        os.replace(tmp_path, sh_path)
+        sizes = {k: int(v.numel() * v.element_size()) for k, v in out_tensors.items()}
+        out_tensors.clear()
+        gc.collect()
+        return sh, sizes, metrics_list
+
+    all_metrics: list[dict[str, Any]] = []
+    shard_sizes: dict[str, dict[str, int]] = {}
+    if target_shards:
+        max_workers = min(len(devs), len(target_shards))
+        work_items = [(i, sh, eks) for i, (sh, eks) in enumerate(target_shards)]
+        if max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                results = list(pool.map(_process_one, work_items))
+        else:
+            results = [_process_one(it) for it in work_items]
+        for sh, sizes, mlist in results:
+            shard_sizes[sh] = sizes
+            all_metrics.extend(mlist)
+            for k in sizes:
+                wmap[k] = sh
+
+    # Recompute exact total_size across all shards for updated index.json + report.
+    total_size = 0
+    dst_bytes = 0
+    for sh, sh_keys in sorted(by_shard.items()):
+        sh_path = ckpt_dir / sh
+        dst_bytes += int(sh_path.stat().st_size)
+        if sh in shard_sizes:
+            total_size += sum(shard_sizes[sh].values())
+        else:
+            with safe_open(sh_path, framework="pt", device="cpu") as f:
+                for k in sh_keys:
+                    sl = f.get_slice(k)
+                    sz = 1
+                    for dim in sl.get_shape():
+                        sz *= int(dim)
+                    sz *= _DTYPE_BYTES.get(str(sl.get_dtype()), 1)
+                    total_size += sz
+
+    if idx_path.is_file():
+        atomic_json(
+            idx_path,
+            {"metadata": {"total_size": total_size}, "weight_map": wmap},
+        )
+
+    engram_info = {
+        "scheme": "per_row_sym_int8",
+        "scale_dtype": "float16",
+        "tables": len(all_metrics),
+        "total_bytes": sum(m["int8_bytes"] + m["scale_bytes"] for m in all_metrics),
+        "max_nmse": max((m["nmse"] for m in all_metrics), default=0.0),
+        "min_cosine": min((m["min_cosine"] for m in all_metrics), default=1.0),
+        "per_table": all_metrics,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+    cfg_path = ckpt_dir / "config.json"
+    if cfg_path.is_file():
+        cfg = _read_json(cfg_path)
+        qcfg = cfg.get("quantization_config")
+        if isinstance(qcfg, dict):
+            qcfg["engram_quant"] = {
+                "scheme": "per_row_sym_int8",
+                "scale_dtype": "float16",
+                "tables": len(all_metrics),
+            }
+            atomic_json(cfg_path, cfg)
+
+    rep_path = ckpt_dir / "hi2v4_report.json"
+    if rep_path.is_file():
+        rep = _read_json(rep_path)
+        rep["engram_quant"] = engram_info
+        rep["dst_safetensors_bytes"] = dst_bytes
+        if isinstance(rep.get("quantization_config"), dict):
+            rep["quantization_config"]["engram_quant"] = {
+                "scheme": "per_row_sym_int8",
+                "scale_dtype": "float16",
+                "tables": len(all_metrics),
+            }
+        atomic_json(rep_path, rep)
+
+    return engram_info
+
+
 def _set_config_fp16(cfg: dict[str, Any]) -> None:
     """Update top-level and nested sub-config dtype fields to float16."""
     for key in ("torch_dtype", "dtype"):
@@ -1430,8 +1682,10 @@ def _export_sharded_checkpoint(
     config_payload: dict[str, Any],
     dense_dtype: str = "preserve",
     hardlink_untouched: bool = True,
+    engram_quant: str = "none",
+    devices: list[str] | tuple[str, ...] = ("cpu",),
     log=print,
-) -> tuple[dict[str, str], int, int, int]:
+) -> tuple[dict[str, str], int, int, int, dict[str, Any] | None]:
     """Assemble sharded safetensors on disk with zero-RAM passthrough for untouched shards."""
     enc_dir = workdir / "encoded"
     shards = sorted(set(wmap.values()))
@@ -1484,6 +1738,9 @@ def _export_sharded_checkpoint(
         if buf_bytes >= max_shard_bytes:
             flush_buf()
 
+    engram_metrics: list[dict[str, Any]] = []
+    eq_dev = Executor(",".join(devices) if devices else "cpu").primary
+
     for sh in shards:
         sh_keys = keys_by_shard[sh]
         tags_here = [
@@ -1494,11 +1751,17 @@ def _export_sharded_checkpoint(
         has_replaced = any(k in replaced_keys for k in sh_keys)
         if not has_replaced and not tags_here:
             needs_cast = False
+            engram_weights_here: list[str] = []
             sizes: dict[str, int] = {}
             with open_source(src, sh) as f:
                 for k in sh_keys:
                     sl = f.get_slice(k)
+                    shape = tuple(int(d) for d in sl.get_shape())
                     dt_str = str(sl.get_dtype())
+                    if engram_quant == "int8" and _is_engram_weight_tensor(
+                        k, shape, dt_str
+                    ):
+                        engram_weights_here.append(k)
                     if (
                         dense_dtype == "float16"
                         and dt_str == "BF16"
@@ -1507,11 +1770,11 @@ def _export_sharded_checkpoint(
                         needs_cast = True
                         break
                     sz = 1
-                    for dim in sl.get_shape():
-                        sz *= int(dim)
+                    for dim in shape:
+                        sz *= dim
                     sz *= _DTYPE_BYTES.get(dt_str, 1)
                     sizes[k] = sz
-            if not needs_cast:
+            if not needs_cast and not engram_weights_here:
                 # Passthrough completely untouched shard without reading huge tensors into RAM.
                 part_path = (
                     dst / f".pending-shard-{len(pending_shards):05d}.safetensors"
@@ -1541,10 +1804,66 @@ def _export_sharded_checkpoint(
                     f"[streaming export] {verb} untouched shard {sh} ({len(sh_keys)} tensors)"
                 )
                 continue
+            if not needs_cast and engram_weights_here:
+                part_path = (
+                    dst / f".pending-shard-{len(pending_shards):05d}.safetensors"
+                )
+                tmp_path = (
+                    dst / f".pending-shard-{len(pending_shards):05d}.safetensors.tmp"
+                )
+                with suppress(FileNotFoundError):
+                    tmp_path.unlink()
+                src_shard = (src / sh).resolve()
+                ekey_set = set(engram_weights_here)
+                sh_out: dict[str, torch.Tensor] = {}
+                with safe_open(src_shard, framework="pt", device="cpu") as f:
+                    for k in sh_keys:
+                        if k not in ekey_set:
+                            sh_out[k] = f.get_tensor(k)
+                for k in engram_weights_here:
+                    qt_pair, m = quantize_engram_table_int8_tensors(
+                        src_shard, k, device=eq_dev
+                    )
+                    sh_out.update(qt_pair)
+                    engram_metrics.append(m)
+                    log(
+                        f"[streaming export] quantized Engram {k} to INT8 "
+                        f"(nmse={m['nmse']:.2e}, min_cos={m['min_cosine']:.6f})"
+                    )
+                save_file(
+                    sh_out,
+                    str(tmp_path),
+                    metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V41},
+                )
+                os.replace(tmp_path, part_path)
+                sh_sizes = {
+                    k: int(v.numel() * v.element_size()) for k, v in sh_out.items()
+                }
+                total_tensor_bytes += sum(sh_sizes.values())
+                non_quant_count += len(sh_out)
+                pending_shards.append((part_path, sh_sizes))
+                sh_out.clear()
+                gc.collect()
+                continue
 
+        src_shard = (src / sh).resolve()
         with open_source(src, sh) as f:
             for k in sh_keys:
                 if k in replaced_keys:
+                    continue
+                sl = f.get_slice(k)
+                shape = tuple(int(d) for d in sl.get_shape())
+                dt_str = str(sl.get_dtype())
+                if engram_quant == "int8" and _is_engram_weight_tensor(
+                    k, shape, dt_str
+                ):
+                    qt_pair, m = quantize_engram_table_int8_tensors(
+                        src_shard, k, device=eq_dev
+                    )
+                    engram_metrics.append(m)
+                    for qk, qv in qt_pair.items():
+                        add_tensor(qk, qv)
+                        non_quant_count += 1
                     continue
                 t = f.get_tensor(k)
                 if (
@@ -1608,8 +1927,28 @@ def _export_sharded_checkpoint(
     _copy_auxiliary_files(src, dst)
     if dense_dtype == "float16":
         _set_config_fp16(config_payload)
+    engram_summary = None
+    if engram_quant == "int8" and engram_metrics:
+        engram_summary = {
+            "scheme": "per_row_sym_int8",
+            "scale_dtype": "float16",
+            "tables": len(engram_metrics),
+            "total_bytes": sum(
+                m["int8_bytes"] + m["scale_bytes"] for m in engram_metrics
+            ),
+            "max_nmse": max(m["nmse"] for m in engram_metrics),
+            "min_cosine": min(m["min_cosine"] for m in engram_metrics),
+            "per_table": engram_metrics,
+        }
+        qcfg_payload = config_payload.get("quantization_config")
+        if isinstance(qcfg_payload, dict):
+            qcfg_payload["engram_quant"] = {
+                "scheme": "per_row_sym_int8",
+                "scale_dtype": "float16",
+                "tables": len(engram_metrics),
+            }
     atomic_json(dst / "config.json", config_payload)
-    return weight_map_out, non_quant_count, dst_bytes, total_shards
+    return weight_map_out, non_quant_count, dst_bytes, total_shards, engram_summary
 
 
 def quantize_streaming_v4(
@@ -1633,6 +1972,7 @@ def quantize_streaming_v4(
     model_dtype: str = "auto",
     dense_dtype: str = "preserve",
     hardlink_untouched: bool = True,
+    engram_quant: str = "none",
     qad: bool = False,
     qad_mode: str = "auto",
     qad_steps: int = 100,
@@ -1667,6 +2007,8 @@ def quantize_streaming_v4(
         raise ValueError(
             f"dense_dtype must be 'preserve' or 'float16', got {dense_dtype!r}"
         )
+    if engram_quant not in ("none", "int8"):
+        raise ValueError(f"engram_quant must be 'none' or 'int8', got {engram_quant!r}")
     workdir = Path(workdir) if workdir is not None else Path(f"{dst}.work")
     workdir.mkdir(parents=True, exist_ok=True)
 
@@ -1891,19 +2233,23 @@ def quantize_streaming_v4(
     cfg["quantization_config"] = qcfg
 
     replaced_keys = set(layer_of_ckpt)
-    _wmap_out, non_quant_count, dst_bytes, total_shards = _export_sharded_checkpoint(
-        src=src,
-        dst=dst,
-        wmap=wmap,
-        replaced_keys=replaced_keys,
-        layer_meta_by_tag=layer_metas,
-        layer_of_ckpt=layer_of_ckpt,
-        workdir=workdir,
-        max_shard_bytes=max_shard_mb * 1024 * 1024,
-        config_payload=cfg,
-        dense_dtype=dense_dtype,
-        hardlink_untouched=hardlink_untouched,
-        log=log,
+    _wmap_out, non_quant_count, dst_bytes, total_shards, engram_summary = (
+        _export_sharded_checkpoint(
+            src=src,
+            dst=dst,
+            wmap=wmap,
+            replaced_keys=replaced_keys,
+            layer_meta_by_tag=layer_metas,
+            layer_of_ckpt=layer_of_ckpt,
+            workdir=workdir,
+            max_shard_bytes=max_shard_mb * 1024 * 1024,
+            config_payload=cfg,
+            dense_dtype=dense_dtype,
+            hardlink_untouched=hardlink_untouched,
+            engram_quant=engram_quant,
+            devices=devices,
+            log=log,
+        )
     )
 
     src_shards = sorted(set(wmap.values()))
@@ -1914,6 +2260,7 @@ def quantize_streaming_v4(
         "mode": "streaming",
         "model_dtype": model_dtype,
         "dense_dtype": dense_dtype,
+        "engram_quant": engram_summary,
         "format_version": FORMAT_VERSION_V41,
         "spec_version": SPEC_VERSION_V4,
         "quantization_config": qcfg,
