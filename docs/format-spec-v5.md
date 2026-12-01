@@ -1,0 +1,315 @@
+# HadamardINT2-INT8/FP16 v5.0 (`hi2v5`) — Future Specification
+
+> **Status: Future specification (`format_version: "5.0"`, `hi2v5_*` schema) — NOT YET IMPLEMENTED.**
+>
+> **Default production format remains `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`). Neither `hi2v5` quantization nor native `hi2v5` serving is implemented yet in `BlivionIaG/hi2` or `opengfx1030/vllm-rdna`. Existing `HI2 v4.1` checkpoints already execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
+
+| Property | Scope |
+|---|---|
+| **Status** | **Future specification (draft blueprint, not yet implemented)** |
+| **Default production** | [`HI2 v4.1`](./format-spec-v4.md) (`hi2v4_*`, `quant_method: "hi2"`) — remains the shipped default |
+| Primary target | AMD RDNA2 (`gfx1030` `v_dot4c_i32_i8` + `v_dot2_f32_f16` fallback) and RDNA3 (`gfx1100` `WMMA-INT8` / `v_dot4_i32_iu8`). |
+| Compatibility | Major format bump (`"format_version": "5.0"`, `hi2v5_*` tensors). Not backwards-compatible on disk with `hi2v4_*` (replaces `2+1` INT3, LSB INT2/INT4, per-row `row_nbits`/`code_off`, and `fp16`-only codebooks with integer-native block layouts). Existing `v4.1` checkpoints can run `A8 pertok` via load-time repack without re-quantizing weights. |
+| Scope | Linear weight matrices (`K % 128 == 0`, row count padded or partitioned into `R_GROUP = 64` blocks). Activation handling defines both default **A8 (`pertok_sym_int8`)** and exact **A16 (`fp16`)** fallback paths. KV cache is out of scope. |
+| Reserved extension (`v5.1`) | Two-level power-of-2 integer shift sub-block scaling & dual-mode `3.5 bpw` `A4` (`v_dot8c_i32_i4`) heavy prefill (tracked in [`BlivionIaG/hi2#121`](https://github.com/BlivionIaG/hi2/issues/121)), gated behind empirical microbench + quality recovery thresholds. |
+
+---
+
+## 1. Design Motivation & Measured `gfx1030` Evidence
+
+HI2 v4.0/v4.1 was engineered around `fp16` `v_dot2_f32_f16` (A16), which sustains `37.83 TOP/s` on V620 (`gfx1030`), vs `64.33 TOP/s` on `v_dot4c_i32_i8` (A8 `sdot4`) and `131.09 TOP/s` on `v_dot8c_i32_i4` (A4 `sdot8`). Moving from v4.1 to **v5.0** reflects four experimental findings:
+
+1. **`A8 pertok` (`sdot4`) matches `A16` quality at `3.5 bpw` with zero re-quantization:**
+   After `1D FWHT-128`, symmetric per-token `int8` activation quantization (`~42.5 dB` SQNR) sits far below the `3.5 bpw` weight quantization noise floor (`~14–16 dB`). Across 24 stratified held-out MoE windows + 12-prompt × 64-token greedy rollouts on a `3.5 bpw` v4.1 LW-QAD checkpoint:
+   - `a16_v41`: `KL = 0.0470`, `Top-1 = 95.20%`, `Agentic KL = 0.1042`
+   - `A8 pertok` (full prefill + decode): `KL = 0.0466` (`-0.8%`), `Top-1 = 95.18%`, `Agentic KL = 0.1038`, **`69.3%` greedy rollout match (`5/12` exact, `mean_fd = 43.2`)** — outperforming even mixed `A8 prefill / A16 decode` (`61.5%`, `mean_fd = 37.3`) because prefill and decode numerics remain uniform.
+   - `A8 t128` (per-128-tile activation flush): worse on both quality (`KL = 0.0477`, `3/12` exact rollouts, `mean_fd = 33.0`) and decode/prefill speed (`0.41–0.90x` vs A16 in decode because flushing every 128 elements breaks the `int32` accumulation chain).
+
+2. **`A8 pertok` + zero-LDS byte-lane packing beats both `A16` and stock `NVFP4` across live serving concurrency:**
+   Measured on a single V620 (`gfx1030`, TP=1, `publish-Inkling-2-Mini-HI2-3.5bpw`):
+   - **Layer-0 cold-cache MoE (`us`):**
+     - `T=1`: A8 `152.0 us` vs A16 `150.2 us` (GEMMs `w13` `75.0 vs 92.0 us`, `w2` `42.9 vs 60.3 us`)
+     - `T=8`: A8 `558.1 us` vs A16 `577.4 us` (`1.03x`)
+     - `T=16`: A8 `837.5 us` vs A16 `952.6 us` (`1.14x`)
+     - `T=32`: A8 `1144.8 us` vs A16 `1359.2 us` (`1.19x`)
+     - `T=128`: A8 **`1482.8 us`** vs A16 `2010.9 us` (**`1.36x`**, faster than stock `NVFP4` `1566.7 us`)
+     - `T=1024`: A8 `6986.4 us` vs A16 `8465.4 us` (`1.21x`)
+   - **Live TP=1 HTTP serving (`qual_bench`):**
+     - `c=1`: `57.21 tok/s` (`17.48 ms` ITL, `116.86 ms` TTFT) vs A16 `56.09 tok/s`
+     - `c=2`: **`93.95 agg / 50.21 stream tok/s`** (`185.61 ms` TTFT) — beats both A16 (`89.70`) and stock (`91.87`)
+     - `c=4`: **`155.67 agg / 41.78 stream tok/s`** (`240.67 ms` TTFT) — beats both A16 (`144.39`) and stock (`152.27`)
+     - `c=8`: **`238.96 agg tok/s`** (`+13.1%` over A16 `211.37`)
+     - `3094`-tok prefill: **`1845.74 tok/s`** (`+13.6%` over A16 `1625.01`)
+
+3. **Why `v5.0` drops `v4.1`'s `fp16`-specific layout:**
+   - `v4.1` stored `2+1` INT3 + contiguous INT4 + per-row arbitrary `row_nbits[R]` / `code_off[R+1]`. Serving `v4.1` via `A8` required load-time bit re-interleaving, row permutation sorting, `K`-major bucket transposition, and padding metadata (`width_off`, `bucket_off`, `row_id`).
+   - Making **sign-magnitude byte-lane-interleaved packing**, **signed `int8` codebooks**, and **block-row uniform bit-widths (`R_GROUP = 64`)** first-class in `v5.0` removes load-time repacking overhead, eliminates `code_off[R+1]` and `row_id` scatter in the epilogue, and gives **0-LDS `v_perm_b32` unpacking for BOTH `int8` (`sdot4`) AND exact `fp16` (`v_dot2`) fallback**.
+
+4. **Why `A4` (`sdot8`) is deferred to gated `v5.1` research (`#121`):**
+   - Naive `4.0 bpw` W4A4 `sdot8` regresses decode vs both `A8 pertok` and `A16` (`0.52–0.87x` for `M_e=4..16`), only beating `A8 pertok` in heavy prefill (`M_e >= 64` or dense `M >= 512`), while degrading MSE-PTQ KL by `+43%` to `+67%`.
+
+---
+
+## 2. Normative Format Specification (`v5.0`, Future)
+
+### 2.1 Tensor Geometry & Block-Row Allocation (`R_GROUP = 64`)
+
+For logical weight matrix $W \in \mathbb{R}^{R \times K}$:
+- **$K$ divisibility:** $K$ **must** be a positive multiple of `TILE = 128`.
+- **Block-row uniform bit-widths:** Output rows are grouped into contiguous `R_GROUP = 64` row blocks (`G_R = ceil(R / 64)` blocks; global sensitivity allocation selects `group_nbits[g] ∈ {2, 3, 4}` per 64-row block rather than per individual row).
+  - **Consequences:**
+    - Every 64-wide decode CTA (`BN = 64`) and 64/512-wide prefill sub-tile sees **100% uniform bit-width** without row permutation (`row_id` eliminated) or variable-stride `code_off[R+1]`.
+    - For MoE checkpoints storing `gate_up` (`num_parts = 2`) and `down` (`num_parts = 1`), if `part_rows % 64 == 0` (always true for standard multiples of 64), block boundaries align cleanly with both parts and TP shards.
+    - Memory storage is ordered by bit-width buckets inside each slice (or block-indexed directly via `block_off[G_R + 1]`).
+
+### 2.2 Transform (`1D FWHT-128`) & Activation Contract
+
+Identical to `hi2v4` so pre-SwiGLU activations remain unrotated:
+- Normative deterministic Rademacher hash `pw_sgn(SEED_COL, col_off + col)` with `SEED_COL = 0x12345678u` and Knuth multiplier `2654435761u`:
+  ```c
+  sgn(seed, idx) = (((((seed ^ idx) & 0xffffffffu) * 2654435761u) >> 31) & 1u) ? -1.0f : +1.0f;
+  ```
+- For each 128-column strip (`D_R,c H_128`), stored weights absorb optional `fp16` `col_scale` (`smooth = 0.0` default -> omitted):
+  $$\widetilde{W}_{:, c:c+128} = (W_{:, c:c+128} \cdot s_{c:c+128}) \, D_{R,c} \, H_{128}$$
+- **Normative Activation Quantization Modes:**
+  1. **`a8_pertok` (Default on `gfx1030`/`gfx1100`):**
+     For each token $x_m$:
+     $$\widetilde{x}_m = H_{128} D_R (x_m / s), \quad a_m = \max_k |\widetilde{x}_{m,k}|, \quad \Delta_{x,m} = \frac{a_m}{127}$$
+     $$q_{x,m,k} = \mathrm{clamp}\!\left(\mathrm{round\_even}\!\left(\frac{\widetilde{x}_{m,k}}{\Delta_{x,m}}\right), -127, +127\right) \in \mathbb{Z}_8$$
+     When `col_scale` is absent on `w13`, transform + quantize runs once per token `m` (`R_out = T`) instead of once per `(token, expert)` pair (`R_out = T * top_k`), reading `q_{x, tok}` directly across all `top_k` routed experts.
+  2. **`a16` (Exact Fallback / Parity Oracle):**
+     $\widetilde{x}_m = \mathrm{fp16}(H_{128} D_R (x_m / s))$, evaluated directly against `int8 -> fp16` exact centroids using `v_dot2_f32_f16`.
+
+### 2.3 Normative Integer Codebooks (`gauss_lm_i8`) & Exact Dual-Path Semantics
+
+Every weight code $c \in \{0, \dots, 2^{b}-1\}$ decodes to a **signed `int8` integer** `cb_i8[b][c] ∈ [-127, +127]`, paired with one `float32` (or `float16`) `row_scale[r]` stored per output row:
+$$w_{\text{eff}}[r, k] = \mathrm{row\_scale}[r] \cdot \mathrm{cb\_i8}[b][\mathrm{code}[r, k]]$$
+Because every integer in `[-127, +127]` is **exact in IEEE-754 `fp16`** (10-bit significand + sign, exact up to `±2048`), the **exact same `cb_i8` table and weights** execute natively in both:
+- **`sdot4` / `WMMA-INT8`:** zero dequantization error; integer accumulator `acc_i32 = Σ_k q_x[k] * cb_i8[code]` scaled once in the epilogue by `row_scale[r] * delta_x[m]`.
+- **`v_dot2_f32_f16` (`a16` fallback):** exact `fp16(cb_i8[code])` lookup scaled once by `row_scale[r]`.
+
+*(Note on `row_scale` dtype vs factor folding: Storing `row_scale` already pre-multiplied by `max_cb / 127` as `float32[R]` (`+32/K bpw`, e.g. `+0.014 bpw` at `K=2304`) or `float16[R]` (`+0.007 bpw`, checked against dynamic range `[1e-5, 1.0]`) allows zero extra scale loads in the epilogue.)*
+
+#### Normative `gauss_lm_i8` Tables (`int8[-127, +127]`, scaled from converged $\mathcal{N}(0,1)$ Lloyd–Max)
+
+In **sign-magnitude logical order** (`code[2] = sign (0=pos, 1=neg)`, `code[1:0] = mag` for 3-bit; ascending/sign-magnitude mapping documented in §2.4):
+
+| `nbits` | Normative `max_abs` (`gauss_lm` ratio) | Signed `int8` levels (ascending order) | Sign-magnitude `pos` (`+`) / `neg` (`-`) (`sdot4` `v_perm_b32` words) |
+|---|---|---|---|
+| `2` | `1.510742 / 127` | `[-127, -38, 38, 127]` | Ascending `int32`: `0x7F26DA81` (`[-127, -38, +38, +127]`) |
+| `3` | `2.152344 / 127` | `[-127, -79, -45, -14, 14, 45, 79, 127]` | `pos[0..3] = [14, 45, 79, 127]` (`0x7F4F2D0E`), `neg[0..3] = [-14, -45, -79, -127]` (`0x81B1D3F2`) |
+| `4` | `2.732422 / 127` | `[-127, -96, -75, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 75, 96, 127]` | 4× `int32` words in SGPRs (`v_perm_b32` 0-LDS ladder) |
+
+**Optional QAD-learned codebooks (`cb2_i8`, `cb3_i8`, `cb4_i8`):** Per-slice `(E * P)` learned signed `int8` tables quantized to `[-127, +127]` with straight-through estimators during QAD (`0.0001–0.0005 bpw`), eliminating rounding drift between training and serving.
+
+### 2.4 Dual-ISA Wire Packing: Sign-Magnitude Byte-Lane-Interleaved
+
+Every word packs `4` **byte lanes `b ∈ {0, 1, 2, 3}`** so that each extract shifts & masks a single `uint32` into selector `[b0, b1, b2, b3]` matching 4 consecutive K elements `(4*q + 0, 4*q + 1, 4*q + 2, 4*q + 3)` for **single-instruction `sdot4`**:
+
+1. **`nbits = 2` (`1 uint32` / `16` weights = `2.0 bpw`):**
+   Reshape `16` codes `[0..15]` as `[q=0..3, b=0..3]` (`code ∈ {0..3}`):
+   $$\mathrm{byte}[b] = c[0,b] \;|\; (c[1,b] \ll 2) \;|\; (c[2,b] \ll 4) \;|\; (c[3,b] \ll 6)$$
+   - `sdot4` (`0 LDS`): `q_j = v_perm_b32(cb2_i8, cb2_i8, (w >> (2*j)) & 0x03030303u)` (`j=0..3`).
+   - `v_dot2` (`0 LDS`): pair `p0 = cb2_fp16[c0], cb2_fp16[c1]`, `v_perm_b32` byte-pair select.
+
+2. **`nbits = 3` (`3 uint32` / `32` weights = exact `3.0 bpw`, Sign-Magnitude Byte-Lane):**
+   Map ascending code `a ∈ {0..7}` to **sign-magnitude 3-bit wire code** `c ∈ {0..7}`:
+   - `c = (a < 4) ? (4 | (3 - a)) : (a - 4)` -> bit `2` is IEEE-754 sign (`1` = neg, `0` = pos), bits `[1:0]` = ascending magnitude `m ∈ {0..3}`!
+   Reshape `32` wire codes as `[q=0..7, b=0..3]`:
+   - `byte[b]` of `w0`: `c[0,b] | (c[1,b] << 3) | ((c[2,b] & 3) << 6)`
+   - `byte[b]` of `w1`: `(c[2,b] >> 2) | (c[3,b] << 1) | (c[4,b] << 4) | ((c[5,b] & 1) << 7)`
+   - `byte[b]` of `w2`: `(c[5,b] >> 1) | (c[6,b] << 2) | (c[7,b] << 5)`
+   **Unpack on `gfx1030` (`0 LDS`, `0 imull`):**
+   - For `sdot4`: extract 3-bit `sel_q ∈ {0..7}` (`q=0..7`) and execute **1 `v_perm_b32(cb3_neg_i8, cb3_pos_i8, sel_q)`** per 4 weights (`sel[2]==0` picks `cb3_pos_i8[mag]`, `sel[2]==1` picks `cb3_neg_i8[mag]`)! Works cleanly for **arbitrary asymmetric learned `cb3_i8`**!
+   - For `v_dot2` (`a16`): extract `mag = sel_q & 0x03030303u` for `v_perm_b32` against the 4 positive `fp16` magnitudes (`pos_lo, pos_hi`) and apply sign `sel_q & 0x04040404u` via `0x8000` XOR — **0 LDS for `fp16` too!**
+
+3. **`nbits = 4` (`1 uint32` / `8` weights = `4.0 bpw`):**
+   Pack `8` codes `c[0..7]` as strided nibbles per byte `b ∈ {0..3}`:
+   $$\mathrm{byte}[b] = c[b] \;|\; (c[4 + b] \ll 4)$$
+   - `sdot4` (`0 LDS`): `q0` (`SH=0`) and `q1` (`SH=4`) via 3 `v_perm_b32` each (`idx = z & 0x07070707u`, `lo = perm(cb1, cb0, idx)`, `hi = perm(cb3, cb2, idx)`, `sel = ((z >> 1) & 0x04040404u) | 0x03020100u`, `perm(hi, lo, sel)`).
+
+#### Diagram 1: `v5.0` Zero-LDS Wire Packing & Dual-ISA Execution Flow
+
+```mermaid
+flowchart LR
+    W["R_GROUP = 64 Uniform Row Blocks (2, 3, or 4 bpw)"] --> BL["Byte-Lane-Interleaved Codes (aligned to v_perm_b32 masks)"]
+    BL --> PERM["0-LDS v_perm_b32 Register Select (0 imull, 0 scatter)"]
+    LUT["SGPR gauss_lm_i8 Codebooks (exact in int8 and fp16)"] --> PERM
+    PERM -->|"Default A8"| SDOT["RDNA2 sdot4 / RDNA3 WMMA-INT8 (unbroken int32 K-loop)"]
+    PERM -->|"Exact A16 fallback"| VDOT["RDNA2 v_dot2_f32_f16 (exact fp16 parity)"]
+    SDOT --> EPI["Single Epilogue Scale (row_scale * delta_x)"]
+    VDOT --> EPI
+```
+
+### 2.5 Container Layout & On-Disk / Runtime Schema
+
+Checkpoints store `hi2v5_*` flat tensors per linear matrix (or concatenated across `(expert, part)` for stacked MoE):
+
+| Tensor | Dtype | Shape | Notes |
+|---|---|---|---|
+| `hi2v5_codes` | `int32` | flat K-major or block-major | Grouped into `R_GROUP = 64` row blocks (`K // {16, 32, 8}` words per row) |
+| `hi2v5_block_off` | `int32` | `[G_R + 1]` (`G_R = R // 64`) | Word offset per 64-row block (`1/64`th size of `code_off`, eliminates row `code_off[R+1]`) |
+| `hi2v5_block_nbits` | `uint8` | `[G_R]` | Bit-width `∈ {2, 3, 4}` per 64-row block (64× smaller than `row_nbits`) |
+| `hi2v5_row_scale` | `float32` | `[R]` (or `float16[R]`) | Pre-folded `scale * (max_cb / 127)` for direct `int32 * row_scale * x_sc` epilogue |
+| `hi2v5_part_off` (MoE) | `int32` | `[E * P + 1]` | Row slice bounds per `(expert, part)` |
+| `hi2v5_cb{2,3,4}_i8` (opt.) | `int8` | `[S, 2**nbits]` | Present only when QAD-learned per-slice tables override `gauss_lm_i8` |
+| `hi2v5_col_scale` (opt.) | `float16` | `[K]` / `[E, K]` | Default absent (`smooth = 0.0`) |
+
+**Checkpoint `quantization_config` (`config.json`):**
+```json
+{
+  "quant_method": "hi2",
+  "format_version": "5.0",
+  "codebook": "gauss_lm_i8",
+  "transform": "fwht128_1d",
+  "activation_quant": "pertok_sym_int8",
+  "col_seed": 305419896,
+  "tile": 128,
+  "row_group": 64
+}
+```
+
+### 2.6 Reference Pack / Unpack Semantics (Python)
+
+```python
+def to_sm3(asc_codes: torch.Tensor) -> torch.Tensor:
+    neg = asc_codes < 4
+    mag = torch.where(neg, 3 - asc_codes, asc_codes - 4)
+    return torch.where(neg, 4 | mag, mag)
+
+def pack_i3_sm_blane(asc_codes: torch.Tensor) -> torch.Tensor:
+    # asc_codes: [..., K] in {0..7}, K % 32 == 0
+    sm = to_sm3(asc_codes).to(torch.int64).reshape(*asc_codes.shape[:-1], -1, 8, 4)
+    w0 = sm[..., 0, :] | (sm[..., 1, :] << 3) | ((sm[..., 2, :] & 3) << 6)
+    w1 = (sm[..., 2, :] >> 2) | (sm[..., 3, :] << 1) | (sm[..., 4, :] << 4) | ((sm[..., 5, :] & 1) << 7)
+    w2 = (sm[..., 5, :] >> 1) | (sm[..., 6, :] << 2) | (sm[..., 7, :] << 5)
+    # pack 4 byte lanes b=0..3 -> int32 [w0, w1, w2]
+```
+
+### 2.7 Scale Granularity Guardrail (Why `G=16` Micro-Scales Are Excluded from `v5.0` `sdot4`)
+
+Related silicon-first 4-bit formats such as `HF-INT4-G16` (`4.26 bpw`: uniform INT4 + group-16 4-bit micro-scales `u_pack` + `fp32` `d_row` on Intel Xe2) and Blackwell `NVFP4` (`G=16` `FP8 E4M3` micro-scales) use dense sub-block float scaling because their uniform grids lack a non-uniform codebook or mixed-precision allocation, and Intel/Blackwell hardware favors uniform 4-bit steps or hardware-fused block scaling.
+
+On `gfx1030`, `v5.0` **explicitly excludes sub-block float micro-scales from the `sdot4` path**:
+- Flushing `int32` accumulators to `fp32` mid-`K` breaks the unbroken `v_dot4c_i32_i8` accumulation chain. Even a much coarser `G=128` flush (`A8 t128`) regressed V620 decode to **`0.41–0.90x`** vs `A16` (and made KL/rollout slightly worse); `G=16` would flush 8× more often while adding `+0.25–0.50 bpw`.
+- Keeping a single `row_scale` with non-uniform `gauss_lm_i8` LUTs (`v_perm_b32`, 0 LDS) + mixed `2/3/4`-bit `R_GROUP = 64` allocation + QAD hits **`3.51 bpw`** (`+0.64%` PPL vs stock `NVFP4`) while keeping `sdot4` decode and prefill uninterrupted. Sub-block scaling is deferred exclusively to **`v5.1` `sdot8`** using **2-bit power-of-2 integer bit-shifts** (`v_lshl_add_u32`, zero float flush).
+
+---
+
+## 3. Quantizer, Calibration & Verification Contract (`hi2v5`)
+
+The `hi2v5` quantizer pairs the wire layout above with zero-serving-speed-cost quality and verification upgrades drawn in part from [`SergiioB/vllm-hf-int4-g16-xpu`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/blob/main/docs/TECHNICAL-REPORT.md):
+
+### 3.1 Closed-Loop Sequential Full-Hessian GPTQ
+
+- **Closed-loop quantized-prefix activations:** Collect layer `L`'s input Hessians sequentially from the **already-quantized layers `0..L-1`** (using live quantized MoE routing decisions rather than open-loop BF16/teacher inputs), preventing calibration/routing drift across deep MoE stacks.
+- **FP64 Hessian accumulation & stability guard:** Accumulate per-projection Hessians in **FP64** (or FP32 micro-batches reduced into FP64 host buffers) and apply a **local Hessian stability guard** that rejects any GPTQ update that increases local Hessian reconstruction error on that matrix (`H`-weighted fallback to diagonal-damped/RTN solve).
+- **Streaming memory bound for high-expert MoEs (`128–512` experts):** For large-`E` models (e.g., 512-expert `Qwen3.8-Flash-Next`), compute layer `L` Hessians, run sensitivity allocation + encode, and discard layer `L` Hessians before advancing to `L+1` to avoid multi-hundred-GiB Hessian caches.
+
+### 3.2 Per-Group Hessian Damping & Cold-Expert RTN Guard
+
+- **Per-group Hessian damping schedule:** Reflect empirical cross-family sensitivity (`v_proj` and `mlp_down` consistently carry higher quantization sensitivity than `k_proj`/`mlp_in`):
+  - `attn_in/out`: `0.05`
+  - `mlp_in` (`gate_proj`, `up_proj`): `0.10`
+  - `mlp_down` (`down_proj`, `w2`): `0.35`
+- **Cold-expert RTN fallback (`min_expert_tokens = max(64, H)`):** Any routed MoE expert that receives fewer than `max(64, H)` calibration tokens has a rank-deficient Hessian and MUST fall back to RTN (`solver_mode = rtn_cold_expert`) rather than overfitting calibration noise (which a local Hessian error check on that same rank-deficient Hessian cannot detect).
+
+### 3.3 Calibration Distribution, BOS & Decontamination Guardrails
+
+- **Chat-template & BOS enforcement:** Always prepend the tokenizer's `BOS` token when defined, and wrap calibration and OOD evaluation prompts in the model's real **chat template** (`--chat-template`) for instruction-tuned / agentic checkpoints so calibration activations stay on-distribution.
+- **6-gram decontamination:** Automatically verify zero 6-gram overlap between calibration sequences and held-out evaluation sets; refuse polluted corpora fail-closed.
+- **OOD-chat / agentic gate:** Require an explicit **OOD-chat / agentic KL check** alongside prose (`wikitext`) and code (`code`) held-out evaluations, since agentic trajectories remain the highest-variance domain (`0.168` KL vs `0.011–0.036` elsewhere on Inkling-2-Mini).
+
+### 3.4 Sensitivity Allocation & Layerwise QAD (`A8-STE` + `cb_i8`)
+
+- **`allocate` (`R_GROUP = 64`):** Select `block_nbits[g] ∈ {2, 3, 4}` at `64`-row block granularity using the sensitivity-weighted Lagrangian objective from `v4.1`.
+- **Quantizer domain (`int8` lattice):** Quantize weights in the `1D FWHT-128` domain onto exact `[-127, +127]` `int8` multiples of `gauss_lm_i8`.
+- **QAD (`A8-STE`):**
+  - Apply **per-token symmetric `int8` STE** immediately after `rot_activation` (`FWHT-128`) during QAD forward passes (`x_q = round(x_rot / (amax/127)).clamp(-127, 127) * (amax/127)` with identity backward gradient).
+  - Quantize learnable `codebook_tables` (`cb{2,3,4}_i8`) to signed `int8` `[-127, +127]` via STE during training so trained tables export losslessly as `int8`.
+  - Keep `smooth = 0.0` and `final_kl = 0` by default (matching `v4.1` LW-QAD practice and avoiding per-`(token, expert)` `w13` transforms).
+
+### 3.5 `BiasCorr` Scope Boundary (Excluded at `>= 3 bpw` GPTQ/QAD)
+
+- **Excluded for `v5.0` (`>= 3 bpw` GPTQ / QAD):** Empirical measurements in `HF-INT4-G16` show per-channel output `BiasCorr` **hurts already-calibrated GPTQ / trained checkpoints** and delivers **no statistically significant gain at 3-bit** (`58/60` vs `57/60` untruncated GSM8K, `p = 1.0`). Do NOT emit `BiasCorr` sidecars on calibrated `>= 3 bpw` checkpoints.
+- **Permitted only for `<= 2.5 bpw` PTQ-only checkpoints:** If `hi2` ships an ultra-low-bit (`2.0–2.5 bpw`) PTQ-only checkpoint, an optional `fp32` per-channel output bias vector (`~2–15 MiB`, fused as one epilogue `v_add_f32` at `~0%` speed cost) MAY be emitted **only** if it passes a mandatory 4-check gate (prose + code KL improvement, negative `-b` sign-flip control failure, paired block-bootstrap 95% CI excluding zero, and OOD-chat improvement).
+
+### 3.6 Release Verification & Served Parity Gate
+
+- **Integrity manifest (`tensor_sha256_manifest.json`):** Every exported `hi2v5` checkpoint writes per-tensor payload SHA-256 digests, shard shapes/dtypes, config/tokenizer digests, and an automated **pack/unpack round-trip self-test** over every serialized block.
+- **Strict `< 1.0%` served-vs-offline PPL parity gate:** Before publishing or promoting any checkpoint/kernel pair, live-served perplexity on `vllm-rdna` MUST match the offline `hi2` quantized simulation within **`< 1.0%`** across both prose and code domains (and remain deterministic across fresh engine boots).
+
+---
+
+## 4. RDNA2 (`gfx1030`) & RDNA3 (`gfx1100`) Execution Contract
+
+1. **Fused Activation Path:**
+   - Transform + `pertok_sym_int8` (`256`-thread CTA/token, `r[4][4]` VGPR cache for `K <= 4096`) produces `[R_out, K]` `int8` + `out_sc[R_out]` `fp32`.
+   - Where `col_scale` is absent on projections shared across experts (`w13`), transform runs with `src_div = 1, R_out = T`, reducing transform work and activation L2/DRAM footprint by `top_k×` (`8×` on Inkling).
+   - Where SwiGLU feeds `w2` (or `down_proj`), softcapped SwiGLU + `1D FWHT-128` + `pertok_sym_int8` executes in a single fused kernel.
+2. **RDNA2 (`gfx1030`) `sdot4` GEMMs:**
+   - **Decode (`BM ∈ {1, 2, 4, 8}`):** `BM = 1, 2, 4` uses Intra-CTA Split-K (`SPLIT_K = 4, 4, 2`, `BN = 32`) with `int32_t` LDS reduction (`0` LDS LUTs); `BM = 8` (`BN = 64`) uses **0 bytes LDS**.
+   - **Prefill (`BM = 32, BN = 512, KC = 128`):** Double-buffered `int8` A tile in LDS takes `8 KiB` total (`2` `uint4` loads/thread, half the LDS traffic of `fp16`), `0` LDS LUTs, pure `int32_t` accumulators scaled once by `row_scale[r] * x_sc[m]` in epilogue.
+   - **Optimal Crossover:** On V620 MoE (`E = 128, top_k = 8`), decode vs prefill crossover sits at **`T = 32`** tokens.
+3. **RDNA3 (`gfx1100`):**
+   - Same `hi2v5` `int8` weights and `pertok_sym_int8` activations map directly onto `WMMA` INT8 (`16×16×16` tiles -> `int32`) for prefill and `v_dot4_i32_iu8` for skinny decode without changing the checkpoint format.
+
+---
+
+## 5. Generational Summary (`v3.2` vs `v4.1` [Default Production] vs `v5.0` [Future] vs `v5.1` [Research])
+
+| Dimension | `HI2 v3.2` *(legacy)* | **`HI2 v4.1`** *(default production)* | `HI2 v5.0` *(future spec)* | `HI2 v5.1` *(research)* |
+|---|---|---|---|---|
+| **Status** | Legacy | **Shipped & Serving (Default)** | **Future Spec (Not Implemented)** | **Gated Research (`#121`)** |
+| **Tensor prefix** | `hi2_*` | `hi2v4_*` (`quant_method: "hi2"`) | `hi2v5_*` (`format_version: "5.0"`) | Extension of `hi2v5_*` |
+| **Primary ISA target** | `v_dot2_f32_f16` (`37.8 T`) | `sdot4` (`64.3 T`) & `v_dot2` fallback | `sdot4` (`64.3 T`) & RDNA3 `WMMA-INT8` | `sdot8` (`131.1 T`) + `sdot4` (`w2`/dec) |
+| **Rotation** | Optional `had16` | `1D FWHT-128` (`0` LDS) | `1D FWHT-128` (`0` LDS) | `1D FWHT-128` / `FWHT-256` + `col_scale` |
+| **Weight codes** | `2, 4` (`8`) affine ladder | `2+1` INT3, `2/4` `gauss_lm` + QAD `cb` | Byte-lane `2, 3, 4` `gauss_lm_i8` | `[-7,+7]` 4b + `[-7,-4,-2,-1,+1,+2,+4,+7]` 3b |
+| **Row / block metadata** | Per-row `code_off[R+1]` | Load-time row buckets | `R_GROUP = 64` (`block_off[G_R+1]`) | `R_GROUP = 64` + 2-bit shift sub-scales |
+| **GPTQ / calibration** | Open-loop GPTQ + QAD | GPTQ + refine-2 + LW-QAD | Closed-loop Full-H GPTQ (`mlp_down=0.35`, cold-expert guard) + A8-STE QAD | Dual-mode A4/A8 STE QAD |
+| **Verification** | Unit / KL checks | KL + live `qual_bench` | SHA-256 manifest + `<1%` served parity gate | Microbench Gate 1 + KL/rollout Gate 2 |
+
+---
+
+## 6. Open Research Extensions (`v5.1` & KV Cache)
+
+### 6.1 Gated `v5.1` `A4` (`v_dot8c_i32_i4`) Heavy-Prefill Extension (`#121`)
+
+Tracked in [`BlivionIaG/hi2#121`](https://github.com/BlivionIaG/hi2/issues/121). `v5.1` is **not part of baseline `v5.0`** and will only be promoted if both empirical gates pass on Radeon PRO V620 (`gfx1030`):
+
+- **Design:** Single `3.5 bpw` integer-subset weight buffer (`4-bit` uniform `[-7, +7]`, `3-bit` integer subset `[-7, -4, -2, -1, +1, +2, +4, +7]`) + `smooth = 0.5–0.75` equalization + **2-bit power-of-2 integer shift sub-block scaling (`G_sub = 32`)** (`iacc += dot << (e_x + e_w)` via `v_lshl_add_u32`, zero inner-loop float flush) + selective precision keeping `w2` (`down_proj`) and attention in `A8` (`sdot4`) while heavy `w13` prefill (`M_e >= 64`) uses `A4` (`sdot8`).
+- **Gate 1 (V620 microbench):** `G_sub=32` shift-scale `sdot8` MUST sustain **`> 1.3x` speedup over `v5.0 A8`** in heavy prefill without regressing `M=1..16` decode.
+- **Gate 2 (Quality recovery probe):** Dual-mode QAD + `w13`-only `A4` MUST keep held-out KL within **`< +5%` of `v4.1 A16`** with **`> 60%` 64-token greedy rollout match**.
+
+```mermaid
+flowchart LR
+    G1["Gate 1: V620 Microbench (shift-scale sdot8 vs v5.0 A8)"] --> CHK1{"Shift-scale sdot8 > 1.3x over v5.0 A8 AND zero decode regression?"}
+    CHK1 -->|"No"| V5ONLY["Keep v5.0 strictly A8 sdot4 + A16 fallback"]
+    CHK1 -->|"Yes"| G2["Gate 2: Dual-Mode Quality Probe (w13 A4 + w2 A8, 2b shift, QAD)"]
+    G2 --> CHK2{"KL < +5 pct vs v4.1 A16 AND rollout > 60 pct?"}
+    CHK2 -->|"Yes"| PROM["Promote v5.1 Dual-Mode (A4 prefill + A8 decode)"]
+    CHK2 -->|"No"| V5ONLY
+```
+
+### 6.2 Out-of-Scope Serving Note: Rotated Scalar KV Cache (`Polar K4V4 / K3V4`)
+
+KV cache compression remains orthogonal to `hi2v5` weights, but `SergiioB/vllm-hf-int4-g16-xpu` (`Exp19A` & Gemma-4 `--kv-cache-dtype fp8` benchmark) highlights two directly transferable lessons for non-FP8 GPUs such as `gfx1030`:
+- On GPUs without native FP8 matrix/attention hardware, software FP8 KV can collapse long-context decode throughput (`-2.4x` to `-3.7x`).
+- Plain **block-Hadamard rotated scalar Gaussian Lloyd–Max KV quantization (`Polar K4V4 / K3V4`)** beats `(b-1)`-bit scalar + 1-bit QJL (`TurboQuant`) by **`2.65x–3.13x` lower KL** (`K4V4 = 0.00723`, `K3V4 = 0.01689` vs `TurboQuant K3V4 = 0.05289`). Any future RDNA2 low-bit KV experiment should follow rotated scalar Lloyd–Max rather than 1-bit QJL residual sketches.
+
+---
+
+## 7. Credits, Attribution & References
+
+`HI2 v5.0` builds directly on HI2 v4.1 ([`format-spec-v4.md`](./format-spec-v4.md#0-credits-and-attribution)) and incorporates ideas and empirical boundaries from:
+
+| Concept in HI2 v5.0 / v5.1 | Authors / Project | Primary Citation / Reference |
+|---|---|---|
+| **`1D FWHT-128` & Wave32 Butterfly Substrate** | Ash (`ashhart`) / [`ashhart/TFQ`](https://github.com/ashhart/TFQ); Donald E. Knuth | Knuth multiplicative hash (`2654435761u`), `pw_fwht128_simd4` (Apache-2.0); QuIP# (Tseng et al., ICML 2024); QuaRot (Ashkboos et al., NeurIPS 2024). |
+| **Closed-Loop Full-H GPTQ Damping, Cold-Expert Guard, Parity Gate, `BiasCorr` & `Polar` KV Findings** | `SergiioB` / [`vllm-hf-int4-g16-xpu`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu) | [`docs/TECHNICAL-REPORT.md`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/blob/main/docs/TECHNICAL-REPORT.md) — per-group GPTQ damping (`mlp_down = 0.35`), `max(64, H)` cold-expert RTN fallback, BOS/chat-template/6-gram checks, `<1%` served parity gate, `BiasCorr` `>=3b` boundaries, and `Polar` vs TurboQuant KV findings. |
+| **Power-of-2 Sub-Block Exponent Scaling (`G_sub`)** | Bita Darvish Rouhani et al. / **Open Compute Project (OCP)** | *OCP Microscaling Formats (MX) Specification v1.0* (2023) — shared per-block power-of-2 scale exponents motivating `v5.1`'s 2-bit integer shift `iacc += dot << (e_x + e_w)`. |
+| **Selective Precision & Dual-Mode `A4`/`A8` Precedent** | NVIDIA Blackwell **NVFP4** | `E2M1` non-uniform FP4 + micro-block scaling analysis explaining why `w2` (`down_proj`) & attention stay in `A8` (`sdot4`) while `w13`/FFN-up tolerate `A4` (`sdot8`). |
+| **Optional Low-Rank Outlier Branch (Dense Only)** | Muyang Li et al. (**SVDQuant**) | Li et al., *"SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models"* (ICLR 2025) — dense-only `fp16` low-rank outlier residual option. |
+| **Channel Outlier Migration (`smooth = 0.5–0.75`)** | Guangxuan Xiao et al. (**SmoothQuant**) | Xiao et al., *SmoothQuant* (ICML 2023) — input `col_scale` equalization ahead of W4A4 rotation. |
+| **Gaussian Codebooks & Dual-Mode QAD Optimization** | Stuart P. Lloyd; Joel Max; Yoshua Bengio et al. (**STE**); Steven K. Esser et al. (**LSQ**); Geoffrey Hinton et al. (**KL**) | Lloyd (1957/1982); Max (1960); Bengio et al. (2013); Esser et al. (ICLR 2020); Hinton et al. (2015). |
+| **RDNA2 ISA Kernel & Serving Target** | `vllm-project/vllm` & [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) | `gfx1030` `v_dot4c_i32_i8` (`sdot4`) & `v_dot8c_i32_i4` (`sdot8`) execution pipeline. |
