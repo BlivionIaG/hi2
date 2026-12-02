@@ -312,9 +312,8 @@ Read this as follows.
    100 % with no consistent pattern; the vague requests agree on every model but the 3.0 bpw
    one (83 %).
 
-Raw decisions of every run are in
-[`experiments/results/decision_fidelity_4b_2026-10-27/`](../experiments/results/decision_fidelity_4b_2026-10-27/);
-the harness is `experiments/decision_fidelity.py` (see [experiments](../experiments/README.md)).
+Raw decision scores from that historical run were recorded with
+`experiments/decision_fidelity.py` (see [experiments](../experiments/README.md)).
 Other formats (EXL3, GGUF) were not measured on these 4B prompts; the later 27B
 decision comparison is recorded in the next section.
 

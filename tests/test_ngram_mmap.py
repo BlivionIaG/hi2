@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from hi2.cache import auxiliary_model_inputs
-from hi2.pipeline import _attach_mmap_ngram
+from hi2.evalq import _attach_mmap_ngram
 
 
 class _Ple(torch.nn.Module):

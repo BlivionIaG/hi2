@@ -835,16 +835,8 @@ def quantize_inkling_v41(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument(
-        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
-    )
-    ap.add_argument(
-        "--stats-dir",
-        type=Path,
-        default=Path(
-            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/cache/stats/1c05567dbd0073ffe31a3af7"
-        ),
-    )
+    ap.add_argument("--src", type=Path, required=True)
+    ap.add_argument("--stats-dir", type=Path, required=True)
     ap.add_argument("--dst", type=Path, required=True)
     ap.add_argument("--workdir", type=Path, required=True)
     ap.add_argument("--target-bpw", type=float, default=3.5)

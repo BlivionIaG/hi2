@@ -45,13 +45,6 @@ from hi2.format_v4 import HI2V4Tensor, assemble_v4, dequantize_v4  # noqa: E402
 from hi2.hessian import HessianStats, inverse_factor  # noqa: E402
 from hi2.transform import rot_1d  # noqa: E402
 
-DEFAULT_MODEL = (
-    "/home/chenco_adm/.cache/huggingface/hub/"
-    "models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17"
-)
-DEFAULT_CALIB = "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib/calib.txt"
-DEFAULT_CALIB_DIR = Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib")
-
 
 def _eligible(model: torch.nn.Module) -> list[tuple[str, torch.nn.Linear]]:
     excl = re.compile(DEFAULT_EXCLUDE + r"|visual|mtp")
@@ -287,9 +280,9 @@ def _run_ptq_arm(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", type=Path, default=Path(DEFAULT_MODEL))
-    ap.add_argument("--calib", type=Path, default=Path(DEFAULT_CALIB))
-    ap.add_argument("--calib-dir", type=Path, default=DEFAULT_CALIB_DIR)
+    ap.add_argument("--model", type=Path, required=True)
+    ap.add_argument("--calib", type=Path, required=True)
+    ap.add_argument("--calib-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--save-best-ptq", type=Path, default=None)
     ap.add_argument("--device", default="cuda:0")

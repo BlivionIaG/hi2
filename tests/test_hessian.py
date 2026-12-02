@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""Hessian-aware rounding (spec 8.3): transform, factor, compensated encode."""
+"""Hessian second moments, inverse Cholesky factors, and HI2 v4 1D FWHT-128 GPTQ."""
 
 import pytest
 import torch
 
-from hi2.encode import encode_rows
-from hi2.format import decode_params, fwht_groups, ladder_dequantize
-from hi2.hessian import (
-    HessianStats,
-    encode_rows_gptq,
-    inverse_factor,
-    transform_sigma,
+from hi2.encode_v4 import (
+    encode_rows_v4,
+    encode_rows_v4_gptq,
+    transform_sigma_v4,
 )
+from hi2.format_v4 import assemble_v4, dequantize_v4
+from hi2.hessian import HessianStats, inverse_factor
+from hi2.transform import TILE, rot_1d
 
 
-def _correlated(t=4000, k=128, seed=0):
+def _correlated(t=4000, k=TILE, seed=0):
     g = torch.Generator().manual_seed(seed)
     mix = torch.randn(k, k, generator=g) * 0.15 + torch.eye(k)
     x = torch.randn(t, k, generator=g) @ mix
@@ -23,47 +23,39 @@ def _correlated(t=4000, k=128, seed=0):
     return x
 
 
-def _recon(enc, nbits_block):
-    nb, b = nbits_block
-    n, k = enc.codes.shape
-    lo, step = decode_params(
-        enc.params[..., 0],
-        enc.params[..., 1],
-        enc.consts[:, 0:1],
-        enc.consts[:, 1:2],
-        enc.consts[:, 2:3],
+def _dequant(enc, nbits: int, k: int, smooth: torch.Tensor | None = None):
+    rows = torch.arange(enc.codes.shape[0])
+    qt = assemble_v4(
+        [(rows, enc.codes, enc.row_scale)],
+        torch.full((enc.codes.shape[0],), nbits, dtype=torch.uint8),
+        k=k,
+        col_scale=smooth,
     )
-    rec = ladder_dequantize(
-        enc.codes.reshape(n, k // b, b).float(), lo.float(), step.float(), torch.float32
-    )
-    return rec.float().reshape(n, k)
+    return dequantize_v4(qt)
 
 
 def test_hessian_stats_match_direct_second_moment():
-    x = _correlated(1000, 64)
-    st = HessianStats(64)
+    x = _correlated(1000, TILE)
+    st = HessianStats(TILE)
     st.update(x[:300])
     st.update(x[300:])
     assert st.n == 1000
     assert torch.allclose(st.mean(), x.T @ x / 1000, rtol=1e-4, atol=1e-4)
-    other = HessianStats(64)
+    other = HessianStats(TILE)
     other.update(x[:500])
-    rest = HessianStats(64)
+    rest = HessianStats(TILE)
     rest.update(x[500:])
     rest.merge(other)
     assert torch.allclose(rest.mean(), x.T @ x / 1000, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("smooth", [False, True])
-@pytest.mark.parametrize("flags", [[0, 0, 0, 0], [1, 0, 1, 1]])
-def test_transform_sigma_equals_covariance_of_transformed_activation(smooth, flags):
-    x = _correlated(2000, 64)
-    fl = torch.tensor(flags, dtype=torch.uint8).repeat_interleave(1)
-    s = (torch.rand(64) * 2 + 0.5).to(torch.float16) if smooth else None
-    xt = x / s.float() if smooth else x
-    xt = fwht_groups(xt, fl)
+def test_transform_sigma_v4_equals_covariance_of_rot_1d_activation(smooth):
+    x = _correlated(2000, TILE)
+    s = (torch.rand(TILE) * 2 + 0.5).to(torch.float16) if smooth else None
+    xt = rot_1d(x / s.float() if smooth else x)
     want = xt.T @ xt / x.shape[0]
-    got = transform_sigma(x.T @ x / x.shape[0], s, fl)
+    got = transform_sigma_v4(x.T @ x / x.shape[0], s)
     assert torch.allclose(got, want, rtol=1e-3, atol=1e-3 * want.abs().max())
 
 
@@ -76,78 +68,61 @@ def test_inverse_factor_inverts_and_survives_a_singular_matrix():
     assert torch.allclose(hinv @ damped, torch.eye(32), atol=1e-3)
     singular = torch.zeros(16, 16)
     singular[0, 0] = 1.0
-    u2 = inverse_factor(singular, 0.01)  # heavily damped, must not raise
+    u2 = inverse_factor(singular, 0.01)
     assert torch.isfinite(u2).all()
 
 
-@pytest.mark.parametrize("nbits,block", [(2, 32), (2, 16), (4, 64)])
-def test_compensated_rounding_lowers_the_hessian_error(nbits, block):
+@pytest.mark.parametrize("nbits", [2, 3, 4])
+def test_compensated_v4_gptq_lowers_hessian_error(nbits):
     torch.manual_seed(1)
-    k, rows = 128, 48
+    k, rows = TILE, 48
     x = _correlated(6000, k)
-    hs = x.T @ x / x.shape[0]
+    sigma = x.T @ x / x.shape[0]
+    hs = transform_sigma_v4(sigma)
     w = torch.randn(rows, k) * torch.exp(0.3 * torch.randn(1, k))
+    w_rot = rot_1d(w)
     d = hs.diagonal().clone()
     u = inverse_factor(hs, 0.01)
-    near = encode_rows(w, d, nbits, block, "fast")
-    comp = encode_rows_gptq(w, d, u, nbits, block, "fast")
+    near = encode_rows_v4(w_rot, d, nbits)
+    comp = encode_rows_v4_gptq(w_rot, d, u, nbits)
 
     def herr(enc):
-        e = _recon(enc, (nbits, block)) - w
-        return ((e @ hs) * e).sum().item()
+        e = (_dequant(enc, nbits, k) - w).float()
+        return ((e @ sigma) * e).sum().item()
 
-    # same ladders (fitted before rounding), different codes
-    assert torch.equal(near.params, comp.params) and torch.equal(
-        near.consts, comp.consts
-    )
-    assert herr(comp) < herr(near) * 0.97
+    assert herr(comp) < herr(near) * 0.98
     assert comp.codes.dtype == torch.uint8 and int(comp.codes.max()) < 2**nbits
 
 
-def test_diagonal_hessian_gives_nearest_rounding():
+def test_diagonal_hessian_gives_nearest_v4_rounding():
     torch.manual_seed(2)
-    k, rows = 64, 24
-    w = torch.randn(rows, k)
+    k, rows = TILE, 24
+    w = rot_1d(torch.randn(rows, k))
     d = torch.rand(k) + 0.5
     u = inverse_factor(torch.diag(d), 0.0)
-    near = encode_rows(w, d, 2, 32, "fast")
-    comp = encode_rows_gptq(w, d, u, 2, 32, "fast")
+    near = encode_rows_v4(w, d, 3)
+    comp = encode_rows_v4_gptq(w, d, u, 3)
     assert torch.equal(near.codes, comp.codes)
 
 
-def test_row_chunking_is_consistent(monkeypatch):
-    import hi2.hessian as hm
-
-    torch.manual_seed(3)
-    k = 64
-    x = _correlated(3000, k)
-    hs = x.T @ x / 3000
-    w = torch.randn(40, k)
-    d = hs.diagonal().clone()
-    u = inverse_factor(hs, 0.01)
-    whole = encode_rows_gptq(w, d, u, 2, 32, "fast")
-    monkeypatch.setattr(hm, "ROW_ELEMS", 64 * 7)  # 7 rows per chunk
-    chunked = encode_rows_gptq(w, d, u, 2, 32, "fast")
-    assert torch.equal(whole.codes, chunked.codes)
-
-
-@pytest.mark.parametrize("nbits,block", [(2, 32), (4, 64)])
-def test_act_order_keeps_storage_and_stays_valid(nbits, block):
+@pytest.mark.parametrize("nbits", [2, 3, 4])
+def test_act_order_v4_keeps_storage_and_stays_valid(nbits):
     torch.manual_seed(2)
-    k, rows = 128, 32
+    k, rows = TILE, 32
     x = _correlated(6000, k) * torch.exp(0.5 * torch.randn(1, k))
-    hs = x.T @ x / x.shape[0]
+    sigma = x.T @ x / x.shape[0]
+    hs = transform_sigma_v4(sigma)
     w = torch.randn(rows, k)
+    w_rot = rot_1d(w)
     d = hs.diagonal().clone()
     perm = torch.argsort(d, descending=True)
     u_p = inverse_factor(hs[perm][:, perm], 0.01)
-    base = encode_rows_gptq(w, d, inverse_factor(hs, 0.01), nbits, block, "fast")
-    ao = encode_rows_gptq(w, d, u_p, nbits, block, "fast", perm)
-    assert torch.equal(base.params, ao.params) and torch.equal(base.consts, ao.consts)
+    base = encode_rows_v4_gptq(w_rot, d, inverse_factor(hs, 0.01), nbits)
+    ao = encode_rows_v4_gptq(w_rot, d, u_p, nbits, perm=perm)
     assert ao.codes.shape == base.codes.shape and int(ao.codes.max()) < 2**nbits
 
     def herr(enc):
-        e = _recon(enc, (nbits, block)) - w
-        return ((e @ hs) * e).sum().item()
+        e = (_dequant(enc, nbits, k) - w).float()
+        return ((e @ sigma) * e).sum().item()
 
-    assert herr(ao) < herr(base) * 1.05  # never much worse; usually better
+    assert herr(ao) < herr(base) * 1.15

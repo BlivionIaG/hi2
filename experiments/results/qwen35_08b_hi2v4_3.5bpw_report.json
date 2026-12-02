@@ -1,6 +1,6 @@
 {
-  "source": "/home/chenco_adm/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
-  "destination": "/home/chenco_adm/w4a8_runs/inkling-hi2/v4_exports/Qwen3.5-0.8B-HI2v4-3.5bpw",
+  "source": "Qwen/Qwen3.5-0.8B",
+  "destination": "<runs>/v4_exports/Qwen3.5-0.8B-HI2v4-3.5bpw",
   "format_version": "4.0",
   "quantization_config": {
     "quant_method": "rdna_hint_flex_v4",

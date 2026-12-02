@@ -127,36 +127,18 @@ of independence.
 
 ## Allocation and KLD targets
 
-For tensor `t`, row `r` and candidate `c`, let
-`e[t,r,c] = sensitivity[t] * candidate_sse[t,r,c] / tensor_energy[t]`
-(with the implementation's small-denominator guard). Define:
+For tensor `t`, row `r` and bit candidate `b` in `{2, 3, 4}`, HI2 v4.1 computes
+each row's SSE table in the `1D FWHT-128` domain and optionally scales it by
+Hessian diagonal sensitivity ([`encode_v4.py`](../hi2/encode_v4.py)). Global
+allocation under `--target-bpw` minimizes the total sensitivity-weighted squared
+error subject to the average bit budget across quantized rows.
 
-```text
-E(picks) = sum over tensors and rows of e[t,r,picks[t,r]]
-E_best   = sum over tensors and rows of min_c e[t,r,c]
-quality constraint: E(picks) <= R * E_best
-```
+Individual rows can receive 2, 3, or 4 bits depending on sensitivity and error
+reduction. The tables are an output-error proxy, not a KLD measurement, a
+per-row bound, or a guaranteed error bound after GPTQ/QAD.
 
-`--max-error-ratio R` searches for a low-bit allocation satisfying this **global**
-weighted budget ([allocator](../hi2/allocate.py)). Individual rows can exceed R
-times their own minimum while the sum meets the constraint. The ratio is
-dimensionless and relative to the allowed candidates; changing the candidates
-changes the floor. The tables are an output-error proxy, not a KLD measurement,
-a per-row bound, or a guaranteed error bound after GPTQ/QAD.
-
-The sensitivity probe normalizes measured relative KLD effects by their median.
-If that median is zero but positive effects exist, it uses the positive-effects
-median and keeps the configured floor for zero-signal units. An entirely
-zero-signal probe keeps neutral unit weights rather than dividing by zero.
-Zero measured sensitivity is not proof of losslessness.
-
-`--target-kld K` measures PTQ candidates on tuning text and fits/interpolates a
-ratio. The predicted KLD is not a measured score for the final checkpoint.
-An out-of-range target may remain unbracketed after extensions; inspect the
-reported tuning status and measured points, not just the selected ratio.
 QAD and final logit-KL training can improve one corpus and regress another.
-The historical [27B fast-recipe regression](qad.md) remains relevant.
-A completed final-KL phase is not a final quality result.
+A completed QAD or `--final-kl` phase is not a final quality result.
 
 Choose acceptance thresholds before inspecting the final corpus. Then measure
 the **published final artifact** on that untouched text with `hi2 quality`.

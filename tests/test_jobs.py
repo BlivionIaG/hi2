@@ -276,27 +276,22 @@ def faulted_job(store, tmp_path, monkeypatch):
 @pytest.fixture
 def source(tmp_path):
     import torch
-    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
 
     root = tmp_path / "model"
-    root.mkdir()
-    (root / "config.json").write_text(
-        json.dumps(
-            {
-                "model_type": "qwen2",
-                "hidden_size": 64,
-                "num_hidden_layers": 1,
-            }
-        )
+    config = LlamaConfig(
+        vocab_size=16,
+        hidden_size=128,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        tie_word_embeddings=False,
     )
-    save_file(
-        {
-            "model.layers.0.mlp.up_proj.weight": torch.randn(
-                64, 64, generator=torch.Generator().manual_seed(17)
-            )
-        },
-        root / "model.safetensors",
-    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        LlamaForCausalLM(config).eval().save_pretrained(root, safe_serialization=True)
     return root
 
 
@@ -306,13 +301,10 @@ def _recipe(source, root, **overrides):
         "dst": str(root / "output"),
         "workdir": str(root / "work"),
         "devices": ["cpu"],
-        "cfg": {
-            "effort": "fast",
-            "rotation": "off",
-            "rounding": "nearest",
-            "candidates": [[2, 32], [4, 32]],
-        },
-        "moe_layout": "per-expert",
+        "include": r"model\.layers\.0\.mlp\.up_proj\.weight$",
+        "qad": False,
+        "use_sensitivity": False,
+        "verify": False,
     }
     config.update(overrides)
     return {"schema_version": 1, "config": config}
@@ -331,8 +323,8 @@ def _assert_committed_quantization(store, job_id, recipe, final):
     assert manifest["run_id"] == published["run_id"]
     assert manifest["attempt_id"] == published["attempt_id"]
     assert final["result"] == manifest["result"] == published["result"]
-    assert final["result"]["feasible"] is True
-    assert final["result"]["avg_bpw"] > 0
+    assert final["result"]["quantized_layers"] == 1
+    assert final["result"]["actual_quant_bpw"] > 0
     validation = validate_checkpoint(output, log=lambda _: None)
     assert validation["checked"] == validation["expected"] == 1
     assert validation["coverage"] == 1
@@ -494,7 +486,8 @@ def test_precommit_cancellation_preserves_resumable_quantization(
     running = json.loads((work / "run.json").read_text())
     assert running["state"] == "running"
     assert {"phase": "encode", "status": "completed"} in running["phases"]
-    assert (work / "shards_done").exists()
+    assert (output / "model.safetensors").is_file()
+    assert (output / "hi2v4_report.json").is_file()
     assert (store.root / job_id / "run-binding.json").is_file()
     assert not (output / "hi2_run.json").exists()
     store.cancel(job_id)
@@ -508,7 +501,7 @@ def test_precommit_cancellation_preserves_resumable_quantization(
     assert interrupted["state"] == "interrupted"
     assert interrupted["run_id"] == running["run_id"]
     assert interrupted["attempt_id"] == running["attempt_id"]
-    assert (work / "shards_done").exists()
+    assert (output / "model.safetensors").is_file()
     resumed = store.submit("quantize", recipe, "resume-precommit")["job_id"]
     assert resumed != job_id
     _assert_committed_quantization(store, resumed, recipe, _terminal(store, resumed))
@@ -552,7 +545,7 @@ def test_precommit_orphan_cannot_adopt_later_same_recipe_foreground_success(
     published = json.loads((output / "hi2_run.json").read_text())
     assert later["state"] == published["state"] == "succeeded"
     assert later["run_id"] == original["run_id"]
-    assert result["feasible"] and result["avg_bpw"] > 0
+    assert result["quantized_layers"] == 1 and result["actual_quant_bpw"] > 0
     assert validate_checkpoint(output, log=lambda _: None)["coverage"] == 1
     reconnected = JobStore(store.root)
     if via_leases:
@@ -795,7 +788,7 @@ def test_quantization_survives_submitter_exit_and_closed_stdio(
     persisted = _row(store, job_id)
     assert persisted["worker_started_at"] is None
     assert persisted["idempotency_key"] == "detached"
-    assert json.loads(persisted["request"])["config"]["cfg"]["rounding"] == "nearest"
+    assert json.loads(persisted["request"])["config"]["qad"] is False
     store.cancel(blocker)
     assert _terminal(store, blocker)["state"] == "cancelled"
     # Do not call status until the supervisor has completed autonomously: status
@@ -808,8 +801,8 @@ def test_quantization_survives_submitter_exit_and_closed_stdio(
     result = reconnected.status(job_id)
     assert result["state"] == "succeeded", result
     assert result["returncode"] == 0 and result["error"] is None
-    assert result["result"]["feasible"] is True
-    assert result["result"]["avg_bpw"] > 0
+    assert result["result"]["quantized_layers"] == 1
+    assert result["result"]["actual_quant_bpw"] > 0
     work = Path(recipe["config"]["workdir"])
     output = Path(recipe["config"]["dst"])
     manifest = json.loads((work / "run.json").read_text())
@@ -1266,12 +1259,13 @@ def test_validation_exception_is_durable_failure_not_success(store, tmp_path):
     artifact = tmp_path / "invalid"
     artifact.mkdir()
     (artifact / "config.json").write_text("{}")
+    (artifact / "hi2v4_report.json").write_text(json.dumps({"quantized_layers": 1}))
     job_id = store.submit("validate", {"path": str(artifact)}, "invalid")["job_id"]
     final = _terminal(store, job_id)
     assert final["state"] == "failed" and final["returncode"] == 1
     assert final["result"] is None
     assert final["error"]["type"] == "ValueError"
-    assert "unsupported HI2" in final["error"]["message"]
+    assert "unsupported quant_method" in final["error"]["message"]
     assert JobStore(store.root).status(job_id)["error"] == final["error"]
     assert store.cancel(job_id)["cancellation"] == "already_finished"
 
@@ -1288,8 +1282,8 @@ def quantized_model(tmp_path_factory):
     source = root / "source"
     config = LlamaConfig(
         vocab_size=16,
-        hidden_size=64,
-        intermediate_size=64,
+        hidden_size=128,
+        intermediate_size=128,
         num_hidden_layers=1,
         num_attention_heads=4,
         num_key_value_heads=2,

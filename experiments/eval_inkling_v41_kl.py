@@ -18,6 +18,7 @@ import collections
 import copy
 import hashlib
 import json
+import os
 import resource
 import sys
 import time
@@ -26,23 +27,153 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from experiments.inkling_kl_eval import (
-    METRICS,
-    fingerprint,
-    kl_stats,
-    load_eval_set,
-    sha256_array,
-    summarize,
-)
 from hi2 import looped
 from hi2.executor import Executor
-from hi2.finalkl import _logits_fn
 from hi2.format_v4 import HI2V4Checkpoint, dequantize_v4
 from hi2.inkling_source import InklingSource
 from hi2.moe import ExpertMLP, UnfusedExperts
-from hi2.pipeline import RunConfig, _load_model
 from hi2.qad_looped_v4 import apply_continuous_delta_v4, load_delta_overlays_v4
+from hi2.qad_v4 import _logits_fn
 from hi2.runtime import atomic_torch_save
+
+METRICS = ("kl", "top1", "ear", "nll_teacher", "nll_student")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_array(a: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(a, dtype=np.int32).tobytes()).hexdigest()
+
+
+def fingerprint(src: Path, ids: np.ndarray, dtype: str) -> str:
+    h = hashlib.sha256()
+    h.update((src / "config.json").read_bytes())
+    for f in sorted(src.glob("*.safetensors")):
+        h.update(f"{f.name}:{f.stat().st_size}".encode())
+    h.update(sha256_array(ids).encode())
+    h.update(f"{ids.shape}:{dtype}".encode())
+    return h.hexdigest()
+
+
+@torch.no_grad()
+def kl_stats(
+    lm, hs, ht, ids, device=None, chunk: int = 256, lm_student=None
+) -> dict[str, torch.Tensor]:
+    n, t, _ = hs.shape
+    out = {k: torch.zeros(n, dtype=torch.float64) for k in METRICS}
+    for i in range(n):
+        tot = dict.fromkeys(METRICS, 0.0)
+        for s in range(0, t, chunk):
+            a, b = hs[i, s : s + chunk], ht[i, s : s + chunk]
+            if device is not None:
+                a, b = a.to(device), b.to(device)
+            lt = torch.log_softmax(lm(b).float(), -1)
+            ls = torch.log_softmax(
+                (lm if lm_student is None else lm_student)(a).float(), -1
+            )
+            p = lt.exp()
+            tot["kl"] += (p * (lt - ls)).sum().item()
+            tot["top1"] += (lt.argmax(-1) == ls.argmax(-1)).sum().item()
+            tot["ear"] += torch.minimum(p, ls.exp()).sum().item()
+            tgt = ids[i, s + 1 : s + chunk + 1].to(lt.device)
+            m = tgt.numel()
+            if m:
+                tot["nll_teacher"] -= lt[:m].gather(1, tgt[:, None]).sum().item()
+                tot["nll_student"] -= ls[:m].gather(1, tgt[:, None]).sum().item()
+        for k in METRICS:
+            out[k][i] = tot[k] / (max(t - 1, 1) if k.startswith("nll") else t)
+    return out
+
+
+def summarize(stats: dict[str, torch.Tensor]) -> dict:
+    kl = stats["kl"]
+    n = len(kl)
+    sem = float(kl.std(unbiased=True) / n**0.5) if n > 1 else None
+    d_nll = float((stats["nll_student"] - stats["nll_teacher"]).mean())
+    return {
+        "windows": n,
+        "kl_mean": float(kl.mean()),
+        "kl_sem": sem,
+        "kl_median_window": float(kl.median()),
+        "kl_max_window": float(kl.max()),
+        "top1_agreement": float(stats["top1"].mean()),
+        "expected_acceptance": float(stats["ear"].mean()),
+        "nll_teacher": float(stats["nll_teacher"].mean()),
+        "nll_student": float(stats["nll_student"].mean()),
+        "delta_nll": d_nll,
+        "ppl_ratio": float(np.exp(d_nll)),
+        "kl_per_window": [float(x) for x in kl],
+    }
+
+
+def load_eval_set(
+    root: Path, split: str = "heldout", limit: int = 0
+) -> list[tuple[str, np.ndarray, dict]]:
+    mpath = root / "manifest.json"
+    if not mpath.exists():
+        raise SystemExit(f"{mpath}: missing (a directory eval set needs manifest.json)")
+    manifest = json.loads(mpath.read_text())
+    if manifest.get("schema") != "hi2.inkling-calib-v2/1":
+        raise SystemExit(f"{mpath}: schema {manifest.get('schema')!r} is not v2")
+    if manifest.get("ok") is not True or not isinstance(manifest.get("gates"), dict):
+        raise SystemExit(f"{mpath}: manifest failed gates or lacks gates")
+    entries = []
+    for name, info in sorted(manifest.get("files", {}).items()):
+        if not name.startswith(f"{split}_"):
+            continue
+        key = name[len(split) + 1 : -len("_ids.npy")]
+        path = root / name
+        if path.stat().st_size != info["bytes"] or sha256_file(path) != info["sha256"]:
+            raise SystemExit(f"{name}: sha256/size differ from manifest")
+        ids = np.load(path)
+        if limit:
+            ids = ids[:limit]
+        entries.append(
+            (
+                key,
+                ids,
+                {
+                    "category": info["category"],
+                    "language": info["language"],
+                    "length": int(ids.shape[1]),
+                    "file": name,
+                },
+            )
+        )
+    if not entries:
+        raise SystemExit(f"{root}: no {split} files in manifest")
+    return entries
+
+
+def _load_inkling_model(src_dir: Path, compute_dtype: str = "float32", log=print):
+    from transformers import AutoModelForCausalLM
+
+    from hi2.checkpoint import make_resolver, source_map
+    from hi2.evalq import _attach_mmap_ngram, _shrink_ngram_embedding
+    from hi2.inkling_source import register_auto_class
+    from hi2.moe import check_unfused, unfuse_experts
+
+    register_auto_class(src_dir)
+    if os.environ.get("HI2_NGRAM_MMAP"):
+        _shrink_ngram_embedding(log)
+    model = AutoModelForCausalLM.from_pretrained(
+        src_dir,
+        dtype=getattr(torch, compute_dtype),
+        low_cpu_mem_usage=True,
+        trust_remote_code=False,
+        ignore_mismatched_sizes=True,
+    ).eval()
+    _attach_mmap_ngram(model, log)
+    if unfuse_experts(model):
+        check_unfused(model, src_dir, make_resolver(source_map(src_dir)), log)
+    return model
+
 
 BASELINE_V32_PTQ = {
     "name": "v3.2 PTQ (bpw3.5-union)",
@@ -299,14 +430,7 @@ def eval_inkling_v41_set(
         InklingSource(src_dir, device=decode_dev) as src,
     ):
         ex = Executor(list(devices))
-        rc = RunConfig(
-            src=src_dir,
-            dst=out_path.parent / "unused",
-            workdir=out_path.parent / "work-unused",
-            compute_dtype=compute_dtype,
-            devices=list(devices),
-        )
-        model = _load_model(rc, log)
+        model = _load_inkling_model(src_dir, compute_dtype, log)
         lm = _logits_fn(model)
         if head_dev is not None:
             lm = copy.deepcopy(lm).to(head_dev)
@@ -449,14 +573,7 @@ def eval_inkling_v41(
         InklingSource(src_dir, device=decode_dev) as src,
     ):
         ex = Executor(devices)
-        rc = RunConfig(
-            src=src_dir,
-            dst=out_path.parent / "unused",
-            workdir=out_path.parent / "work-unused",
-            compute_dtype=compute_dtype,
-            devices=devices,
-        )
-        model = _load_model(rc, log)
+        model = _load_inkling_model(src_dir, compute_dtype, log)
         experts = _ExpertsV4(
             model, src, ck, decode_dev, deltas=deltas, dense_norms=dense_norms
         )
@@ -520,9 +637,7 @@ def eval_inkling_v41(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument(
-        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
-    )
+    ap.add_argument("--src", type=Path, required=True)
     ap.add_argument("--dst", type=Path, required=True)
     ap.add_argument(
         "--delta-dir",
@@ -530,16 +645,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional layer*.delta.pt directory to overlay on --dst",
     )
-    ap.add_argument(
-        "--teacher-dir",
-        type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/teacher"),
-    )
-    ap.add_argument(
-        "--calib-dir",
-        type=Path,
-        default=Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib"),
-    )
+    ap.add_argument("--teacher-dir", type=Path, default=None)
+    ap.add_argument("--calib-dir", type=Path, default=None)
     ap.add_argument("--eval-set-dir", type=Path, default=None)
     ap.add_argument(
         "--eval-split", choices=("heldout", "calib", "ood"), default="heldout"
@@ -572,6 +679,10 @@ def main(argv: list[str] | None = None) -> int:
             delta_dir=args.delta_dir,
         )
     else:
+        if args.teacher_dir is None or args.calib_dir is None:
+            raise SystemExit(
+                "--teacher-dir and --calib-dir are required unless --eval-set-dir is given"
+            )
         eval_inkling_v41(
             src_dir=args.src,
             dst_dir=args.dst,

@@ -450,10 +450,10 @@ def cli_model(local_tokenizer, tmp_path_factory):
     source = tmp_path_factory.mktemp("cli-model") / "model"
     config = LlamaConfig(
         vocab_size=256,
-        hidden_size=64,
+        hidden_size=128,
         intermediate_size=128,
         num_hidden_layers=1,
-        num_attention_heads=2,
+        num_attention_heads=4,
         num_key_value_heads=2,
         max_position_embeddings=2048,
     )
@@ -472,19 +472,11 @@ def _ptq_args(source, dst):
         "--devices",
         "cpu",
         "--no-qad",
+        "--no-sensitivity",
+        "--no-verify",
         "--no-cache",
-        "--effort",
-        "fast",
-        "--rounding",
-        "nearest",
-        "--rotation",
-        "off",
         "--bits",
         "4",
-        "--blocks",
-        "64",
-        "--moe-layout",
-        "per-expert",
         "--include",
         r"^model\.layers\.0\.mlp\.down_proj\.weight$",
     ]
@@ -494,8 +486,8 @@ def test_cpu_quantize_logs_are_separate_and_size_keeps_human_table(cli_model, tm
     dst = tmp_path / "quantized"
     proc = _cli(*_ptq_args(cli_model, dst), "--json")
     result = _result(proc)
-    assert result["allocation_bpw"] > 0
-    assert (dst / "hi2_report.json").is_file()
+    assert result["actual_quant_bpw"] > 0
+    assert (dst / "hi2v4_report.json").is_file()
     assert {"kind": "checkpoint", "path": str(dst)} in result["artifacts"]
     size = _result(_cli("size", dst, "--json"))
     assert size["tensor_bytes"] > 0
@@ -506,107 +498,32 @@ def test_cpu_quantize_logs_are_separate_and_size_keeps_human_table(cli_model, tm
     assert verified["checked"] > 0
 
 
-def test_cancelled_concurrent_tuning_runs_only_cleanup_owned_scratch(
-    cli_model, tmp_path
-):
-    import signal
-    from concurrent.futures import ThreadPoolExecutor
-
-    dst = tmp_path / "final"
-    old_trial = tmp_path / "final-tune-r2"
-    old_trial.mkdir()
-    sentinel = old_trial / "unrelated.txt"
-    sentinel.write_text("must survive both tuning runs", encoding="utf-8")
-    work = tmp_path / "caller-work"
-    work.mkdir()
-    work_sentinel = tmp_path / "caller-work-state.txt"
-    work_sentinel.write_text("caller owns this directory", encoding="utf-8")
-    calib, held = tmp_path / "calib.txt", tmp_path / "tuning.txt"
-    calib.write_text("word1 word2 word3 word4 " * 32, encoding="utf-8")
-    held.write_text("word5 word6 " * 8192, encoding="utf-8")
-    args = [
-        *_ptq_args(cli_model, dst),
-        "--workdir",
-        work,
-        "--calib",
-        calib,
-        "--calib-samples",
-        "2",
-        "--seq-len",
-        "16",
-        "--target-kld",
-        "0.01",
-        "--tune-ratios",
-        "2,4",
-        "--eval-text",
-        held,
-        "--eval-device",
-        "cpu",
-        "--json",
-    ]
-    # Interrupt real overlapping trial encodes, after their progress announces encoding.
-    processes = [
-        subprocess.Popen(
-            _command(*args),
-            cwd=ROOT,
-            env=_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+def test_quantize_v4_alias_plans_same_schema_dry_run(cli_model, tmp_path):
+    q1 = _result(
+        _cli(
+            "quantize",
+            cli_model,
+            tmp_path / "a",
+            "--devices",
+            "cpu",
+            "--dry-run",
+            "--json",
         )
-        for _ in range(2)
-    ]
-
-    def interrupt_encoding(process):
-        diagnostics = []
-        for line in process.stderr:
-            diagnostics.append(line)
-            if "phase 3:" in line:
-                process.send_signal(signal.SIGINT)
-                break
-        stdout, stderr = process.communicate(timeout=180)
-        return subprocess.CompletedProcess(
-            process.args, process.returncode, stdout, "".join(diagnostics) + stderr
+    )
+    q2 = _result(
+        _cli(
+            "quantize-v4",
+            cli_model,
+            tmp_path / "b",
+            "--devices",
+            "cpu",
+            "--dry-run",
+            "--json",
         )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(interrupt_encoding, process) for process in processes]
-        try:
-            completed = [future.result(timeout=180) for future in futures]
-        finally:
-            for process in processes:
-                if process.poll() is None:
-                    process.kill()
-    workspaces, reports = set(), set()
-    for proc in completed:
-        result = _result(proc, status="interrupted", code=130)
-        assert result["error"]["category"] == "interrupted"
-        report = Path(
-            next(
-                a["path"]
-                for a in result["artifacts"]
-                if a["kind"] == "tune_diagnostics"
-            )
-        )
-        diagnostic = json.loads(report.read_text())
-        assert diagnostic["status"] == "interrupted"
-        assert (
-            diagnostic["trials"] and diagnostic["trials"][-1]["status"] == "interrupted"
-        )
-        workspace = Path(diagnostic["workspace"])
-        assert workspace.parent == dst.parent
-        assert not workspace.exists()
-        assert all(not Path(trial["path"]).exists() for trial in diagnostic["trials"])
-        assert report.is_file() and report.parent == dst.parent
-        workspaces.add(workspace)
-        reports.add(report)
-    assert len(workspaces) == len(reports) == 2
-    assert sentinel.read_text() == "must survive both tuning runs"
-    assert list(old_trial.iterdir()) == [sentinel]
-    assert work_sentinel.read_text() == "caller owns this directory"
-    assert list(work.iterdir()) == []
-    assert not dst.exists()
-    assert not list(tmp_path.glob(".final-tune-*"))
+    )
+    assert q1["format_version"] == q2["format_version"] == "4.1"
+    assert q1["layers"] == q2["layers"]
+    assert q1["config"]["codebook"] == q2["config"]["codebook"] == "gauss_lm"
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -615,64 +532,37 @@ def test_calibrated_cli_runs_qad_by_default_and_honors_no_qad(
 ):
     calibration = tmp_path / "calibration.txt"
     calibration.write_text(" ".join(f"word{i % 20}" for i in range(128)))
-    qad = tmp_path / "qad.json"
-    qad.write_text(
-        json.dumps(
-            {
-                "steps": 4,
-                "samples": 2,
-                "val": 1,
-                "batch": 1,
-                "min_steps": 1,
-                "eval_every": 1,
-                "min_gain": 0,
-                "sampling": "head",
-                "final_kl": 0,
-            }
-        )
-    )
     output, work = tmp_path / "output", tmp_path / "work"
     args = _ptq_args(cli_model, output)
     if not disabled:
         args.remove("--no-qad")
-    _result(
+    res = _result(
         _cli(
             *args,
             "--workdir",
             work,
             "--calib",
             calibration,
-            "--calib-samples",
+            "--calib-seqs",
             "2",
             "--seq-len",
             "16",
-            "--sens-seqs",
+            "--qad-steps",
+            "4",
+            "--qad-batch",
             "1",
-            "--sens-len",
-            "16",
-            "--qad-config",
-            qad,
-            "--qad-budget",
-            "0.25",
+            "--qad-val",
+            "1",
             "--json",
         )
     )
     manifest = json.loads((work / "run.json").read_text())
-    completed = [
-        event for event in manifest["phases"] if event["status"] == "completed"
-    ]
-    phases = {event["phase"] for event in completed}
+    report = json.loads((output / "hi2v4_report.json").read_text())
     assert manifest["state"] == "succeeded"
-    assert {"calibration", "encode", "validation"} <= phases
+    assert res["format_version"] == "4.1"
     if disabled:
-        assert "qad" not in phases and "sensitivity" not in phases
-        assert not (work / "qad").exists()
+        assert report["quantization_config"]["qad"] is False
+        assert "qad" not in report
     else:
-        assert {"qad", "sensitivity"} <= phases
-        assert (work / "qad" / "layer000.pt").is_file()
-        # The adaptive budget gives the first layer 2x its nominal share:
-        # two actual optimizer steps here, rather than the unbudgeted four.
-        layer_events = [
-            event for event in completed if event["phase"] == "qad" and "layer" in event
-        ]
-        assert [event["step"] for event in layer_events] == [2]
+        assert report["quantization_config"]["qad"] is True
+        assert report["qad"]["enabled"] is True

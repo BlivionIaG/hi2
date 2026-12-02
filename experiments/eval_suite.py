@@ -14,9 +14,8 @@ Scores stock (unquantized) and quantized candidates across three controlled axes
 
 Supports uniform loading of:
   - unquantized HF stock directories (``bf16`` weights cast to ``--eval-dtype``)
-  - HI2 v4.0 safetensors checkpoints (``hi2v4_*``)
-  - HI2 v3.2 safetensors checkpoints (``hi2_*``)
-  - QAD workdirs (``final_kl.pt`` or ``qad/layer*.pt`` for both v3.2 and v4.0)
+  - HI2 v4.x safetensors checkpoints (``hi2v4_*``)
+  - QAD workdirs (``final_kl.pt`` or ``qad_v4/layer*.pt``)
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ import gc
 import hashlib
 import json
 import math
+import os
 import statistics
 import subprocess
 import sys
@@ -43,9 +43,7 @@ import torch.nn.functional as F  # noqa: E402
 from safetensors import safe_open  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
 
-from hi2.checkpoint import FIELDS as FIELDS_V32  # noqa: E402
-from hi2.checkpoint import from_tensors, make_resolver, weight_map  # noqa: E402
-from hi2.format import HI2Tensor, dequantize, tensor_bpw  # noqa: E402
+from hi2.checkpoint import make_resolver, weight_map  # noqa: E402
 from hi2.format_v4 import (  # noqa: E402
     TENSOR_PREFIX_V4,
     HI2V4Tensor,
@@ -56,11 +54,16 @@ from hi2.format_v4 import (  # noqa: E402
 )
 
 SUITE_VERSION = "1.0"
-DEFAULT_CALIB_DIR = Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/calib")
-DEFAULT_TEXT_SETS = (
-    ("wiki", DEFAULT_CALIB_DIR / "heldout_wiki.txt", 8),
-    ("mixed", DEFAULT_CALIB_DIR / "heldout_mixed.txt", 16),
-    ("pydocs", DEFAULT_CALIB_DIR / "heldout_pydocs.txt", 8),
+_ENV_CALIB_DIR = os.environ.get("HI2_CALIB_DIR")
+DEFAULT_CALIB_DIR = Path(_ENV_CALIB_DIR) if _ENV_CALIB_DIR else None
+DEFAULT_TEXT_SETS: tuple[tuple[str, Path, int], ...] = (
+    (
+        ("wiki", DEFAULT_CALIB_DIR / "heldout_wiki.txt", 8),
+        ("mixed", DEFAULT_CALIB_DIR / "heldout_mixed.txt", 16),
+        ("pydocs", DEFAULT_CALIB_DIR / "heldout_pydocs.txt", 8),
+    )
+    if DEFAULT_CALIB_DIR is not None
+    else ()
 )
 
 CODE_TASKS: tuple[dict[str, str], ...] = (
@@ -291,16 +294,7 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def _tensor_nbytes_v32(t: HI2Tensor) -> int:
-    total = sum(
-        getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V32
-    )
-    if t.col_scale is not None:
-        total += t.col_scale.numel() * t.col_scale.element_size()
-    return int(total)
-
-
-def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
+def _summarize_quant_dict(qmap: dict[str, HI2V4Tensor]) -> dict:
     if not qmap:
         return {
             "modeled_bpw": 16.0,
@@ -317,12 +311,8 @@ def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
         r, k = t.shape
         total_w += r * k
         tot_rows += r
-        if isinstance(t, HI2V4Tensor):
-            modeled_bits += tensor_bpw_v4(t) * (r * k)
-            total_bytes += tensor_nbytes_v4(t)
-        else:
-            modeled_bits += tensor_bpw(t) * (r * k)
-            total_bytes += _tensor_nbytes_v32(t)
+        modeled_bits += tensor_bpw_v4(t) * (r * k)
+        total_bytes += tensor_nbytes_v4(t)
         for nb in sorted(set(t.row_nbits.tolist())):
             nb_counts[int(nb)] = nb_counts.get(int(nb), 0) + int(
                 (t.row_nbits == nb).sum()
@@ -339,19 +329,19 @@ def _summarize_quant_dict(qmap: dict[str, HI2Tensor | HI2V4Tensor]) -> dict:
 
 def load_workdir_overlay(
     workdir: Path,
-) -> tuple[dict[str, HI2Tensor | HI2V4Tensor], dict[str, torch.Tensor]]:
-    """Load quantized tensors and trained norms from ``final_kl.pt`` or ``qad/layer*.pt``."""
+) -> tuple[dict[str, HI2V4Tensor], dict[str, torch.Tensor]]:
+    """Load quantized tensors and trained norms from ``final_kl.pt`` or ``qad_v4/layer*.pt``."""
     workdir = Path(workdir)
     fk = workdir / "final_kl.pt"
     if fk.exists():
         rec = torch.load(fk, weights_only=False)
         return dict(rec.get("tensors", {})), dict(rec.get("dense", {}))
-    qad_dir = workdir / "qad" if (workdir / "qad").is_dir() else workdir / "qad_v4"
+    qad_dir = workdir / "qad_v4" if (workdir / "qad_v4").is_dir() else workdir / "qad"
     if not qad_dir.is_dir():
         raise FileNotFoundError(
-            f"{workdir}: no final_kl.pt and no qad/ or qad_v4/ directory"
+            f"{workdir}: no final_kl.pt and no qad_v4/ or qad/ directory"
         )
-    tensors: dict[str, HI2Tensor | HI2V4Tensor] = {}
+    tensors: dict[str, HI2V4Tensor] = {}
     dense: dict[str, torch.Tensor] = {}
     for layer_file in sorted(qad_dir.glob("layer*.pt")):
         rec = torch.load(layer_file, weights_only=False)
@@ -371,18 +361,14 @@ def load_workdir_overlay(
 
 def _load_safetensors_dir(
     ckpt_dir: Path,
-) -> tuple[str, dict[str, HI2Tensor | HI2V4Tensor]]:
+) -> tuple[str, dict[str, HI2V4Tensor]]:
     cfg = json.loads((ckpt_dir / "config.json").read_text())
     qcfg = cfg.get("quantization_config", {})
     wmap = weight_map(ckpt_dir)
     all_keys = set(wmap)
     v4_suffix = f".{TENSOR_PREFIX_V4}codes"
-    v32_suffix = ".hi2_codes"
     v4_bases = sorted(k[: -len(v4_suffix)] for k in all_keys if k.endswith(v4_suffix))
-    v32_bases = sorted(
-        k[: -len(v32_suffix)] for k in all_keys if k.endswith(v32_suffix)
-    )
-    if not v4_bases and not v32_bases:
+    if not v4_bases:
         return "stock", {}
 
     by_shard: dict[str, list[str]] = {}
@@ -396,19 +382,14 @@ def _load_safetensors_dir(
                 if ".hi2" in k:
                     raw[k] = f.get_tensor(k)
 
-    qmap: dict[str, HI2Tensor | HI2V4Tensor] = {}
-    if v4_bases:
-        codebook = qcfg.get("codebook", "gauss_lm")
-        col_seed = int(qcfg.get("col_seed", 0x12345678))
-        for base in v4_bases:
-            qmap[base + ".weight"] = from_tensors_v4(
-                raw, base, codebook=codebook, col_seed=col_seed
-            )
-        return "hi2v4", qmap
-
-    for base in v32_bases:
-        qmap[base + ".weight"] = from_tensors(raw, base)
-    return "hi2v32", qmap
+    qmap: dict[str, HI2V4Tensor] = {}
+    codebook = qcfg.get("codebook", "gauss_lm")
+    col_seed = int(qcfg.get("col_seed", 0x12345678))
+    for base in v4_bases:
+        qmap[base + ".weight"] = from_tensors_v4(
+            raw, base, codebook=codebook, col_seed=col_seed
+        )
+    return "hi2v4", qmap
 
 
 def load_model_for_eval(
@@ -416,7 +397,7 @@ def load_model_for_eval(
     candidate: Path | None,
     eval_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.nn.Module, dict]:
-    """Load stock or quantized model (HI2 v4.0, HI2 v3.2, or QAD workdir) into CPU RAM."""
+    """Load stock or quantized model (HI2 v4.x or QAD workdir) into CPU RAM."""
     src_dir = Path(src_dir)
     if candidate is None or Path(candidate).resolve() == src_dir.resolve():
         model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=eval_dtype)
@@ -426,20 +407,16 @@ def load_model_for_eval(
     candidate = Path(candidate)
     if (
         (candidate / "final_kl.pt").exists()
-        or (candidate / "qad").is_dir()
         or (candidate / "qad_v4").is_dir()
+        or (candidate / "qad").is_dir()
     ):
         qmap, dense = load_workdir_overlay(candidate)
-        fmt = (
-            "workdir_v4"
-            if any(isinstance(t, HI2V4Tensor) for t in qmap.values())
-            else "workdir_v32"
-        )
+        fmt = "workdir_v4"
         model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=eval_dtype)
     else:
         fmt, qmap = _load_safetensors_dir(candidate)
         dense = {}
-        ckpt_for_nonquant = candidate if fmt in ("hi2v4", "hi2v32") else src_dir
+        ckpt_for_nonquant = candidate if fmt == "hi2v4" else src_dir
         model = AutoModelForCausalLM.from_pretrained(
             ckpt_for_nonquant, dtype=eval_dtype
         )
@@ -452,13 +429,9 @@ def load_model_for_eval(
                 if isinstance(mod, torch.nn.Linear):
                     ck = resolve(f"{mod_name}.weight") or f"{mod_name}.weight"
                     if ck in qmap:
-                        qt = qmap[ck]
-                        w = (
-                            dequantize_v4(qt)
-                            if isinstance(qt, HI2V4Tensor)
-                            else dequantize(qt)
+                        mod.weight.data.copy_(
+                            dequantize_v4(qmap[ck]).to(mod.weight.dtype)
                         )
-                        mod.weight.data.copy_(w.to(mod.weight.dtype))
     if dense:
         with torch.no_grad():
             for p_name, val in dense.items():

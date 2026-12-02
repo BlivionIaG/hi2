@@ -36,7 +36,7 @@ def test_bytes_add_up_to_the_tensors_on_disk(tmp_path):
     rep = size_report(d)
     on_disk = _tensor_bytes(d)
     assert rep["tensor_bytes"] == sum(on_disk.values())
-    hi2 = sum(v for k, v in on_disk.items() if ".hi2_" in k)
+    hi2 = sum(v for k, v in on_disk.items() if ".hi2v4_" in k)
     assert rep["linears"]["bytes"] == hi2
     assert sum(rep["linears"]["by_field"].values()) == hi2
     assert set(rep["linears"]["by_field"]) == set(GROUPS)
@@ -48,11 +48,11 @@ def test_weight_counts_and_precision_shares(tmp_path):
     d = tmp_path / "pe"
     _write_per_expert(d, layers=2, experts=4)
     rep = size_report(d)
-    # per layer: 4 experts x (gate 64x128, up 64x128, down 128x64) + q_proj 32x128
-    per_layer = 4 * (64 * 128 + 64 * 128 + 128 * 64) + 32 * 128
+    # per layer: 4 experts x (gate 64x128, up 64x128, down 128x128) + q_proj 32x128
+    per_layer = 4 * (64 * 128 + 64 * 128 + 128 * 128) + 32 * 128
     assert rep["linears"]["weights"] == 2 * per_layer
     share = rep["linears"]["precision_share"]
-    assert set(share) <= {"INT2", "INT4", "INT8"}
+    assert set(share) <= {"INT2", "INT3", "INT4"}
     assert sum(share.values()) == pytest.approx(1.0)
     lin = rep["linears"]
     assert lin["bpw"] == pytest.approx(8 * lin["bytes"] / lin["weights"])
@@ -67,11 +67,13 @@ def test_stacked_layout_counts_the_same_weights(tmp_path):
     assert b["layout"] == "stacked"
     assert a["linears"]["weights"] == b["linears"]["weights"]
     assert a["linears"]["precision_share"] == b["linears"]["precision_share"]
-    for g in ("codes", "block parameters", "row constants"):
+    for g in ("codes", "row constants"):
         assert a["linears"]["by_field"][g] == b["linears"]["by_field"][g]
-    # a stack keeps one smoothing vector for gate and up, and fewer offsets
-    for g in ("smoothing vector", "row index"):
-        assert b["linears"]["by_field"][g] <= a["linears"]["by_field"][g]
+    # a stack keeps one smoothing vector per expert across gate and up
+    assert (
+        b["linears"]["by_field"]["smoothing vector"]
+        < a["linears"]["by_field"]["smoothing vector"]
+    )
     assert b["linears"]["bytes"] < a["linears"]["bytes"]
     assert b["tensor_bytes"] == sum(_tensor_bytes(s).values())
 

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""CPU probes with real encoding, model forwards, and measured KL effects."""
+"""CPU tests for placement planning and HI2 v4 Hessian sensitivity probing."""
 
-from dataclasses import replace
+import json
 
 import pytest
 import torch
@@ -12,165 +12,80 @@ from transformers import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutput
 
 from hi2 import sensitivity
-from hi2.calibrate import Config, build_table, encode_with_picks
-from hi2.executor import Executor
-from hi2.format import dequantize
+from hi2.encode_v4 import TensorTableV4, encode_rows_v4, probe_sensitivity_v4
+from hi2.hessian import HessianStats
 
 
-class _ParallelClassifier(nn.Module):
-    """Identical projections with independently controlled influence on logits.
-
-    Centering each projection on its original output makes the reference uniform.
-    A zero gain is an unused branch, not an exactly representable weight matrix.
-    """
-
-    def __init__(self, weight, features, gains):
+class _TwoBranchLM(nn.Module):
+    def __init__(self, hidden: int = 128):
         super().__init__()
-        self.config = PretrainedConfig(vocab_size=2)
-        self.projections = nn.ModuleList(
-            nn.Linear(weight.shape[1], weight.shape[0], bias=False) for _ in gains
-        )
+        self.config = PretrainedConfig(vocab_size=32)
+        self.emb = nn.Embedding(32, hidden)
+        self.strong = nn.Linear(hidden, 32, bias=False)
+        self.weak = nn.Linear(hidden, 32, bias=False)
         with torch.no_grad():
-            for projection in self.projections:
-                projection.weight.copy_(weight)
-        self.register_buffer("features", features)
-        self.register_buffer("baseline", features @ weight.T)
-        self.gains = gains
+            self.strong.weight.copy_(torch.randn(32, hidden) * 0.4)
+            self.weak.weight.copy_(torch.randn(32, hidden) * 0.01)
 
-    def forward(self, ids):
-        features = self.features[ids]
-        baseline = self.baseline[ids]
-        logits = torch.zeros_like(baseline)
-        for projection, gain in zip(self.projections, self.gains):
-            logits = logits + gain * (projection(features) - baseline)
-        return CausalLMOutput(logits=logits)
+    def forward(self, ids, **_kw):
+        x = self.emb(ids)
+        return CausalLMOutput(logits=self.strong(x) + 1e-3 * self.weak(x))
 
 
-@pytest.fixture
-def numerical_probe(tmp_path, monkeypatch):
-    cfg = Config(
-        candidates=[(2, 32)],
-        rotation="off",
-        smooth=0,
-        rounding="nearest",
-        effort="fast",
+def test_plan_placement_tiers():
+    assert sensitivity.plan_placement(400, 1000, 1) == "single"
+    assert sensitivity.plan_placement(700, 1000, 2) == "shard"
+    assert sensitivity.plan_placement(1800, 1000, 2, host_bytes=4000) == "host_shard"
+    with pytest.raises(SystemExit):
+        sensitivity.plan_placement(5000, 1000, 2, host_bytes=1000)
+
+
+def test_fp32_weight_bytes_reads_config_and_shards(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"torch_dtype": "bfloat16"}))
+    save_file(
+        {"w": torch.zeros(16, 128, dtype=torch.bfloat16)},
+        str(tmp_path / "a.safetensors"),
     )
-    ex = Executor("cpu")
-    weight = torch.stack((torch.linspace(-1, 1, 64), torch.zeros(64)))
-    table = build_table("projection.weight", weight, None, cfg, ex)
-    encoded = encode_with_picks(
-        weight, None, table, torch.zeros(2, dtype=torch.long), cfg, ex
-    )
-    residual = dequantize(encoded)[0] - weight[0]
-    assert residual.square().sum() > 0
-    assert table.sse.sum() > 0
-    # A quantized branch shifts the two logits apart by its gain. This keeps the
-    # KL signal well above fp16 reference-log-prob rounding without mocking it.
-    feature = residual / residual.square().sum()
-    features = torch.stack((feature, -feature)).to(weight.dtype)
-    ids = torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0]])
-    created = 0
-
-    def make(gains, shares=None):
-        nonlocal created
-        grouped = shares is not None
-        if shares is None:
-            shares = [(1.0,) for _ in gains]
-        assert len(gains) == len(shares)
-        assert all(sum(weights) == 1 for weights in shares)
-        branch_gains = [
-            gain * share for gain, weights in zip(gains, shares) for share in weights
-        ]
-        with torch.random.fork_rng(devices=[]):
-            model = _ParallelClassifier(weight, features, branch_gains).eval()
-        src = tmp_path / f"source-{created}"
-        created += 1
-        src.mkdir()
-        save_file(model.state_dict(), str(src / "model.safetensors"))
-        names = list(dict(model.named_parameters()))
-        tables = {name: replace(table, name=name) for name in names}
-        groups, offset = [], 0
-        for weights in shares:
-            groups.append(list(zip(names[offset : offset + len(weights)], weights)))
-            offset += len(weights)
-
-        def run(*, units=None, floor=0.05):
-            # Substitute only the loader boundary. Parameter discovery, table
-            # lookup, nearest encoding, dequantization, forwards and KL are real.
-            with monkeypatch.context() as patch:
-                patch.setattr(
-                    sensitivity,
-                    "load_probe_model",
-                    lambda *_args, **_kwargs: (model, torch.device("cpu"), False),
-                )
-                result = sensitivity.probe_sensitivity(
-                    src,
-                    tables,
-                    tmp_path / "work",
-                    ids,
-                    cfg,
-                    ex,
-                    units=units if units is not None else groups if grouped else None,
-                    floor=floor,
-                    log=lambda *_: None,
-                )
-            for parameter in model.parameters():
-                torch.testing.assert_close(parameter, weight, rtol=0, atol=0)
-            return result
-
-        return run, groups
-
-    return make
+    size = (tmp_path / "a.safetensors").stat().st_size
+    assert sensitivity.fp32_weight_bytes(tmp_path) == size * 2
 
 
-@pytest.mark.parametrize(
-    "shares",
-    [None, [(0.25, 0.75), (1.0,), (0.125, 0.375, 0.5)]],
-    ids=["individual", "grouped"],
-)
-def test_all_zero_effects_keep_neutral_unit_weights(numerical_probe, shares):
-    probe, units = numerical_probe((0, 0, 0), shares)
-    result = probe(floor=0.2)
-    assert result == {name: share for unit in units for name, share in unit}
+def test_layer_index_parsing():
+    assert sensitivity._layer_index("model.layers.12.self_attn.q_proj") == 12
+    assert sensitivity._layer_index("lm_head") == 0
 
 
-def test_zero_median_uses_only_positive_effects_for_scale(numerical_probe):
-    probe, units = numerical_probe((0, 0, 0, 1, 2))
-    result = probe(floor=0.1)
-    for unit in units[:3]:
-        assert result[unit[0][0]] == 0.1
-    lower, upper = (unit[0][0] for unit in units[-2:])
-    assert 0.1 < result[lower] < result[upper]
-    # With two positive effects, their upper median is the stronger effect.
-    assert result[upper] == pytest.approx(1.0)
-    assert probe(units=units[-2:], floor=0.1) == {
-        lower: result[lower],
-        upper: result[upper],
-    }
-    assert probe(units=list(reversed(units)), floor=0.1) == result
-
-
-def test_positive_median_preserves_relative_effects(numerical_probe):
-    probe, units = numerical_probe((1, 2, 4))
-    result = probe()
-    lower, middle, upper = (result[unit[0][0]] for unit in units)
-    assert 0.05 < lower < middle < upper
-    assert middle == pytest.approx(1.0)
-
-
-@pytest.mark.parametrize("gains", [(1, 2, 4), (0, 0, 0, 1, 2)])
-def test_grouped_effects_keep_routing_shares_after_unit_normalization(
-    numerical_probe, gains
-):
-    single_probe, single_units = numerical_probe(gains)
-    single = single_probe()
-    shares = [(0.125, 0.375, 0.5)] + [(0.25, 0.75)] * (len(gains) - 1)
-    grouped_probe, grouped_units = numerical_probe(gains, shares)
-    grouped = grouped_probe()
-    for single_unit, grouped_unit in zip(single_units, grouped_units):
-        unit_weight = single[single_unit[0][0]]
-        assert sum(grouped[name] for name, _ in grouped_unit) == pytest.approx(
-            unit_weight, rel=1e-4
+def test_probe_sensitivity_v4_ranks_stronger_branch_higher():
+    torch.manual_seed(0)
+    model = _TwoBranchLM().eval()
+    d1 = torch.ones(128, dtype=torch.float32)
+    tables = {}
+    diags = {}
+    for name in ("strong", "weak"):
+        mod = getattr(model, name)
+        w = mod.weight.detach()
+        enc2 = encode_rows_v4(w, d1, 2)
+        enc3 = encode_rows_v4(w, d1, 3)
+        key = f"{name}.weight"
+        tables[key] = TensorTableV4(
+            name=key,
+            shape=tuple(w.shape),
+            sse=torch.stack([enc2.sse, enc3.sse]),
+            candidates=(2, 3),
+            energy=float((w * w).sum()),
+            n_tokens=32,
+            codebook="gauss_lm",
         )
-        for name, share in grouped_unit:
-            assert grouped[name] == pytest.approx(unit_weight * share, rel=1e-4)
+        diags[key] = HessianStats(128).mean().diagonal() + 1.0
+    ids = torch.randint(0, 32, (4, 8))
+    res = probe_sensitivity_v4(
+        model,
+        tables,
+        diags,
+        ids,
+        torch.device("cpu"),
+        ref_nbits=2,
+        floor=0.05,
+        log=lambda *_: None,
+    )
+    assert res["strong.weight"] > res["weak.weight"]

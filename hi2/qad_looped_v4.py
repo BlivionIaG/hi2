@@ -22,9 +22,12 @@ two v4.1 quantization-aware training adapters for stacked Inkling experts:
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
 import gc
 import json
+import math
 import os
 import tempfile
 import time
@@ -54,19 +57,17 @@ from .inkling_source import (
     carry_vision,
     expert_name,
 )
-from .layerwise import _layer_linears, _rss_gib, find_layers
-from .looped import _Program, schedule
+from .layerwise import _layer_linears, _rss_gib, _Stop, find_layers, to_device
+from .looped import _Program, run_program, schedule
 from .moe import expert_parts
-from .pinned import PinnedWindow
-from .qad import QadConfig, QadResult, StepBudget, parse_layers, train_layer
-from .qad_looped import (
-    EXPERT_NAME,
-    _capture,
-    _group_names,
-    _layout,
-    _merge_infos,
-    _Samples,
-    _samples_for,
+from .pinned import PinnedWindow, module_to_device
+from .qad import (
+    QadConfig,
+    QadResult,
+    StepBudget,
+    parse_layers,
+    split_indices,
+    train_layer,
 )
 from .qad_v4 import (
     FakeQuantLinearV4,
@@ -76,6 +77,362 @@ from .qad_v4 import (
     v41_default_options,
 )
 from .runtime import atomic_json, atomic_torch_save
+
+GROUP_WEIGHTS = 300_000_000
+EXPERT_NAME = re.compile(r"(?:^|\.)experts\.(\d+)\.")
+
+
+@dataclasses.dataclass
+class _Layout:
+    """How the calls of the looped program relate to each other."""
+
+    calls_of: dict[int, list[int]]
+    blocks_of: list[list[int]]
+    pass_of: list[int]
+    pass_end: list[int]
+    prev_blocks: dict[int, list[int]]
+    n_pre: int
+
+
+def _layout(calls, layers, cfg) -> _Layout:
+    a, b = cfg.loop_layer_index_start, cfg.loop_layer_index_end
+    calls_of: dict[int, list[int]] = {}
+    blocks_of: list[list[int]] = []
+    pass_of: list[int] = []
+    pass_end: list[int] = []
+    blocks: list[int] = []
+    pre: list[int] | None = None
+    p = 0
+    blocks_after: dict[int, list[int]] = {}
+    for ci, c in enumerate(calls):
+        calls_of.setdefault(c.layer, []).append(ci)
+        if c.layer == a:
+            if not c.messages:
+                pre = list(blocks)
+                p = 0
+            else:
+                blocks = list(pre or [])
+                p = len(pass_end)
+        pass_of.append(p)
+        blocks_of.append(list(blocks))
+        if layers[c.layer].is_block_boundary:
+            blocks.append(ci)
+        nxt = calls[ci + 1] if ci + 1 < len(calls) else None
+        if (nxt is None or nxt.layer != c.layer + 1) and a <= c.layer < b:
+            pass_end.append(ci)
+            blocks_after[ci] = list(blocks)
+    n_pre = len(pre or [])
+    prev_blocks = {}
+    for ci, c in enumerate(calls):
+        if c.messages:
+            end = pass_end[pass_of[ci] - 1]
+            prev_blocks[ci] = blocks_after[end][n_pre + 1 :]
+    return _Layout(calls_of, blocks_of, pass_of, pass_end, prev_blocks, n_pre)
+
+
+def _needed(layout: _Layout, calls, selected: list[int]) -> tuple[set[int], set[int]]:
+    inputs: set[int] = set()
+    outputs: set[int] = set()
+    for li in selected:
+        inputs.update(layout.calls_of[li])
+        outputs.update(layout.calls_of[li])
+    changed = True
+    while changed:
+        changed = False
+        for ci in list(inputs):
+            for src in layout.blocks_of[ci]:
+                if src not in inputs:
+                    inputs.add(src)
+                    changed = True
+            if calls[ci].messages:
+                end = layout.pass_end[layout.pass_of[ci] - 1]
+                if end not in outputs:
+                    outputs.add(end)
+                    changed = True
+                for src in layout.prev_blocks[ci]:
+                    if src not in inputs:
+                        inputs.add(src)
+                        changed = True
+    return inputs, outputs
+
+
+def _state_count(calls, inputs: set[int], outputs: set[int], a: int) -> int:
+    first = next(
+        (ci for ci, c in enumerate(calls) if c.layer == a and not c.messages),
+        None,
+    )
+    keys: set[tuple] = set()
+
+    def key(ci: int):
+        c = calls[ci]
+        if c.messages and c.layer == a and first is not None:
+            return ("call", first)
+        return ("call", ci)
+
+    for ci in inputs:
+        keys.add(key(ci))
+    for ci in outputs:
+        nxt = ci + 1
+        if nxt < len(calls) and calls[nxt].layer == calls[ci].layer + 1:
+            keys.add(key(nxt))
+        else:
+            keys.add(("out", ci))
+    return len(keys)
+
+
+class _Teacher:
+    """The teacher's per-call states, one CPU tensor per window, deduplicated."""
+
+    def __init__(self, n_seq: int):
+        self.n_seq = n_seq
+        self.slots: list[list[torch.Tensor]] = []
+        self._by = {}
+        self.inputs: dict[int, int] = {}
+        self.outputs: dict[int, int] = {}
+
+    def add(self, states: list[torch.Tensor]) -> int:
+        k = tuple(id(t) for t in states)
+        slot = self._by.get(k)
+        if slot is None:
+            slot = len(self.slots)
+            self.slots.append(list(states))
+            self._by[k] = slot
+        return slot
+
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for s in self.slots for t in s)
+
+    def __del__(self):
+        self.slots.clear()
+
+
+def _capture(
+    prog: _Program, selected: list[int], qc: QadConfig, qdir: Path, fp: str, log
+):
+    if not selected:
+        return None
+    calls = prog.calls
+    cfg = prog.text.config
+    layout = _layout(calls, prog.layers, cfg)
+    inputs, outputs = _needed(layout, calls, selected)
+    n_slots = _state_count(calls, inputs, outputs, cfg.loop_layer_index_start)
+    hidden = prog.hidden[0]
+    per = hidden[0].numel() * hidden[0].element_size()
+    need = n_slots * prog.n_seq * per
+    cap = float(os.environ.get("HI2_QAD_STATES_GIB", "128")) * 2**30
+    log(
+        f"QAD looped: {len(selected)} layer(s), {len(inputs)} call inputs and "
+        f"{len(outputs)} outputs -> {n_slots} unique teacher states, "
+        f"{need / 2**30:.1f} GiB of host RAM (cap {cap / 2**30:.0f} GiB)"
+    )
+    if need > cap:
+        raise SystemExit(
+            f"the teacher states of this selection need {need / 2**30:.1f} GiB "
+            f"(HI2_QAD_STATES_GIB={cap / 2**30:.0f}); lower --qad-samples / --seq-len "
+            "or raise HI2_QAD_STATES_GIB"
+        )
+    teacher = _Teacher(prog.n_seq)
+    stop_at = max(inputs | outputs)
+    last = len(calls) - 1
+    reached_end = stop_at == last
+    t0 = time.perf_counter()
+
+    def call(ci, c, h, bs, messages):
+        if ci in inputs:
+            teacher.inputs[ci] = teacher.add(h)
+        out, _ = prog.run(ci, h, bs, messages)
+        if ci in outputs:
+            teacher.outputs[ci] = teacher.add(out)
+        if (ci + 1) % 12 == 0 or ci == stop_at:
+            log(
+                f"  teacher call {ci + 1}/{stop_at + 1}: {time.perf_counter() - t0:.0f}s, "
+                f"{len(teacher.slots)} states"
+            )
+        if ci == stop_at and not reached_end:
+            raise _Stop
+        return out
+
+    h, bs = None, None
+    with contextlib.suppress(_Stop):
+        h, bs = run_program(prog.text, prog.hidden, call)
+    got = len(teacher.slots)
+    if got > n_slots:
+        raise RuntimeError(f"{got} teacher states for the {n_slots} the count promised")
+    log(
+        f"QAD looped: the teacher pass took {time.perf_counter() - t0:.0f}s; "
+        f"{got} states, {teacher.nbytes() / 2**30:.1f} GiB, rss {_rss_gib()} GiB"
+    )
+    if reached_end and qc.final_kl > 0:
+        t1 = time.perf_counter()
+        heads = prog.heads(h, bs)
+        out = torch.empty((prog.n_seq, *heads[0].shape[1:]), dtype=torch.float32)
+        with torch.no_grad():
+            for i, x in enumerate(heads):
+                out[i].copy_(x.float()[0])
+        atomic_torch_save(
+            {"fingerprint": fp, "head_inputs": out}, Path(qdir) / "head_inputs.pt"
+        )
+        log(
+            f"QAD looped: saved the teacher's head inputs "
+            f"({out.numel() * 4 / 2**30:.1f} GiB) for the final logit-KL phase "
+            f"({time.perf_counter() - t1:.0f}s)"
+        )
+        del out
+    return teacher
+
+
+class _Samples:
+    """Per-sample keyword inputs of a looped layer's calls."""
+
+    def __init__(self, prog, teacher, layout: _Layout, samples, devices):
+        self.prog, self.teacher, self.layout, self.samples = (
+            prog,
+            teacher,
+            layout,
+            samples,
+        )
+        self.a = prog.text.config.loop_layer_index_start
+        self.stager = PinnedWindow()
+        cis = {ci for _, ci in samples}
+        self.base = {
+            (ci, d): to_device(prog.calls[ci].kwargs, d) for ci in cis for d in devices
+        }
+        self.msg = {}
+        for d in devices:
+            m = module_to_device(copy.deepcopy(prog.text.message_input), d).eval()
+            for p in m.parameters():
+                p.requires_grad_(False)
+            m.requires_grad_(False)
+            self.msg[d] = m
+
+    def _blocks(self, ci: int, w: int, dev, dtype):
+        parts = [
+            self.stager.to_device(
+                self.teacher.slots[self.teacher.inputs[s]][w], dev
+            ).unsqueeze(-2)
+            for s in self.layout.blocks_of[ci]
+        ]
+        x = self.teacher.slots[self.teacher.inputs[ci]][w]
+        if parts:
+            bs = torch.cat(parts, dim=-2)
+        else:
+            bs = x.new_empty((x.shape[0], x.shape[1], 0, x.shape[2]), device=dev)
+        return bs if bs.dtype == dtype else bs.to(dtype)
+
+    def _messages(self, ci: int, w: int, dev, dtype):
+        lay = self.layout
+        end = lay.pass_end[lay.pass_of[ci] - 1]
+        prev = self.stager.to_device(
+            self.teacher.slots[self.teacher.outputs[end]][w], dev
+        )
+        parts = [
+            self.stager.to_device(
+                self.teacher.slots[self.teacher.inputs[s]][w], dev
+            ).unsqueeze(-2)
+            for s in lay.prev_blocks[ci]
+        ]
+        if parts:
+            blocks = torch.cat(parts, dim=-2)
+        else:
+            blocks = prev.new_empty(
+                (prev.shape[0], prev.shape[1], 0, prev.shape[2]), device=dev
+            )
+        k = self.prog.calls[ci].layer - self.a
+        with torch.no_grad():
+            return self.msg[dev](blocks, prev, k).detach().to(dtype)
+
+    def kwargs(self, i: int, dev, dtype) -> dict:
+        w, ci = self.samples[i]
+        kw = dict(self.base[(ci, dev)])
+        kw["block_states"] = self._blocks(ci, w, dev, dtype)
+        if self.prog.calls[ci].messages:
+            kw["messages"] = self._messages(ci, w, dev, dtype)
+        return kw
+
+
+def _samples_for(
+    teacher: _Teacher, layout: _Layout, li: int, qc: QadConfig, n_seq: int
+):
+    calls = layout.calls_of[li]
+    samples = [(w, ci) for w in range(n_seq) for ci in calls]
+    xs = [teacher.slots[teacher.inputs[ci]][w] for w, ci in samples]
+    ys = [teacher.slots[teacher.outputs[ci]][w] for w, ci in samples]
+    tr, va = split_indices(n_seq, qc)
+    n = len(calls)
+    train_idx = [w * n + p for w in tr for p in range(n)]
+    val_idx = [w * n + p for w in va for p in range(n)]
+    groups = None if n == 1 else [w for w in range(n_seq) for _ in range(n)]
+    return samples, xs, ys, train_idx, val_idx, groups
+
+
+def _group_names(layer, linears: dict[str, str], n_groups: int):
+    experts: dict[int, list[str]] = {}
+    other: list[str] = []
+    for name in linears:
+        m = EXPERT_NAME.search(name)
+        if m:
+            experts.setdefault(int(m.group(1)), []).append(name)
+        else:
+            other.append(name)
+    if not experts:
+        return [list(linears)] if linears else [], 1
+    total = sum(
+        layer.get_submodule(n).weight.numel()
+        for names in experts.values()
+        for n in names
+    )
+    if n_groups <= 0:
+        n_groups = math.ceil(total / GROUP_WEIGHTS)
+    n_groups = max(1, min(int(n_groups), len(experts)))
+    ids = sorted(experts)
+    groups = []
+    for g in range(n_groups):
+        names = [n for e in ids[g::n_groups] for n in experts[e]]
+        if g == 0:
+            names = other + names
+        groups.append(names)
+    return [g for g in groups if g], n_groups
+
+
+def _merge_infos(infos: list[dict]) -> dict:
+    first, last = infos[0], infos[-1]
+    out = {k: v for k, v in first.items() if k not in ("trace", "step_trace")}
+    out["trace"] = [row for i in infos for row in i.get("trace", [])]
+    out["step_trace"] = [row for i in infos for row in i.get("step_trace", [])]
+    out["group_records"] = [
+        {
+            "group": i.get("group", gi),
+            "size": i.get("group_size"),
+            "val_before": i["val_before"],
+            "val_after": i["val_after"],
+            "val_final": i["val_final"],
+            "kept": i["kept"],
+            "steps": i["steps"],
+            "allotted": i["allotted"],
+            "seconds": i["seconds"],
+        }
+        for gi, i in enumerate(infos)
+    ]
+    out["layer_val_before"] = first["val_before"]
+    out["layer_val_after"] = last["val_after"]
+    out.update(
+        val_after=last["val_after"],
+        val_final=last["val_final"],
+        train_last=last["train_last"],
+        kept=last["kept"],
+        steps=sum(i["steps"] for i in infos),
+        allotted=sum(i["allotted"] for i in infos),
+        early_stop=any(i["early_stop"] for i in infos),
+        seconds=sum(i["seconds"] for i in infos),
+        gpu_peak_gib=max(
+            (i["gpu_peak_gib"] for i in infos if i["gpu_peak_gib"] is not None),
+            default=None,
+        ),
+        groups=len(infos),
+        group_sizes=[i.get("group_size") for i in infos],
+        kept_per_group=[i["kept"] for i in infos],
+    )
+    return out
 
 
 class ScaleWeightAdapterV4(nn.Module):

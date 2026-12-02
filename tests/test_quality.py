@@ -192,9 +192,8 @@ def quality_artifact(tmp_path, monkeypatch):
     from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
     from hi2.cache import model_fingerprint
-    from hi2.checkpoint import to_tensors
-    from hi2.encode import encode_rows
-    from hi2.format import assemble, tensor_bpw
+    from hi2.encode_v4 import encode_rows_v4, rot_1d
+    from hi2.format_v4 import assemble_v4, tensor_bpw_v4, to_tensors_v4
     from hi2.runtime import RunSession
 
     monkeypatch.delenv("HI2_NGRAM_MMAP", raising=False)
@@ -204,8 +203,8 @@ def quality_artifact(tmp_path, monkeypatch):
         model = LlamaForCausalLM(
             LlamaConfig(
                 vocab_size=8,
-                hidden_size=64,
-                intermediate_size=64,
+                hidden_size=128,
+                intermediate_size=128,
                 num_hidden_layers=1,
                 num_attention_heads=2,
                 num_key_value_heads=2,
@@ -226,15 +225,14 @@ def quality_artifact(tmp_path, monkeypatch):
     }
     name = "model.layers.0.mlp.up_proj.weight"
     weight = state.pop(name).float()
-    encoded = encode_rows(weight, torch.ones(64), 2, 32, "fast")
-    tensor = assemble(
-        [(torch.arange(64), encoded.codes, encoded.params, encoded.consts)],
-        torch.full((64,), 2),
-        torch.full((64,), 32),
-        torch.zeros(4, dtype=torch.uint8),
-        64,
+    encoded = encode_rows_v4(rot_1d(weight), torch.ones(128), 2, "gauss_lm")
+    tensor = assemble_v4(
+        [(torch.arange(128), encoded.codes, encoded.row_scale)],
+        torch.full((128,), 2, dtype=torch.uint8),
+        128,
+        codebook="gauss_lm",
     )
-    state.update(to_tensors(tensor, name.removesuffix(".weight")))
+    state.update(to_tensors_v4(tensor, name.removesuffix(".weight")))
     calibration = tmp_path / "calibration.jsonl"
     calibration.write_text(
         json.dumps({"text": "calibration only calibration only"}) + "\n"
@@ -251,14 +249,21 @@ def quality_artifact(tmp_path, monkeypatch):
         save_file(state, str(dst / "model.safetensors"), metadata={"format": "pt"})
         config = json.loads((src / "config.json").read_text())
         config["quantization_config"] = {
-            "quant_method": "rdna_hint_flex",
-            "version": "3.2",
+            "quant_method": "hi2",
+            "format_version": "4.1",
+            "codebook": "gauss_lm",
+            "col_seed": 1337,
             "moe_layout": "per-expert",
         }
         (dst / "config.json").write_text(json.dumps(config))
-        (dst / "hi2_report.json").write_text(
+        (dst / "hi2v4_report.json").write_text(
             json.dumps(
-                {"tensors": {name: {"shape": [64, 64], "bpw": tensor_bpw(tensor)}}}
+                {
+                    "quantized_layers": 1,
+                    "tensors": {
+                        name: {"shape": [128, 128], "bpw": tensor_bpw_v4(tensor)}
+                    },
+                }
             )
         )
         session.complete(validate_checkpoint(dst, log=lambda *_: None))

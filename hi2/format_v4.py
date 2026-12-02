@@ -23,8 +23,39 @@ from dataclasses import dataclass
 
 import torch
 
-from .format import pack_codes, unpack_codes
 from .transform import SEED_COL, TILE, gauss_levels, rot_activation, unrot_1d
+
+GROUPS = {
+    "gate_up": ("gate_proj", "up_proj"),
+    "down": ("down_proj",),
+    "w13": ("w1", "w3"),
+    "w2": ("w2",),
+}
+PART_GROUP = {p: (g, i) for g, parts in GROUPS.items() for i, p in enumerate(parts)}
+
+
+def pack_codes(codes: torch.Tensor, nbits: int) -> torch.Tensor:
+    """``[..., n]`` codes -> ``[..., n * nbits / 32]`` int32, LSB-first."""
+    per_word = 32 // nbits
+    n = codes.shape[-1]
+    if n % per_word:
+        raise ValueError(f"{n} codes is not a multiple of {per_word}")
+    if int(codes.max()) >= 2**nbits or int(codes.min()) < 0:
+        raise ValueError("code outside the ladder")
+    c = codes.to(torch.int64).reshape(*codes.shape[:-1], n // per_word, per_word)
+    word = torch.zeros(c.shape[:-1], dtype=torch.int64, device=codes.device)
+    for i in range(per_word):
+        word |= c[..., i] << (nbits * i)
+    return torch.where(word >= 2**31, word - 2**32, word).to(torch.int32)
+
+
+def unpack_codes(words: torch.Tensor, nbits: int) -> torch.Tensor:
+    per_word = 32 // nbits
+    w = words.to(torch.int64) & 0xFFFFFFFF
+    mask = (1 << nbits) - 1
+    c = torch.stack([(w >> (nbits * i)) & mask for i in range(per_word)], dim=-1)
+    return c.reshape(*words.shape[:-1], -1)
+
 
 SPEC_VERSION_V4 = "4.0"
 FORMAT_VERSION_V41 = "4.1"
@@ -529,7 +560,6 @@ class HI2V4Checkpoint:
         from pathlib import Path
 
         from .checkpoint import weight_map
-        from .stack import GROUPS
 
         self.dir = Path(d)
         self.wmap = weight_map(self.dir)
@@ -609,7 +639,6 @@ class HI2V4Checkpoint:
 
     def get(self, base: str) -> HI2V4Tensor:
         from .moe import expert_parts
-        from .stack import PART_GROUP
 
         if base in self.single:
             shard = self.shard(base)
@@ -630,3 +659,18 @@ class HI2V4Checkpoint:
             if stack in self.stacked:
                 return self.members(stack)[p[1]][idx]
         raise KeyError(base)
+
+    def logical(self) -> list[str]:
+        """All logical tensor base names across per-tensor and stacked entries."""
+        from safetensors import safe_open
+
+        names = list(self.single)
+        for s in self.stacked:
+            parts = self.parts(s)
+            with safe_open(self.dir / self.shard(s), "pt") as f:
+                n = f.get_slice(f"{s}.{TENSOR_PREFIX_V4}part_off").get_shape()[0]
+            pre = s.rpartition(".")[0]
+            for e in range((n - 1) // len(parts)):
+                for p in parts:
+                    names.append(f"{pre}.{e}.{p}")
+        return sorted(names)

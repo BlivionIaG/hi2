@@ -99,7 +99,7 @@ def test_ids_persist_and_remain_kind_scoped(workspace):
     policy, source, corpus, destination = workspace
     artifact = destination.parent / "existing"
     artifact.mkdir()
-    (artifact / "hi2_report.json").write_text("{}")
+    (artifact / "hi2v4_report.json").write_text("{}")
     entries = {
         "model": source,
         "calibration": corpus,
@@ -399,24 +399,19 @@ def test_existing_output_tree_cannot_alias_input_files(workspace, link):
     assert not (policy.state_root / "cache").exists()
 
 
-def test_all_multi_ratio_outputs_are_root_checked_before_allocating_state(workspace):
+def test_escaping_output_symlink_is_root_checked_before_allocating_state(workspace):
     policy, source, corpus, destination = workspace
-    expanded = destination.with_name(destination.name + "-r4")
-    expanded.symlink_to(source, target_is_directory=True)
+    destination.symlink_to(source, target_is_directory=True)
     with pytest.raises(WorkspacePolicyError) as error:
-        policy.validate_recipe(
-            recipe(source, corpus, destination, max_error_ratios=[2, 4])
-        )
+        policy.validate_recipe(recipe(source, corpus, destination))
     assert error.value.code == "path_escape"
-    assert not destination.exists()
     assert not (policy.state_root / "work").exists()
 
 
 def test_valid_typed_recipe_is_normalized_without_loading_models_or_mutating_inputs(
     workspace,
 ):
-    from hi2.calibrate import Config
-    from hi2.qad import QadConfig
+    from hi2.pipeline import RunConfig
     from hi2.service import config_from_dict
 
     policy, source, corpus, destination = workspace
@@ -431,9 +426,14 @@ def test_valid_typed_recipe_is_normalized_without_loading_models_or_mutating_inp
         output_id,
         devices=["cpu"],
         seq_len=32,
-        calib_samples=2,
-        cfg={"candidates": [[2, 32], [4, 64]], "smooth_search": [0.25, 0.5]},
-        qad={"steps": 2, "samples": 2, "val": 1, "batch": 1},
+        calib_seqs=2,
+        target_bpw=3.25,
+        bits=[3, 4],
+        qad=True,
+        qad_steps=2,
+        qad_batch=1,
+        qad_val=1,
+        use_sensitivity=False,
     )
     document["config"]["calib"] = [calibration_id, str(second)]
     before = copy.deepcopy(document)
@@ -451,9 +451,10 @@ def test_valid_typed_recipe_is_normalized_without_loading_models_or_mutating_inp
     assert stat.S_IMODE(workdir.stat().st_mode) == 0o700
     assert not destination.exists()
     restored = config_from_dict(normalized)
-    assert isinstance(restored.cfg, Config) and isinstance(restored.qad, QadConfig)
-    assert restored.cfg.candidates == [(2, 32), (4, 64)]
-    assert restored.qad.steps == 2
+    assert isinstance(restored, RunConfig)
+    assert restored.target_bpw == 3.25
+    assert restored.bits == (3, 4)
+    assert restored.qad is True and restored.qad_steps == 2
     assert restored.calib == [corpus, second]
     assert reopen(policy).validate_recipe(normalized) == normalized
     changed = copy.deepcopy(document)
@@ -461,13 +462,21 @@ def test_valid_typed_recipe_is_normalized_without_loading_models_or_mutating_inp
     assert policy.validate_recipe(changed)["config"]["workdir"] != config["workdir"]
 
 
-def test_evaluation_cadence_is_typed_recipe_data_and_replays(workspace):
+def test_eval_path_and_qad_fields_are_typed_recipe_data_and_replay(workspace):
     policy, source, corpus, destination = workspace
-    document = recipe(source, corpus, destination, qad={"eval_every": 2})
+    document = recipe(
+        source,
+        corpus,
+        destination,
+        qad=False,
+        eval_path=str(corpus),
+        eval_seqs=2,
+    )
     before = copy.deepcopy(document)
     normalized = policy.validate_recipe(document)
     assert document == before
-    assert normalized["config"]["qad"]["eval_every"] == 2
+    assert normalized["config"]["qad"] is False
+    assert normalized["config"]["eval_seqs"] == 2
     assert reopen(policy).validate_recipe(normalized) == normalized
 
 
@@ -475,10 +484,7 @@ def test_evaluation_cadence_is_typed_recipe_data_and_replays(workspace):
     ("location", "key"),
     [
         ("config", "eval_every"),
-        ("cfg", "eval_every"),
         ("config", "eval_unknown"),
-        ("cfg", "eval_unknown"),
-        ("qad", "eval_unknown"),
     ],
 )
 def test_evaluation_names_do_not_grant_fields_outside_the_schema(
@@ -487,8 +493,6 @@ def test_evaluation_names_do_not_grant_fields_outside_the_schema(
     policy, source, corpus, destination = workspace
     document = recipe(source, corpus, destination)
     target = document["config"]
-    if location != "config":
-        target = target.setdefault(location, {})
     target[key] = 2
     with pytest.raises(WorkspacePolicyError) as error:
         policy.validate_recipe(document)
@@ -534,7 +538,7 @@ def test_data_free_recipe_remains_usable(workspace):
         "eval_trust_remote_code",
     ],
 )
-@pytest.mark.parametrize("location", ["document", "config", "cfg", "qad"])
+@pytest.mark.parametrize("location", ["document", "config"])
 def test_secret_and_executable_fields_are_rejected_without_echo(
     workspace, key, location, capsys
 ):
@@ -586,17 +590,15 @@ def test_unknown_fields_are_rejected_without_echoing_field_names_or_values(
         {"seq_len": "32"},
         {"seq_len": True},
         {"devices": "cpu"},
-        {"cfg": {"smooth": "0.5"}},
-        {"cfg": {"sequential": "false"}},
-        {"cfg": {"candidates": [[2, "32"]]}},
-        {"cfg": []},
-        {"qad": {"steps": 1.5}},
-        {"qad": {"seed": False}},
-        {"qad": []},
-        {"qad": {"eval_every": "2"}},
-        {"qad": {"eval_every": True}},
-        {"max_error_ratio": float("nan")},
-        {"max_error_ratios": [float("inf")]},
+        {"smooth": "0.5"},
+        {"act_order": "false"},
+        {"bits": ["3"]},
+        {"bits": []},
+        {"qad": 1},
+        {"qad_steps": 1.5},
+        {"use_sensitivity": 0},
+        {"target_bpw": float("nan")},
+        {"damp": float("inf")},
         {"calib": []},
         {"calib": {"path": "not a path"}},
     ],
@@ -648,7 +650,7 @@ class UntrustedPickle:
         return Path.write_text, (self.marker, "pickle was executed")
 
 
-@pytest.mark.parametrize("field", ["cache_dir", "workdir", "calib_ids"])
+@pytest.mark.parametrize("field", ["cache_dir", "workdir"])
 def test_caller_supplied_pickle_cache_paths_are_never_loaded(
     workspace, tmp_path, field
 ):
@@ -871,7 +873,7 @@ def test_linked_model_assets_remain_read_only_capabilities(workspace):
     assert reopen(policy).resolve_artifact(identifier) == destination
     # An allowed ancillary link cannot promote model files into writable output
     # files or redirect the named evidence exposed by MCP.
-    for name in ("config.json", "model.safetensors", "hi2_report.json"):
+    for name in ("config.json", "model.safetensors", "hi2v4_report.json"):
         link = destination / name
         link.symlink_to(source / "config.json")
         with pytest.raises(WorkspacePolicyError):

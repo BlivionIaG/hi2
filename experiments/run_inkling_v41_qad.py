@@ -14,6 +14,7 @@ import dataclasses
 import gc
 import hashlib
 import json
+import os
 import resource
 import sys
 import time
@@ -21,21 +22,57 @@ from pathlib import Path
 
 import regex as re
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from hi2.checkpoint import make_resolver, source_map
+from hi2.calib import read_calibration_text
+from hi2.checkpoint import DEFAULT_EXCLUDE, make_resolver, source_map
+from hi2.evalq import _attach_mmap_ngram, _shrink_ngram_embedding
 from hi2.executor import Executor
+from hi2.inkling_source import register_auto_class
 from hi2.layerwise import find_layers
-from hi2.looped import _Program
-from hi2.pipeline import RunConfig, _load_model, sample_calibration_windows
+from hi2.looped import DEFAULT_INCLUDE, _Program
+from hi2.moe import check_unfused, unfuse_experts
 from hi2.qad import QadConfig, QadResult, parse_layers, split_indices
-from hi2.qad_looped import _capture, _layout
 from hi2.qad_looped_v4 import (
+    _capture,
+    _layout,
     export_qad_v4_checkpoint,
     load_tensors_with_deltas_v4,
     qad_looped_v4,
 )
 from hi2.qad_v4 import final_kl_v4, v41_default_options
+
+
+def _sample_calibration_windows(
+    path: Path, tok, samples: int, seq_len: int, seed: int = 0
+) -> torch.Tensor:
+    text = read_calibration_text(path)
+    ids = tok(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
+    n_win = ids.numel() // seq_len
+    if n_win < samples:
+        raise SystemExit(
+            f"{path} has {n_win} windows of {seq_len} tokens, need {samples}"
+        )
+    gen = torch.Generator().manual_seed(seed)
+    pick = torch.randperm(n_win, generator=gen)[:samples]
+    return ids[: n_win * seq_len].reshape(n_win, seq_len)[pick.sort().values]
+
+
+def _load_inkling_model(src_dir: Path, compute_dtype: str = "float32", log=print):
+    register_auto_class(src_dir)
+    if os.environ.get("HI2_NGRAM_MMAP"):
+        _shrink_ngram_embedding(log)
+    model = AutoModelForCausalLM.from_pretrained(
+        src_dir,
+        dtype=getattr(torch, compute_dtype),
+        low_cpu_mem_usage=True,
+        trust_remote_code=False,
+        ignore_mismatched_sizes=True,
+    ).eval()
+    _attach_mmap_ngram(model, log)
+    if unfuse_experts(model):
+        check_unfused(model, src_dir, make_resolver(source_map(src_dir)), log)
+    return model
 
 
 def _fingerprint(payload: dict) -> str:
@@ -90,17 +127,9 @@ def _rss_gib() -> float:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument(
-        "--src", type=Path, default=Path("/home/chenco_adm/hfcache/inkling2-mini")
-    )
+    ap.add_argument("--src", type=Path, required=True)
     ap.add_argument("--ptq-dir", type=Path, required=True)
-    ap.add_argument(
-        "--calib",
-        type=Path,
-        default=Path(
-            "/home/chenco_adm/w4a8_runs/inkling-hi2/stage8/prepared/calib_union_50_50.txt"
-        ),
-    )
+    ap.add_argument("--calib", type=Path, required=True)
     ap.add_argument("--workdir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument(
@@ -219,22 +248,12 @@ def main(argv: list[str] | None = None) -> int:
     ex = Executor(args.devices)
     n_seq = 6 if phase == "smoke_final_kl" else (args.samples + args.val)
     tok = AutoTokenizer.from_pretrained(args.src, trust_remote_code=False)
-    ids = sample_calibration_windows(
-        args.calib, tok, n_seq, args.seq_len, seed=0, balanced=False
-    )
+    ids = _sample_calibration_windows(args.calib, tok, n_seq, args.seq_len, seed=0)
     log(
         f"Loaded {tuple(ids.shape)} QAD calibration windows from {args.calib} (phase={phase})"
     )
 
-    rc = RunConfig(
-        src=args.src,
-        dst=args.workdir / "unused",
-        workdir=args.workdir,
-        include=r"\.mlp\.experts\.",
-        compute_dtype=args.compute_dtype,
-        devices=args.devices.split(","),
-    )
-    model = _load_model(rc, log)
+    model = _load_inkling_model(args.src, args.compute_dtype, log)
     _, layers_mod = find_layers(model)
     resolve = make_resolver(source_map(args.src))
     selected = sorted(parse_layers(args.layers, len(layers_mod)))
@@ -402,8 +421,8 @@ def main(argv: list[str] | None = None) -> int:
                 qc,
                 ex,
                 args.workdir,
-                include=re.compile(rc.include) if rc.include else None,
-                exclude=re.compile(rc.exclude),
+                include=re.compile(DEFAULT_INCLUDE),
+                exclude=re.compile(DEFAULT_EXCLUDE),
                 resolve=resolve,
                 fp=fp,
                 mode=mode,
@@ -469,8 +488,8 @@ def main(argv: list[str] | None = None) -> int:
             qc,
             ex,
             args.workdir,
-            include=rc.include,
-            exclude=rc.exclude,
+            include=DEFAULT_INCLUDE,
+            exclude=DEFAULT_EXCLUDE,
             resolve=resolve,
             fp=fp,
             mode=args.mode,

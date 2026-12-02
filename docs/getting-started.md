@@ -49,10 +49,10 @@ recorded in the linked model studies unless noted. Those revisions remain unknow
 
 | Model / source revision | On-disk input | PTQ | QAD | Final-KL | Dense numerical eval | Native serving | Hardware/environment and evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen2.5-0.5B / source revision not recorded | Dense 2-D safetensors | M | U | U | M | M, PTQ | V620/gfx1030; [PTQ and fork speed/PPL](results.md#qwen25-05b-against-awq-fork-vllm-held-out-text-unquantized-ppl-1049). No exact reusable runtime/dependency lock. |
-| Qwen3.5-0.8B / source revision not recorded | Dense 2-D safetensors, hybrid attention | M | M | M | M | U as a separately version-pinned native recipe; dense-export scores are not native proof | One/three V620 studies; [QAD](qad.md), [final-KL](lowbit.md), [PTQ](results.md#qwen35-08b-in-detail-unquantized-ppl-10874-docs-5483-mix). |
-| Qwen3.5-4B / source revision not recorded | Dense 2-D safetensors, copied auxiliary tensors | M | M | M | M | M for published PTQ speed; no generally qualified QAD/runtime-version matrix | V620, TP=1/2/4 runtime measurements; [speed](results.md#speed-of-hi2-against-dense-qwen35-4b-tuned-full-cudagraphs-per-request), [quality](results.md#qwen35-4b-with-mixed-calibration-ptq-and-qad-vllm-harness-same-text-sets), [final-KL](lowbit.md). |
-| Qwen3.8-27B / source revision not recorded | Dense 2-D safetensors; BF16 source, copied dense parts | M | M, including measured regressions | M for 2026-10-29 default run; earlier requested phase was skipped | M | M for the recorded fork/checkpoints, not a reproducible public runtime pin | Four V620s for later QAD/final-KL and dense eval; one-card quantized/four-card baseline serving; [dated results](results.md#qwen38-27b-at-30-bpw), [completed run](surfaces.md#the-default-27b-run-finished-2026-10-29). |
+| Qwen2.5-0.5B / source revision not recorded | Dense 2-D safetensors | M | U | U | M | M, PTQ | Historical V620/gfx1030 study; [PTQ and speed/PPL](results.md#qwen25-05b-against-awq-fork-vllm-held-out-text-unquantized-ppl-1049). |
+| Qwen3.5-0.8B / source revision not recorded | Dense 2-D safetensors, hybrid attention | M | M | M | M | U | Historical V620 & v4.1 studies; [format-spec-v4.md](format-spec-v4.md#4-measured-evidence-and-issue-backlog-decisions), [QAD](qad.md), [PTQ](results.md#qwen35-08b-in-detail-unquantized-ppl-10874-docs-5483-mix). |
+| Qwen3.5-4B / source revision not recorded | Dense 2-D safetensors, copied auxiliary tensors | M | M | M | M | M for published PTQ speed | Historical V620 measurements; [speed](results.md#speed-of-hi2-against-dense-qwen35-4b-tuned-full-cudagraphs-per-request), [quality](results.md#qwen35-4b-with-mixed-calibration-ptq-and-qad-vllm-harness-same-text-sets). |
+| Qwen3.8-27B / source revision not recorded | Dense 2-D safetensors; BF16 source, copied dense parts | M | M | M | M | M for historical fork | Four V620s for QAD/final-KL and dense eval; [dated results](results.md#qwen38-27b-at-30-bpw). |
 | allenai/OLMoE-1B-7B-0924 / exact HF commit not recorded | Per-expert 2-D source; stacked or per-expert HI2 output | M | U | U | M, both layouts | M, both layouts in the historical fork | One V620 quantization/serving; CPU fp32 numerical eval; [2026-10-26 recipe/layouts](moe.md), [native results](results.md#olmoe-1b-7b-unquantized-ppl-6634-docs-3924-mix-whole-file-1384-gb). |
 | Qwen2-MoE / Mixtral, no specific revision qualified | Per-expert 2-D source naming/adaptation paths | I | U | U | U | U | [`moe.py`](../hi2/moe.py)/[`stack.py`](../hi2/stack.py); shared experts not qualified by the OLMoE study. |
 | Any MoE with fused 3-D experts on disk | `experts.gate_up_proj` / equivalent 3-D tensors | X for expert quantization | U | U | U | U | Source-writer limitation; in-memory unfusing does not make this a supported input. |
@@ -130,16 +130,16 @@ hi2 calib cpu-smoke/calib.txt cpu-smoke/corpus.jsonl \
   --holdout cpu-smoke/holdout.txt --holdout-tokens 128 --min-holdout-tokens 64
 hi2 quantize cpu-smoke/model cpu-smoke/out --workdir cpu-smoke/work \
   --cache-dir cpu-smoke/cache --devices cpu --calib cpu-smoke/calib.txt \
-  --calib-samples 2 --seq-len 16 --sensitivity none --max-error-ratio 4 \
-  --effort fast --rotation off --qad-config cpu-smoke/qad.json \
-  --dry-run --json > cpu-smoke/plan.json
+  --calib-seqs 2 --seq-len 16 --no-sensitivity --target-bpw 3.5 \
+  --qad-steps 4 --qad-batch 1 --qad-val 1 --final-kl 2 --final-batch 1 \
+  --no-verify --dry-run --json > cpu-smoke/plan.json
 hi2 recipe save --from-plan cpu-smoke/plan.json --out cpu-smoke/recipe.json
 hi2 recipe run cpu-smoke/recipe.json --log-format jsonl
 hi2 status cpu-smoke/work
 hi2 validate cpu-smoke/out
 hi2 quality cpu-smoke/model cpu-smoke/out --text cpu-smoke/final.txt \
   --samples 2 --seq-len 32 --device cpu --dtype float32 \
-  --max-kld 0.01 --max-ppl-ratio 1.2
+  --max-kld 0.5 --max-ppl-ratio 2.0
 hi2 export-portable cpu-smoke/out cpu-smoke/portable --assets-from cpu-smoke/model
 hi2 validate cpu-smoke/portable
 hi2 recipe run cpu-smoke/recipe.json
@@ -213,59 +213,50 @@ actual tokenizer counts: at least 540,672 calibration tokens for the full defaul
 recipe, and at least 16,384 usable tokens in each evaluation file. Inspect the
 reported counts/warnings; requested targets alone are not proof. The extra
 requested evaluation tokens provide margin, not a disjointness guarantee.
-`tuning.txt` is only needed if selecting settings by repeated evaluation or
-`--target-kld`; it is not the final test. A mixer-generated `--holdout` file is
-another preparation option, but it cannot serve both tuning and untouched testing.
+A mixer-generated `--holdout` file is another preparation option, but it cannot
+serve both tuning and untouched testing.
 
 ### 3. Plan and run a deliberately small PTQ compatibility smoke
 
 ```bash
 hi2 quantize "$MODEL" out/smoke --workdir work/smoke --devices "$DEVICES" \
-  --calib calib.txt --calib-samples 2 --seq-len 64 --limit-layers 1 \
-  --sensitivity none --max-error-ratio 4 --no-qad --dry-run
+  --calib calib.txt --calib-seqs 2 --seq-len 64 \
+  --no-sensitivity --target-bpw 3.5 --no-qad --dry-run
 hi2 quantize "$MODEL" out/smoke --workdir work/smoke --devices "$DEVICES" \
-  --calib calib.txt --calib-samples 2 --seq-len 64 --limit-layers 1 \
-  --sensitivity none --max-error-ratio 4 --no-qad
+  --calib calib.txt --calib-seqs 2 --seq-len 64 \
+  --no-sensitivity --target-bpw 3.5 --no-qad
 hi2 verify "$MODEL" out/smoke --max-tensors 8
 hi2 size out/smoke --src "$MODEL"
 ```
 
-Expected plan: the selected explicit device, 128 required calibration tokens,
-one decoder layer, no QAD/final-KL, no sensitivity probe, and the separate
-`out/smoke`/`work/smoke` locations. Planning does not prove a model forward,
-free-memory sufficiency or native compatibility.
+Expected plan: the selected explicit device, calibration sequences, no QAD, no
+sensitivity probe, and the separate `out/smoke`/`work/smoke` locations. Planning
+does not prove a model forward, free-memory sufficiency or native compatibility.
 
 Expected execution artifacts: HI2 safetensors shards/index, `config.json` with
-`quant_method: rdna_hint_flex`, `hi2_report.json`, a workdir run record, and a
-successful `hi2_run.json` after structural validation. The numerical sample must
-check at least one tensor; the size report must show quantized linears. This is a
-**partially quantized compatibility artifact**, not a production-quality model
-or a calibration/quality result. Do not reuse its work/output paths for the full
-recipe or cite its short-input score as final quality.
+`quant_method: "hi2"` (`format_version: "4.1"`), `hi2v4_report.json`, a workdir
+run record, and a successful `hi2_run.json` after structural validation. The
+numerical sample must check at least one tensor; the size report must show
+quantized linears. Do not reuse its work/output paths for the full recipe or
+cite its short-input score as final quality.
 
 ### 4. Plan and run the full quality recipe
 
 ```bash
 hi2 quantize "$MODEL" out/model --workdir work/model --devices "$DEVICES" \
-  --calib calib.txt --calib-samples 128 --seq-len 2048 \
-  --max-error-ratio 6 --sensitivity probe --qad-preset default --dry-run
+  --calib calib.txt --calib-seqs 16 --seq-len 512 --target-bpw 3.5 --dry-run
 hi2 quantize "$MODEL" out/model --workdir work/model --devices "$DEVICES" \
-  --calib calib.txt --calib-samples 128 --seq-len 2048 \
-  --max-error-ratio 6 --sensitivity probe --qad-preset default
+  --calib calib.txt --calib-seqs 16 --seq-len 512 --target-bpw 3.5
 ```
 
-This recipe requests calibrated PTQ, every eligible decoder layer, the
-sensitivity probe, default layer-wise QAD and 200 steps of final-KL.
-It requires 540,672 calibration tokens. Check the phase messages to see whether
-final-KL **completed or was skipped**. Written output alone does not prove that
-the phase ran.
+This recipe requests calibrated HI2 v4.1 GPTQ + sensitivity + layer-wise QAD
+(200 steps/layer by default; add `--final-kl 200` if desired). Check the phase
+messages to see whether QAD completed or if `--no-qad` was requested.
 
-The layer-wise time estimate is not total runtime. To select PTQ only, use
-`--no-qad` with fresh paths. That is not the default QAD recipe.
+To select PTQ only, use `--no-qad` with fresh paths.
 
-The allocation target limits a global weighted error ratio. It does not bound
-each row's error or guarantee final-model KLD. If you select a ratio with
-`--target-kld`, use `tuning.txt` and an explicit evaluation device. Follow the
+The `--target-bpw` target controls the modeled model-wide bit budget. It does not
+bound each row's error or guarantee final-model KLD. Follow the
 [prediction-versus-measurement rules](evaluation.md#allocation-and-kld-targets);
 keep `final-test.txt` untouched.
 

@@ -63,7 +63,7 @@ be shared. Do not assume a single layerwise memory model applies to every phase.
   not bound probe, final-KL or evaluation memory ([qad.md](qad.md)).
 * The completed 27B `default` run on four V620s took **247 minutes layer-wise +
   470.8 minutes final-KL**. Saved teacher head inputs were about 10.3 GiB. These
-  are distinct from the compressed 15 GiB checkpoint ([surfaces.md](surfaces.md#the-default-27b-run-finished-2026-10-29)).
+  are distinct from the compressed 15 GiB checkpoint.
 * `qad.estimate_seconds` scales measured layer-training work by tensor shapes and
   tokens; its CPU multiplier is a heuristic, not a CPU benchmark. Do not report
   it as a measured total-job ETA.

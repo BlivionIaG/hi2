@@ -20,6 +20,68 @@ from .pinned import module_to_device
 # distribution-lossless (the "KL below about 0.01" threshold of the SLQ paper, Fig. 1b).
 LOSSLESS_KLD = 0.01
 
+_NGRAM_MMAP: dict[str, tuple[torch.Tensor, object, torch.dtype]] = {}
+
+
+def _shrink_ngram_embedding(log=print) -> None:
+    """Build the PLE n-gram embedding as a 1x1 placeholder while loading."""
+    try:
+        from transformers.models.qwen4_exp import modeling_qwen4_exp as mod
+    except ImportError:
+        return
+
+    orig = mod.Qwen4ExpTextNGramEmbedding.__init__
+    if getattr(orig, "_hi2_shrunk", False):
+        return
+
+    def init(self, *args, **kwargs):
+        orig(self, *args, **kwargs)
+        self.ngram_embedding = torch.nn.Embedding(1, 1)
+
+    init._hi2_shrunk = True  # type: ignore[attr-defined]
+    mod.Qwen4ExpTextNGramEmbedding.__init__ = init
+    log("ngram: embedding placeholder installed before load")
+
+
+class _MmapEmbedding(torch.nn.Module):
+    """Gather from a disk-backed table kept outside the module tree."""
+
+    def __init__(self, key: str):
+        super().__init__()
+        self.key = key
+
+    @property
+    def weight(self):
+        return _NGRAM_MMAP[self.key][0]
+
+    def forward(self, ids):
+        table, _, dtype = _NGRAM_MMAP[self.key]
+        return torch.nn.functional.embedding(ids, table).to(dtype)
+
+
+def _attach_mmap_ngram(model, log=print) -> None:
+    """Attach the PLE n-gram table from ``$HI2_NGRAM_MMAP`` instead of RAM."""
+    path = os.environ.get("HI2_NGRAM_MMAP")
+    if not path:
+        return
+    from safetensors import safe_open
+
+    parents = [m for m in model.modules() if hasattr(m, "ngram_embedding")]
+    if not parents:
+        log("ngram mmap: no module holds an ngram_embedding")
+        return
+    handle = safe_open(path, "pt")
+    key = next(iter(handle.keys()))
+    table = handle.get_tensor(key)
+    dtype = next(model.parameters()).dtype
+    _NGRAM_MMAP[path] = (table, handle, dtype)
+    for parent in parents:
+        parent.ngram_embedding = _MmapEmbedding(path)
+    log(
+        f"ngram mmap: {key} {tuple(table.shape)} {table.dtype} from {path} "
+        f"(cast to {dtype} per gather)"
+    )
+
 
 def _place(model, devices: list[str]):
     """Put ``model`` on one device, or split it layer-wise over several (a model that does
@@ -48,7 +110,6 @@ def evaluate(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from .inkling_source import register_auto_class
-    from .pipeline import _attach_mmap_ngram, _shrink_ngram_embedding
 
     register_auto_class(src)  # Inkling-2 only: transformers has no auto class for it
     devices = [d for d in device.split(",") if d]

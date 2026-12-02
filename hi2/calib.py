@@ -108,6 +108,24 @@ def read_documents(
     return list(_iter_documents(path, render_chat))
 
 
+def read_calibration_text(path: Path | list[Path] | tuple[Path, ...] | str) -> str:
+    """Text of one or several ``.txt`` / ``.jsonl`` (``text`` field) files, concatenated."""
+    paths = [Path(p) for p in path] if isinstance(path, (list, tuple)) else [Path(path)]
+    parts = []
+    for p in paths:
+        if p.suffix == ".jsonl":
+            parts.append(
+                "\n\n".join(
+                    json.loads(ln)["text"]
+                    for ln in p.read_text(encoding="utf-8").split("\n")
+                    if ln.strip()
+                )
+            )
+        else:
+            parts.append(p.read_text(encoding="utf-8"))
+    return "\n\n".join(parts)
+
+
 def parse_source(spec: str) -> tuple[Path, float]:
     """``path`` or ``path:weight``."""
     head, sep, tail = spec.rpartition(":")

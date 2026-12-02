@@ -1,6 +1,6 @@
 {
-  "src": "/home/chenco_adm/hfcache/inkling2-mini",
-  "ptq_dir": "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/bpw3.5-v41-ptq",
+  "src": "inkling2-mini",
+  "ptq_dir": "<runs>/inkling_v41/bpw3.5-v41-ptq",
   "layers": [
     0,
     12,

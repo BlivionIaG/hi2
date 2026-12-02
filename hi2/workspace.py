@@ -149,8 +149,10 @@ def _matches_type(value, expected) -> bool:
 
 def _typed_config(record) -> None:
     """Dataclass construction alone does not enforce the service's field types."""
+    hints = typing.get_type_hints(type(record))
     for field in dataclasses.fields(record):
         value = getattr(record, field.name)
+        expected = hints.get(field.name, field.type)
         if field.name == "calib":  # RunConfig also accepts multiple input files.
             valid = value is None or (
                 isinstance(value, list) and all(isinstance(p, Path) for p in value)
@@ -159,7 +161,7 @@ def _typed_config(record) -> None:
             _typed_config(value)
             continue
         else:
-            valid = _matches_type(value, field.type)
+            valid = _matches_type(value, expected)
         if not valid:
             _deny("invalid_recipe", "recipe settings do not match their declared types")
 
@@ -350,7 +352,7 @@ class WorkspacePolicy:
                 and entry != path
                 and entry.is_symlink()
                 and _beneath(current, self.model_roots)
-                and not entry.name.startswith((".", "hi2_"))
+                and not entry.name.startswith((".", "hi2_", "hi2v4_"))
                 and entry.name not in {"config.json", "model.safetensors.index.json"}
                 and entry.suffix.lower() not in _PICKLE_SUFFIXES | {".safetensors"}
             ):
@@ -470,15 +472,6 @@ class WorkspacePolicy:
         values = dict(document["config"])
         if not {"src", "dst"}.issubset(values):
             _deny("invalid_recipe", "recipe source and output are required")
-        if values.get("calib_ids") is not None:
-            _deny(
-                "untrusted_cache",
-                "calibration must use registered or rooted text files",
-            )
-        if "cfg" in values and type(values["cfg"]) is not dict:
-            _deny("invalid_recipe", "quantization settings must be an object")
-        if values.get("qad") is not None and type(values["qad"]) is not dict:
-            _deny("invalid_recipe", "distillation settings must be an object")
         values["src"] = str(self.resolve_model(values["src"]))
         values["dst"] = str(self.resolve_output(values["dst"]))
         if values.get("calib") is not None:
@@ -489,6 +482,8 @@ class WorkspacePolicy:
             if not calibration:
                 _deny("invalid_recipe", "calibration file lists must not be empty")
             values["calib"] = [str(self.resolve_calibration(p)) for p in calibration]
+        if values.get("eval_path") is not None:
+            values["eval_path"] = str(self.resolve_calibration(values["eval_path"]))
         supplied = {key: values.pop(key, None) for key in ("workdir", "cache_dir")}
         values["workdir"] = str(self.state_root)
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""End-to-end pipeline on a tiny random Qwen2 model (CPU)."""
+"""End-to-end HI2 v4.1 pipeline on a tiny random Llama model (CPU)."""
 
 import json
 
@@ -10,152 +10,134 @@ import torch
 pytest.importorskip("transformers")
 pytest.importorskip("safetensors")
 
-from hi2.calibrate import Config  # noqa: E402
-from hi2.checkpoint import load_dequantized, verify_checkpoint  # noqa: E402
+from hi2.checkpoint import (  # noqa: E402
+    load_dequantized,
+    make_resolver,
+    verify_checkpoint,
+)
 from hi2.pipeline import RunConfig, run  # noqa: E402
+from hi2.sensitivity import plan_placement  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
-    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-    d = tmp_path_factory.mktemp("tiny")
-    cfg = Qwen2Config(
-        vocab_size=256,
+    d = tmp_path_factory.mktemp("tiny_v41")
+    cfg = LlamaConfig(
+        vocab_size=64,
         hidden_size=128,
         intermediate_size=256,
-        num_hidden_layers=3,
+        num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        max_position_embeddings=256,
+        max_position_embeddings=128,
         tie_word_embeddings=False,
     )
     torch.manual_seed(0)
-    model = Qwen2ForCausalLM(cfg).float().eval()
-    # row/column scale spread so allocation has something to find
+    model = LlamaForCausalLM(cfg).float().eval()
     with torch.no_grad():
         for n, p in model.named_parameters():
             if p.ndim == 2 and "proj" in n:
                 p.mul_(torch.exp(0.5 * torch.randn(p.shape[0], 1)))
                 p.mul_(torch.exp(0.4 * torch.randn(1, p.shape[1])))
     model.save_pretrained(d, safe_serialization=True)
-    ids = torch.randint(0, 256, (8, 64), generator=torch.Generator().manual_seed(1))
-    return d, model, ids
 
+    vocab = {"[UNK]": 0, **{f"tok{i}": i + 1 for i in range(63)}}
+    tok_backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tok_backend.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok_backend, unk_token="[UNK]"
+    ).save_pretrained(d)
 
-def _rc(tiny, tmp_path, tag, **kw):
-    d, _, ids = tiny
-    base = dict(
-        src=d,
-        dst=tmp_path / f"out-{tag}",
-        workdir=tmp_path / f"work-{tag}",
-        calib_ids=ids,
-        target_bpw=3.5,
-        calib_samples=8,
-        seq_len=64,
-        cfg=Config(effort="fast"),
-    )
-    base.update(kw)
-    return RunConfig(**base)
+    calib = d / "calib.txt"
+    calib.write_text(" ".join(f"tok{i % 63}" for i in range(512)))
+    ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(1))
+    return d, model, calib, ids
 
 
 def _logits_err(model, state, ids):
-    from transformers import Qwen2ForCausalLM
+    from transformers import LlamaForCausalLM
 
-    q = Qwen2ForCausalLM(model.config).float().eval()
+    q = LlamaForCausalLM(model.config).float().eval()
     q.load_state_dict({k: v.float() for k, v in state.items()}, strict=True)
     with torch.no_grad():
         a, b = model(ids).logits, q(ids).logits
     return ((a - b).norm() / a.norm()).item()
 
 
-def test_calibrated_layerwise_run_end_to_end(tiny, tmp_path):
-    rc = _rc(tiny, tmp_path, "cal")
-    summary = run(rc, log=lambda *_: None)
-    assert summary["feasible"] and summary["avg_bpw"] <= 3.5 + 0.05
+def test_calibrated_v41_qad_end_to_end(tiny, tmp_path):
+    src, model, calib, ids = tiny
+    rc = RunConfig(
+        src=src,
+        dst=tmp_path / "out-qad",
+        workdir=tmp_path / "work-qad",
+        calib=calib,
+        calib_seqs=2,
+        seq_len=16,
+        target_bpw=3.5,
+        qad=True,
+        qad_steps=4,
+        qad_batch=1,
+        qad_val=1,
+        use_sensitivity=False,
+        verify=True,
+    )
+    rep = run(rc, log=lambda *_: None)
+    assert rep["format_version"] == "4.1"
+    assert rep["quantized_layers"] == 14
     cfgj = json.loads((rc.dst / "config.json").read_text())
-    assert cfgj["quantization_config"]["quant_method"] == "rdna_hint_flex"
-    assert cfgj["quantization_config"]["version"] == "3.2"
-    rep = json.loads((rc.dst / "hi2_report.json").read_text())["tensors"]
-    # 3 layers x (q,k,v,o,gate,up,down); lm_head / embeddings stay dense
-    assert len(rep) == 21 and all(r["n_tokens"] > 0 for r in rep.values())
+    assert cfgj["quantization_config"]["quant_method"] == "hi2"
+    assert cfgj["quantization_config"]["format_version"] == "4.1"
+    assert cfgj["quantization_config"]["rounding"] == "gptq"
+    assert cfgj["quantization_config"]["qad"] is True
     assert verify_checkpoint(rc.src, rc.dst, 5, log=lambda *_: None)["checked"] == 5
-    err = _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2])
-    assert err < 0.5
+    assert _logits_err(model, load_dequantized(rc.dst), ids) < 0.8
 
 
 def test_more_bits_means_less_logit_error(tiny, tmp_path):
+    src, model, calib, ids = tiny
     errs = {}
-    for bpw in (2.6, 4.5):
-        rc = _rc(tiny, tmp_path, f"b{bpw}", target_bpw=bpw)
-        run(rc, log=lambda *_: None)
-        errs[bpw] = _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2])
-    assert errs[4.5] < errs[2.6]
-
-
-def test_data_free_run(tiny, tmp_path):
-    rc = _rc(tiny, tmp_path, "df", calib_ids=None)
-    summary = run(rc, log=lambda *_: None)
-    assert summary["feasible"]
-    assert (
-        json.loads((rc.dst / "config.json").read_text())["quantization_config"][
-            "calibrated"
-        ]
-        is False
-    )
-
-
-def test_two_devices_match_one(tiny, tmp_path):
-    one = _rc(tiny, tmp_path, "d1", devices=["cpu"])
-    two = _rc(tiny, tmp_path, "d2", devices=["cpu", "cpu"])
-    s1, s2 = run(one, log=lambda *_: None), run(two, log=lambda *_: None)
-    assert s1["avg_bpw"] == pytest.approx(s2["avg_bpw"], abs=2e-3)
-    r1 = json.loads((one.dst / "hi2_report.json").read_text())["tensors"]
-    r2 = json.loads((two.dst / "hi2_report.json").read_text())["tensors"]
-    for name in r1:
-        assert r1[name]["pred_rel_err"] == pytest.approx(
-            r2[name]["pred_rel_err"], rel=0.02
+    for bpw in (2.5, 4.0):
+        rc = RunConfig(
+            src=src,
+            dst=tmp_path / f"out-{bpw}",
+            workdir=tmp_path / f"work-{bpw}",
+            calib=calib,
+            calib_seqs=2,
+            seq_len=16,
+            target_bpw=bpw,
+            qad=False,
+            use_sensitivity=False,
+            verify=False,
         )
+        run(rc, log=lambda *_: None)
+        errs[bpw] = _logits_err(model, load_dequantized(rc.dst), ids)
+    assert errs[4.0] < errs[2.5]
 
 
-def test_allocation_varies_across_tensors(tiny, tmp_path):
-    rc = _rc(tiny, tmp_path, "var", target_bpw=3.0)
-    run(rc, log=lambda *_: None)
-    rep = json.loads((rc.dst / "hi2_report.json").read_text())["tensors"]
-    bpws = [r["bpw"] for r in rep.values()]
-    assert max(bpws) - min(bpws) > 0.3  # the global allocator is not uniform
-
-
-@pytest.mark.parametrize("mode", ["auto", "on"])
-def test_rotation_modes_round_trip(tiny, tmp_path, mode):
-    rc = _rc(tiny, tmp_path, f"rot-{mode}", cfg=Config(effort="fast", rotation=mode))
-    run(rc, log=lambda *_: None)
-    rep = json.loads((rc.dst / "hi2_report.json").read_text())["tensors"]
-    assert any(r["rotated_groups"] > 0 for r in rep.values()) or mode == "auto"
-    err = _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2])
-    assert err < 0.6
-
-
-def test_smoothing_and_rotation_round_trip(tiny, tmp_path):
-    rc = _rc(
-        tiny,
-        tmp_path,
-        "smooth",
-        cfg=Config(effort="fast", rotation="on", smooth=0.5),
+def test_data_free_v41_run(tiny, tmp_path):
+    src, _, _, _ = tiny
+    rc = RunConfig(
+        src=src,
+        dst=tmp_path / "out-df",
+        workdir=tmp_path / "work-df",
+        calib=None,
+        qad=False,
+        use_sensitivity=False,
+        verify=True,
     )
-    run(rc, log=lambda *_: None)
-    rep = json.loads((rc.dst / "hi2_report.json").read_text())["tensors"]
-    assert all(r["rotated_groups"] == r["groups"] for r in rep.values())
-    cfgj = json.loads((rc.dst / "config.json").read_text())
-    assert verify_checkpoint(rc.src, rc.dst, 4, log=lambda *_: None)["checked"] == 4
-    err = _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2])
-    assert err < 0.5
-    assert cfgj["quantization_config"]["version"] == "3.2"
+    rep = run(rc, log=lambda *_: None)
+    assert rep["quantized_layers"] == 14
+    qc = json.loads((rc.dst / "config.json").read_text())["quantization_config"]
+    assert qc["rounding"] == "nearest"
+    assert qc["qad"] is False
 
 
 def test_resolver_maps_text_model_names_to_multimodal_checkpoint():
-    from hi2.checkpoint import make_resolver
-
     wmap = {
         "model.language_model.layers.0.mlp.down_proj.weight": "a",
         "mtp.layers.0.mlp.down_proj.weight": "a",
@@ -172,80 +154,10 @@ def test_resolver_maps_text_model_names_to_multimodal_checkpoint():
     assert r("model.layers.7.mlp.down_proj.weight") is None
 
 
-def test_gptq_rounding_round_trip_and_beats_nearest(tiny, tmp_path):
-    base = dict(effort="fast", rotation="on", smooth=0.5)
-    out = {}
-    for rounding in ("nearest", "gptq"):
-        rc = _rc(
-            tiny,
-            tmp_path,
-            f"r-{rounding}",
-            target_bpw=2.8,
-            calib_ids=torch.randint(
-                0, 256, (24, 64), generator=torch.Generator().manual_seed(7)
-            ),
-            calib_samples=24,
-            cfg=Config(rounding=rounding, **base),
-        )
-        run(rc, log=lambda *_: None)
-        assert verify_checkpoint(rc.src, rc.dst, 3, log=lambda *_: None)["checked"] == 3
-        out[rounding] = _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2])
-    assert (
-        out["gptq"] < out["nearest"] * 1.05
-    )  # at least not worse (tiny, random model)
-
-
-def test_sequential_gptq_round_trip(tiny, tmp_path):
-    ids = torch.randint(0, 256, (24, 64), generator=torch.Generator().manual_seed(7))
-    cfg = Config(effort="fast", rounding="gptq", sequential=True)
-    rc = _rc(
-        tiny, tmp_path, "seq", target_bpw=2.8, calib_ids=ids, calib_samples=24, cfg=cfg
-    )
-    summary = run(rc, log=lambda *_: None)
-    assert summary["feasible"]
-    assert verify_checkpoint(rc.src, rc.dst, 3, log=lambda *_: None)["checked"] == 3
-    assert _logits_err(tiny[1], load_dequantized(rc.dst), tiny[2]) < 0.6
-
-
-def test_sensitivity_probe_weights_and_allocation(tiny, tmp_path):
-    ids = torch.randint(0, 256, (16, 64), generator=torch.Generator().manual_seed(7))
-    rc = _rc(
-        tiny,
-        tmp_path,
-        "sens",
-        target_bpw=3.0,
-        calib_ids=ids,
-        calib_samples=16,
-        sensitivity="probe",
-        sens_seqs=4,
-        sens_len=64,
-        cfg=Config(effort="fast", rounding="nearest"),
-    )
-    summary = run(rc, log=lambda *_: None)
-    sens = json.loads((rc.workdir / "sensitivity.json").read_text())
-    assert len(sens) == 21 and all(v > 0 for v in sens.values())
-    assert max(sens.values()) > 2 * min(sens.values())  # tensors differ in sensitivity
-    assert summary["feasible"] and summary["avg_bpw"] <= 3.0 + 0.05
-
-
-def test_multi_device_executor_serializes_the_triton_autotuner():
-    triton = pytest.importorskip("triton.runtime.autotuner")
-    from hi2.executor import Executor, serialize_triton_autotune
-
-    Executor(["cpu"])  # one device: no patch needed
-    Executor(["cpu", "cpu"])  # several: thread-safe autotuning
-    assert triton.Autotuner.run._hi2_locked
-    run = triton.Autotuner.run
-    serialize_triton_autotune()
-    assert triton.Autotuner.run is run  # idempotent
-
-
 def test_probe_placement_single_shard_or_error():
-    from hi2.sensitivity import plan_placement
-
     gib = 2**30
-    assert plan_placement(8 * gib, 30 * gib, 1) == "single"  # 4B in fp16
-    assert plan_placement(52 * gib, 30 * gib, 4) == "shard"  # 27B in fp16, four devices
+    assert plan_placement(8 * gib, 30 * gib, 1) == "single"
+    assert plan_placement(52 * gib, 30 * gib, 4) == "shard"
     assert plan_placement(52 * gib, 30 * gib, 3) == "shard"
     with pytest.raises(SystemExit, match="do not fit 2 device"):
         plan_placement(52 * gib, 30 * gib, 2)

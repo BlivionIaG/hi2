@@ -20,6 +20,7 @@ This module mirrors :mod:`hi2.qad` and :mod:`hi2.finalkl` for :class:`HI2V4Tenso
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import math
 import time
@@ -29,6 +30,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from .format_v4 import (
     HI2V4Tensor,
@@ -839,6 +841,92 @@ def qad_layerwise_v4(
     return res
 
 
+LOSS_CHUNK = 256  # positions per LM-head chunk in the loss
+
+
+class _Stop(Exception):
+    pass
+
+
+def _head_input(model: nn.Module, ids: torch.Tensor) -> torch.Tensor:
+    """Run ``model`` up to its LM head and return the head's input ``[T, H]``."""
+    got = []
+
+    def grab(_m, args):
+        got.append(args[0])
+        raise _Stop
+
+    h = model.get_output_embeddings().register_forward_pre_hook(grab)
+    try:
+        with contextlib.suppress(_Stop):
+            model(ids, use_cache=False)
+    finally:
+        h.remove()
+    return got[0][0]
+
+
+class _Logits(nn.Module):
+    """LM head plus optional ``logit_softcap`` op seen by the loss."""
+
+    def __init__(self, head: nn.Module, cap: nn.Module | None):
+        super().__init__()
+        self.head, self.cap = head, cap
+
+    def forward(self, h):
+        dtype = getattr(getattr(self.head, "weight", None), "dtype", h.dtype)
+        out = self.head(h.to(dtype))
+        return out if self.cap is None else self.cap(out.float())
+
+
+def _logits_fn(model: nn.Module) -> nn.Module:
+    head = model.get_output_embeddings()
+    cap = getattr(model, "logit_softcap", None)
+    return _Logits(head, cap) if isinstance(cap, nn.Module) else head
+
+
+def _kl_loss(lm: nn.Module, hs: torch.Tensor, ht: torch.Tensor, pos=None, grad=True):
+    """Mean over positions of KL(teacher || student) in chunked checkpoints."""
+    if pos is not None:
+        hs, ht = hs[pos], ht[pos]
+    n = hs.shape[0]
+
+    def chunk(a, b):
+        with torch.no_grad():
+            lt = torch.log_softmax(lm(b).float(), -1)
+        ls = torch.log_softmax(lm(a).float(), -1)
+        return (lt.exp() * (lt - ls)).sum()
+
+    total = 0.0
+    for s in range(0, n, LOSS_CHUNK):
+        a, b = hs[s : s + LOSS_CHUNK], ht[s : s + LOSS_CHUNK]
+        if grad:
+            v = checkpoint(chunk, a, b, use_reentrant=False) / n
+            v.backward()
+            total += v.item()
+        else:
+            total += chunk(a, b).item() / n
+    return total
+
+
+@contextlib.contextmanager
+def _checkpointed(layers: nn.ModuleList):
+    """Run every decoder layer under activation checkpointing."""
+    saved = []
+    for layer in layers:
+        fwd = layer.forward
+
+        def wrapped(*args, _fwd=fwd, **kwargs):
+            return checkpoint(_fwd, *args, use_reentrant=False, **kwargs)
+
+        saved.append(fwd)
+        layer.forward = wrapped
+    try:
+        yield
+    finally:
+        for layer, fwd in zip(layers, saved):
+            layer.forward = fwd
+
+
 def final_kl_v4(
     model: nn.Module,
     ids: torch.Tensor,
@@ -854,7 +942,6 @@ def final_kl_v4(
     v4_opts: V4QadOptions | None = None,
 ) -> tuple[dict[str, HI2V4Tensor], dict[str, torch.Tensor], dict]:
     """Whole-network logit-KL distillation over HI2 v4.0/v4.1 scales, codebooks, smoothing, and code flips."""
-    from .finalkl import _checkpointed, _head_input, _kl_loss, _logits_fn
     from .layerwise import find_layers
     from .looped import is_looped
     from .moe import UnfusedExperts, expert_parts

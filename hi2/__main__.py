@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""``hi2 quantize|verify|eval|export-dense|restack|size|calib|cache`` (or ``python -m hi2``).
+"""``hi2 quantize|verify|eval|quality|export-dense|export-portable|restack|size|calib|cache`` (or ``python -m hi2``).
 
-``quantize`` runs layer-wise quantization-aware distillation after PTQ by default when
-calibration text is given (``--no-qad`` for PTQ only).
+``quantize`` runs HI2 v4.1 quantization (1D FWHT-128, Gaussian LM codebooks, GPTQ when
+calibrated, and layer-wise QAD by default when calibration text is given; ``--no-qad``
+for PTQ only).
 """
 
 import argparse
@@ -13,14 +14,7 @@ import sys
 from contextlib import contextmanager, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-# candidate presets: the (nbits, block) pairs each one removes
-CANDIDATE_PRESETS = {"all": set(), "lean": {(4, 16)}}
-
-# Names only: compute configuration and preset values stay in their owning modules.
-EFFORT_NAMES = ("fast", "normal", "max")
-QAD_PRESET_NAMES = ("fast", "default", "thorough")
 RESULT_SCHEMA_VERSION = 1
 
 
@@ -78,12 +72,171 @@ def _stderr_logs():
         os.close(saved)
 
 
-def _ints(s: str) -> list[int]:
-    return [int(x) for x in s.split(",")]
+def _parse_bits(tokens: list[str] | None) -> tuple[int, ...] | None:
+    if tokens is None:
+        return None
+    bits = tuple(int(part) for tok in tokens for part in str(tok).split(",") if part)
+    if not bits:
+        raise ValueError("--bits cannot be empty")
+    return bits
 
 
-def _floats(s: str) -> list[float]:
-    return [float(x) for x in s.split(",")]
+def _add_quantize_args(
+    parser: argparse.ArgumentParser, *, is_alias: bool = False
+) -> None:
+    parser.add_argument("src", type=Path, help="source HF model directory")
+    parser.add_argument("dst", type=Path, help="output checkpoint directory")
+
+    common = parser.add_argument_group("common workflow and resource controls")
+    common.add_argument(
+        "--target-bpw",
+        type=float,
+        default=3.5,
+        help="model-wide target bits per weight (v4.1 default: 3.5)",
+    )
+    common.add_argument(
+        "--format-version",
+        choices=("4.0", "4.1"),
+        default="4.1",
+        help="HI2 v4 checkpoint format version",
+    )
+    common.add_argument(
+        "--codebook",
+        choices=("gauss_lm", "uniform_sym"),
+        default="gauss_lm",
+        help="centroid codebook table",
+    )
+    common.add_argument(
+        "--bits",
+        nargs="+",
+        default=None,
+        help="allowed bit widths from {2,3,4}; omitted selects (3,4) at >=3.2 bpw else (2,3,4)",
+    )
+    common.add_argument(
+        "--calib",
+        default=None,
+        help=".txt or text-field .jsonl (comma-separated for multiple files). "
+        "Omit for data-free nearest PTQ. Prepare chat records with `hi2 calib` first",
+    )
+    common.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="check inputs and print the v4.1 plan without quantizing",
+    )
+    common.add_argument(
+        "--devices",
+        default="auto",
+        help="auto uses every visible GPU, else CPU; cpu, cuda:0, or cuda:0,cuda:1 "
+        "(HIP on ROCm). Narrow auto with HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES",
+    )
+    common.add_argument(
+        "--device",
+        dest="device_alias",
+        default=None,
+        help="single accelerator override (alias for --devices)"
+        if is_alias
+        else argparse.SUPPRESS,
+    )
+    common.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="run state and resume directory (when omitted: <dst>.work)",
+    )
+    common.add_argument(
+        "--qad",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="distill every layer after PTQ when calibrated; --no-qad = PTQ only. "
+        "Data-free runs fall back to PTQ",
+    )
+
+    data = parser.add_argument_group("calibration, refinement and evaluation")
+    data.add_argument(
+        "--calib-seqs",
+        type=int,
+        default=16,
+        help="calibration sequences of --seq-len tokens",
+    )
+    data.add_argument(
+        "--calib-samples",
+        dest="calib_seqs",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    data.add_argument("--seq-len", type=int, default=512, help="tokens per sequence")
+    data.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="persistent cache root; see `hi2 cache`",
+    )
+    data.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="keep working artifacts inside --workdir only",
+    )
+    data.add_argument(
+        "--smooth", type=float, default=0.0, help="channel smoothing alpha (0 = off)"
+    )
+    data.add_argument(
+        "--damp", type=float, default=0.01, help="Hessian damping for GPTQ"
+    )
+    data.add_argument(
+        "--act-order",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="round columns in descending Hessian-diagonal order",
+    )
+    data.add_argument(
+        "--refine-passes",
+        type=int,
+        default=2,
+        help="post-GPTQ local code refinement passes",
+    )
+    data.add_argument(
+        "--sensitivity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="weight row bit allocation using Hessian sensitivity",
+    )
+    data.add_argument(
+        "--eval",
+        type=Path,
+        default=None,
+        help="optional held-out text for inline KLD/PPL check during export",
+    )
+    data.add_argument("--eval-seqs", type=int, default=8)
+    data.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="verify exported checkpoint structure and dequantized error",
+    )
+    data.add_argument(
+        "--include",
+        default=None,
+        help="regex: only these weights (looped models default to routed experts)",
+    )
+    data.add_argument(
+        "--exclude",
+        default=None,
+        help="regex: keep dense; omitted uses default exclusions",
+    )
+
+    qad_group = parser.add_argument_group("quantization-aware distillation")
+    qad_group.add_argument("--qad-steps", type=int, default=200)
+    qad_group.add_argument("--qad-batch", type=int, default=4)
+    qad_group.add_argument("--qad-val", type=int, default=8)
+    qad_group.add_argument("--qad-lr-w", type=float, default=2e-3)
+    qad_group.add_argument("--qad-lr-p", type=float, default=1e-3)
+    qad_group.add_argument(
+        "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
+    )
+    qad_group.add_argument("--qad-kl-layers", type=int, default=0)
+    qad_group.add_argument("--final-kl", type=int, default=0)
+    qad_group.add_argument("--final-batch", type=int, default=2)
 
 
 def cache_command(a) -> dict:
@@ -138,187 +291,19 @@ def resolve_devices(spec: str) -> list[str]:
     return [f"cuda:{i}" for i in range(n)] or ["cpu"]
 
 
-def _qad_overrides(a) -> dict:
-    over = {}
-    if a.qad_config is not None:
-        over.update(json.loads(Path(a.qad_config).read_text()))
-    for key, val in (
-        ("steps", a.qad_steps),
-        ("lr_w", a.qad_lr),
-        ("lr_p", a.qad_lr_params),
-        ("batch", a.qad_batch),
-        ("accum", a.qad_accum),
-        ("clip", a.qad_clip),
-        ("val", a.qad_val),
-        ("samples", a.qad_samples),
-        ("budget", a.qad_budget),
-        ("init", a.qad_init),
-        ("init_from", a.qad_init_from),
-        ("layers", a.qad_layers),
-        ("final_kl", a.qad_final_kl),
-        ("kl_layers", a.qad_kl_layers),
-        ("train_norms", a.qad_train_norms),
-        ("dtype", a.qad_dtype),
-        ("expert_groups", a.qad_expert_groups),
-    ):
-        if val is not None:
-            over[key] = val
-    return over
-
-
-def _refine_passes(a, qc) -> int:
-    """The sweeps of local code refinement: the flag, else 2 for a calibrated GPTQ run without
-    QAD. With QAD it is off: QAD takes only the PTQ ladders, and starting it from refined codes
-    (``--qad-init ptq``) is worse (docs/format-spec.md, 8.9)."""
-    if a.refine_passes is not None:
-        return a.refine_passes
-    return (
-        2 if a.calib and qc is None and a.rounding == "gptq" and not a.act_order else 0
-    )
-
-
-def _tune_rc(a, rc):
-    """Measure PTQ trials in an exclusively owned, disposable workspace."""
-    import dataclasses
-
-    from .evalq import evaluate
-    from .paths import check_output_paths
-    from .pipeline import calib_paths, run
-    from .runtime import atomic_json
-    from .service import plan_tuning
-    from .tune import START_RATIOS, tune
-
-    tuning_plan = plan_tuning(
-        rc,
-        target_kld=a.target_kld,
-        text=a.eval_text,
-        ratios=a.tune_ratios or START_RATIOS,
-        device=a.eval_device,
-        dtype=a.eval_dtype,
-        skip_tokens=a.eval_skip_tokens,
-    )
-    if a.dry_run:
-        return tuning_plan
-
-    report_path = rc.dst.parent / (rc.dst.name + ".tune.json")
-    check_output_paths(
-        inputs=[rc.src, *calib_paths(rc.calib), a.eval_text],
-        outputs=[rc.dst, report_path],
-    )
-    rc.dst.parent.mkdir(parents=True, exist_ok=True)
-    trials = []
-    points = []
-    # Neither the final workdir nor a predictable <dst>-tune-r* path is disposable.
-    # Each round has its own markers; the persistent cache can still share phase 1.
-    with TemporaryDirectory(prefix=f".{rc.dst.name}-tune-", dir=rc.dst.parent) as tmp:
-        workspace = Path(tmp).resolve()
-        print(f"tuning workspace: {workspace}", file=sys.stderr)
-
-        def measure(ratios):
-            ratios = list(ratios)
-            if len(ratios) == 1:
-                ratios.append(ratios[0] * 1.5)
-            with TemporaryDirectory(prefix="round-", dir=workspace) as trial_tmp:
-                trial = Path(trial_tmp)
-                probe = dataclasses.replace(
-                    rc,
-                    dst=trial / "checkpoint",
-                    workdir=trial / "work",
-                    qad=None,
-                    target_bpw=None,
-                    max_error_ratio=None,
-                    max_error_ratios=ratios,
-                )
-                record = {"ratios": ratios, "path": str(trial), "status": "running"}
-                trials.append(record)
-                out = run(probe)["outputs"]
-                pts = []
-                for ratio in ratios:
-                    dst = Path(f"{probe.dst}-r{ratio:g}")
-                    res = evaluate(
-                        rc.src,
-                        dst,
-                        a.eval_text,
-                        device=a.eval_device,
-                        skip_tokens=a.eval_skip_tokens,
-                        dtype=a.eval_dtype,
-                        log=lambda *_: None,
-                    )
-                    point = (
-                        ratio,
-                        res["kld_nats_per_token"],
-                        out[str(dst)]["allocation_bpw"],
-                    )
-                    pts.append(point)
-                    points.append(point)
-                record["status"] = "completed"
-                return pts
-
-        try:
-            fit = tune(measure, a.target_kld, a.tune_ratios or START_RATIOS)
-            atomic_json(report_path, fit)
-            a.tune_report = str(report_path)
-        except BaseException as exc:
-            # Preserve small, unique diagnostics outside the disposable workspace,
-            # including partial measurements. Cleanup still belongs to TemporaryDirectory.
-            status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
-            if trials and trials[-1]["status"] == "running":
-                trials[-1]["status"] = status
-            diagnostics = {
-                "schema_version": RESULT_SCHEMA_VERSION,
-                "status": status,
-                "error": {"type": type(exc).__name__, "message": str(exc)},
-                "workspace": str(workspace),
-                "target_kld": a.target_kld,
-                "trials": trials,
-                "points": points,
-            }
-            try:
-                with NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    prefix=f"{rc.dst.name}.tune-error-",
-                    suffix=".json",
-                    dir=rc.dst.parent,
-                    delete=False,
-                ) as diagnostic_file:
-                    json.dump(diagnostics, diagnostic_file, indent=2)
-                    a.tune_diagnostics = diagnostic_file.name
-                print(f"tuning diagnostics: {a.tune_diagnostics}", file=sys.stderr)
-            except OSError as diagnostic_error:
-                print(
-                    f"could not save tuning diagnostics: {diagnostic_error}",
-                    file=sys.stderr,
-                )
-            raise
-
-    if fit["status"] != "ok":
-        print(
-            f"warning: target KLD {a.target_kld} is {fit['status']} the measured range; "
-            f"using ratio {fit['ratio']:.2f} (about {fit['bpw']:.2f} bpw)",
-            file=sys.stderr,
-        )
-    print(
-        f"target KLD {a.target_kld}: error ratio {fit['ratio']:.2f}, about "
-        f"{fit['bpw']:.2f} bpw (PTQ-measured; independently validate final QAD quality)",
-        file=sys.stderr,
-    )
-    return dataclasses.replace(rc, max_error_ratio=fit["ratio"], max_error_ratios=None)
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Build help and parse arguments without importing any compute modules."""
     ap = _Parser(
         prog="hi2",
         formatter_class=_HelpFormatter,
-        description="Prepare calibration data, plan and quantize HF checkpoints, then verify or evaluate.",
+        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v4.1, then verify or evaluate.",
         epilog=(
             "Start here:\n"
             "  hi2 calib calib.txt corpus.jsonl --holdout heldout.txt\n"
             "  hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
             "  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
             "  hi2 quantize MODEL OUT --devices cpu  # data-free PTQ\n\n"
-            "Calibrated quantization enables QAD and preset-dependent final-KL training;\n"
+            "Calibrated quantization enables GPTQ + layer-wise QAD by default;\n"
             "--no-qad selects PTQ only. Auto devices means every visible GPU, else CPU.\n"
             "Recovery: rerun the same command with the same workdir; do not change the\n"
             "recipe when reusing resume state. See docs/usage.md and COMMAND --help.\n"
@@ -360,401 +345,27 @@ def build_parser() -> argparse.ArgumentParser:
         )
         return parser
 
-    q = command("quantize", "HF checkpoint -> HI2 flex checkpoint")
-    q.add_argument("src", type=Path, help="source HF model directory")
-    q.add_argument("dst", type=Path, help="output checkpoint directory")
-    common = q.add_argument_group("common workflow and resource controls")
-    common.add_argument(
-        "--calib",
-        default=None,
-        help=".txt or .jsonl with text fields; several paths may be comma-separated. "
-        "Omit for data-free PTQ. Prepare chat records with `hi2 calib` first",
+    q = command(
+        "quantize",
+        "HF checkpoint -> HI2 v4.1 checkpoint (1D FWHT-128, gauss_lm, optional QAD)",
     )
-    common.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="check inputs and print the plan without quantizing",
-    )
-    common.add_argument(
-        "--devices",
-        default="auto",
-        help="auto uses every visible GPU, else CPU; cpu, cuda:0, or cuda:0,cuda:1 "
-        "(HIP on ROCm). Narrow auto with HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES. "
-        "Several devices split calibration sequences and shard tensor rows",
-    )
-    common.add_argument(
-        "--workdir",
-        type=Path,
-        default=None,
-        help="tables, statistics and resume state (when omitted: <dst>.work). "
-        "Resume by rerunning the same command",
-    )
-    common.add_argument(
-        "--qad",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="distill every layer after PTQ when calibrated; --no-qad = PTQ only. "
-        "Data-free runs fall back to PTQ. Adds training time and memory; docs/qad.md",
-    )
-    common.add_argument(
-        "--qad-preset",
-        choices=QAD_PRESET_NAMES,
-        default="default",
-        help="layer-training budget; default/thorough also request whole-network "
-        "final-KL training, fast disables that phase",
-    )
-    common.add_argument(
-        "--target-bpw",
-        type=float,
-        default=None,
-        help="model-wide bits per weight; replaces the automatic quality target",
-    )
-    common.add_argument(
-        "--max-error-ratio",
-        type=_floats,
-        default=None,
-        help="quality target: fewest bits within this multiple of the best weighted "
-        "error; bpw is a result. Omit for the core recipe's automatic target "
-        "(shown by --dry-run). Several values a,b,c write <dst>-r<ratio> from one "
-        "phase 1/probe/encode pass, but repeat QAD for each output",
-    )
-
-    data = q.add_argument_group("calibration and persistent storage")
-    data.add_argument(
-        "--calib-samples",
-        type=int,
-        default=128,
-        help="calibration sequences of --seq-len tokens",
-    )
-    data.add_argument("--seq-len", type=int, default=2048, help="tokens per sequence")
-    data.add_argument(
-        "--cache-dir",
-        type=Path,
-        default=None,
-        help="persistent statistics/Hessians, tables and probe cache "
-        "(when omitted: $HI2_CACHE_DIR or ~/.cache/hi2); see `hi2 cache`",
-    )
-    data.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="keep statistics and Hessians in the workdir only",
-    )
-    data.add_argument(
-        "--moe-layout",
-        choices=("per-expert", "stacked"),
-        default="stacked",
-        help="expert layout on disk: one stack per layer/group or one tensor per "
-        "expert projection; identical weights, different loader costs (docs/moe.md)",
-    )
-
-    tuning = q.add_argument_group(
-        "expert: measured KLD target (additional PTQ/evaluation passes)"
-    )
-    tuning.add_argument(
-        "--target-kld",
-        type=float,
-        default=None,
-        metavar="KLD",
-        help="measure KL(original||quantized) on --eval-text for several PTQ ratios, "
-        "then run with the largest ratio within KLD. Replaces --target-bpw and "
-        "--max-error-ratio; needs --calib and --eval-text (docs/usage.md)",
-    )
-    tuning.add_argument(
-        "--eval-text", type=Path, default=None, help="held-out text for tuning"
-    )
-    tuning.add_argument(
-        "--eval-skip-tokens", type=int, default=0, help="leading eval tokens to skip"
-    )
-    tuning.add_argument(
-        "--eval-device",
-        default="cuda:0",
-        help="tuning evaluation device; independent of --devices",
-    )
-    tuning.add_argument(
-        "--eval-dtype",
-        choices=("float32", "float16", "bfloat16"),
-        default="float32",
-        help="tuning evaluation math dtype",
-    )
-    tuning.add_argument(
-        "--tune-ratios",
-        type=_floats,
-        default=None,
-        help="first ratios a,b,c measured by --target-kld; omitted uses hi2.tune.START_RATIOS",
-    )
-
-    encoding = q.add_argument_group("expert: encoding and candidate search")
-    encoding.add_argument(
-        "--rotation",
-        choices=("on", "auto", "off"),
-        default="on",
-        help="Hadamard flags; pairs with --smooth when calibrated",
-    )
-    encoding.add_argument(
-        "--smooth",
-        type=float,
-        default=0.5,
-        help="smoothing exponent alpha (0 = off); needs --calib",
-    )
-    encoding.add_argument(
-        "--refine-passes",
-        type=int,
-        default=None,
-        help="local code refinement sweeps after GPTQ (spec 8.9); omitted uses two "
-        "for calibrated GPTQ without QAD or act-order, otherwise zero",
-    )
-    encoding.add_argument(
-        "--smooth-search",
-        type=_floats,
-        default=None,
-        help="try these per-tensor smoothing exponents a,b,c plus --smooth (spec 8.5)",
-    )
-    encoding.add_argument(
-        "--rounding",
-        choices=("gptq", "nearest"),
-        default="gptq",
-        help="Hessian-aware error-compensated rounding (spec 8.3); data-free falls back to nearest",
-    )
-    encoding.add_argument(
-        "--damp", type=float, default=0.01, help="Hessian damping for GPTQ"
-    )
-    encoding.add_argument(
-        "--sequential",
-        action="store_true",
-        help="GPTQ on the quantized prefix: a second layerwise pass (spec 8.4); not with QAD",
-    )
-    encoding.add_argument(
-        "--act-order",
-        action="store_true",
-        help="round columns in descending Hessian-diagonal order; storage unchanged",
-    )
-    encoding.add_argument(
-        "--effort", choices=EFFORT_NAMES, default="normal", help="ladder search effort"
-    )
-    encoding.add_argument(
-        "--bits",
-        type=_ints,
-        default=[2, 4],
-        help="allowed code widths; 8 opts into INT8 rows",
-    )
-    encoding.add_argument(
-        "--blocks", type=_ints, default=[16, 32, 64], help="allowed block sizes"
-    )
-    encoding.add_argument(
-        "--candidates",
-        choices=sorted(CANDIDATE_PRESETS),
-        default="all",
-        help="preset on top of --bits/--blocks: lean drops INT4/B16 (docs/speed.md)",
-    )
-    encoding.add_argument(
-        "--include",
-        default=None,
-        help="regex: only these weights (a looped model such as Inkling-2 defaults to "
-        r"its routed experts, '\.mlp\.experts\.')",
-    )
-    encoding.add_argument(
-        "--exclude",
-        default=None,
-        help="regex: keep dense; omitted uses the core exclusions for embeddings, "
-        "output head, norms, routers, indexers, convolutions and biases",
-    )
-    encoding.add_argument(
-        "--limit-layers", type=int, default=None, help="limit decoder layers"
-    )
-    encoding.add_argument(
-        "--compute-dtype",
-        choices=("float32", "float16", "bfloat16"),
-        default="float32",
-        help="calibration compute dtype",
-    )
-    encoding.add_argument("--int8-force", type=int, default=0, help=argparse.SUPPRESS)
-
-    probe = q.add_argument_group(
-        "expert: sensitivity, MoE statistics and cache precision"
-    )
-    probe.add_argument(
-        "--sensitivity",
-        choices=("none", "probe"),
-        default=None,
-        help="weight allocation by measured per-tensor KL cost (spec 8.6); "
-        "omitted uses probe when calibrated with QAD, else none",
-    )
-    probe.add_argument("--sens-seqs", type=int, default=8, help="probe sequences")
-    probe.add_argument(
-        "--sens-len", type=int, default=512, help="probe sequence length"
-    )
-    probe.add_argument(
-        "--sens-batch",
-        type=int,
-        default=1,
-        help="sequences per probe forward pass; larger batches are faster but round differently",
-    )
-    probe.add_argument(
-        "--sens-floor",
-        type=float,
-        default=0.05,
-        help="lower bound of a tensor weight relative to the median",
-    )
-    probe.add_argument(
-        "--sens-dtype",
-        choices=("auto", "float32", "float16", "bfloat16"),
-        default="auto",
-        help="whole-model probe dtype; auto uses float32 when it fits, otherwise float16. "
-        "bfloat16 is emulated very slowly on gfx1030",
-    )
-    probe.add_argument(
-        "--expert-min-tokens",
-        type=float,
-        default=2.0,
-        help="experts routed fewer than this x input-width tokens use layer-average "
-        "statistics to top up (0 = never)",
-    )
-    probe.add_argument(
-        "--expert-share-floor",
-        type=float,
-        default=0.05,
-        help="lower bound of an expert's routed-token share in its allocation weight",
-    )
-    probe.add_argument(
-        "--expert-load-power",
-        type=float,
-        default=1.0,
-        help="exponent of an expert's routed-token share in its allocation weight: 1 = "
-        "proportional to the load, 0 = every expert of a layer and projection weighs the "
-        "same, in between flattens the allocation across experts",
-    )
-    probe.add_argument(
-        "--cache-devices",
-        type=int,
-        default=0,
-        help="reuse statistics/probe made with this many devices on fewer devices "
-        "(0 = real count); cached phases retain the original device count's results",
-    )
-    probe.add_argument(
-        "--cache-fp16-above",
-        type=int,
-        default=0,
-        help="store cached Sigma in fp16 above this input width; lossy, halves disk (0 = fp32)",
-    )
-
-    g = q.add_argument_group("expert: quantization-aware distillation (spec 13)")
-    g.add_argument(
-        "--qad-budget",
-        type=float,
-        default=None,
-        help="fraction of preset steps x layers; low-gain layers stop early (preset default)",
-    )
-    g.add_argument(
-        "--qad-samples",
-        type=int,
-        default=None,
-        help="training sequences of --seq-len tokens (preset default)",
-    )
-    g.add_argument(
-        "--qad-layers",
-        default=None,
-        help='layers to train, e.g. "0-5,9" (omitted: all)',
-    )
-    g.add_argument(
-        "--qad-config",
-        default=None,
-        help="path to a JSON file of advanced hi2.qad.QadConfig options",
-    )
-    g.add_argument(
-        "--qad-final-kl",
-        type=int,
-        default=None,
-        metavar="STEPS",
-        help="whole-network logit-KL optimizer steps after layer-wise QAD; omitted "
-        "uses the preset, 0 disables. Splits over devices if needed; may be skipped "
-        "if it still does not fit (docs/lowbit.md)",
-    )
-    g.add_argument(
-        "--qad-dtype",
-        choices=("float32", "float16", "bfloat16"),
-        default=None,
-        help="layer forward/backward math dtype (preset default); latents, ladder "
-        "bytes and loss stay float32. Not bit-comparable across dtypes (docs/qad.md)",
-    )
-    for flag, typ, description in (
-        ("--qad-kl-layers", int, "last layers trained with logit KL"),
-        ("--qad-train-norms", str, "train norm weights (QadConfig boolean)"),
-        ("--qad-steps", int, "optimizer steps per layer"),
-        ("--qad-lr", float, "weight learning rate"),
-        ("--qad-lr-params", float, "ladder-parameter learning rate"),
-        ("--qad-batch", int, "training sequences per micro-batch"),
-        ("--qad-accum", int, "micro-batches per optimizer step"),
-        ("--qad-clip", float, "global gradient-norm clip (0 = off)"),
-        ("--qad-val", int, "held-out sequences for loss and keep-best"),
-        ("--qad-init", str, "latent initialization (QadConfig init)"),
-        (
-            "--qad-init-from",
-            str,
-            "PTQ output directory whose layer encodings initialise QAD",
-        ),
-        (
-            "--qad-expert-groups",
-            int,
-            "groups a looped model's experts are trained in, one after the other "
-            "(0 = enough to keep a group under 300 M weights)",
-        ),
-    ):
-        g.add_argument(
-            flag, type=typ, default=None, help=f"{description} (preset default)"
-        )
-    samples, length = q.get_default("calib_samples"), q.get_default("seq_len")
+    _add_quantize_args(q, is_alias=False)
     q.epilog = (
         f"Default cost: --devices {q.get_default('devices')} selects every visible GPU,\n"
-        f"else CPU. Calibrated runs request QAD={q.get_default('qad')} with preset\n"
-        f"{q.get_default('qad_preset')!r}, including layer-wise and final-KL training;\n"
-        f"PTQ calibration alone uses {samples} x {length} = {samples * length:,} tokens.\n"
-        "QAD needs additional training/held-out tokens and memory (see --dry-run).\n"
+        f"else CPU. Calibrated runs request QAD={q.get_default('qad')} by default.\n"
         "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n\n"
         "Plan:      hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
         "PTQ only:  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
         "Data-free: hi2 quantize MODEL OUT --devices cpu\n"
         "Recovery: rerun the same command and workdir; cached/completed work is reused.\n"
-        "Examples: docs/usage.md. Training cost and recovery boundaries: docs/qad.md."
+        "Examples: docs/usage.md and docs/qad.md."
     )
 
     qv4 = command(
         "quantize-v4",
-        "HF checkpoint -> HI2 v4.1 checkpoint (1D FWHT-128, gauss_lm, optional QAD)",
+        "Alias for `hi2 quantize` (HI2 v4.1 checkpoint)",
     )
-    qv4.add_argument("src", type=Path, help="source HF model directory")
-    qv4.add_argument("dst", type=Path, help="output checkpoint directory")
-    qv4.add_argument("--target-bpw", type=float, default=3.5)
-    qv4.add_argument("--calib", type=Path, default=None)
-    qv4.add_argument("--calib-seqs", type=int, default=16)
-    qv4.add_argument("--seq-len", type=int, default=512)
-    qv4.add_argument(
-        "--codebook", choices=("gauss_lm", "uniform_sym"), default="gauss_lm"
-    )
-    qv4.add_argument("--bits", type=int, nargs="+", default=None)
-    qv4.add_argument("--smooth", type=float, default=0.0)
-    qv4.add_argument("--damp", type=float, default=0.01)
-    qv4.add_argument("--act-order", action=argparse.BooleanOptionalAction, default=True)
-    qv4.add_argument("--refine-passes", type=int, default=2)
-    qv4.add_argument(
-        "--sensitivity", action=argparse.BooleanOptionalAction, default=True
-    )
-    qv4.add_argument("--qad", action=argparse.BooleanOptionalAction, default=True)
-    qv4.add_argument("--qad-steps", type=int, default=200)
-    qv4.add_argument("--qad-batch", type=int, default=4)
-    qv4.add_argument("--qad-val", type=int, default=8)
-    qv4.add_argument("--qad-lr-w", type=float, default=2e-3)
-    qv4.add_argument("--qad-lr-p", type=float, default=1e-3)
-    qv4.add_argument(
-        "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
-    )
-    qv4.add_argument("--qad-kl-layers", type=int, default=0)
-    qv4.add_argument("--final-kl", type=int, default=0)
-    qv4.add_argument("--final-batch", type=int, default=2)
-    qv4.add_argument("--eval", type=Path, default=None)
-    qv4.add_argument("--eval-seqs", type=int, default=8)
-    qv4.add_argument("--device", default="cpu")
-    qv4.add_argument("--workdir", type=Path, default=None)
-    qv4.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True)
+    _add_quantize_args(qv4, is_alias=True)
 
     v = command(
         "verify",
@@ -925,7 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FIELD=JSON",
-        help="explicit replay override; dotted fields such as cfg.effort are supported",
+        help="explicit replay override; dotted fields such as target_bpw are supported",
     )
     recipe.add_argument("--dry-run", action="store_true")
     jobs = command("jobs", "submit, inspect or cancel a durable local job")
@@ -1133,107 +744,50 @@ def dispatch_command(a) -> dict:
             a.skip_tokens,
             dtype=a.dtype,
         )
-    elif a.cmd == "quantize":
+    elif a.cmd in ("quantize", "quantize-v4"):
         from .cache import default_root
-        from .calibrate import SELECTABLE, Config
         from .checkpoint import DEFAULT_EXCLUDE
-        from .pipeline import RunConfig, plan, run
-        from .qad import make_config
+        from .pipeline import RunConfig
+        from .service import execute_run, plan_run
 
-        ratios = a.max_error_ratio
-        cands = [
-            (nb, b)
-            for nb, b in SELECTABLE
-            if nb in a.bits
-            and b in a.blocks
-            and (nb, b) not in CANDIDATE_PRESETS[a.candidates]
-        ]
-        if not cands:
-            raise SystemExit("--bits/--blocks leave no candidate configuration")
-        qc = make_config(a.qad_preset, _qad_overrides(a)) if a.qad else None
-        sens = a.sensitivity or ("probe" if a.qad and a.calib else "none")
+        devices_spec = a.device_alias if a.device_alias is not None else a.devices
+        calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
+        cache_dir = None if a.no_cache else (a.cache_dir or default_root())
         rc = RunConfig(
             src=a.src,
             dst=a.dst,
-            workdir=a.workdir or Path(str(a.dst) + ".work"),
-            devices=resolve_devices(a.devices),
-            cache_devices=a.cache_devices,
-            calib=[Path(p) for p in a.calib.split(",") if p] if a.calib else None,
-            qad=qc,
-            calib_samples=a.calib_samples,
-            seq_len=a.seq_len,
+            workdir=a.workdir or Path(f"{a.dst}.work"),
+            cache_dir=cache_dir,
+            format_version=a.format_version,
             target_bpw=a.target_bpw,
-            max_error_ratio=ratios[0] if ratios and len(ratios) == 1 else None,
-            max_error_ratios=ratios if ratios and len(ratios) > 1 else None,
-            sigma_fp16_above=a.cache_fp16_above,
-            cache_dir=None if a.no_cache else (a.cache_dir or default_root()),
-            include=a.include,
-            exclude=DEFAULT_EXCLUDE if a.exclude is None else a.exclude,
-            limit_layers=a.limit_layers,
-            compute_dtype=a.compute_dtype,
-            sensitivity=sens,
-            sens_seqs=a.sens_seqs,
-            sens_len=a.sens_len,
-            sens_floor=a.sens_floor,
-            sens_batch=a.sens_batch,
-            sens_dtype=a.sens_dtype,
-            expert_share_floor=a.expert_share_floor,
-            expert_load_power=a.expert_load_power,
-            moe_layout=a.moe_layout,
-            int8_force=a.int8_force,
-            cfg=Config(
-                candidates=cands,
-                rotation=a.rotation,
-                smooth=a.smooth,
-                smooth_search=tuple(a.smooth_search or ()),
-                rounding=a.rounding,
-                sequential=a.sequential,
-                act_order=a.act_order,
-                refine_passes=_refine_passes(a, qc),
-                damp=a.damp,
-                effort=a.effort,
-                expert_min_tokens=a.expert_min_tokens,
-            ),
-        )
-        if a.target_kld is not None:
-            rc = _tune_rc(a, rc)
-            if a.dry_run:
-                return rc
-        out = plan(rc, log=progress) if a.dry_run else run(rc, log=progress)
-    elif a.cmd == "quantize-v4":
-        from .export_v4 import default_bits_v4, quantize_v41, v41_default_config
-
-        cfg_v4 = v41_default_config(a.target_bpw)
-        cfg_v4.codebook = a.codebook
-        cfg_v4.bits = tuple(a.bits) if a.bits else default_bits_v4(a.target_bpw)
-        cfg_v4.smooth = a.smooth
-        cfg_v4.damp = a.damp
-        cfg_v4.act_order = a.act_order
-        cfg_v4.refine_passes = a.refine_passes
-        cfg_v4.use_sensitivity = a.sensitivity
-        cfg_v4.qad = a.qad
-        cfg_v4.qad_steps = a.qad_steps
-        cfg_v4.qad_batch = a.qad_batch
-        cfg_v4.qad_val = a.qad_val
-        cfg_v4.qad_lr_w = a.qad_lr_w
-        cfg_v4.qad_lr_p = a.qad_lr_p
-        cfg_v4.qad_train_norms = a.qad_train_norms
-        cfg_v4.qad_kl_layers = a.qad_kl_layers
-        cfg_v4.final_kl = a.final_kl
-        cfg_v4.final_batch = a.final_batch
-        out = quantize_v41(
-            src=a.src,
-            dst=a.dst,
-            config=cfg_v4,
-            calib_path=a.calib,
+            codebook=a.codebook,
+            bits=_parse_bits(a.bits),
+            smooth=a.smooth,
+            damp=a.damp,
+            act_order=a.act_order,
+            refine_passes=a.refine_passes,
+            use_sensitivity=a.sensitivity,
+            calib=calib,
             calib_seqs=a.calib_seqs,
             seq_len=a.seq_len,
+            qad=a.qad,
+            qad_steps=a.qad_steps,
+            qad_batch=a.qad_batch,
+            qad_val=a.qad_val,
+            qad_lr_w=a.qad_lr_w,
+            qad_lr_p=a.qad_lr_p,
+            qad_train_norms=a.qad_train_norms,
+            qad_kl_layers=a.qad_kl_layers,
+            final_kl=a.final_kl,
+            final_batch=a.final_batch,
+            devices=resolve_devices(devices_spec),
+            verify=a.verify,
             eval_path=a.eval,
             eval_seqs=a.eval_seqs,
-            device=a.device,
-            workdir=a.workdir,
-            verify=a.verify,
+            include=a.include,
+            exclude=DEFAULT_EXCLUDE if a.exclude is None else a.exclude,
         )
+        out = plan_run(rc, log=progress) if a.dry_run else execute_run(rc, log=progress)
     elif a.cmd == "verify":
         from .checkpoint import verify_checkpoint
 
@@ -1253,17 +807,8 @@ def _artifacts(a, out=None) -> list[dict]:
                 artifacts.append({"kind": "holdout", "path": str(a.holdout)})
         elif a.cmd in ("export-dense", "export-portable", "restack"):
             artifacts.append({"kind": "checkpoint", "path": str(a.out)})
-        elif a.cmd == "quantize-v4":
+        elif a.cmd in ("quantize", "quantize-v4") and not getattr(a, "dry_run", False):
             artifacts.append({"kind": "checkpoint", "path": str(a.dst)})
-        elif a.cmd == "quantize" and not a.dry_run:
-            artifacts.extend(
-                {"kind": "checkpoint", "path": path}
-                for path in out.get("outputs", {str(a.dst): out})
-            )
-    for name in ("tune_report", "tune_diagnostics"):
-        path = getattr(a, name, None)
-        if path is not None:
-            artifacts.append({"kind": name, "path": path})
     return artifacts
 
 
