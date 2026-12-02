@@ -14,8 +14,10 @@ and RDNA3 (`gfx1100`) GPUs:
 - **HI2 v5.0 (future specification — not yet implemented):**
   [docs/format-spec-v5.md](docs/format-spec-v5.md) specifies the future
   integer-native `hi2v5_*` container (`R_GROUP = 64`, `0-LDS` `v_perm_b32`
-  byte-lane packing, `gauss_lm_i8` codebooks, closed-loop Full-H GPTQ + A8-STE
-  QAD contract) and the gated `v5.1` (`sdot8`) research track
+  byte-lane packing + `plain8` `8-bit`, `int8row`/`packedrow` lookup tables,
+  `gauss_lm_i8`, wider `rot_in` / selective `rot_out`, closed-loop Full-H GPTQ
+  + A8-STE QAD & `--plant-fault` conformance contract) and gated `v5.1`
+  (`sdot8`) / `v5.2` research
   ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)). **`HI2 v4.1` remains
   the default production format.**
 
@@ -129,6 +131,7 @@ See [usage.md](docs/usage.md#development-tests) for the suite layout.
 
 - **[`ashhart/TFQ`](https://github.com/ashhart/TFQ) (Ash / `ashhart`, Apache-2.0)** — `1D FWHT-128` Knuth multiplicative-hash signs, coarse-scale metadata elimination after Gaussianization, Wave32 zero-LDS butterfly mapping, and data-free MoE heat ranking.
 - **`SergiioB` / [`vllm-hf-int4-g16-xpu`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu)** ([`TECHNICAL-REPORT.md`](https://github.com/SergiioB/vllm-hf-int4-g16-xpu/blob/main/docs/TECHNICAL-REPORT.md)) — per-group GPTQ Hessian damping (`mlp_down = 0.35`), cold-expert `max(64, H)` RTN guard, BOS/chat-template/6-gram calibration hygiene, `<1%` served-vs-offline parity gate, `BiasCorr` scope boundaries, and rotated scalar vs QJL KV findings for the HI2 v5.0 future specification.
+- **`Morrowmake` / [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)** ([`FORMAT.md`](https://github.com/Morrowmake/fitq/blob/main/FORMAT.md)) — `plain8` rotated INT8 linears, `int8row`/`packedrow` row-table compression, wider `rot_in` / selective `rot_out` insights, `--plant-fault` conformance vector design, and split-trellis research inspiration for HI2 v5.
 - **Quantization, Rotation & Distillation Literature** — Lloyd–Max optimal scalar quantization (Lloyd 1957/1982; Max 1960), Knuth multiplicative hashing (TAOCP Vol. 3), **QuIP#** (Tseng et al., ICML 2024), **QuaRot** (Ashkboos et al., NeurIPS 2024), **SpinQuant** (Liu et al., ICLR 2025), **GPTQ** (Frantar et al., ICLR 2023), **SmoothQuant** (Xiao et al., ICML 2023), **AWQ** (Lin et al., MLSys 2024), **QLoRA / NF4** (Dettmers et al., NeurIPS 2023), **STE** (Bengio et al., 2013), **LSQ** (Esser et al., ICLR 2020), **Knowledge Distillation** (Hinton et al., 2015), plus **OCP Microscaling (MX)** (Rouhani et al., 2023) and **SVDQuant** (Li et al., ICLR 2025) for the future `v5` specification.
 - **Ecosystem & Comparison Baselines** — [`vllm-project/vllm`](https://github.com/vllm-project/vllm), [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`PR #240`, `PR #242`), **ExLlamaV3** (`turboderp`), **`llama.cpp` / GGUF** (Georgi Gerganov et al.), Hugging Face (`transformers`, `safetensors`), Qwen2.5/Qwen3.5, and Inkling-2.
 
