@@ -62,6 +62,67 @@ SCALE_MULT_MAX = 100.0
 CODEBOOK_MAX = 16.0
 COL_SCALE_MIN = 0.05
 COL_SCALE_MAX = 20.0
+RFS_AMP_MAX = 0.2206
+
+
+def _validate_surrogate(surrogate: str, rfs_amp: float) -> None:
+    """Validate QAD surrogate configuration (STE vs Rotated Fourier Surrogate)."""
+    if surrogate not in ("ste", "rfs"):
+        raise ValueError(f"surrogate must be 'ste' or 'rfs', got {surrogate!r}")
+    if isinstance(rfs_amp, bool) or not isinstance(rfs_amp, (int, float)):
+        raise ValueError(f"rfs_amp must be a float, got {rfs_amp!r}")
+    amp = float(rfs_amp)
+    if not math.isfinite(amp) or amp < 0.0 or amp > RFS_AMP_MAX:
+        raise ValueError(
+            f"rfs_amp must be in [0.0, {RFS_AMP_MAX}] for well-conditioned M=0 RFS, got {rfs_amp!r}"
+        )
+
+
+def _rfs_codebook_grad_scale(
+    z_clamped: torch.Tensor,
+    cb_q: torch.Tensor,
+    amp: float,
+    normalize: bool = True,
+) -> torch.Tensor:
+    """1st-order Rotated Fourier Surrogate multiplier (arXiv:2612.00568, §3.1-3.4).
+
+    Maps each clamped value onto the local interval ``[c_i, c_{i+1}]`` of the ordered
+    non-uniform codebook ``cb_q`` and evaluates Eq. 7 in the backward pass only.
+    ``amp = 0`` recovers exact identity STE (multiplier ``1``).
+    """
+    if amp <= 0.0 or cb_q.numel() < 2:
+        return torch.ones_like(z_clamped)
+    with torch.no_grad():
+        zd = z_clamped.detach()
+        idx_lo = (torch.bucketize(zd, cb_q, right=True) - 1).clamp(0, cb_q.numel() - 2)
+        c_lo = cb_q[idx_lo]
+        c_hi = cb_q[idx_lo + 1]
+        delta = (c_hi - c_lo).clamp_min(1e-12)
+        x_norm = ((zd - c_lo) / delta).clamp(0.0, 1.0)
+        x_q = torch.round(x_norm)
+        alpha = math.sqrt(2.0) * math.pi * float(amp)
+        cos_t = torch.cos(math.pi * (x_norm + x_q))
+        g = (1.0 - alpha * cos_t) / (1.0 + alpha * cos_t)
+        if normalize and g.numel() > 0:
+            g = g / g.mean().clamp_min(1e-12)
+        return g
+
+
+def _codebook_surrogate(
+    z_clamped: torch.Tensor,
+    cb_q: torch.Tensor,
+    cb_h: torch.Tensor,
+    q: torch.Tensor,
+    surrogate: str,
+    rfs_amp: float,
+    rfs_norm: bool,
+) -> torch.Tensor:
+    """Backward surrogate ``cb_h[q] + g * (zc - zc.detach())`` for codebook rounding."""
+    diff = z_clamped - z_clamped.detach()
+    if surrogate == "rfs" and rfs_amp > 0.0:
+        g = _rfs_codebook_grad_scale(z_clamped, cb_q, rfs_amp, normalize=rfs_norm)
+        return cb_h[q] + g * diff
+    return cb_h[q] + diff
 
 
 @dataclass
@@ -78,6 +139,9 @@ class V4QadOptions:
     final_lr_code: float = 2e-3
     final_code_wd: float = 1e-2
     final_max_shift: float = 1.5
+    surrogate: str = "ste"
+    rfs_amp: float = 0.184
+    rfs_norm: bool = True
 
 
 def v41_default_options() -> V4QadOptions:
@@ -93,6 +157,9 @@ def v41_default_options() -> V4QadOptions:
         final_lr_code=2e-4,
         final_code_wd=1e-2,
         final_max_shift=1.5,
+        surrogate="ste",
+        rfs_amp=0.184,
+        rfs_norm=True,
     )
 
 
@@ -188,6 +255,7 @@ class FakeQuantLinearV4(nn.Module):
         if units not in ("abs", "step"):
             raise ValueError(f"units must be 'abs' or 'step', got {units!r}")
         opts = v4_opts or V4QadOptions()
+        _validate_surrogate(opts.surrogate, opts.rfs_amp)
         r, k = t0.shape
         if k % TILE:
             raise ValueError(f"K={k} must be a multiple of {TILE}")
@@ -197,6 +265,9 @@ class FakeQuantLinearV4(nn.Module):
         self.col_off = int(t0.col_off)
         self.train_codebook = bool(opts.train_codebook)
         self.train_col_scale = bool(opts.train_col_scale)
+        self.surrogate = str(opts.surrogate)
+        self.rfs_amp = float(opts.rfs_amp)
+        self.rfs_norm = bool(opts.rfs_norm)
         self._has_init_cbt = t0.codebook_tables is not None
 
         cs = t0.col_scale
@@ -316,7 +387,15 @@ class FakeQuantLinearV4(nn.Module):
             val = (sc_q.unsqueeze(-1) * cb_q[q]).to(torch.float16).float()
         if grad:
             zc = z.clamp(float(cb_q[0]), float(cb_q[-1]))
-            cb_ste = cb_h[q] + (zc - zc.detach())
+            cb_ste = _codebook_surrogate(
+                zc,
+                cb_q,
+                cb_h,
+                q,
+                self.surrogate,
+                self.rfs_amp,
+                self.rfs_norm,
+            )
             y = sc_h.unsqueeze(-1) * cb_ste
             val = _ste(val, y)
         return val, q, sc_q.to(torch.float16), cb_q.to(torch.float16)
@@ -374,6 +453,7 @@ class ScaleLinearV4(nn.Module):
     ):
         super().__init__()
         opts = v4_opts or V4QadOptions()
+        _validate_surrogate(opts.surrogate, opts.rfs_amp)
         r, k = t.shape
         if k % TILE:
             raise ValueError(f"K={k} must be a multiple of {TILE}")
@@ -387,6 +467,9 @@ class ScaleLinearV4(nn.Module):
         )
         self.final_code_flips = bool(opts.final_code_flips)
         self.max_shift = float(opts.final_max_shift)
+        self.surrogate = str(opts.surrogate)
+        self.rfs_amp = float(opts.rfs_amp)
+        self.rfs_norm = bool(opts.rfs_norm)
         self._has_init_cbt = t.codebook_tables is not None
         # Plain list avoids registering owner as a child nn.Module or duplicating parameters.
         self._cs_owner: list[ScaleLinearV4] = (
@@ -553,7 +636,15 @@ class ScaleLinearV4(nn.Module):
                 val = (sc_q.unsqueeze(-1) * cb_q[q]).to(torch.float16).float()
             if z_cont is not None:
                 zc = z_cont.clamp(float(cb_q[0]), float(cb_q[-1]))
-                cb_ste = cb_h[q] + (zc - zc.detach())
+                cb_ste = _codebook_surrogate(
+                    zc,
+                    cb_q,
+                    cb_h,
+                    q,
+                    self.surrogate,
+                    self.rfs_amp,
+                    self.rfs_norm,
+                )
             else:
                 cb_ste = cb_h[q]
             y = sc_h.unsqueeze(-1) * cb_ste

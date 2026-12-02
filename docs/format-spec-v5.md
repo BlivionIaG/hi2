@@ -258,6 +258,7 @@ The `hi2v5` quantizer pairs the wire layout above with zero-serving-speed-cost q
 - **QAD (`A8-STE`):**
   - Apply **per-token symmetric `int8` STE** immediately after `rot_activation` (`FWHT-{rot_in}`) during QAD forward passes (`x_q = round(x_rot / (amax/127)).clamp(-127, 127) * (amax/127)` with identity backward gradient).
   - Quantize learnable `codebook_tables` (`cb{2,3,4}_i8`) to signed `int8` `[-127, +127]` via STE during training so trained tables export losslessly as `int8`.
+  - **Opt-in Rotated Fourier Surrogate (`--qad-surrogate rfs`, `arXiv:2612.00568`):** Replaces backward-pass identity STE (`A = 0`) with local non-uniform interval normalization $x_{\text{norm}} = (z - c_i)/(c_{i+1} - c_i)$ and first-order damped Fourier multiplier $g_{\text{RFS}}(x_{\text{norm}}, x_q, A) = \frac{1 - \sqrt{2}\pi A \cos(\pi(x_{\text{norm}} + x_q))}{1 + \sqrt{2}\pi A \cos(\pi(x_{\text{norm}} + x_q))}$ (default $A = 0.184 \le 0.2206$, optional mean-normalization `--qad-rfs-norm`). Zero forward/checkpoint change; implemented for `v4.1` QAD (`hi2/qad_v4.py`) and carried directly to `v5.0` `cb_i8` / activation QAD (using mean-normalized `RFS-Act`, Eq. 10).
   - Keep `smooth = 0.0` and `final_kl = 0` by default (matching `v4.1` LW-QAD practice and avoiding per-`(token, expert)` `w13` transforms).
 
 ### 3.5 `BiasCorr` Scope Boundary (Excluded at `>= 3 bpw` GPTQ/QAD)
@@ -318,7 +319,7 @@ Tracked in [`BlivionIaG/hi2#121`](https://github.com/BlivionIaG/hi2/issues/121).
 
 - **Design:** Single `3.5 bpw` integer-subset weight buffer (`4-bit` uniform `[-7, +7]`, `3-bit` integer subset `[-7, -4, -2, -1, +1, +2, +4, +7]`) + `smooth = 0.5–0.75` equalization + **2-bit power-of-2 integer shift sub-block scaling (`G_sub = 32`)** (`iacc += dot << (e_x + e_w)` via `v_lshl_add_u32`, zero inner-loop float flush) + selective precision keeping `w2` (`down_proj`) and attention in `A8` (`sdot4`) while heavy `w13` prefill (`M_e >= 64`) uses `A4` (`sdot8`).
 - **Gate 1 (V620 microbench):** `G_sub=32` shift-scale `sdot8` MUST sustain **`> 1.3x` speedup over `v5.0 A8`** in heavy prefill without regressing `M=1..16` decode.
-- **Gate 2 (Quality recovery probe):** Dual-mode QAD + `w13`-only `A4` MUST keep held-out KL within **`< +5%` of `v4.1 A16`** with **`> 60%` 64-token greedy rollout match**.
+- **Gate 2 (Quality recovery probe):** Dual-mode QAD (including **`RFS-Act`** mean-normalized Fourier activation surrogate, Eq. 10 at $A = 0.05\text{–}0.07$ per [`arXiv:2612.00568`](https://arxiv.org/abs/2612.00568) §3.5 / §5.7) + `w13`-only `A4` MUST keep held-out KL within **`< +5%` of `v4.1 A16`** with **`> 60%` 64-token greedy rollout match**.
 
 ```mermaid
 flowchart LR
@@ -355,5 +356,5 @@ KV cache compression remains orthogonal to `hi2v5` weights, but `SergiioB/vllm-h
 | **Selective Precision & Dual-Mode `A4`/`A8` Precedent** | NVIDIA Blackwell **NVFP4** | `E2M1` non-uniform FP4 + micro-block scaling analysis explaining why `w2` (`down_proj`) & attention stay in `A8` (`sdot4`) while `w13`/FFN-up tolerate `A4` (`sdot8`). |
 | **Optional Low-Rank Outlier Branch (Dense Only)** | Muyang Li et al. (**SVDQuant**) | Li et al., *"SVDQuant: Absorbing Outliers by Low-Rank Components for 4-Bit Diffusion Models"* (ICLR 2025) — dense-only `fp16` low-rank outlier residual option. |
 | **Channel Outlier Migration (`smooth = 0.5–0.75`)** | Guangxuan Xiao et al. (**SmoothQuant**) | Xiao et al., *SmoothQuant* (ICML 2023) — input `col_scale` equalization ahead of W4A4 rotation. |
-| **Gaussian Codebooks & Dual-Mode QAD Optimization** | Stuart P. Lloyd; Joel Max; Yoshua Bengio et al. (**STE**); Steven K. Esser et al. (**LSQ**); Geoffrey Hinton et al. (**KL**) | Lloyd (1957/1982); Max (1960); Bengio et al. (2013); Esser et al. (ICLR 2020); Hinton et al. (2015). |
+| **Gaussian Codebooks, Surrogates & Dual-Mode QAD Optimization** | Stuart P. Lloyd; Joel Max; Yoshua Bengio et al. (**STE**); Steven K. Esser et al. (**LSQ**); Geoffrey Hinton et al. (**KL**); Tianyi Chen et al. (**RFS**) | Lloyd (1957/1982); Max (1960); Bengio et al. (2013); Esser et al. (ICLR 2020); Hinton et al. (2015); Chen et al., *"Quantization Everywhere with Rotated Fourier Surrogate"* ([`arXiv:2612.00568`](https://arxiv.org/abs/2612.00568), 2026). |
 | **RDNA2 ISA Kernel & Serving Target** | `vllm-project/vllm` & [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) | `gfx1030` `v_dot4c_i32_i8` (`sdot4`) & `v_dot8c_i32_i4` (`sdot8`) execution pipeline. |

@@ -179,6 +179,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         "damp",
         "qad_lr_w",
         "qad_lr_p",
+        "qad_rfs_amp",
         "final_lr_p",
         "final_lr_cb",
         "final_lr_cs",
@@ -186,6 +187,16 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         "warmup",
     ):
         _positive(key, getattr(rc, key), zero=True)
+    if rc.qad_surrogate not in ("ste", "rfs"):
+        raise ValueError(
+            f"qad_surrogate must be 'ste' or 'rfs', got {rc.qad_surrogate!r}"
+        )
+    if float(rc.qad_rfs_amp) > 0.2206:
+        raise ValueError(
+            f"qad_rfs_amp must be <= 0.2206 for well-conditioned M=0 RFS, got {rc.qad_rfs_amp!r}"
+        )
+    if not isinstance(rc.qad_rfs_norm, bool):
+        raise ValueError("qad_rfs_norm must be a boolean")
 
     regex.compile(rc.exclude)
     if rc.include is None:  # a looped model (Inkling-2) quantizes its routed experts
