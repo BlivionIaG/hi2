@@ -208,11 +208,17 @@ def to_sm3(asc_codes: torch.Tensor) -> torch.Tensor:
     mag = torch.where(neg, 3 - asc_codes, asc_codes - 4)
     return torch.where(neg, 4 | mag, mag)
 
+
 def pack_i3_sm_blane(asc_codes: torch.Tensor) -> torch.Tensor:
     # asc_codes: [..., K] in {0..7}, K % 32 == 0
     sm = to_sm3(asc_codes).to(torch.int64).reshape(*asc_codes.shape[:-1], -1, 8, 4)
     w0 = sm[..., 0, :] | (sm[..., 1, :] << 3) | ((sm[..., 2, :] & 3) << 6)
-    w1 = (sm[..., 2, :] >> 2) | (sm[..., 3, :] << 1) | (sm[..., 4, :] << 4) | ((sm[..., 5, :] & 1) << 7)
+    w1 = (
+        (sm[..., 2, :] >> 2)
+        | (sm[..., 3, :] << 1)
+        | (sm[..., 4, :] << 4)
+        | ((sm[..., 5, :] & 1) << 7)
+    )
     w2 = (sm[..., 5, :] >> 1) | (sm[..., 6, :] << 2) | (sm[..., 7, :] << 5)
     # pack 4 byte lanes b=0..3 -> int32 [w0, w1, w2]
 ```
