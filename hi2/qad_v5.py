@@ -53,7 +53,7 @@ from .model_loader import (
     release_module_to_meta,
     resolve_torch_dtype,
 )
-from .moe import UnfusedExperts, expert_parts, unfuse_experts
+from .moe import ExpertMLP, UnfusedExperts, expert_parts, unfuse_experts
 from .pinned import PinnedWindow, module_to_device
 from .qad_v4 import (
     _codebook_surrogate,
@@ -412,7 +412,11 @@ class _PreRotUnfusedExpertsV5(nn.Module):
     def __init__(self, experts: UnfusedExperts):
         super().__init__()
         self.experts = experts
-        sample = experts[0].gate_proj
+        expert_list = [m for m in experts if isinstance(m, ExpertMLP)]
+        if not expert_list:
+            raise ValueError("UnfusedExperts contains no ExpertMLP children")
+        self._expert_list = expert_list
+        sample = expert_list[0].gate_proj
         assert isinstance(sample, FakeQuantLinearV5)
         self._rot_in = sample.rot_in
         self._rot_ct = sample.rot_ct
@@ -426,6 +430,7 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         experts = self.experts
+        expert_list = self._expert_list
         acc = torch.float32 if experts.acc_fp32 else hidden_states.dtype
         out = torch.zeros_like(hidden_states, dtype=acc)
         h_in = _get_rot_matrix(self._rot_in, hidden_states.device)
@@ -442,9 +447,9 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         k = top_k_index.shape[-1]
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=len(experts)).tolist()
+        counts = torch.bincount(flat, minlength=len(expert_list)).tolist()
         start = 0
-        for e, mlp in enumerate(experts):
+        for e, mlp in enumerate(expert_list):
             cnt = counts[e]
             if cnt == 0:
                 continue
@@ -466,14 +471,17 @@ class _PreRotUnfusedExpertsV5(nn.Module):
 def _install_prerot_experts_v5(layer: nn.Module) -> None:
     targets: list[tuple[str, UnfusedExperts]] = []
     for mod_name, mod in layer.named_modules():
-        if not isinstance(mod, UnfusedExperts) or len(mod) == 0:
+        if not isinstance(mod, UnfusedExperts):
             continue
-        g0 = mod[0].gate_proj
+        expert_list = [m for m in mod if isinstance(m, ExpertMLP)]
+        if not expert_list:
+            continue
+        g0 = expert_list[0].gate_proj
         if not isinstance(g0, FakeQuantLinearV5):
             continue
         sig = (g0.rot_in, g0._orig_qt.col_seed, g0._orig_qt.col_off)
         ok = True
-        for mlp in mod:
+        for mlp in expert_list:
             for proj in (mlp.gate_proj, mlp.up_proj):
                 if (
                     not isinstance(proj, FakeQuantLinearV5)

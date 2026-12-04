@@ -1057,22 +1057,29 @@ def allocate_blocks_v5(
             [min(ROW_GROUP_V5, r - g * ROW_GROUP_V5) for g in range(g_r)],
             dtype=torch.float64,
         )
-        if t.pinned_nbits is not None:
-            nb = int(t.pinned_nbits)
-            if nb not in SUPPORTED_NBITS_V5:
-                raise ValueError(f"{t.name}: unsupported pinned_nbits={nb}")
-            pinned_picks[t.name] = torch.full((g_r,), nb, dtype=torch.uint8)
-            pinned_bits += float((block_rows * row_bits_v5(nb, k)).sum().item())
+        eff_pin = (
+            int(t.pinned_nbits)
+            if t.pinned_nbits is not None
+            else (int(t.candidates[0]) if len(t.candidates) == 1 else None)
+        )
+        if eff_pin is not None:
+            if eff_pin not in SUPPORTED_NBITS_V5:
+                raise ValueError(f"{t.name}: unsupported pinned_nbits={eff_pin}")
+            pinned_picks[t.name] = torch.full((g_r,), eff_pin, dtype=torch.uint8)
+            pinned_bits += float((block_rows * row_bits_v5(eff_pin, k)).sum().item())
             continue
 
         s = sens.get(t.name, 1.0)
         # Aggregate per-row SSE into G_R contiguous 64-row blocks.
         c = len(t.candidates)
-        blk_sse = torch.zeros((c, g_r), dtype=torch.float64)
-        for g in range(g_r):
-            r0 = g * ROW_GROUP_V5
-            r1 = min(r, r0 + ROW_GROUP_V5)
-            blk_sse[:, g] = t.sse[:, r0:r1].double().sum(dim=-1)
+        if r % ROW_GROUP_V5 == 0:
+            blk_sse = t.sse.double().reshape(c, g_r, ROW_GROUP_V5).sum(dim=-1)
+        else:
+            blk_sse = torch.zeros((c, g_r), dtype=torch.float64)
+            for g in range(g_r):
+                r0 = g * ROW_GROUP_V5
+                r1 = min(r, r0 + ROW_GROUP_V5)
+                blk_sse[:, g] = t.sse[:, r0:r1].double().sum(dim=-1)
         cost = (s / max(t.energy, 1e-30)) * blk_sse
         bits_per_row = torch.tensor(
             [row_bits_v5(nb, k) for nb in t.candidates], dtype=torch.float64

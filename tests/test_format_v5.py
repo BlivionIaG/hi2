@@ -486,3 +486,72 @@ def test_fake_quant_linear_v5_uniform_fast_path_matches_slow_path():
 
         qt_exp = fq_fast.export_v5()
         assert torch.equal(qt_exp.codes, qt.codes)
+
+
+def test_install_prerot_experts_v5_handles_module_act_fn():
+    from torch import nn
+
+    from hi2.moe import unfuse_experts
+    from hi2.qad_v5 import FakeQuantLinearV5, _install_prerot_experts_v5
+
+    torch.manual_seed(23)
+
+    class _DummyFusedMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(2, 256, 128) * 0.2)
+            self.down_proj = nn.Parameter(torch.randn(2, 128, 128) * 0.2)
+            self.act_fn = nn.SiLU()
+
+    class _Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _DummyFusedMoE()
+
+    def _build_unfused() -> _Block:
+        blk = _Block()
+        unfuse_experts(blk)
+        for mname, mod in list(blk.named_modules()):
+            if isinstance(mod, nn.Linear):
+                r = mod.out_features
+                qt = quantize_linear_v5(
+                    mod.weight.detach(),
+                    torch.full((max(r // ROW_GROUP_V5, 1),), 4, dtype=torch.uint8),
+                    name=f"model.layers.0.mlp.{mname}.weight",
+                )
+                blk.set_submodule(
+                    mname,
+                    FakeQuantLinearV5(
+                        qt, name=mname, train_col_scale=("down_proj" in mname)
+                    ),
+                )
+        return blk
+
+    torch.manual_seed(29)
+    ref_blk = _build_unfused()
+    torch.manual_seed(29)
+    opt_blk = _build_unfused()
+    _install_prerot_experts_v5(opt_blk)
+
+    x_ref = torch.randn(5, 128, requires_grad=True)
+    x_opt = x_ref.detach().clone().requires_grad_(True)
+    idx = torch.tensor([[0, 1], [1, 0], [0, 1], [0, 1], [1, 0]], dtype=torch.int64)
+    w_tk = torch.tensor(
+        [[0.7, 0.3], [0.4, 0.6], [0.5, 0.5], [0.8, 0.2], [0.9, 0.1]],
+        dtype=torch.float32,
+    )
+    grad_out = torch.randn(5, 128)
+
+    y_ref = ref_blk.experts(x_ref, idx, w_tk)
+    y_opt = opt_blk.experts(x_opt, idx, w_tk)
+    assert torch.allclose(y_opt, y_ref, atol=1e-4, rtol=1e-4)
+
+    (y_ref * grad_out).sum().backward()
+    (y_opt * grad_out).sum().backward()
+    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(
+        opt_blk.experts.experts[0].gate_proj.row_scale.grad,
+        ref_blk.experts[0].gate_proj.row_scale.grad,
+        atol=1e-4,
+        rtol=1e-4,
+    )
