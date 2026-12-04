@@ -13,7 +13,14 @@ from hi2.encode_v4 import quantize_linear_v4
 from hi2.format_v4 import dequantize_stored_v4, dequantize_v4
 from hi2.hessian import HessianStats
 from hi2.qad import make_config, train_layer
-from hi2.qad_v4 import FakeQuantLinearV4, ScaleLinearV4, final_kl_v4
+from hi2.qad_v4 import (
+    RFS_AMP_MAX,
+    FakeQuantLinearV4,
+    ScaleLinearV4,
+    V4QadOptions,
+    _rfs_codebook_grad_scale,
+    final_kl_v4,
+)
 
 
 def _x(t: int = 512, k: int = 128, seed: int = 0) -> torch.Tensor:
@@ -416,3 +423,110 @@ def test_v41_final_kl_codebooks_col_scale_and_code_flips():
     assert "changed_codebooks" in info
     assert "changed_col_scales" in info
     assert any(not torch.equal(out_t[k].codes, tensors[k].codes) for k in tensors)
+
+
+def test_v4_rfs_surrogate_forward_exact_and_ste_recovery():
+    x = _x(128, 128, seed=11)
+    w = _w(64, 128, seed=12)
+    t0 = _ptq_v4(w, x, smooth=0.5)
+    xin = torch.randn(8, 128)
+
+    fq_ste = FakeQuantLinearV4(
+        w,
+        t0,
+        v4_opts=V4QadOptions(
+            train_codebook=True, train_col_scale=True, surrogate="ste"
+        ),
+    )
+    fq_rfs0 = FakeQuantLinearV4(
+        w,
+        t0,
+        v4_opts=V4QadOptions(
+            train_codebook=True, train_col_scale=True, surrogate="rfs", rfs_amp=0.0
+        ),
+    )
+    fq_rfs = FakeQuantLinearV4(
+        w,
+        t0,
+        v4_opts=V4QadOptions(
+            train_codebook=True, train_col_scale=True, surrogate="rfs", rfs_amp=0.184
+        ),
+    )
+
+    y_ste = F.linear(xin, fq_ste())
+    y_rfs0 = F.linear(xin, fq_rfs0())
+    y_rfs = F.linear(xin, fq_rfs())
+    assert torch.equal(y_ste, y_rfs0)
+    assert torch.equal(y_ste, y_rfs)
+
+    (y_ste**2).mean().backward()
+    (y_rfs0**2).mean().backward()
+    (y_rfs**2).mean().backward()
+    assert torch.equal(fq_ste.latent.grad, fq_rfs0.latent.grad)
+    assert torch.isfinite(fq_rfs.latent.grad).all()
+    assert not torch.equal(fq_ste.latent.grad, fq_rfs.latent.grad)
+
+
+def test_v4_rfs_nonuniform_codebook_modulation_and_validation():
+    cb = torch.tensor([-2.1523, -1.3447, -0.756, -0.245, 0.245, 0.756, 1.3447, 2.1523])
+    # Exact centroids vs exact transition midpoints on a non-uniform codebook
+    z_centroid = torch.tensor([-1.3447, 0.245, 1.3447])
+    z_boundary = torch.tensor([0.5 * (-1.3447 + -0.756), 0.0, 0.5 * (0.756 + 1.3447)])
+
+    g_cent = _rfs_codebook_grad_scale(z_centroid, cb, amp=0.184, normalize=False)
+    g_bnd = _rfs_codebook_grad_scale(z_boundary, cb, amp=0.184, normalize=False)
+    alpha = (2.0**0.5) * 3.141592653589793 * 0.184
+    exp_cent = (1.0 - alpha) / (1.0 + alpha)
+    assert torch.allclose(g_cent, torch.full_like(g_cent, exp_cent), atol=1e-4)
+    assert torch.allclose(g_bnd, torch.ones_like(g_bnd), atol=1e-4)
+    assert (g_bnd / g_cent).min() > 5.0
+
+    z_mix = torch.linspace(-2.5, 2.5, 257)
+    g_norm = _rfs_codebook_grad_scale(z_mix, cb, amp=0.184, normalize=True)
+    assert torch.isclose(g_norm.mean(), torch.tensor(1.0), atol=1e-5)
+    assert (g_norm > 0).all()
+
+    w = _w(16, 128, seed=19)
+    t0 = _ptq_v4(w, _x(64, 128, seed=20))
+    with pytest.raises(ValueError, match="surrogate"):
+        FakeQuantLinearV4(w, t0, v4_opts=V4QadOptions(surrogate="bogus"))
+    with pytest.raises(ValueError, match="rfs_amp"):
+        FakeQuantLinearV4(
+            w, t0, v4_opts=V4QadOptions(surrogate="rfs", rfs_amp=RFS_AMP_MAX + 0.01)
+        )
+
+
+def test_v4_rfs_train_and_scale_linear_v4():
+    x = _x(128, 128, seed=31)
+    w = _w(64, 128, seed=32)
+    t0 = _ptq_v4(w, x, smooth=0.0)
+    opts = V4QadOptions(
+        train_codebook=True, train_col_scale=False, surrogate="rfs", rfs_amp=0.184
+    )
+    fq = FakeQuantLinearV4(w, t0, v4_opts=opts)
+    opt = torch.optim.AdamW([fq.latent, *[g.scale_mult for g in fq.groups]], lr=1e-2)
+    target = F.linear(x[:32], w)
+    loss0 = F.mse_loss(F.linear(x[:32], fq()), target).item()
+    for _ in range(15):
+        opt.zero_grad()
+        loss = F.mse_loss(F.linear(x[:32], fq()), target)
+        loss.backward()
+        opt.step()
+        fq.project()
+    loss1 = F.mse_loss(F.linear(x[:32], fq()), target).item()
+    assert loss1 < loss0
+    exported = fq.export()
+    assert torch.isfinite(dequantize_v4(exported)).all()
+
+    sl_opts = V4QadOptions(
+        train_codebook=True,
+        final_code_flips=True,
+        surrogate="rfs",
+        rfs_amp=0.184,
+    )
+    sl = ScaleLinearV4(t0, v4_opts=sl_opts)
+    (sl(x[:16]) ** 2).mean().backward()
+    assert all(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+        for p in sl.code_delta
+    )

@@ -3,7 +3,8 @@
 Start with three concepts:
 
 1. **Inputs and quantization:** use eligible local model weights (`K % 128 == 0`)
-   and calibration text to produce an HI2 v4.1 (`hi2v4_*`) checkpoint.
+   and calibration text to produce a default-production HI2 v4.1 (`hi2v4_*`)
+   checkpoint.
 2. **Validation scope:** check structure, dense numerical quality and native
    runtime behavior separately. One does not establish the others.
 3. **Execution and recovery:** choose devices, plan resources and keep the source,
@@ -31,8 +32,8 @@ they do not replace current help or guarantee installation compatibility.
 | Document | Content |
 | --- | --- |
 | [architecture.md](architecture.md) | HI2 v4.1 phases, module map, and execution boundaries |
-| [format-spec-v4.md](format-spec-v4.md) | Shipped HI2 v4.1 (`hi2v4`, `quant_method: "hi2"`) normative specification, architecture/wire diagrams, and RDNA2 `sdot4`/`v_dot2` execution contract |
-| [format-spec-v5.md](format-spec-v5.md) | Exploratory HI2 v5 (`v5-A8` & `v5-W4A4` `sdot8`, [`#121`](https://github.com/BlivionIaG/hi2/issues/121)) format blueprint and validation gates; not yet implemented |
+| [format-spec-v4.md](format-spec-v4.md) | **Default production** HI2 v4.1 (`hi2v4_*`, `quant_method: "hi2"`) normative specification, architecture/wire diagrams, and RDNA2 `sdot4`/`v_dot2` execution contract |
+| [format-spec-v5.md](format-spec-v5.md) | **Future specification** (not yet implemented; `HI2 v4.1` remains the default production format) for HI2 v5.0 (`hi2v5_*` `v5-A8` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance; `v5-W4A4` dropped) and **`HI2 v6`** sub-3.0 bpw VQ research (`2.0–2.75 bpw`) |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints (`hi2/inkling_source.py`) used via `checkpoint.source_map` / `open_source` |
 | [qad.md](qad.md) | Quantization-aware distillation (QAD), keep-best gating, and final logit-KL behavior |

@@ -330,6 +330,24 @@ def _add_quantize_args(
         "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
     )
     qad_group.add_argument("--qad-kl-layers", type=int, default=0)
+    qad_group.add_argument(
+        "--qad-surrogate",
+        choices=("ste", "rfs"),
+        default="ste",
+        help="backward gradient surrogate for codebook rounding (default: ste; opt-in rfs = arXiv:2612.00568)",
+    )
+    qad_group.add_argument(
+        "--qad-rfs-amp",
+        type=float,
+        default=0.184,
+        help="Rotated Fourier Surrogate amplitude A in [0.0, 0.2206] (default: 0.184)",
+    )
+    qad_group.add_argument(
+        "--qad-rfs-norm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mean-normalize RFS gradient multipliers per group during QAD",
+    )
     qad_group.add_argument("--final-kl", type=int, default=0)
     qad_group.add_argument("--final-batch", type=int, default=2)
 
@@ -932,6 +950,9 @@ def dispatch_command(a) -> dict:
             qad_lr_p=a.qad_lr_p,
             qad_train_norms=a.qad_train_norms,
             qad_kl_layers=a.qad_kl_layers,
+            qad_surrogate=a.qad_surrogate,
+            qad_rfs_amp=a.qad_rfs_amp,
+            qad_rfs_norm=a.qad_rfs_norm,
             final_kl=a.final_kl,
             final_batch=a.final_batch,
             devices=resolve_devices(devices_spec),

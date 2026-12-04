@@ -291,6 +291,9 @@ class V41Config:
     qad_lr_p: float = 1e-3
     qad_train_norms: bool = False
     qad_kl_layers: int = 0
+    qad_surrogate: str = "ste"
+    qad_rfs_amp: float = 0.184
+    qad_rfs_norm: bool = True
     final_kl: int = 0
     final_batch: int = 2
     final_lr_p: float = 2e-4
@@ -332,6 +335,9 @@ def quantize_and_export_v4(
     qad_lr_p: float = 1e-3,
     qad_train_norms: bool = False,
     qad_kl_layers: int = 0,
+    qad_surrogate: str = "ste",
+    qad_rfs_amp: float = 0.184,
+    qad_rfs_norm: bool = True,
     final_kl: int = 0,
     final_batch: int = 2,
     final_lr_p: float = 2e-4,
@@ -635,6 +641,21 @@ def quantize_and_export_v4(
             )
         eff_val = min(qad_val, max(1, n_seq // 4)) if n_seq <= qad_val else qad_val
         opts = v4_opts or v41_default_options()
+        use_surrogate = (
+            opts.surrogate
+            if (v4_opts is not None and qad_surrogate == "ste")
+            else qad_surrogate
+        )
+        use_rfs_amp = (
+            opts.rfs_amp
+            if (v4_opts is not None and qad_surrogate == "ste")
+            else qad_rfs_amp
+        )
+        use_rfs_norm = (
+            opts.rfs_norm
+            if (v4_opts is not None and qad_surrogate == "ste")
+            else qad_rfs_norm
+        )
         opts = type(opts)(
             train_codebook=opts.train_codebook,
             lr_cb=opts.lr_cb,
@@ -646,6 +667,9 @@ def quantize_and_export_v4(
             final_lr_code=opts.final_lr_code,
             final_code_wd=opts.final_code_wd,
             final_max_shift=opts.final_max_shift,
+            surrogate=use_surrogate,
+            rfs_amp=use_rfs_amp,
+            rfs_norm=use_rfs_norm,
         )
         qc = QadConfig(
             steps=qad_steps,
@@ -666,24 +690,24 @@ def quantize_and_export_v4(
         )
         qad_work = Path(workdir) if workdir is not None else Path(str(dst) + ".work")
         qad_work.mkdir(parents=True, exist_ok=True)
-        fp = hashlib.sha256(
-            json.dumps(
-                {
-                    "src": str(src),
-                    "target_bpw": target_bpw,
-                    "bits": list(bits),
-                    "codebook": codebook,
-                    "qad_steps": qad_steps,
-                    "qad_lr_w": qad_lr_w,
-                    "qad_lr_p": qad_lr_p,
-                    "train_cb": opts.train_codebook,
-                    "train_cs": opts.train_col_scale,
-                    "train_norms": qad_train_norms,
-                    "calib_tokens": calib_tokens,
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        fp_data = {
+            "src": str(src),
+            "target_bpw": target_bpw,
+            "bits": list(bits),
+            "codebook": codebook,
+            "qad_steps": qad_steps,
+            "qad_lr_w": qad_lr_w,
+            "qad_lr_p": qad_lr_p,
+            "train_cb": opts.train_codebook,
+            "train_cs": opts.train_col_scale,
+            "train_norms": qad_train_norms,
+            "calib_tokens": calib_tokens,
+        }
+        if opts.surrogate != "ste":
+            fp_data["qad_surrogate"] = opts.surrogate
+            fp_data["qad_rfs_amp"] = opts.rfs_amp
+            fp_data["qad_rfs_norm"] = opts.rfs_norm
+        fp = hashlib.sha256(json.dumps(fp_data, sort_keys=True).encode()).hexdigest()
         q_res = qad_layerwise_v4(
             model,
             calib_ids,
@@ -885,6 +909,9 @@ def quantize_v41(
         qad_lr_p=cfg.qad_lr_p,
         qad_train_norms=cfg.qad_train_norms,
         qad_kl_layers=cfg.qad_kl_layers,
+        qad_surrogate=cfg.qad_surrogate,
+        qad_rfs_amp=cfg.qad_rfs_amp,
+        qad_rfs_norm=cfg.qad_rfs_norm,
         final_kl=cfg.final_kl,
         final_batch=cfg.final_batch,
         final_lr_p=cfg.final_lr_p,
