@@ -115,6 +115,29 @@ def _unrot_out_diff(
     return (torch.matmul(z, h_mat) * dl).reshape(yf.shape)
 
 
+_ROT_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def _get_rot_matrix(tile: int, device: torch.device) -> torch.Tensor:
+    key = ("h", int(tile), str(device))
+    mat = _ROT_CACHE.get(key)
+    if mat is None:
+        mat = fwht_ortho(torch.eye(tile, dtype=torch.float32, device=device), axis=-1)
+        _ROT_CACHE[key] = mat
+    return mat
+
+
+def _get_rot_signs(
+    count: int, seed: int, off: int, tile: int, device: torch.device
+) -> torch.Tensor:
+    key = ("s", int(count), int(seed), int(off), int(tile), str(device))
+    sig = _ROT_CACHE.get(key)
+    if sig is None:
+        sig = _col_signs(count, seed, off, torch.float32, device, tile=tile)
+        _ROT_CACHE[key] = sig
+    return sig
+
+
 class FakeQuantLinearV5(nn.Module):
     """Differentiable ``HI2V5Tensor`` wrapper for layerwise ``A8-STE`` + ``cb_i8`` QAD."""
 
@@ -166,33 +189,9 @@ class FakeQuantLinearV5(nn.Module):
             self.col_scale = None
             self.col_scale_buf = None
 
-        # Precompute signs & Hadamard matrices lazily moved with module buffers.
-        ct = self.k // self.rot_in
-        self.register_buffer(
-            "dr",
-            _col_signs(
-                ct, qt.col_seed, qt.col_off, torch.float32, "cpu", tile=self.rot_in
-            ),
-        )
-        self.register_buffer(
-            "h_in",
-            fwht_ortho(torch.eye(self.rot_in, dtype=torch.float32), axis=-1),
-        )
-        if self.rot_out > 1:
-            rt = self.r // self.rot_out
-            self.register_buffer(
-                "dl",
-                _col_signs(
-                    rt, qt.row_seed, qt.row_off, torch.float32, "cpu", tile=self.rot_out
-                ),
-            )
-            self.register_buffer(
-                "h_out",
-                fwht_ortho(torch.eye(self.rot_out, dtype=torch.float32), axis=-1),
-            )
-        else:
-            self.dl = None
-            self.h_out = None
+        # Store rotation metadata (shared H matrices & sign vectors live in _ROT_CACHE).
+        self.rot_ct = self.k // self.rot_in
+        self.rot_rt = self.r // self.rot_out if self.rot_out > 1 else 0
 
         # Store unpacked block codes grouped by bit width (plus optional STE latents).
         bo = qt.block_off.to(torch.int64).tolist()
@@ -290,12 +289,21 @@ class FakeQuantLinearV5(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         cs = self._effective_cs()
-        x_rot = _rot_in_diff(x, cs, self.h_in, self.dr, self.rot_in)
+        qt0 = self._orig_qt
+        h_in = _get_rot_matrix(self.rot_in, x.device)
+        dr = _get_rot_signs(
+            self.rot_ct, qt0.col_seed, qt0.col_off, self.rot_in, x.device
+        )
+        x_rot = _rot_in_diff(x, cs, h_in, dr, self.rot_in)
         x_q = a8_pertok_ste(x_rot)
         w_stored = self._reconstruct_stored_weight()
         y = F.linear(x_q, w_stored)
-        if self.rot_out > 1 and self.h_out is not None and self.dl is not None:
-            y = _unrot_out_diff(y, self.h_out, self.dl, self.rot_out)
+        if self.rot_out > 1:
+            h_out = _get_rot_matrix(self.rot_out, x.device)
+            dl = _get_rot_signs(
+                self.rot_rt, qt0.row_seed, qt0.row_off, self.rot_out, x.device
+            )
+            y = _unrot_out_diff(y, h_out, dl, self.rot_out)
         if self.bias is not None:
             y = y + self.bias
         return y.to(x.dtype)

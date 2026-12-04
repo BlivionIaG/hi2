@@ -33,7 +33,7 @@ from .runtime import file_digest
 DEFAULT_EXCLUDE = (
     r"(embed|lm_head|norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"
     r"|\.in_proj_[ab](\.weight)?$|hyper_connection|\.ple\.(key_proj|value_proj|conv1d)"
-    r"|shared_expert_gate|(^|\.)visual\."
+    r"|shared_expert_gate|(^|\.)visual\.|(^|\.)mtp\."
     r"|ngram_embedding\.shard_\d+"
     r"|engram_layer\.multi_head_embedding|(^|\.)vit\.|(^|\.)vision_tower\.|(^|\.)dfly_layers\."
     r"|hc_(attn|mlp)_layer|(attn|ffn)_hc|hc_head|\.bias$)"

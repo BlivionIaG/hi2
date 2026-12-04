@@ -23,9 +23,10 @@ class HessianStats:
     def update(self, x: torch.Tensor, chunk: int = 4096) -> None:
         x = x.reshape(-1, self.k)
         for s in range(0, x.shape[0], chunk):
-            xc = x[s : s + chunk].to(self.S.device, dtype=torch.float32)
+            # Compute xc.T @ xc on x's device (GPU) before converting [K, K] to S's dtype/device.
+            xc = x[s : s + chunk].to(dtype=torch.float32)
             prod = xc.T @ xc
-            self.S += prod.to(self.S.dtype)
+            self.S += prod.to(self.S.device, dtype=self.S.dtype)
         self.n += x.shape[0]
 
     def merge(self, other: "HessianStats") -> None:

@@ -395,14 +395,16 @@ def assemble_v5(
         wr = row_words_v5(k, nbits)
         covered[rows_c] = True
 
-        # Place rows into their owning block slice using global block_off offsets.
-        rows_list = rows_c.tolist()
-        for li, row_idx in enumerate(rows_list):
-            g = row_idx // ROW_GROUP_V5
-            local_r = row_idx % ROW_GROUP_V5
-            dst_start = int(block_off[g]) + local_r * wr
-            codes[dst_start : dst_start + wr] = packed[li]
-            row_scale[row_idx] = rs_dev[li]
+        # Place rows into their owning block slice using vectorized block_off offsets.
+        rows_dev = rows_c.to(dev)
+        g_idx = rows_dev // ROW_GROUP_V5
+        local_r = rows_dev % ROW_GROUP_V5
+        block_off_dev = block_off.to(dev)
+        row_starts = block_off_dev[g_idx] + local_r * wr
+        col_off_vec = torch.arange(wr, dtype=torch.int64, device=dev)
+        dst_idx = (row_starts.unsqueeze(1) + col_off_vec.unsqueeze(0)).reshape(-1)
+        codes.index_copy_(0, dst_idx, packed.reshape(-1))
+        row_scale.index_copy_(0, rows_dev, rs_dev)
 
     if not bool(covered.all()):
         raise ValueError("pieces passed to assemble_v5 do not cover all rows [0..R-1]")

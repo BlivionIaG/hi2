@@ -89,6 +89,7 @@ from .hessian import HessianStats, inverse_factor
 from .layerwise import find_layers
 from .model_loader import (
     build_meta_model,
+    load_tokenizer,
     materialize_module_from_safetensors,
     read_config_dict,
     release_module_to_meta,
@@ -1384,7 +1385,124 @@ def _encode_layer_worker_v5(
                     for e0 in range(0, e_cnt, expert_chunk):
                         e1 = min(e_cnt, e0 + expert_chunk)
                         w_blk = sl[e0:e1].to(dev, torch.float32)
+                        warm_idx_dn: list[int] = []
+                        cold_idx_dn: list[int] = []
                         for idx_l, e in enumerate(range(e0, e1)):
+                            dname = f"{pre}.{e}.down_proj.weight"
+                            cs_d = col_scales.get(dname)
+                            _d_e, u_e, _p_e, _hs_e = get_factor(dname, k, cs_d, ri_dn)
+                            if u_e is not None:
+                                warm_idx_dn.append(idx_l)
+                            else:
+                                cold_idx_dn.append(idx_l)
+                        if warm_idx_dn:
+                            w_rot_l, d_l, u_l, p_l, hs_l, nb_l, bn_l, cs_l = (
+                                [],
+                                [],
+                                [],
+                                [],
+                                [],
+                                [],
+                                [],
+                                [],
+                            )
+                            for idx_l in warm_idx_dn:
+                                e = e0 + idx_l
+                                dname = f"{pre}.{e}.down_proj.weight"
+                                cs_d = col_scales.get(dname)
+                                d_e, u_e, p_e, hs_e = get_factor(dname, k, cs_d, ri_dn)
+                                assert u_e is not None
+                                wf = (
+                                    w_blk[idx_l] * cs_d.to(dev, torch.float32)
+                                    if cs_d is not None
+                                    else w_blk[idx_l]
+                                )
+                                wr = rot_1d(wf, tile=ri_dn)
+                                if ro_dn > 1:
+                                    wr = rot_rows_1d(wr, tile=ro_dn)
+                                w_rot_l.append(wr)
+                                d_l.append(d_e)
+                                u_l.append(u_e)
+                                p_l.append(p_e)
+                                hs_l.append(hs_e)
+                                bnd = picks_map[dname]
+                                bn_l.append(bnd)
+                                nb_l.append(expand_bn(bnd, rows))
+                                cs_l.append(cs_d)
+                            enc_b = encode_rows_v5_gptq_batched(
+                                torch.stack(w_rot_l),
+                                torch.stack(d_l),
+                                torch.stack(u_l),
+                                torch.stack(nb_l),
+                                codebook=codebook,
+                                perm=torch.stack(p_l)
+                                if all(p is not None for p in p_l)
+                                else None,
+                                refine_passes=refine_passes,
+                                hs=torch.stack(hs_l)
+                                if all(h is not None for h in hs_l)
+                                else None,
+                                stability_guard=True,
+                            )
+                            for wi, idx_l in enumerate(warm_idx_dn):
+                                e = e0 + idx_l
+                                dname = f"{pre}.{e}.down_proj.weight"
+                                bnd = bn_l[wi]
+                                nb_cpu = nb_l[wi]
+                                c_p = enc_b.codes[wi]
+                                s_p = enc_b.row_scale[wi]
+                                cs_out = cs_l[wi]
+                                if (
+                                    post_gptq_col_scale
+                                    and (lead := leader_map.get(dname)) is not None
+                                    and lead in sigma_blob
+                                ):
+                                    sig_raw = stager.to_device(
+                                        _unpack_upper_tri(sigma_blob[lead]),
+                                        dev,
+                                        torch.float32,
+                                    )
+                                    cs_out = fit_post_gptq_col_scale_v5(
+                                        w_blk[idx_l],
+                                        c_p,
+                                        s_p,
+                                        nb_cpu,
+                                        sig_raw,
+                                        codebook=codebook,
+                                        col_scale=cs_l[wi],
+                                        rot_in=ri_dn,
+                                        rot_out=ro_dn,
+                                    )
+                                    del sig_raw
+                                pieces = []
+                                for nb_val in sorted(set(nb_cpu.tolist())):
+                                    r_sel = (nb_cpu == nb_val).nonzero().flatten()
+                                    r_sel_d = r_sel.to(dev)
+                                    c_sub = c_p[r_sel_d]
+                                    pieces.append(
+                                        (
+                                            r_sel,
+                                            c_sub.to(torch.int8)
+                                            if nb_val == 8
+                                            else c_sub.to(torch.uint8),
+                                            s_p[r_sel_d],
+                                        )
+                                    )
+                                qt = assemble_v5(
+                                    pieces,
+                                    block_nbits=bnd,
+                                    r=rows,
+                                    k=k,
+                                    codebook=codebook,
+                                    rot_in=ri_dn,
+                                    rot_out=ro_dn,
+                                    col_scale=cs_out,
+                                    stager=stager,
+                                )
+                                record_qt(qt)
+                                members_dn[e].append(qt)
+                        for idx_l in cold_idx_dn:
+                            e = e0 + idx_l
                             dname = f"{pre}.{e}.down_proj.weight"
                             qt = encode_single(
                                 w_blk[idx_l],
@@ -1787,9 +1905,7 @@ def quantize_streaming_v5(
     dev_spec = ",".join(devices) if devices else "cpu"
     ex = Executor(dev_spec)
     if calib_ids is None and calib_path is not None:
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(src)
+        tok = load_tokenizer(src)
         calib_ids = _load_token_windows(Path(calib_path), tok, calib_seqs, seq_len)
 
     calibrated = calib_ids is not None

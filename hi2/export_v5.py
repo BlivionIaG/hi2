@@ -81,7 +81,7 @@ from .format_v5 import (
     to_tensors_v5,
     unpack_i8_stored_v5,
 )
-from .model_loader import load_hf_model
+from .model_loader import load_hf_model, load_tokenizer
 from .moe import read_fused_expert_slice, unfuse_experts
 from .transform import SEED_COL, SEED_ROW, rot_1d, rot_rows_1d
 
@@ -794,12 +794,10 @@ def quantize_and_export_v5(
 
     is_moe = is_moe_model(json.loads((src / "config.json").read_text()))
     if calib_ids is None and calib_path is not None:
-        from transformers import AutoTokenizer
-
         validate_calib_budget(
             calib_seqs * seq_len, is_moe=is_moe, allow_short_calib=allow_short_calib
         )
-        tok = AutoTokenizer.from_pretrained(src)
+        tok = load_tokenizer(src)
         calib_ids = _load_token_windows(Path(calib_path), tok, calib_seqs, seq_len)
 
     calibrated = calib_ids is not None

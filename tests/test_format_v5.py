@@ -11,6 +11,7 @@ from hi2.encode_v5 import (
     cold_expert_threshold_v5,
     damping_for_name_v5,
     encode_rows_v5,
+    encode_rows_v5_gptq_batched,
     encode_rows_v5_gptq_mixed,
     fit_post_gptq_col_scale_v5,
     quantize_linear_v5,
@@ -22,6 +23,7 @@ from hi2.format_v5 import (
     VPERM_CB3_NEG_WORD,
     VPERM_CB3_POS_WORD,
     assemble_v5,
+    assemble_v5_from_blocks,
     build_stack_v5,
     codebook_i8_v5,
     dequantize_row_table_v5,
@@ -303,3 +305,89 @@ def test_allocate_blocks_v5_with_plain8_pinning():
     alloc = allocate_blocks_v5([t_dense, t_moe], target_bpw=5.5)
     assert alloc.picks[t_dense.name].tolist() == [8, 8]
     assert all(b in (2, 3, 4) for b in alloc.picks[t_moe.name].tolist())
+
+
+def test_encode_rows_v5_gptq_batched_matches_mixed():
+    torch.manual_seed(123)
+    bsz, r, k = 3, 128, 256
+    w = torch.randn(bsz, r, k)
+    x = torch.randn(bsz, 320, k)
+    hs = torch.bmm(x.transpose(1, 2), x) / 320.0
+    d = hs.diagonal(dim1=-2, dim2=-1).clamp_min(1e-6)
+    perm = torch.argsort(d, dim=-1, descending=True)
+    u = torch.stack(
+        [inverse_factor(hs[b][perm[b]][:, perm[b]], damp=0.10) for b in range(bsz)]
+    )
+
+    # Test uniform 4b, uniform 8b (plain8), and mixed {2, 3, 4, 8} across experts.
+    nb_uniform4 = torch.full((bsz, r), 4, dtype=torch.uint8)
+    nb_uniform8 = torch.full((bsz, r), 8, dtype=torch.uint8)
+    nb_mixed = torch.cat(
+        [
+            torch.full((bsz, 32), 2, dtype=torch.uint8),
+            torch.full((bsz, 32), 3, dtype=torch.uint8),
+            torch.full((bsz, 32), 4, dtype=torch.uint8),
+            torch.full((bsz, 32), 8, dtype=torch.uint8),
+        ],
+        dim=1,
+    )
+
+    for row_nbits in (nb_uniform4, nb_uniform8, nb_mixed):
+        enc_b0 = encode_rows_v5_gptq_batched(
+            w, d, u, row_nbits, perm=perm, refine_passes=0, hs=hs, stability_guard=True
+        )
+        enc_b1 = encode_rows_v5_gptq_batched(
+            w, d, u, row_nbits, perm=perm, refine_passes=1, hs=hs, stability_guard=True
+        )
+        for b in range(bsz):
+            enc_s0 = encode_rows_v5_gptq_mixed(
+                w[b],
+                d[b],
+                u[b],
+                row_nbits[b],
+                perm=perm[b],
+                refine_passes=0,
+                hs=hs[b],
+                stability_guard=True,
+            )
+            assert torch.equal(enc_b0.codes[b], enc_s0.codes.to(torch.int16))
+            assert torch.allclose(
+                enc_b0.row_scale[b], enc_s0.row_scale, atol=1e-6, rtol=1e-6
+            )
+
+            enc_s1 = encode_rows_v5_gptq_mixed(
+                w[b],
+                d[b],
+                u[b],
+                row_nbits[b],
+                perm=perm[b],
+                refine_passes=1,
+                hs=hs[b],
+                stability_guard=True,
+            )
+            assert torch.allclose(
+                enc_b1.row_scale[b], enc_s1.row_scale, atol=1e-5, rtol=1e-4
+            )
+            assert float(enc_b1.sse[b].sum()) <= float(enc_s1.sse.sum()) * 1.001 + 1e-6
+
+
+def test_vectorized_assemble_v5_matches_from_blocks():
+    torch.manual_seed(77)
+    r, k = 192, 128
+    bn = torch.tensor([4, 8, 3], dtype=torch.uint8)
+    rs = torch.rand(r, dtype=torch.float32) + 0.1
+    c0 = torch.randint(0, 16, (64, k), dtype=torch.uint8)
+    c1 = torch.randint(-127, 128, (64, k), dtype=torch.int8)
+    c2 = torch.randint(0, 8, (64, k), dtype=torch.uint8)
+
+    ref = assemble_v5_from_blocks([c0, c1, c2], bn, rs, r, k)
+    pieces = [
+        (torch.arange(64, 128), c1, rs[64:128]),
+        (torch.cat([torch.arange(0, 64), torch.arange(128, 192)]), None, None),
+    ]
+    pieces[1] = (torch.arange(0, 64), c0, rs[0:64])
+    pieces.append((torch.arange(128, 192), c2, rs[128:192]))
+    got = assemble_v5(pieces, bn, r, k)
+    assert torch.equal(got.codes, ref.codes)
+    assert torch.equal(got.block_off, ref.block_off)
+    assert torch.equal(got.row_scale, ref.row_scale)

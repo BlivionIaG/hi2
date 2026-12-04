@@ -24,17 +24,16 @@ def _is_disabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
-def get_gptq_block_v4() -> Callable[..., None] | None:
-    """Return JIT-compiled ``gptq_block_v4`` callable, or ``None`` if unavailable."""
+def _load_ext() -> Any | None:
     global _CACHED_EXT
     if _is_disabled() or not torch.cuda.is_available():
         return None
     if _CACHED_EXT is not _UNSET:
-        return None if _CACHED_EXT is None else _CACHED_EXT.gptq_block_v4
+        return _CACHED_EXT
 
     with _LOCK:
         if _CACHED_EXT is not _UNSET:
-            return None if _CACHED_EXT is None else _CACHED_EXT.gptq_block_v4
+            return _CACHED_EXT
         src_hip = Path(__file__).resolve().parent / "csrc" / "gptq_v4_hip.hip"
         if not src_hip.exists():
             _CACHED_EXT = None
@@ -49,12 +48,12 @@ def get_gptq_block_v4() -> Callable[..., None] | None:
 
             src_path = src_hip
             if getattr(torch.version, "hip", None) is None:
-                src_cu = cache_dir / "gptq_v4_cuda.cu"
+                src_cu = cache_dir / "gptq_v5_cuda.cu"
                 shutil.copy2(src_hip, src_cu)
                 src_path = src_cu
 
             _CACHED_EXT = load(
-                name="hi2_gptq_v4_ext",
+                name="hi2_gptq_v5_ext",
                 sources=[str(src_path)],
                 build_directory=str(cache_dir),
                 extra_cuda_cflags=["-O3"],
@@ -67,4 +66,16 @@ def get_gptq_block_v4() -> Callable[..., None] | None:
                 stacklevel=2,
             )
             _CACHED_EXT = None
-        return None if _CACHED_EXT is None else _CACHED_EXT.gptq_block_v4
+        return _CACHED_EXT
+
+
+def get_gptq_block_v4() -> Callable[..., None] | None:
+    """Return JIT-compiled ``gptq_block_v4`` callable, or ``None`` if unavailable."""
+    ext = _load_ext()
+    return None if ext is None else ext.gptq_block_v4
+
+
+def get_gptq_block_v5() -> Callable[..., None] | None:
+    """Return JIT-compiled ``gptq_block_v5`` callable, or ``None`` if unavailable."""
+    ext = _load_ext()
+    return None if ext is None else ext.gptq_block_v5

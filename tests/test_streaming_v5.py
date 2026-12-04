@@ -428,3 +428,51 @@ def test_streaming_v5_calibrated_closed_loop_and_qad(tmp_path):
         with HI2V5Checkpoint(dst) as ck:
             gu = ck.get("model.language_model.layers.0.mlp.experts.0.gate_proj")
             assert gu.col_scale is None
+
+
+def test_sharded_mmap_embedding_table_lookup_and_rematerialize(tmp_path):
+    from safetensors.torch import save_file as sf_save
+    from torch import nn
+
+    from hi2.model_loader import (
+        materialize_module_from_safetensors,
+        release_module_to_meta,
+    )
+
+    s0 = torch.randn(10, 128, dtype=torch.bfloat16)
+    s1 = torch.randn(14, 128, dtype=torch.bfloat16)
+    src = tmp_path / "sharded_src"
+    src.mkdir()
+    sf_save(
+        {
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": s0,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": s1,
+        },
+        str(src / "model.safetensors"),
+    )
+    wmap = {
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model.safetensors",
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "model.safetensors",
+    }
+
+    mod = nn.Module()
+    mod.ple = nn.Module()
+    mod.ple.ple_embedding = nn.Module()
+    mod.ple.ple_embedding.ngram_embedding = nn.Embedding(24, 128, device="meta")
+
+    handles = materialize_module_from_safetensors(
+        mod, "model.language_model.layers.1", src, wmap
+    )
+    ids = torch.tensor([[0, 10, 23, 10, 5]], dtype=torch.int64)
+    full = torch.cat([s0, s1], dim=0)
+    out1 = mod.ple.ple_embedding.ngram_embedding(ids)
+    assert torch.equal(out1, full[ids])
+
+    release_module_to_meta(mod)
+    handles.clear()
+    handles2 = materialize_module_from_safetensors(
+        mod, "model.language_model.layers.1", src, wmap
+    )
+    out2 = mod.ple.ple_embedding.ngram_embedding(ids)
+    assert torch.equal(out2, full[ids])
+    handles2.clear()
