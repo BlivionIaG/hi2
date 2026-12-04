@@ -78,6 +78,7 @@ def test_calibrated_v41_qad_end_to_end(tiny, tmp_path):
         calib=calib,
         calib_seqs=2,
         seq_len=16,
+        allow_short_calib=True,
         target_bpw=3.5,
         qad=True,
         qad_steps=4,
@@ -109,6 +110,7 @@ def test_more_bits_means_less_logit_error(tiny, tmp_path):
             calib=calib,
             calib_seqs=2,
             seq_len=16,
+            allow_short_calib=True,
             target_bpw=bpw,
             qad=False,
             use_sensitivity=False,
@@ -163,3 +165,88 @@ def test_probe_placement_single_shard_or_error():
         plan_placement(52 * gib, 30 * gib, 2)
     with pytest.raises(SystemExit, match="do not fit 1 device"):
         plan_placement(111 * gib, 30 * gib, 1)
+
+
+def test_run_config_defaults_and_calib_floor_and_qad_fast_warning(tiny, tmp_path):
+    import json as _json
+
+    from hi2.pipeline import plan
+    from hi2.qad import make_config
+
+    src, _, calib, _ = tiny
+    defaults = RunConfig(src=src, dst=tmp_path / "out-def")
+    assert defaults.calib_seqs == 128
+    assert defaults.seq_len == 2048
+    assert defaults.allow_short_calib is False
+
+    # Dense default/32k budgets are refused without allow_short_calib.
+    for seqs, slen in ((16, 512), (16, 2048)):
+        with pytest.raises(ValueError, match="32k"):
+            plan(
+                RunConfig(
+                    src=src,
+                    dst=tmp_path / f"out-{seqs}x{slen}",
+                    workdir=tmp_path / f"work-{seqs}x{slen}",
+                    calib=calib,
+                    calib_seqs=seqs,
+                    seq_len=slen,
+                )
+            )
+
+    # Dense 64k budget passes plan() even before full execution.
+    dense_plan = plan(
+        RunConfig(
+            src=src,
+            dst=tmp_path / "out-64k",
+            workdir=tmp_path / "work-64k",
+            calib=calib,
+            calib_seqs=32,
+            seq_len=2048,
+        )
+    )
+    assert dense_plan["calib_tokens_requested"] == 65_536
+    assert dense_plan["min_calib_tokens"] == 65_536
+    assert dense_plan["allow_short_calib"] is False
+
+    # Adding MoE metadata raises the required floor to 128k (64k must fail).
+    cfg_file = src / "config.json"
+    orig_cfg = cfg_file.read_text()
+    try:
+        moe_cfg = _json.loads(orig_cfg)
+        moe_cfg["num_local_experts"] = 8
+        cfg_file.write_text(_json.dumps(moe_cfg))
+        with pytest.raises(ValueError, match="MoE"):
+            plan(
+                RunConfig(
+                    src=src,
+                    dst=tmp_path / "out-moe-64k",
+                    workdir=tmp_path / "work-moe-64k",
+                    calib=calib,
+                    calib_seqs=32,
+                    seq_len=2048,
+                )
+            )
+        moe_plan = plan(
+            RunConfig(
+                src=src,
+                dst=tmp_path / "out-moe-128k",
+                workdir=tmp_path / "work-moe-128k",
+                calib=calib,
+                calib_seqs=64,
+                seq_len=2048,
+            )
+        )
+        assert moe_plan["min_calib_tokens"] == 131_072
+    finally:
+        cfg_file.write_text(orig_cfg)
+
+    # QAD "fast" preset emits explicit not-recommended warning; "default"/"thorough" do not.
+    with pytest.warns(UserWarning, match="NOT recommended"):
+        make_config("fast")
+    import warnings as _warnings
+
+    with _warnings.catch_warnings(record=True) as rec:
+        _warnings.simplefilter("always")
+        make_config("default")
+        make_config("thorough")
+    assert not any("NOT recommended" in str(w.message) for w in rec)

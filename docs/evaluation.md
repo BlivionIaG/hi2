@@ -37,8 +37,9 @@ CLI defaults. [usage.md](usage.md) and command help remain the options reference
 
 | Phase/recipe | Token requirement at sequence length 2048 |
 | --- | ---: |
-| PTQ, 128 calibration sequences | 128 x 2048 = 262,144 |
-| QAD `fast` or `default`, 256 training + 8 internal validation windows | 264 x 2048 = 540,672 |
+| Normative refusal floor (`<= 32k` rejected) | `>= 65,536` (`64k`) dense / `>= 131,072` (`128k`) MoE (`--allow-short-calib` for smoke tests only; quick/fast modes **NOT recommended** for production) |
+| Default `hi2 quantize` (`128` calibration sequences) | 128 x 2048 = 262,144 |
+| QAD `default` (`hi2 calib` default corpus: 256 + 8 windows; `fast` preset is **NOT recommended**) | 264 x 2048 = 540,672 |
 | QAD `thorough`, 512 + 8 windows | 520 x 2048 = 1,064,960 |
 | Default standalone `eval`, 8 sequences | 8 x 2048 = 16,384 usable input tokens after any offset |
 

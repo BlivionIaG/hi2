@@ -7,9 +7,11 @@ from pathlib import Path
 
 import regex as re
 
+from .calib import DEFAULT_CALIB_SEQS, DEFAULT_SEQ_LEN, min_calib_tokens
 from .checkpoint import DEFAULT_EXCLUDE, is_eligible, open_source, source_map
 from .export_v4 import default_bits_v4, quantize_and_export_v4
 from .format_v4 import FORMAT_VERSION_V41
+from .moe import fused_expert_logical_names, is_fused_expert_tensor
 from .runtime import SCHEMA_VERSION, RunSession, atomic_file
 
 
@@ -22,6 +24,14 @@ class RunConfig:
     workdir: Path | None = None
     cache_dir: Path | None = None
     format_version: str = FORMAT_VERSION_V41
+    mode: str = "auto"
+    model_dtype: str = "auto"
+    dense_dtype: str = "preserve"
+    hardlink_untouched: bool = True
+    engram_quant: str = "none"
+    moe_layout: str = "auto"
+    expert_min_tokens: int = 128
+    max_shard_mb: int = 4096
     target_bpw: float = 3.5
     codebook: str = "gauss_lm"
     bits: tuple[int, ...] | None = None
@@ -29,11 +39,16 @@ class RunConfig:
     damp: float = 0.01
     act_order: bool = True
     refine_passes: int = 2
+    post_gptq_col_scale: bool = True
     use_sensitivity: bool = True
     calib: Path | list[Path] | None = None
-    calib_seqs: int = 16
-    seq_len: int = 512
+    calib_seqs: int = DEFAULT_CALIB_SEQS
+    seq_len: int = DEFAULT_SEQ_LEN
+    allow_short_calib: bool = False
     qad: bool = True
+    qad_mode: str = "auto"
+    qad_layers: str | None = None
+    qad_cleanup_encoded: bool = False
     qad_steps: int = 200
     qad_batch: int = 4
     qad_val: int = 8
@@ -74,20 +89,28 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
     eligible = 0
+    fused_expert_tensors = 0
+    fused_logical_tensors = 0
     total_weights = 0
     for shard in sorted(set(wmap.values())):
         with open_source(src, shard) as f:
             for name in f.keys():  # noqa: SIM118
                 sl = f.get_slice(name)
-                shape = tuple(sl.get_shape())
+                shape = tuple(int(d) for d in sl.get_shape())
                 dt_str = str(sl.get_dtype())
                 dt = torch.float16 if dt_str in ("F16", "BF16", "F32") else torch.int8
-                if is_eligible(name, shape, dt, inc, exc):
+                if is_fused_expert_tensor(name, shape, dt, inc, exc):
+                    fused_expert_tensors += 1
+                    logical = fused_expert_logical_names(name, shape)
+                    fused_logical_tensors += len(logical)
+                    total_weights += shape[0] * shape[1] * shape[2]
+                elif is_eligible(name, shape, dt, inc, exc):
                     eligible += 1
                     total_weights += shape[0] * shape[1]
-    if eligible == 0:
+    total_logical = eligible + fused_logical_tensors
+    if total_logical == 0:
         raise ValueError(
-            f"{src}: no eligible linear weights (need 2-D float, K % 128 == 0)"
+            f"{src}: no eligible linear weights (need 2-D float or 3-D fused experts, K % 128 == 0)"
         )
     if rc.calib is not None:
         for p in calib_paths(rc.calib):
@@ -95,8 +118,37 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
                 raise ValueError(f"calibration file not found: {p}")
     if rc.eval_path is not None and not Path(rc.eval_path).is_file():
         raise ValueError(f"evaluation file not found: {rc.eval_path}")
-    log(f"preflight: {eligible} eligible linear weights ({total_weights:,} weights)")
-    return {"eligible_tensors": eligible, "total_weights": total_weights}
+    log(
+        f"preflight: {total_logical} eligible logical weights "
+        f"({eligible} dense + {fused_expert_tensors} fused 3-D expert tensors, {total_weights:,} weights)"
+    )
+    return {
+        "eligible_tensors": total_logical,
+        "eligible_dense_tensors": eligible,
+        "fused_expert_tensors": fused_expert_tensors,
+        "fused_logical_tensors": fused_logical_tensors,
+        "total_weights": total_weights,
+    }
+
+
+def resolve_execution_mode(rc: RunConfig, info: dict, facts: dict) -> tuple[str, str]:
+    """Resolve ``(mode, moe_layout)`` from ``rc`` and model metadata."""
+    mode = rc.mode
+    if mode == "auto":
+        is_large = (
+            facts.get("fused_expert_tensors", 0) > 0
+            or info.get("model_type") == "hy_v4_flash"
+            or info.get("shard_bytes", 0) >= 8 * 2**30
+        )
+        mode = "streaming" if is_large else "in_memory"
+    moe_layout = rc.moe_layout
+    if moe_layout == "auto":
+        moe_layout = (
+            "stacked"
+            if (mode == "streaming" and facts.get("fused_expert_tensors", 0) > 0)
+            else "per-expert"
+        )
+    return mode, moe_layout
 
 
 def _materialize_calib(calib: Path | list[Path] | None, workdir: Path) -> Path | None:
@@ -122,7 +174,14 @@ def plan(rc: RunConfig, log=print) -> dict:
     resolved = resolve_config(rc, log=log)
     bits = list(resolved.bits or default_bits_v4(resolved.target_bpw))
     calibrated = resolved.calib is not None
+    exec_mode, moe_layout = resolve_execution_mode(
+        resolved, resolved._checkpoint_info, resolved._input_facts
+    )
     will_qad = bool(resolved.qad and calibrated)
+    is_moe = bool(
+        resolved._checkpoint_info.get("is_moe")
+        or resolved._input_facts.get("fused_expert_tensors", 0) > 0
+    )
     phases = [
         "preflight",
         "ptq",
@@ -133,16 +192,29 @@ def plan(rc: RunConfig, log=print) -> dict:
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "plan",
+        "execution_mode": exec_mode,
+        "model_dtype": resolved.model_dtype,
+        "dense_dtype": resolved.dense_dtype,
+        "hardlink_untouched": resolved.hardlink_untouched,
+        "engram_quant": resolved.engram_quant,
         "format_version": resolved.format_version,
         "codebook": resolved.codebook,
         "target_bpw": resolved.target_bpw,
         "bits": bits,
         "rounding": "gptq" if calibrated else "nearest",
+        "post_gptq_col_scale": bool(resolved.post_gptq_col_scale and calibrated),
         "calibrated": calibrated,
+        "calib_tokens_requested": (
+            resolved.calib_seqs * resolved.seq_len if calibrated else 0
+        ),
+        "min_calib_tokens": min_calib_tokens(is_moe=is_moe) if calibrated else 0,
+        "allow_short_calib": resolved.allow_short_calib,
         "qad": will_qad,
         "devices": list(resolved.devices),
         "layers": resolved._checkpoint_info.get("layers"),
-        "moe_layout": "per-expert",
+        "moe_layout": moe_layout,
+        "expert_min_tokens": resolved.expert_min_tokens,
+        "max_shard_mb": resolved.max_shard_mb,
         "outputs": [str(p) for p in output_paths(resolved)],
         "phases": phases,
         "native_runtime": "not_measured",
@@ -158,8 +230,12 @@ def plan(rc: RunConfig, log=print) -> dict:
 def run(rc: RunConfig, log=print) -> dict:
     """Execute HI2 v4.1 quantization + optional QAD under run-ownership locks."""
     from .service import output_paths, resolve_config, run_identity
+    from .streaming_v4 import quantize_streaming_v4
 
     resolved = resolve_config(rc, log=log)
+    exec_mode, moe_layout = resolve_execution_mode(
+        resolved, resolved._checkpoint_info, resolved._input_facts
+    )
     identity = (
         resolved._identity
         if getattr(resolved, "_identity", None) is not None
@@ -178,7 +254,9 @@ def run(rc: RunConfig, log=print) -> dict:
         if hasattr(log, "event"):
             log.event("run", run_status, **run_info)
         session.phase("preflight", "ok", **resolved._input_facts)
-        log(f"preflight: {resolved._input_facts.get('tensors', 0)} source tensors")
+        log(
+            f"preflight: {resolved._input_facts.get('eligible_tensors', 0)} source tensors"
+        )
         calib_file = _materialize_calib(resolved.calib, resolved.workdir)
         bits = resolved.bits or default_bits_v4(resolved.target_bpw)
         has_tok = any(
@@ -194,50 +272,94 @@ def run(rc: RunConfig, log=print) -> dict:
         if prompts is not None:
             kwargs["prompts"] = prompts
         log(
-            f"quantize v4.1: target_bpw={resolved.target_bpw} codebook={resolved.codebook}"
+            f"quantize v4.1 ({exec_mode}, dtype={resolved.model_dtype}, moe={moe_layout}): "
+            f"target_bpw={resolved.target_bpw} codebook={resolved.codebook}"
         )
         log(f"allocate: bits={bits} calibrated={calib_file is not None}")
-        report = quantize_and_export_v4(
-            src=Path(resolved.src),
-            dst=Path(resolved.dst),
-            target_bpw=resolved.target_bpw,
-            calib_path=calib_file,
-            calib_seqs=resolved.calib_seqs,
-            seq_len=resolved.seq_len,
-            codebook=resolved.codebook,
-            bits=bits,
-            smooth=resolved.smooth,
-            damp=resolved.damp,
-            act_order=resolved.act_order,
-            refine_passes=resolved.refine_passes,
-            use_sensitivity=resolved.use_sensitivity,
-            qad=bool(resolved.qad and calib_file is not None),
-            qad_steps=resolved.qad_steps,
-            qad_batch=resolved.qad_batch,
-            qad_val=resolved.qad_val,
-            qad_lr_w=resolved.qad_lr_w,
-            qad_lr_p=resolved.qad_lr_p,
-            qad_train_norms=resolved.qad_train_norms,
-            qad_kl_layers=resolved.qad_kl_layers,
-            qad_surrogate=resolved.qad_surrogate,
-            qad_rfs_amp=resolved.qad_rfs_amp,
-            qad_rfs_norm=resolved.qad_rfs_norm,
-            final_kl=resolved.final_kl,
-            final_batch=resolved.final_batch,
-            final_lr_p=resolved.final_lr_p,
-            final_lr_cb=resolved.final_lr_cb,
-            final_lr_cs=resolved.final_lr_cs,
-            final_lr_norm=resolved.final_lr_norm,
-            warmup=resolved.warmup,
-            device=resolved.devices[0],
-            workdir=resolved.workdir / "v4_work",
-            eval_path=resolved.eval_path,
-            eval_seqs=resolved.eval_seqs,
-            verify=resolved.verify,
-            include=resolved.include,
-            exclude=resolved.exclude,
-            **kwargs,
-        )
+        if exec_mode == "streaming":
+            report = quantize_streaming_v4(
+                src=Path(resolved.src),
+                dst=Path(resolved.dst),
+                target_bpw=resolved.target_bpw,
+                calib_path=calib_file,
+                calib_seqs=resolved.calib_seqs,
+                seq_len=resolved.seq_len,
+                allow_short_calib=resolved.allow_short_calib,
+                codebook=resolved.codebook,
+                bits=bits,
+                smooth=resolved.smooth,
+                damp=resolved.damp,
+                act_order=resolved.act_order,
+                refine_passes=resolved.refine_passes,
+                post_gptq_col_scale=resolved.post_gptq_col_scale,
+                moe_layout=moe_layout,
+                expert_min_tokens=resolved.expert_min_tokens,
+                max_shard_mb=resolved.max_shard_mb,
+                model_dtype=resolved.model_dtype,
+                dense_dtype=resolved.dense_dtype,
+                hardlink_untouched=resolved.hardlink_untouched,
+                engram_quant=resolved.engram_quant,
+                qad=bool(resolved.qad and calib_file is not None),
+                qad_mode=resolved.qad_mode,
+                qad_steps=resolved.qad_steps,
+                qad_batch=resolved.qad_batch,
+                qad_val=resolved.qad_val,
+                qad_lr_w=resolved.qad_lr_w,
+                qad_lr_p=resolved.qad_lr_p,
+                qad_layers=resolved.qad_layers,
+                qad_cleanup_encoded=resolved.qad_cleanup_encoded,
+                devices=resolved.devices,
+                workdir=resolved.workdir / "v4_work",
+                verify=resolved.verify,
+                include=resolved.include,
+                exclude=resolved.exclude,
+                log=log,
+            )
+        else:
+            report = quantize_and_export_v4(
+                src=Path(resolved.src),
+                dst=Path(resolved.dst),
+                target_bpw=resolved.target_bpw,
+                calib_path=calib_file,
+                calib_seqs=resolved.calib_seqs,
+                seq_len=resolved.seq_len,
+                allow_short_calib=resolved.allow_short_calib,
+                codebook=resolved.codebook,
+                bits=bits,
+                smooth=resolved.smooth,
+                damp=resolved.damp,
+                act_order=resolved.act_order,
+                refine_passes=resolved.refine_passes,
+                post_gptq_col_scale=resolved.post_gptq_col_scale,
+                use_sensitivity=resolved.use_sensitivity,
+                qad=bool(resolved.qad and calib_file is not None),
+                qad_steps=resolved.qad_steps,
+                qad_batch=resolved.qad_batch,
+                qad_val=resolved.qad_val,
+                qad_lr_w=resolved.qad_lr_w,
+                qad_lr_p=resolved.qad_lr_p,
+                qad_train_norms=resolved.qad_train_norms,
+                qad_kl_layers=resolved.qad_kl_layers,
+                qad_surrogate=resolved.qad_surrogate,
+                qad_rfs_amp=resolved.qad_rfs_amp,
+                qad_rfs_norm=resolved.qad_rfs_norm,
+                final_kl=resolved.final_kl,
+                final_batch=resolved.final_batch,
+                final_lr_p=resolved.final_lr_p,
+                final_lr_cb=resolved.final_lr_cb,
+                final_lr_cs=resolved.final_lr_cs,
+                final_lr_norm=resolved.final_lr_norm,
+                warmup=resolved.warmup,
+                device=resolved.devices[0],
+                workdir=resolved.workdir / "v4_work",
+                eval_path=resolved.eval_path,
+                eval_seqs=resolved.eval_seqs,
+                verify=resolved.verify,
+                include=resolved.include,
+                exclude=resolved.exclude,
+                model_dtype=resolved.model_dtype,
+                **kwargs,
+            )
         log(
             f"encode: {report['quantized_layers']} layers, "
             f"{report['actual_quant_bpw']:.3f} actual bpw"

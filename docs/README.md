@@ -33,7 +33,7 @@ they do not replace current help or guarantee installation compatibility.
 | --- | --- |
 | [architecture.md](architecture.md) | HI2 v4.1 phases, module map, and execution boundaries |
 | [format-spec-v4.md](format-spec-v4.md) | **Default production** HI2 v4.1 (`hi2v4_*`, `quant_method: "hi2"`) normative specification, architecture/wire diagrams, and RDNA2 `sdot4`/`v_dot2` execution contract |
-| [format-spec-v5.md](format-spec-v5.md) | **Future specification** (not yet implemented; `HI2 v4.1` remains the default production format) for HI2 v5.0 (`hi2v5_*` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance) and gated `v5.1`/`v5.2` research ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)) |
+| [format-spec-v5.md](format-spec-v5.md) | **Future specification** (not yet implemented; `HI2 v4.1` remains the default production format) for HI2 v5.0 (`hi2v5_*` `v5-A8` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance; `v5-W4A4` dropped) and **`HI2 v6`** sub-3.0 bpw VQ research (`2.0–2.75 bpw`) |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints (`hi2/inkling_source.py`) used via `checkpoint.source_map` / `open_source` |
 | [qad.md](qad.md) | Quantization-aware distillation (QAD), keep-best gating, and final logit-KL behavior |

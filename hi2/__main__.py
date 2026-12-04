@@ -15,6 +15,13 @@ from contextlib import contextmanager, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from .calib import (
+    DEFAULT_CALIB_SEQS,
+    DEFAULT_SEQ_LEN,
+    MIN_CALIB_TOKENS_DENSE,
+    validate_calib_budget,
+)
+
 RESULT_SCHEMA_VERSION = 1
 
 
@@ -101,6 +108,57 @@ def _add_quantize_args(
         help="HI2 v4 checkpoint format version",
     )
     common.add_argument(
+        "--mode",
+        choices=("auto", "in_memory", "streaming"),
+        default="auto",
+        help="execution mode: auto selects streaming for fused 3-D MoE or large (>=8 GiB) models",
+    )
+    common.add_argument(
+        "--dtype",
+        dest="model_dtype",
+        choices=("auto", "bfloat16", "float16", "float32"),
+        default="auto",
+        help="model load dtype during calibration (auto keeps native checkpoint dtype, never fp32)",
+    )
+    common.add_argument(
+        "--dense-dtype",
+        dest="dense_dtype",
+        choices=("preserve", "float16"),
+        default="preserve",
+        help="cast non-quantized BF16 tensors (except Engram lookup tables) to float16 on export",
+    )
+    common.add_argument(
+        "--no-hardlink",
+        dest="hardlink_untouched",
+        action="store_false",
+        default=True,
+        help="copy untouched shards instead of hardlinking when exporting",
+    )
+    common.add_argument(
+        "--engram-quant",
+        choices=("none", "int8"),
+        default="none",
+        help="quantize 2-D Engram embedding tables to per-row symmetric INT8 + FP16 scales",
+    )
+    common.add_argument(
+        "--moe-layout",
+        choices=("auto", "stacked", "per-expert"),
+        default="auto",
+        help="routed expert export layout: stacked uses hi2v4_part_off",
+    )
+    common.add_argument(
+        "--expert-min-tokens",
+        type=int,
+        default=128,
+        help="minimum calibration tokens per expert before blending layer-average Hessian",
+    )
+    common.add_argument(
+        "--max-shard-mb",
+        type=int,
+        default=4096,
+        help="maximum shard size in MiB for streaming multi-shard export",
+    )
+    common.add_argument(
         "--codebook",
         choices=("gauss_lm", "uniform_sym"),
         default="gauss_lm",
@@ -116,7 +174,8 @@ def _add_quantize_args(
         "--calib",
         default=None,
         help=".txt or text-field .jsonl (comma-separated for multiple files). "
-        "Omit for data-free nearest PTQ. Prepare chat records with `hi2 calib` first",
+        "Prefer a mixed-domain corpus built with `hi2 calib` (>=64k dense / >=128k MoE). "
+        "Omitting --calib runs quick data-free nearest PTQ (NOT recommended for production)",
     )
     common.add_argument(
         "--dry-run",
@@ -147,7 +206,8 @@ def _add_quantize_args(
         "--qad",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="distill every layer after PTQ when calibrated; --no-qad = PTQ only. "
+        help="distill every layer after PTQ when calibrated (recommended); "
+        "--no-qad = quick PTQ-only fallback (NOT recommended for production quality). "
         "Data-free runs fall back to PTQ",
     )
 
@@ -155,8 +215,9 @@ def _add_quantize_args(
     data.add_argument(
         "--calib-seqs",
         type=int,
-        default=16,
-        help="calibration sequences of --seq-len tokens",
+        default=DEFAULT_CALIB_SEQS,
+        help="calibration sequences of --seq-len tokens "
+        "(default 128x2048 = 262,144; <64k dense / <128k MoE refused)",
     )
     data.add_argument(
         "--calib-samples",
@@ -165,7 +226,16 @@ def _add_quantize_args(
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
-    data.add_argument("--seq-len", type=int, default=512, help="tokens per sequence")
+    data.add_argument(
+        "--seq-len", type=int, default=DEFAULT_SEQ_LEN, help="tokens per sequence"
+    )
+    data.add_argument(
+        "--allow-short-calib",
+        action="store_true",
+        default=False,
+        help="allow calibration budgets below the 64k dense / 128k MoE floor "
+        "(quick smoke tests only; NOT recommended / non-conformant for production checkpoints)",
+    )
     data.add_argument(
         "--cache-dir",
         type=Path,
@@ -194,6 +264,13 @@ def _add_quantize_args(
         type=int,
         default=2,
         help="post-GPTQ local code refinement passes",
+    )
+    data.add_argument(
+        "--post-gptq-col-scale",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="closed-form Hessian-optimal post-GPTQ col_scale polish on dense and "
+        "MoE w2 (down_proj) projections (skipped on MoE w13 to preserve R_out=T prefill)",
     )
     data.add_argument(
         "--sensitivity",
@@ -226,6 +303,24 @@ def _add_quantize_args(
     )
 
     qad_group = parser.add_argument_group("quantization-aware distillation")
+    qad_group.add_argument(
+        "--qad-mode",
+        choices=("auto", "ste", "scales"),
+        default="auto",
+        help="streaming QAD mode: auto picks STE latents when VRAM allows (recommended); "
+        "scales is a faster VRAM-saving fallback (not recommended when STE fits)",
+    )
+    qad_group.add_argument(
+        "--qad-layers",
+        default=None,
+        help="subset of layers for streaming QAD (e.g. '1' or '1-5'); default all",
+    )
+    qad_group.add_argument(
+        "--qad-cleanup-encoded",
+        action="store_true",
+        default=False,
+        help="unlink intermediate workdir/encoded layer safetensors once qad_encoded commits",
+    )
     qad_group.add_argument("--qad-steps", type=int, default=200)
     qad_group.add_argument("--qad-batch", type=int, default=4)
     qad_group.add_argument("--qad-val", type=int, default=8)
@@ -371,7 +466,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.epilog = (
         f"Default cost: --devices {q.get_default('devices')} selects every visible GPU,\n"
         f"else CPU. Calibrated runs request QAD={q.get_default('qad')} by default.\n"
-        "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n\n"
+        "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n"
+        "Quick/fast modes (--allow-short-calib, --no-qad, data-free PTQ, QAD fast preset)\n"
+        "are NOT recommended for production checkpoints; use mixed-domain calibration\n"
+        "(>=256k tokens) + QAD.\n\n"
         "Plan:      hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
         "PTQ only:  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
         "Data-free: hi2 quantize MODEL OUT --devices cpu\n"
@@ -456,7 +554,18 @@ def build_parser() -> argparse.ArgumentParser:
         "Direct quantize accepts only text-field JSONL, not chat records",
     )
     k.add_argument(
-        "--tokens", type=int, default=540_672, help="target calibration tokens"
+        "--tokens",
+        type=int,
+        default=540_672,
+        help="target calibration tokens (default 540,672 mixed-domain; "
+        "<65,536 refused unless --allow-short-calib)",
+    )
+    k.add_argument(
+        "--allow-short-calib",
+        action="store_true",
+        default=False,
+        help="allow --tokens below the 65,536-token production calibration floor "
+        "(quick smoke tests / eval splits only; NOT recommended for production calibration)",
     )
     k.add_argument(
         "--tokenizer",
@@ -529,6 +638,22 @@ def build_parser() -> argparse.ArgumentParser:
     portable.add_argument("src", type=Path)
     portable.add_argument("out", type=Path)
     portable.add_argument("--assets-from", type=Path)
+    qe = command(
+        "quantize-engram",
+        "quantize 2-D Engram embedding tables in an exported checkpoint to per-row INT8 + FP16 scales",
+    )
+    qe.add_argument("dst", type=Path, help="exported HI2 checkpoint directory")
+    qe.add_argument(
+        "--devices",
+        default="auto",
+        help="auto uses every visible GPU, else CPU; cpu or cuda:0,cuda:1...",
+    )
+    qe.add_argument(
+        "--chunk-rows",
+        type=int,
+        default=1_048_576,
+        help="rows processed per streaming chunk",
+    )
     quality = command(
         "quality", "measure final dense numerical quality and enforce acceptance gates"
     )
@@ -600,6 +725,15 @@ def dispatch_command(a) -> dict:
         from .checkpoint import export_portable
 
         return export_portable(a.src, a.out, assets_from=a.assets_from)
+    if a.cmd == "quantize-engram":
+        from .streaming_v4 import quantize_checkpoint_engrams_int8
+
+        return quantize_checkpoint_engrams_int8(
+            a.dst,
+            devices=resolve_devices(a.devices),
+            chunk_rows=a.chunk_rows,
+            log=progress,
+        )
     if a.cmd == "quality":
         from .quality import evaluate_quality
 
@@ -673,6 +807,13 @@ def dispatch_command(a) -> dict:
         inputs.extend(p for p in (a.tokenizer, a.chat_template_file) if p is not None)
         outputs = [a.out] + ([a.holdout] if a.holdout is not None else [])
         check_output_paths(inputs=inputs, outputs=outputs)
+        if not a.allow_short_calib and a.tokens < MIN_CALIB_TOKENS_DENSE:
+            validate_calib_budget(a.tokens, is_moe=False, allow_short_calib=False)
+        if len(sources) < 2:
+            progress(
+                "warning: single-source calibration input; mix at least 2 domains "
+                "(e.g. docs, code, chat, reasoning) for production HI2 checkpoints"
+            )
         template_requested = a.chat_template or a.chat_template_file is not None
         if template_requested and a.tokenizer is None:
             raise ValueError(
@@ -777,6 +918,14 @@ def dispatch_command(a) -> dict:
             workdir=a.workdir or Path(f"{a.dst}.work"),
             cache_dir=cache_dir,
             format_version=a.format_version,
+            mode=a.mode,
+            model_dtype=a.model_dtype,
+            dense_dtype=a.dense_dtype,
+            hardlink_untouched=a.hardlink_untouched,
+            engram_quant=a.engram_quant,
+            moe_layout=a.moe_layout,
+            expert_min_tokens=a.expert_min_tokens,
+            max_shard_mb=a.max_shard_mb,
             target_bpw=a.target_bpw,
             codebook=a.codebook,
             bits=_parse_bits(a.bits),
@@ -784,11 +933,16 @@ def dispatch_command(a) -> dict:
             damp=a.damp,
             act_order=a.act_order,
             refine_passes=a.refine_passes,
+            post_gptq_col_scale=a.post_gptq_col_scale,
             use_sensitivity=a.sensitivity,
             calib=calib,
             calib_seqs=a.calib_seqs,
             seq_len=a.seq_len,
+            allow_short_calib=a.allow_short_calib,
             qad=a.qad,
+            qad_mode=a.qad_mode,
+            qad_layers=a.qad_layers,
+            qad_cleanup_encoded=a.qad_cleanup_encoded,
             qad_steps=a.qad_steps,
             qad_batch=a.qad_batch,
             qad_val=a.qad_val,

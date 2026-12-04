@@ -193,11 +193,27 @@ Flat per-tensor arrays under `<base>.hi2v4_<field>`:
 | Parameter | Default Value | Notes |
 | --- | --- | --- |
 | `codebook` / `bits` | `"gauss_lm"` / `(3, 4)` (`>= 3.2 bpw`), `(2, 3, 4)` (`< 3.2 bpw`) | `default_bits_v4(target_bpw)` |
+| `calib_seqs` / `seq_len` | `128` / `2048` (`262,144` tokens) | Mixed-domain default; `hi2 calib` defaults to `540,672` tokens |
 | `smooth` / `damp` | `0.0` / `0.01` | PTQ smoothing off; GPTQ damping `0.01` |
 | `act_order` / `refine_passes` / `use_sensitivity` | `True` / `2` / `True` | Hessian column order + 2 scale-code passes |
 | `qad` / `qad_steps` / `qad_batch` / `qad_val` | `True` / `200` / `4` / `8` | Layer-wise / looped QAD enabled by default |
 | `train_codebook` / `train_col_scale` | `True` (`lr=5e-3`) / `True` (`lr=1e-3`) | `v41_default_options()` |
 | `final_kl` / `final_code_flips` | `0` / `False` | Final-KL opt-in (`final_kl > 0` for non-MoE / custom) |
+
+#### 2.5.1 Calibration Budget & Mixed-Domain Contract (Normative for v4.1+)
+
+Calibrated HI2 checkpoints MUST satisfy both a **minimum token floor** and a **mixed-domain corpus requirement**:
+
+1. **Refusal of `<= 32k` calibration budgets (fail-closed):**
+   - Calibration budgets of **`<= 32,768` (`32k`) tokens are strictly refused** on all conformant runs (`MIN_CALIB_TOKENS_DENSE = 65,536` for dense models; `MIN_CALIB_TOKENS_MOE = 131,072` for routed/fused MoE models; enforced in `resolve_config`, `quantize_and_export_v4`, `quantize_streaming_v4`, `hi2 quantize`, and `hi2 calib`).
+   - Rationale from measured 512-expert `Hy4-flash` runs: calibrating at `32,768` tokens (`64 x 512`) left `26,025 / 62,976` (~`41.3%`) expert tensors below `expert_min_tokens = 128`, forcing fallback to weight-only PTQ and leaving rare experts uncalibrated.
+2. **Default calibration budget (`256k` PTQ / `528k` mixed corpus):**
+   - `RunConfig` / `hi2 quantize` defaults to **`128 x 2048 = 262,144` (`256k`) tokens**, and `hi2 calib` defaults to **`540,672` (`~528k`) tokens** so the same file feeds default PTQ (`262k`) + QAD (`264 x 2048`). High-expert-count MoEs (`>= 256` routed experts) SHOULD use `>= 524,288` (`256 x 2048`) tokens.
+3. **Mixed-domain interleaving:**
+   - Production calibration corpora MUST interleave **`>= 2` domains** (recommended 4-way mix: documentation/prose, code/terminal, chat/tool-calling, and math/reasoning) prepared with `hi2 calib` so both the PTQ prefix and full-corpus QAD windows observe representative activation distributions.
+4. **Smoke-test override & quick/fast modes (`--allow-short-calib`, `fast`, `--no-qad`, data-free):**
+   - `--allow-short-calib` (`RunConfig.allow_short_calib = True`) explicitly unlocks short calibration budgets for synthetic CPU unit tests and bring-up smokes only. Any checkpoint written with `allow_short_calib=True` (recorded in `hi2v4_report.json`) is **NOT recommended** and **non-conformant** for production release.
+   - Quick/fast quantizer shortcuts — QAD `fast` preset, `--no-qad` PTQ-only, `--qad-mode scales`, and data-free nearest rounding — are likewise **NOT recommended** for production HI2 checkpoints; always use mixed-domain calibration (`>= 256k` tokens) with default/thorough QAD.
 
 ### 2.6 Bit Accounting (Modeled vs Actual Serialized Bytes)
 

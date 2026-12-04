@@ -16,15 +16,21 @@ they share one statistics accumulator and one Hessian.
 
 import inspect
 import statistics
+from pathlib import Path
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 # ``<prefix>experts.<E>.<proj>`` (module path or checkpoint name, with or without .weight)
 EXPERT_RE = re.compile(
     r"^(?P<pre>.*?\bexperts)\.(?P<e>\d+)\.(?P<proj>[^.]+)(?:\.weight)?$"
+)
+# Fused 3-D expert parameters on disk: ``<prefix>experts.{gate_up_proj|down_proj}``
+FUSED_EXPERT_RE = re.compile(
+    r"^(?P<pre>.*?\bexperts)\.(?P<kind>gate_up_proj|down_proj)(?:\.weight)?$"
 )
 # Siblings of an expert that always receive the same input (gate/up; Mixtral w1/w3).
 SHARED_INPUT = {"up_proj": "gate_proj", "w3": "w1"}
@@ -74,6 +80,18 @@ def _view_linear(w: torch.Tensor) -> nn.Linear:
     return lin
 
 
+class ClampedSwiGLU:
+    """Two-argument clamped SwiGLU matching ``HYV4FlashExperts._apply_gate``."""
+
+    def __init__(self, limit: float):
+        self.limit = float(limit)
+
+    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        gate = gate.clamp(min=None, max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
+        return F.silu(gate) * up
+
+
 class ExpertMLP(nn.Module):
     def __init__(self, gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor):
         super().__init__()
@@ -86,12 +104,10 @@ class UnfusedExperts(nn.ModuleList):
     """Per-expert Linear view of fused 3-D experts, same forward as transformers'
     ``*Experts(hidden_states, top_k_index, top_k_weights)``.
 
-    The forward of every model supported so far is ``down(act_fn(gate) * up)`` with the
-    top-k outputs added in the hidden dtype. Inkling-2's ``act_fn`` takes both projections,
-    ``act_fn(gate, up)`` (a soft-capped SwiGLU that computes in float32), and its experts add
-    the top-k outputs in float32, as the original does; a two-argument ``act_fn``
-    (:func:`is_gated_activation`) selects that forward and any other keeps the first one
-    bit for bit."""
+    Standard models compute ``down(act_fn(gate) * up)`` and accumulate in
+    ``hidden_states.dtype``. Two-argument ``act_fn(gate, up)`` (Inkling-2) accumulates
+    in float32; ``swiglu_limit`` (HY4-Flash) uses :class:`ClampedSwiGLU` and
+    accumulates in ``hidden_states.dtype``."""
 
     def __init__(self, fused: nn.Module):
         gu = fused.gate_up_proj.data
@@ -103,8 +119,16 @@ class UnfusedExperts(nn.ModuleList):
                 f"unsupported fused expert layout gate_up {tuple(gu.shape)} down {tuple(down.shape)}"
             )
         super().__init__(ExpertMLP(gu[x, :i], gu[x, i:], down[x]) for x in range(e))
-        self.act_fn = fused.act_fn
-        self.gated = is_gated_activation(self.act_fn)
+        if hasattr(fused, "act_fn"):
+            self.act_fn = fused.act_fn
+            self.gated = is_gated_activation(self.act_fn)
+            self.acc_fp32 = self.gated
+        elif hasattr(fused, "swiglu_limit"):
+            self.act_fn = ClampedSwiGLU(float(fused.swiglu_limit))
+            self.gated = True
+            self.acc_fp32 = False
+        else:
+            raise ValueError(f"{type(fused).__name__}: missing act_fn or swiglu_limit")
         # The final logit-KL phase sets this on a model whose experts it trains: the
         # weight of every expert Linear is then rebuilt from its ladder in the backward
         # instead of being kept (128 experts of a layer hold gigabytes of it).
@@ -118,7 +142,7 @@ class UnfusedExperts(nn.ModuleList):
         return mlp.down_proj(h)
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        acc = torch.float32 if self.gated else hidden_states.dtype
+        acc = torch.float32 if self.acc_fp32 else hidden_states.dtype
         out = torch.zeros_like(hidden_states, dtype=acc)
         k = top_k_index.shape[-1]
         flat = top_k_index.reshape(-1)
@@ -149,9 +173,171 @@ def is_fused_experts(mod: nn.Module) -> bool:
         and isinstance(dn, torch.Tensor)
         and gu.ndim == 3
         and dn.ndim == 3
-        and hasattr(mod, "act_fn")
+        and (hasattr(mod, "act_fn") or hasattr(mod, "swiglu_limit"))
         and not getattr(mod, "has_bias", False)
     )
+
+
+def fused_expert_parts(name: str) -> tuple[str, str] | None:
+    """``(experts prefix, 'gate_up_proj'|'down_proj')`` or None."""
+    m = FUSED_EXPERT_RE.match(name)
+    return None if m is None else (m.group("pre"), m.group("kind"))
+
+
+def is_fused_expert_tensor(name: str, shape, dtype, include, exclude) -> bool:
+    """True for 3-D ``experts.{gate_up_proj,down_proj}`` weights eligible for HI2 (K % 128 == 0)."""
+    parts = fused_expert_parts(name)
+    if parts is None or len(shape) != 3 or not dtype.is_floating_point:
+        return False
+    pre, kind = parts
+    if shape[0] <= 0 or shape[2] <= 0 or shape[2] % 128 != 0:
+        return False
+    if kind == "gate_up_proj" and (shape[1] <= 0 or shape[1] % 2 != 0):
+        return False
+    sample_names = (
+        (f"{pre}.0.gate_proj.weight", f"{pre}.0.up_proj.weight")
+        if kind == "gate_up_proj"
+        else (f"{pre}.0.down_proj.weight",)
+    )
+    if include is not None and (
+        include.search(name) is None
+        and not any(include.search(s) is not None for s in sample_names)
+    ):
+        return False
+    return exclude.search(name) is None and all(
+        exclude.search(s) is None for s in sample_names
+    )
+
+
+def fused_expert_logical_names(
+    name: str, shape: tuple[int, ...]
+) -> list[tuple[str, tuple[int, int]]]:
+    """Expand a 3-D fused expert tensor into its logical ``(name, (R, K))`` 2-D projections."""
+    parts = fused_expert_parts(name)
+    if parts is None or len(shape) != 3:
+        raise ValueError(f"{name}: not a 3-D fused expert tensor (shape={shape})")
+    pre, kind = parts
+    e_cnt, rows, k = (int(shape[0]), int(shape[1]), int(shape[2]))
+    out: list[tuple[str, tuple[int, int]]] = []
+    if kind == "gate_up_proj":
+        if rows % 2:
+            raise ValueError(f"{name}: gate_up_proj rows {rows} must be even")
+        inter = rows // 2
+        for e in range(e_cnt):
+            out.append((f"{pre}.{e}.gate_proj.weight", (inter, k)))
+            out.append((f"{pre}.{e}.up_proj.weight", (inter, k)))
+    else:
+        for e in range(e_cnt):
+            out.append((f"{pre}.{e}.down_proj.weight", (rows, k)))
+    return out
+
+
+def read_fused_expert_slice(
+    src: Path | str, wmap: dict[str, str], logical_name: str
+) -> torch.Tensor | None:
+    """Slice one logical 2-D expert projection directly from a fused 3-D safetensor."""
+    from safetensors import safe_open
+
+    from .model_loader import candidate_checkpoint_keys
+
+    p = expert_parts(logical_name)
+    if p is None:
+        return None
+    pre, e, proj = p
+    if proj in ("gate_proj", "up_proj", "w1", "w3"):
+        kind = "gate_up_proj"
+    elif proj in ("down_proj", "w2"):
+        kind = "down_proj"
+    else:
+        return None
+    src_path = Path(src)
+    for base in (f"{pre}.{kind}", f"{pre}.{kind}.weight"):
+        for cand in candidate_checkpoint_keys(base):
+            shard = wmap.get(cand)
+            if shard is None:
+                continue
+            with safe_open(src_path / shard, framework="pt", device="cpu") as f:
+                sl = f.get_slice(cand)
+                shape = sl.get_shape()
+                if len(shape) != 3 or e >= int(shape[0]):
+                    continue
+                if kind == "gate_up_proj":
+                    inter = int(shape[1]) // 2
+                    if proj in ("gate_proj", "w1"):
+                        return sl[e, :inter, :].contiguous()
+                    return sl[e, inter:, :].contiguous()
+                return sl[e, :, :].contiguous()
+    return None
+
+
+def apply_expert_hessian_fallback(
+    hess_by_name: dict[str, object], *, min_tokens: int = 128
+) -> tuple[dict[str, torch.Tensor], dict]:
+    """Return mean second moments with layer-average shrinkage for under-sampled experts.
+
+    For each ``(layer_prefix, proj)`` group among experts present in ``hess_by_name``,
+    computes ``sigma_avg = sum(S_e) / sum(n_e)``; experts with ``n_e < min_tokens`` smoothly
+    shrink toward ``sigma_avg`` (identical to :func:`blend` divided by ``min_tokens``).
+    """
+    groups: dict[str, list[tuple[str, object]]] = {}
+    for name, h in hess_by_name.items():
+        if expert_parts(name) is not None:
+            groups.setdefault(group_key(name), []).append((name, h))
+
+    sigmas: dict[str, torch.Tensor] = {}
+    fallback_names: set[str] = set()
+    counts: dict[str, int] = {}
+    zero_experts = 0
+    total_experts = 0
+
+    for _gkey, items in groups.items():
+        k = items[0][1].k
+        avg_sum = torch.zeros(k, k, dtype=torch.float32)
+        avg_n = 0
+        for _name, h in items:
+            avg_sum += h.S.detach().cpu().float()
+            avg_n += int(h.n)
+        for name, h in items:
+            total_experts += 1
+            n = int(h.n)
+            counts[name] = n
+            if n == 0:
+                zero_experts += 1
+            if n < min_tokens and avg_n > 0:
+                fallback_names.add(name)
+                if n == 0:
+                    sigmas[name] = avg_sum / avg_n
+                else:
+                    blended_s, blended_n = blend(
+                        h.S.detach().cpu().float(), n, avg_sum, avg_n, min_tokens
+                    )
+                    sigmas[name] = blended_s / blended_n
+            elif n == 0:
+                fallback_names.add(name)
+                sigmas[name] = torch.eye(k, dtype=torch.float32)
+            else:
+                sigmas[name] = h.S.detach().cpu().float() / n
+
+    for name, h in hess_by_name.items():
+        if name not in sigmas:
+            n = int(h.n)
+            if n == 0:
+                sigmas[name] = torch.eye(h.k, dtype=torch.float32)
+            else:
+                sigmas[name] = h.S.detach().cpu().float() / n
+
+    ns = list(counts.values())
+    stats = {
+        "total_experts": total_experts,
+        "zero_token_experts": zero_experts,
+        "fallback_experts": len(fallback_names),
+        "min_tokens_threshold": int(min_tokens),
+        "min_tokens_seen": min(ns) if ns else 0,
+        "median_tokens_seen": float(statistics.median(ns)) if ns else 0.0,
+        "max_tokens_seen": max(ns) if ns else 0,
+        "by_group": coverage(counts, fallback_names),
+    }
+    return sigmas, stats
 
 
 def unfuse_experts(model: nn.Module) -> int:

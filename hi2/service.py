@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+from .calib import extract_num_experts, is_moe_model, validate_calib_budget
 from .runtime import SCHEMA_VERSION, atomic_json, environment, file_digest, read_run
 
 _ALLOWED_V4_BITS = {2, 3, 4}
@@ -147,6 +148,28 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             raise ValueError("calibration path list cannot be empty")
         rc.calib = resolved_calib
 
+    if rc.mode not in ("auto", "in_memory", "streaming"):
+        raise ValueError("mode must be 'auto', 'in_memory', or 'streaming'")
+    if rc.model_dtype not in ("auto", "bfloat16", "float16", "float32"):
+        raise ValueError(
+            "model_dtype must be 'auto', 'bfloat16', 'float16', or 'float32'"
+        )
+    if rc.dense_dtype not in ("preserve", "float16"):
+        raise ValueError("dense_dtype must be 'preserve' or 'float16'")
+    if rc.engram_quant not in ("none", "int8"):
+        raise ValueError("engram_quant must be 'none' or 'int8'")
+    if rc.qad_mode not in ("auto", "ste", "scales"):
+        raise ValueError("qad_mode must be 'auto', 'ste', or 'scales'")
+    if rc.moe_layout not in ("auto", "stacked", "per-expert"):
+        raise ValueError("moe_layout must be 'auto', 'stacked', or 'per-expert'")
+    _positive("expert_min_tokens", rc.expert_min_tokens, zero=True)
+    if not isinstance(rc.expert_min_tokens, int) or isinstance(
+        rc.expert_min_tokens, bool
+    ):
+        raise ValueError("expert_min_tokens must be an integer")
+    _positive("max_shard_mb", rc.max_shard_mb)
+    if not isinstance(rc.max_shard_mb, int) or isinstance(rc.max_shard_mb, bool):
+        raise ValueError("max_shard_mb must be an integer")
     if rc.format_version not in SUPPORTED_V4_VERSIONS:
         raise ValueError(
             f"unsupported HI2 v4 format_version {rc.format_version!r}; "
@@ -169,6 +192,9 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         _positive(key, value)
         if not isinstance(value, int):
             raise ValueError(f"{key} must be an integer")
+    for key in ("allow_short_calib", "post_gptq_col_scale"):
+        if not isinstance(getattr(rc, key), bool):
+            raise ValueError(f"{key} must be a boolean")
     for key in ("refine_passes", "qad_steps", "qad_val", "qad_kl_layers", "final_kl"):
         value = getattr(rc, key)
         _positive(key, value, zero=True)
@@ -227,8 +253,18 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
     rc.devices = devices
 
     calibrated = rc.calib is not None
-    if not calibrated and rc.qad:
-        log("warning: no calibration; QAD falls back to PTQ only")
+    if not calibrated:
+        log(
+            "warning: data-free quantization (no --calib) uses nearest rounding only; "
+            "quick mode is NOT recommended for production checkpoints"
+        )
+        if rc.qad:
+            log("warning: no calibration; QAD falls back to PTQ only")
+    elif not rc.qad:
+        log(
+            "warning: PTQ-only mode (--no-qad) skips QAD distillation; "
+            "quick/fast mode is NOT recommended for production quality checkpoints"
+        )
 
     inputs = [rc.src, *(rc.calib or [])]
     if rc.eval_path is not None:
@@ -240,6 +276,23 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
 
     rc._input_facts = check_inputs(rc, log)
     rc._checkpoint_info = inspect_model(rc.src)
+    if calibrated:
+        is_moe = bool(
+            rc._checkpoint_info.get("is_moe")
+            or rc._input_facts.get("fused_expert_tensors", 0) > 0
+        )
+        calib_tokens = rc.calib_seqs * rc.seq_len
+        required = validate_calib_budget(
+            calib_tokens,
+            is_moe=is_moe,
+            allow_short_calib=rc.allow_short_calib,
+        )
+        if rc.allow_short_calib and calib_tokens < required:
+            log(
+                f"warning: allow_short_calib enabled with {calib_tokens:,} tokens "
+                f"(< {required:,} minimum); quick/smoke-test only, NOT recommended "
+                "and non-conformant for production HI2 checkpoints"
+            )
     rc._resource_estimates = resource_estimates(rc)
     from .runtime import check_run_ownership
 
@@ -303,6 +356,10 @@ def inspect_model(path: Path) -> dict:
                     largest_hessian_bytes = max(
                         largest_hessian_bytes, shape[1] ** 2 * 4
                     )
+                elif len(shape) == 3 and key.endswith(("gate_up_proj", "down_proj")):
+                    largest_hessian_bytes = max(
+                        largest_hessian_bytes, shape[2] ** 2 * 4
+                    )
         size += shard.stat().st_size
     from .inkling_source import stock_view
 
@@ -317,6 +374,8 @@ def inspect_model(path: Path) -> dict:
         "architectures": config.get("architectures", []),
         "layers": text.get("num_hidden_layers"),
         "hidden_size": text.get("hidden_size"),
+        "num_experts": extract_num_experts(config),
+        "is_moe": is_moe_model(config),
         "quantization_config": config.get("quantization_config"),
         "tensor_count": count,
         "shard_bytes": size,
@@ -485,12 +544,16 @@ def resource_estimates(rc) -> dict:
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError, AttributeError):
         memory = None
+    from .pipeline import resolve_execution_mode
+
+    exec_mode, _ = resolve_execution_mode(rc, model, rc._input_facts)
     calibrated = rc.calib is not None
     full_model_stages = []
-    if rc.use_sensitivity and calibrated:
-        full_model_stages.append("sensitivity_probe")
-    if rc.qad and calibrated and rc.final_kl > 0:
-        full_model_stages.append("final_kl")
+    if exec_mode == "in_memory":
+        if rc.use_sensitivity and calibrated:
+            full_model_stages.append("sensitivity_probe")
+        if rc.qad and calibrated and rc.final_kl > 0:
+            full_model_stages.append("final_kl")
     return {
         "scope": "metadata-derived component sizes; not simultaneous peak estimates",
         "source_tensor_bytes": model["tensor_bytes"],
