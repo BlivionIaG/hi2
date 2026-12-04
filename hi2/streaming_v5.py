@@ -189,15 +189,37 @@ def _collect_layer_hessians_fp64(
     keep_refs: list[torch.Tensor] = []
     recording_ptrs = True
 
+    def _alloc_hess(k_dim: int, *, is_expert: bool) -> HessianStats:
+        if dev.type == "cuda" and torch.cuda.mem_get_info(dev)[0] >= 2 * 1024**3:
+            return HessianStats(
+                k_dim,
+                device=dev,
+                dtype=torch.float32 if is_expert else torch.float64,
+            )
+        return HessianStats(k_dim, device="cpu", dtype=torch.float64)
+
     def make_hook(mname: str):
         lname, _entry, k_dim = mod_info[mname]
+        ep = expert_parts(lname)
+        is_expert = ep is not None
+        fixed_gid = (
+            f"moe_gu_{ep[0]}_{ep[1]}"
+            if ep is not None and ep[2] in ("gate_proj", "up_proj", "w1", "w3")
+            else None
+        )
         parent = mname.rsplit(".", 1)[0] if "." in mname else ""
 
         def hook(_mod, inp):
             x = inp[0].detach()
             if x.numel() == 0:
                 return
-            if recording_ptrs:
+            if fixed_gid is not None:
+                gid = fixed_gid
+                if gid not in unique_hess:
+                    leader_of[gid] = lname
+                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=True)
+                lname_to_gid[lname] = gid
+            elif recording_ptrs:
                 keep_refs.append(x)
                 pk = (parent, int(x.data_ptr()), tuple(x.shape))
                 gid = ptr_to_gid.get(pk)
@@ -205,21 +227,16 @@ def _collect_layer_hessians_fp64(
                     gid = f"g{len(unique_hess)}_{lname}"
                     ptr_to_gid[pk] = gid
                     leader_of[gid] = lname
-                    unique_hess[gid] = HessianStats(
-                        k_dim, device="cpu", dtype=torch.float64
-                    )
+                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
                 lname_to_gid[lname] = gid
             else:
                 gid = lname_to_gid.get(lname)
                 if gid is None:
                     gid = f"g{len(unique_hess)}_{lname}"
                     leader_of[gid] = lname
-                    unique_hess[gid] = HessianStats(
-                        k_dim, device="cpu", dtype=torch.float64
-                    )
+                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
                     lname_to_gid[lname] = gid
             if leader_of[gid] == lname:
-                # Accumulate in FP64 CPU buffer for numerical stability and determinism.
                 unique_hess[gid].update(x)
 
         return hook
@@ -251,6 +268,13 @@ def _collect_layer_hessians_fp64(
 
     for h in handles:
         h.remove()
+
+    # Flush GPU accumulators once to host FP64 before inverse_factor/serialization.
+    for h_stat in unique_hess.values():
+        if h_stat.S.device.type != "cpu" or h_stat.S.dtype != torch.float64:
+            h_stat.S = h_stat.S.to(device="cpu", dtype=torch.float64)
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
 
     hess_by_lname: dict[str, HessianStats] = {}
     n_by_lname: dict[str, int] = {}
