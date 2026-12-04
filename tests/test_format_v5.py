@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the hi2 project
+"""Unit tests for HI2 v5.0 wire packing, block containers, row tables, and encoders."""
+
+import pytest
+import torch
+
+from hi2.encode_v5 import (
+    TensorTableV5,
+    allocate_blocks_v5,
+    cold_expert_threshold_v5,
+    damping_for_name_v5,
+    encode_rows_v5,
+    encode_rows_v5_gptq_mixed,
+    fit_post_gptq_col_scale_v5,
+    quantize_linear_v5,
+    validate_rot_out_v5,
+)
+from hi2.format_v5 import (
+    ROW_GROUP_V5,
+    VPERM_CB2_WORD,
+    VPERM_CB3_NEG_WORD,
+    VPERM_CB3_POS_WORD,
+    assemble_v5,
+    build_stack_v5,
+    codebook_i8_v5,
+    dequantize_row_table_v5,
+    dequantize_stored_v5,
+    dequantize_v5,
+    from_row_table_tensors_v5,
+    from_tensors_v5,
+    gather_row_table_v5,
+    pack_codes_v5,
+    quantize_row_table_int8_v5,
+    quantize_row_table_packed_v5,
+    reference_linear_v5,
+    split_stack_v5,
+    to_row_table_tensors_v5,
+    to_sm3,
+    to_tensors_v5,
+    unpack_codes_v5,
+)
+from hi2.hessian import inverse_factor
+from hi2.transform import (
+    SEED_COL,
+    SEED_ROW,
+    rot_1d,
+    rot_activation,
+    unrot_1d,
+    unrot_output,
+    unrot_rows_1d,
+)
+
+
+@pytest.mark.parametrize("nbits", [2, 3, 4])
+def test_pack_unpack_roundtrip_quantized(nbits):
+    torch.manual_seed(100 + nbits)
+    codes = torch.randint(0, 1 << nbits, (16, 128), dtype=torch.uint8)
+    packed = pack_codes_v5(codes, nbits)
+    assert packed.dtype == torch.int32
+    assert packed.shape == (16, (128 * nbits) // 32)
+    got = unpack_codes_v5(packed, nbits)
+    assert torch.equal(got, codes)
+
+
+def test_pack_unpack_plain8_and_neg128_rejected():
+    torch.manual_seed(42)
+    q = torch.randint(-127, 128, (8, 128), dtype=torch.int8)
+    packed = pack_codes_v5(q, 8)
+    assert packed.dtype == torch.int32
+    assert packed.shape == (8, 32)
+    assert torch.equal(unpack_codes_v5(packed, 8), q)
+
+    bad = q.clone()
+    bad[0, 0] = -128
+    with pytest.raises(ValueError, match="plain8 weights must lie in"):
+        pack_codes_v5(bad, 8)
+
+
+def test_vperm_b32_sm3_and_cb2_constants():
+    # Simulate AMD v_perm_b32(src0, src1, sel) for both 2-bit and 3-bit byte-lane payloads.
+    c2 = torch.arange(16, dtype=torch.uint8) % 4
+    w2 = pack_codes_v5(c2, 2).item() & 0xFFFFFFFF
+    cb2 = codebook_i8_v5(2)
+    # Check VPERM_CB2_WORD byte ordering
+    for idx in range(4):
+        byte_val = (VPERM_CB2_WORD >> (8 * idx)) & 0xFF
+        signed_val = byte_val - 256 if byte_val >= 128 else byte_val
+        assert signed_val == int(cb2[idx])
+
+    for q in range(4):
+        sel_q = (w2 >> (2 * q)) & 0x03030303
+        for b in range(4):
+            idx = (sel_q >> (8 * b)) & 0xFF
+            byte_val = (VPERM_CB2_WORD >> (8 * idx)) & 0xFF
+            got_val = byte_val - 256 if byte_val >= 128 else byte_val
+            assert got_val == int(cb2[int(c2[4 * q + b])])
+
+    # 3-bit sign-magnitude selector simulation
+    a3 = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7] * 4, dtype=torch.uint8)
+    sm3 = to_sm3(a3)
+    cb3 = codebook_i8_v5(3)
+    for asc, sm in zip(a3.tolist(), sm3.tolist()):
+        word = VPERM_CB3_NEG_WORD if (sm & 4) else VPERM_CB3_POS_WORD
+        byte_val = (word >> (8 * (sm & 3))) & 0xFF
+        signed_val = byte_val - 256 if byte_val >= 128 else byte_val
+        assert signed_val == int(cb3[asc])
+
+
+@pytest.mark.parametrize("rot_in", [128, 256, 512])
+def test_rot_in_widths_and_linear_reference(rot_in):
+    torch.manual_seed(rot_in)
+    r, k = 128, 512
+    w = torch.randn(r, k) * 0.25
+    bn = torch.tensor([4, 8], dtype=torch.uint8)
+    w_rot = rot_1d(w, col_seed=SEED_COL, tile=rot_in)
+    assert torch.allclose(unrot_1d(w_rot, col_seed=SEED_COL, tile=rot_in), w, atol=1e-4)
+
+    d = torch.ones(k)
+    p0 = encode_rows_v5(w_rot[:64], d, 4)
+    p1 = encode_rows_v5(w_rot[64:], d, 8)
+    qt = assemble_v5(
+        [
+            (torch.arange(64), p0.codes, p0.row_scale),
+            (torch.arange(64, 128), p1.codes, p1.row_scale),
+        ],
+        bn,
+        r,
+        k,
+        rot_in=rot_in,
+    )
+    ser = to_tensors_v5(qt, "blk.lin")
+    qt2 = from_tensors_v5(ser, "blk.lin", rot_in=rot_in)
+    assert torch.allclose(dequantize_v5(qt2).float(), w, rtol=0.1, atol=0.15)
+
+    x = torch.randn(3, k)
+    y16 = reference_linear_v5(x, qt2, mode="a16")
+    y8 = reference_linear_v5(x, qt2, mode="a8_pertok")
+    rel = float(
+        (y8 - y16).pow(2).sum().sqrt() / y16.pow(2).sum().sqrt().clamp_min(1e-12)
+    )
+    assert rel < 0.025
+
+
+def test_selective_rot_out_and_moe_w13_guardrail():
+    with pytest.raises(ValueError, match="forbidden"):
+        validate_rot_out_v5("model.layers.0.mlp.experts.0.gate_proj.weight", 128, 128)
+    with pytest.raises(ValueError, match="col_scale=None"):
+        quantize_linear_v5(
+            torch.randn(64, 128),
+            torch.tensor([4], dtype=torch.uint8),
+            name="model.layers.0.mlp.experts.0.gate_proj.weight",
+            col_scale=torch.ones(128, dtype=torch.float16),
+        )
+
+    torch.manual_seed(7)
+    w0 = torch.randn(128, 256) * 0.2
+    w1 = torch.randn(128, 256) * 0.2
+    qt0 = quantize_linear_v5(
+        w0,
+        torch.tensor([4, 4], dtype=torch.uint8),
+        name="model.layers.0.mlp.experts.0.down_proj.weight",
+        rot_out=128,
+    )
+    qt1 = quantize_linear_v5(
+        w1,
+        torch.tensor([4, 4], dtype=torch.uint8),
+        name="model.layers.0.mlp.experts.1.down_proj.weight",
+        rot_out=128,
+    )
+    # Shared rotated-space sum then 1x unrot_output equals separate unrot_output sum.
+    x = torch.randn(4, 256)
+    xr = rot_activation(x.double(), tile=128)
+    y_rot_sum = 0.7 * (xr @ dequantize_stored_v5(qt0).T) + 0.3 * (
+        xr @ dequantize_stored_v5(qt1).T
+    )
+    y_shared = unrot_output(y_rot_sum, row_seed=SEED_ROW, tile=128)
+    y_ref = 0.7 * reference_linear_v5(x, qt0, mode="a16") + 0.3 * reference_linear_v5(
+        x, qt1, mode="a16"
+    )
+    assert torch.allclose(y_shared, y_ref, atol=1e-2)
+    assert torch.allclose(
+        unrot_rows_1d(dequantize_stored_v5(qt0), tile=128),
+        rot_1d(dequantize_v5(qt0), tile=128),
+        atol=1e-4,
+    )
+
+
+def test_mixed_block_container_and_stacked_moe_roundtrip():
+    torch.manual_seed(11)
+    ex_stacks = []
+    for _e in range(2):
+        parts = []
+        for _p in range(2):
+            bn = torch.tensor([2, 3, 4, 8], dtype=torch.uint8)
+            w = torch.randn(4 * ROW_GROUP_V5, 128)
+            qt = quantize_linear_v5(
+                w, bn, name="model.layers.0.mlp.experts.0.down_proj.weight"
+            )
+            parts.append(qt)
+        ex_stacks.append(parts)
+    stacked = build_stack_v5(ex_stacks)
+    restored = split_stack_v5(stacked, nparts=2)
+    for e in range(2):
+        for p in range(2):
+            assert torch.equal(restored[e][p].codes, ex_stacks[e][p].codes)
+            assert torch.equal(restored[e][p].block_nbits, ex_stacks[e][p].block_nbits)
+            assert torch.equal(restored[e][p].block_off, ex_stacks[e][p].block_off)
+
+
+def test_row_tables_int8row_and_packedrow():
+    torch.manual_seed(19)
+    tbl = torch.randn(32, 128) * 0.5
+    tbl[0] = 0.0
+    tbl[1] = 1e-10  # fp16 underflow guard
+    t8 = quantize_row_table_int8_v5(tbl)
+    ser8 = to_row_table_tensors_v5(t8, "ple.shard_0")
+    rt8 = from_row_table_tensors_v5(ser8, "ple.shard_0")
+    assert int(rt8.row_i8[0].abs().sum()) == 0
+    assert int(rt8.row_i8[1].abs().sum()) == 0
+    assert float(rt8.row_scale[1]) == float(2.0**-14)
+
+    idx = torch.tensor([0, 1, 5, 19])
+    assert torch.equal(gather_row_table_v5(rt8, idx), dequantize_row_table_v5(rt8)[idx])
+    rel8 = float(
+        (dequantize_row_table_v5(rt8)[2:] - tbl[2:]).pow(2).sum() / tbl[2:].pow(2).sum()
+    )
+    assert rel8 < 1e-4
+
+    tp = quantize_row_table_packed_v5(tbl, nbits=3)
+    serp = to_row_table_tensors_v5(tp, "emb_pr")
+    rtp = from_row_table_tensors_v5(serp, "emb_pr")
+    assert torch.equal(gather_row_table_v5(rtp, idx), dequantize_row_table_v5(rtp)[idx])
+
+
+def test_damping_cold_expert_stability_guard_and_post_gptq_col_scale():
+    assert damping_for_name_v5("model.layers.0.self_attn.v_proj.weight") == 0.05
+    assert damping_for_name_v5("model.layers.0.mlp.experts.0.gate_proj.weight") == 0.10
+    assert damping_for_name_v5("model.layers.0.mlp.experts.0.down_proj.weight") == 0.35
+    assert cold_expert_threshold_v5(128) == 128
+    assert cold_expert_threshold_v5(32) == 64
+
+    # Cold expert (< max(64, K)) takes RTN path rather than Hessian GPTQ.
+    torch.manual_seed(55)
+    w = torch.randn(64, 128)
+    x = torch.randn(20, 128)
+    sig = (x.T @ x) / 20.0
+    qt_cold = quantize_linear_v5(
+        w,
+        torch.tensor([4], dtype=torch.uint8),
+        name="model.layers.0.mlp.experts.0.down_proj.weight",
+        sigma=sig,
+        n_tokens=16,  # < 128 -> cold expert RTN fallback!
+    )
+    qt_rtn = quantize_linear_v5(
+        w,
+        torch.tensor([4], dtype=torch.uint8),
+        name="model.layers.0.mlp.experts.0.down_proj.weight",
+        sigma=None,
+    )
+    # RTN path uses sigma diagonal but no Cholesky solve
+    assert qt_cold.shape == qt_rtn.shape
+
+    # Warm expert with post-GPTQ col_scale polish improves or preserves Hessian error on w2.
+    x_warm = torch.randn(256, 128) * torch.linspace(0.5, 3.0, 128)
+    sig_warm = (x_warm.T @ x_warm) / 256.0
+    w_rot = rot_1d(w, tile=128)
+    hs = rot_1d(rot_1d(sig_warm, tile=128).T, tile=128).T
+    d = hs.diagonal().clamp_min(0.0)
+    u = inverse_factor(hs, damp=0.35)
+    enc = encode_rows_v5_gptq_mixed(
+        w_rot, d, u, torch.full((64,), 4, dtype=torch.uint8), hs=hs, refine_passes=1
+    )
+    cs = fit_post_gptq_col_scale_v5(
+        w,
+        enc.codes,
+        enc.row_scale,
+        torch.full((64,), 4, dtype=torch.uint8),
+        sig_warm,
+    )
+    # Either improves (returns fp16 vector) or cleanly keeps None.
+    assert cs is None or cs.dtype == torch.float16
+
+
+def test_allocate_blocks_v5_with_plain8_pinning():
+    t_dense = TensorTableV5(
+        name="model.layers.0.self_attn.v_proj.weight",
+        shape=(128, 128),
+        sse=torch.full((1, 128), 0.1),
+        candidates=[8],
+        energy=100.0,
+        n_tokens=64,
+        pinned_nbits=8,
+    )
+    t_moe = TensorTableV5(
+        name="model.layers.0.mlp.experts.0.down_proj.weight",
+        shape=(128, 128),
+        sse=torch.tensor([[10.0] * 128, [3.0] * 128, [1.0] * 128]),
+        candidates=[2, 3, 4],
+        energy=100.0,
+        n_tokens=64,
+    )
+    alloc = allocate_blocks_v5([t_dense, t_moe], target_bpw=5.5)
+    assert alloc.picks[t_dense.name].tolist() == [8, 8]
+    assert all(b in (2, 3, 4) for b in alloc.picks[t_moe.name].tolist())

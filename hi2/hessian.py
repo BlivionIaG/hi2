@@ -12,19 +12,20 @@ def _safe(step: torch.Tensor) -> torch.Tensor:
 
 
 class HessianStats:
-    """Full second moment ``sum x x^T`` of a Linear's input (fp32, ``[K, K]``)."""
+    """Full second moment ``sum x x^T`` of a Linear's input (default fp32, ``[K, K]``)."""
 
-    def __init__(self, k: int, device="cpu"):
+    def __init__(self, k: int, device="cpu", dtype: torch.dtype = torch.float32):
         self.k = k
-        self.S = torch.zeros(k, k, dtype=torch.float32, device=device)
+        self.S = torch.zeros(k, k, dtype=dtype, device=device)
         self.n = 0
 
     @torch.no_grad()
     def update(self, x: torch.Tensor, chunk: int = 4096) -> None:
         x = x.reshape(-1, self.k)
         for s in range(0, x.shape[0], chunk):
-            xc = x[s : s + chunk].to(self.S.device, torch.float32)
-            self.S += xc.T @ xc
+            xc = x[s : s + chunk].to(self.S.device, dtype=torch.float32)
+            prod = xc.T @ xc
+            self.S += prod.to(self.S.dtype)
         self.n += x.shape[0]
 
     def merge(self, other: "HessianStats") -> None:

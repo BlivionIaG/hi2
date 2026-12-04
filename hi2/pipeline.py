@@ -72,6 +72,12 @@ class RunConfig:
     eval_seqs: int = 8
     include: str | None = None
     exclude: str = DEFAULT_EXCLUDE
+    rot_in: int = 128
+    rot_out: int = 1
+    plain8_include: str | None = None
+    row_table_quant: str = "none"
+    row_table_include: str | None = None
+    row_table_bits: int = 4
 
 
 def calib_paths(value: Path | list[Path] | tuple[Path, ...] | str) -> list[Path]:
@@ -81,13 +87,27 @@ def calib_paths(value: Path | list[Path] | tuple[Path, ...] | str) -> list[Path]
 
 
 def check_inputs(rc: RunConfig, log=print) -> dict:
-    """Validate source eligibility (``K % 128 == 0``) without allocating GPU memory."""
+    """Validate source eligibility without allocating GPU memory."""
     import torch
+
+    from .checkpoint import is_eligible_v5
+    from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
 
     src = Path(rc.src)
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
+    is_v5 = rc.format_version == "5.0"
+    p8_re = re.compile(rc.plain8_include) if (is_v5 and rc.plain8_include) else None
+    rt_re = (
+        re.compile(
+            rc.row_table_include
+            if rc.row_table_include is not None
+            else DEFAULT_ROW_TABLE_INCLUDE
+        )
+        if (is_v5 and rc.row_table_quant != "none")
+        else None
+    )
     eligible = 0
     fused_expert_tensors = 0
     fused_logical_tensors = 0
@@ -104,7 +124,20 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
                     logical = fused_expert_logical_names(name, shape)
                     fused_logical_tensors += len(logical)
                     total_weights += shape[0] * shape[1] * shape[2]
-                elif is_eligible(name, shape, dt, inc, exc):
+                elif (
+                    is_eligible_v5(
+                        name,
+                        shape,
+                        dt,
+                        inc,
+                        exc,
+                        rot_in=rc.rot_in,
+                        plain8_include=p8_re,
+                        row_table_include=rt_re,
+                    )
+                    if is_v5
+                    else is_eligible(name, shape, dt, inc, exc)
+                ):
                     eligible += 1
                     total_weights += shape[0] * shape[1]
     total_logical = eligible + fused_logical_tensors
@@ -272,11 +305,100 @@ def run(rc: RunConfig, log=print) -> dict:
         if prompts is not None:
             kwargs["prompts"] = prompts
         log(
-            f"quantize v4.1 ({exec_mode}, dtype={resolved.model_dtype}, moe={moe_layout}): "
+            f"quantize v{resolved.format_version} ({exec_mode}, dtype={resolved.model_dtype}, moe={moe_layout}): "
             f"target_bpw={resolved.target_bpw} codebook={resolved.codebook}"
         )
         log(f"allocate: bits={bits} calibrated={calib_file is not None}")
-        if exec_mode == "streaming":
+        if resolved.format_version == "5.0":
+            if exec_mode == "streaming":
+                from .streaming_v5 import quantize_streaming_v5
+
+                report = quantize_streaming_v5(
+                    src=Path(resolved.src),
+                    dst=Path(resolved.dst),
+                    target_bpw=resolved.target_bpw,
+                    calib_path=calib_file,
+                    calib_seqs=resolved.calib_seqs,
+                    seq_len=resolved.seq_len,
+                    allow_short_calib=resolved.allow_short_calib,
+                    codebook=resolved.codebook,
+                    bits=bits,
+                    rot_in=resolved.rot_in,
+                    rot_out=resolved.rot_out,
+                    plain8_include=resolved.plain8_include,
+                    row_table_quant=resolved.row_table_quant,
+                    row_table_include=resolved.row_table_include,
+                    row_table_bits=resolved.row_table_bits,
+                    smooth=resolved.smooth,
+                    damp=resolved.damp,
+                    act_order=resolved.act_order,
+                    refine_passes=resolved.refine_passes,
+                    post_gptq_col_scale=resolved.post_gptq_col_scale,
+                    moe_layout=moe_layout,
+                    expert_min_tokens=resolved.expert_min_tokens,
+                    max_shard_mb=resolved.max_shard_mb,
+                    model_dtype=resolved.model_dtype,
+                    dense_dtype=resolved.dense_dtype,
+                    hardlink_untouched=resolved.hardlink_untouched,
+                    qad=bool(resolved.qad and calib_file is not None),
+                    qad_steps=resolved.qad_steps,
+                    qad_batch=resolved.qad_batch,
+                    qad_val=resolved.qad_val,
+                    qad_lr_w=resolved.qad_lr_w,
+                    qad_lr_p=resolved.qad_lr_p,
+                    qad_surrogate=resolved.qad_surrogate,
+                    qad_rfs_amp=resolved.qad_rfs_amp,
+                    qad_rfs_norm=resolved.qad_rfs_norm,
+                    qad_layers=resolved.qad_layers,
+                    devices=resolved.devices,
+                    workdir=resolved.workdir / "v5_work",
+                    verify=resolved.verify,
+                    include=resolved.include,
+                    exclude=resolved.exclude,
+                    log=log,
+                )
+            else:
+                from .export_v5 import quantize_and_export_v5
+
+                report = quantize_and_export_v5(
+                    src=Path(resolved.src),
+                    dst=Path(resolved.dst),
+                    target_bpw=resolved.target_bpw,
+                    calib_path=calib_file,
+                    calib_seqs=resolved.calib_seqs,
+                    seq_len=resolved.seq_len,
+                    allow_short_calib=resolved.allow_short_calib,
+                    codebook=resolved.codebook,
+                    bits=bits,
+                    rot_in=resolved.rot_in,
+                    rot_out=resolved.rot_out,
+                    plain8_include=resolved.plain8_include,
+                    row_table_quant=resolved.row_table_quant,
+                    row_table_include=resolved.row_table_include,
+                    row_table_bits=resolved.row_table_bits,
+                    smooth=resolved.smooth,
+                    damp=resolved.damp,
+                    act_order=resolved.act_order,
+                    refine_passes=resolved.refine_passes,
+                    post_gptq_col_scale=resolved.post_gptq_col_scale,
+                    use_sensitivity=resolved.use_sensitivity,
+                    expert_min_tokens=resolved.expert_min_tokens,
+                    qad=bool(resolved.qad and calib_file is not None),
+                    qad_steps=resolved.qad_steps,
+                    qad_batch=resolved.qad_batch,
+                    qad_lr_w=resolved.qad_lr_w,
+                    qad_lr_p=resolved.qad_lr_p,
+                    qad_surrogate=resolved.qad_surrogate,
+                    qad_rfs_amp=resolved.qad_rfs_amp,
+                    device=resolved.devices[0],
+                    workdir=resolved.workdir / "v5_work",
+                    verify=resolved.verify,
+                    include=resolved.include,
+                    exclude=resolved.exclude,
+                    model_dtype=resolved.model_dtype,
+                    log=log,
+                )
+        elif exec_mode == "streaming":
             report = quantize_streaming_v4(
                 src=Path(resolved.src),
                 dst=Path(resolved.dst),
@@ -369,7 +491,7 @@ def run(rc: RunConfig, log=print) -> dict:
                 "encode", "completed", quantized_layers=report["quantized_layers"]
             )
         session.phase("encode", "completed")
-        log("validation: recording committed v4.1 checkpoint")
+        log(f"validation: recording committed v{resolved.format_version} checkpoint")
         session.phase("validation", "running")
         if hasattr(log, "event"):
             log.event("export", "completed", format_version=resolved.format_version)

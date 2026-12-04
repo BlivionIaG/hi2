@@ -26,18 +26,25 @@ DTYPE_BYTES = {
 
 FIELD_GROUP = {
     "codes": "codes",
+    "row_i8": "codes",
+    "row_codes": "codes",
     "row_scale": "row constants",
     "cb2": "row constants",
     "cb3": "row constants",
     "cb4": "row constants",
+    "cb2_i8": "row constants",
+    "cb3_i8": "row constants",
+    "cb4_i8": "row constants",
     "col_scale": "smoothing vector",
     "code_off": "row index",
     "row_nbits": "row index",
+    "block_off": "row index",
+    "block_nbits": "row index",
     "part_off": "row index",
 }
 GROUPS = ("codes", "row constants", "smoothing vector", "row index")
 
-_HI2 = re.compile(r"^(?P<base>.+)\.hi2v4_(?P<field>[a-z0-9_]+)$")
+_HI2 = re.compile(r"^(?P<base>.+)\.hi2v(?P<ver>[45])_(?P<field>[a-z0-9_]+)$")
 _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
@@ -92,6 +99,22 @@ def _precision_weights(path: Path, name: str, k: int) -> dict[int, int]:
     return {int(b): int((nb == b).sum()) * k for b in nb.unique().tolist()}
 
 
+def _precision_weights_v5(
+    nbits_path: Path, nbits_name: str, rows: int, k: int
+) -> dict[int, int]:
+    """Weights per block precision of an HI2 v5.0 base (reads ``block_nbits``)."""
+    import torch
+    from safetensors import safe_open
+
+    with safe_open(nbits_path, "pt") as f:
+        bn = f.get_tensor(nbits_name).to(torch.int64).tolist()
+    counts: dict[int, int] = {}
+    for g, b in enumerate(bn):
+        br = min(64, rows - g * 64)
+        counts[int(b)] = counts.get(int(b), 0) + br * k
+    return counts
+
+
 def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
     from safetensors import safe_open
 
@@ -100,6 +123,17 @@ def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
     with safe_open(nbits_at[0], "pt") as f:
         nb0 = int(f.get_slice(nbits_at[1])[0:1].item())
     return (int(co[1].item() - co[0].item()) * 32) // nb0
+
+
+def _v5_k(block_off_at: tuple[Path, str], nbits_at: tuple[Path, str], rows: int) -> int:
+    from safetensors import safe_open
+
+    with safe_open(block_off_at[0], "pt") as f:
+        bo = f.get_slice(block_off_at[1])[0:2]
+    with safe_open(nbits_at[0], "pt") as f:
+        nb0 = int(f.get_slice(nbits_at[1])[0:1].item())
+    br0 = min(64, rows)
+    return (int(bo[1].item() - bo[0].item()) // br0) * 32 // nb0
 
 
 def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
@@ -115,11 +149,13 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
         b = bases.setdefault(
             m["base"],
             {
+                "ver": m["ver"],
                 "bytes": defaultdict(int),
                 "rows": 0,
                 "k": 0,
                 "prec": {},
                 "stacked": False,
+                "row_table": None,
             },
         )
         field = m["field"]
@@ -127,16 +163,48 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
         if field == "row_nbits":
             b["rows"] = shape[0]
             b["nbits_at"] = (path, name)
+        elif field == "block_nbits":
+            b["block_nbits_at"] = (path, name)
+        elif field == "row_scale":
+            b["rows"] = shape[0]
+        elif field == "row_i8":
+            b["rows"] = shape[0]
+            b["k"] = shape[1]
+            b["row_table"] = "int8row"
+        elif field == "row_codes":
+            b["row_table"] = "packedrow"
+            b["row_codes_len"] = shape[0]
         elif field == "code_off":
             b["code_off_at"] = (path, name)
+        elif field == "block_off":
+            b["block_off_at"] = (path, name)
         elif field == "col_scale" and b["k"] == 0:
             b["k"] = shape[-1]
         elif field == "part_off":
             b["stacked"] = True
     for b in bases.values():
-        if b["k"] == 0 and "code_off_at" in b:
-            b["k"] = _v4_k(b["code_off_at"], b["nbits_at"])
-        b["prec"] = _precision_weights(*b["nbits_at"], b["k"])
+        if b["row_table"] == "int8row":
+            b["prec"] = {8: b["rows"] * b["k"]}
+        elif b["row_table"] == "packedrow":
+            nb_path, nb_name = b["nbits_at"]
+            from safetensors import safe_open
+
+            with safe_open(nb_path, "pt") as f:
+                rnb = f.get_tensor(nb_name)
+            nb0 = int(rnb[0].item())
+            if b["k"] == 0 and b.get("row_codes_len", 0) and b["rows"]:
+                b["k"] = ((b["row_codes_len"] // b["rows"]) * 32) // nb0
+            b["prec"] = _precision_weights(nb_path, nb_name, b["k"])
+        elif b["ver"] == "5":
+            if b["k"] == 0 and "block_off_at" in b:
+                b["k"] = _v5_k(b["block_off_at"], b["block_nbits_at"], b["rows"])
+            b["prec"] = _precision_weights_v5(
+                b["block_nbits_at"][0], b["block_nbits_at"][1], b["rows"], b["k"]
+            )
+        else:
+            if b["k"] == 0 and "code_off_at" in b:
+                b["k"] = _v4_k(b["code_off_at"], b["nbits_at"])
+            b["prec"] = _precision_weights(*b["nbits_at"], b["k"])
         b["weights"] = b["rows"] * b["k"]
 
     key = {"kind": kind, "layer": layer, "tensor": lambda base: base}[by]

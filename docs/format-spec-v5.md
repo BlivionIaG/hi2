@@ -1,12 +1,12 @@
-# HadamardINT2-INT8/FP16 v5.0 (`hi2v5`) — Future Specification
+# HadamardINT2-INT8/FP16 v5.0 (`hi2v5`) — Normative Specification
 
-> **Status: Future specification (`format_version: "5.0"`, `hi2v5_*` schema) — NOT YET IMPLEMENTED.**
+> **Status (`format_version: "5.0"`, `hi2v5_*` schema): Quantizer, Wire Container, Conformance Verifier (`hi2 verify-spec`), & SHA-256 Manifest IMPLEMENTED in `BlivionIaG/hi2`; Native Serving (`vllm-rdna`) Pending.**
 >
-> **Default production format remains `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`). Neither `hi2v5` quantization nor native `hi2v5` serving is implemented yet in `BlivionIaG/hi2` or `opengfx1030/vllm-rdna`. Existing `HI2 v4.1` checkpoints already execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
+> **Default production format remains `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`) until native `hi2v5` HIP runtime kernels and live `Qwen4-35B-A3B` served qualification complete. Existing `HI2 v4.1` checkpoints already execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
 
 | Property | Scope |
 |---|---|
-| **Status** | **Future specification (draft blueprint, not yet implemented)** |
+| **Status** | **Implemented in `hi2` (`--format-version 5.0`); `vllm-rdna` runtime pending** |
 | **Default production** | [`HI2 v4.1`](./format-spec-v4.md) (`hi2v4_*`, `quant_method: "hi2"`) — remains the shipped default |
 | Primary target | AMD RDNA2 (`gfx1030` `v_dot4c_i32_i8` + `v_dot2_f32_f16` fallback) and RDNA3 (`gfx1100` `WMMA-INT8` / `v_dot4_i32_iu8`). |
 | Compatibility | Major format bump (`"format_version": "5.0"`, `hi2v5_*` tensors). Not backwards-compatible on disk with `hi2v4_*` (replaces `2+1` INT3, LSB INT2/INT4, per-row `row_nbits`/`code_off`, and `fp16`-only codebooks with integer-native block layouts). Existing `v4.1` checkpoints can run `A8 pertok` via load-time repack without re-quantizing weights. |

@@ -204,8 +204,12 @@ def _recipe_model(ConfigDict, Field, create_model):
         "eval_seqs",
     }
     enums = {
-        "format_version": Literal["4.0", "4.1"],
-        "codebook": Literal["gauss_lm", "uniform_sym"],
+        "format_version": Literal["4.0", "4.1", "5.0"],
+        "codebook": Literal["gauss_lm", "uniform_sym", "gauss_lm_i8"],
+        "rot_in": Literal[128, 256, 512],
+        "rot_out": Literal[1, 128],
+        "row_table_quant": Literal["none", "int8row", "packedrow"],
+        "row_table_bits": Literal[2, 3, 4],
     }
 
     def model(cls, overrides=None, omit=()):
@@ -243,13 +247,13 @@ def _recipe_model(ConfigDict, Field, create_model):
             cls.__name__ + "Input", __config__=configuration, **definitions
         )
 
-    bit_value = Annotated[int, Field(ge=2, le=4)]
+    bit_value = Literal[2, 3, 4, 8]
     run = model(
         RunConfig,
         {
             "src": path_type,
             "dst": path_type,
-            "bits": Annotated[list[bit_value], Field(min_length=1, max_length=3)]
+            "bits": Annotated[list[bit_value], Field(min_length=1, max_length=4)]
             | None,
             "calib": path_type
             | Annotated[list[path_type], Field(min_length=1, max_length=32)]

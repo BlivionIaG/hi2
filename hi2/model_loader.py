@@ -24,7 +24,15 @@ _DTYPE_ALIASES: dict[str, str | torch.dtype] = {
 }
 
 _MULTIMODAL_MODEL_TYPES = frozenset(
-    {"hy_v4_flash", "hy_v4_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe"}
+    {
+        "hy_v4_flash",
+        "hy_v4_vl",
+        "qwen3_vl",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
 )
 
 _MULTIMODAL_ARCH_SUFFIXES = (
@@ -55,6 +63,8 @@ HY_V4_FLASH_KEY_RENAMES: tuple[tuple[str, str], ...] = (
 
 DEFAULT_MMAP_PATTERNS: tuple[str, ...] = (
     r"engram_layer\.multi_head_embedding\.embedding\.weight$",
+    r"ngram_embedding\.shard_\d+\.weight$",
+    r"ple_embedding\..*\.weight$",
 )
 
 

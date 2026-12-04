@@ -29,9 +29,12 @@ from .format_v4 import (
 from .paths import check_output_paths
 from .runtime import file_digest
 
-# Embeddings, output heads, norms, routers, indexers, vision towers, drafters, and iHC stay dense.
+# Embeddings, output heads, norms, routers, indexers, vision towers, drafters, tiny GDN a/b, and iHC stay dense.
 DEFAULT_EXCLUDE = (
     r"(embed|lm_head|norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"
+    r"|\.in_proj_[ab](\.weight)?$|hyper_connection|\.ple\.(key_proj|value_proj|conv1d)"
+    r"|shared_expert_gate|(^|\.)visual\."
+    r"|ngram_embedding\.shard_\d+"
     r"|engram_layer\.multi_head_embedding|(^|\.)vit\.|(^|\.)vision_tower\.|(^|\.)dfly_layers\."
     r"|hc_(attn|mlp)_layer|(attn|ffn)_hc|hc_head|\.bias$)"
 )
@@ -154,6 +157,39 @@ def is_eligible(name: str, shape, dtype, include, exclude) -> bool:
     )
 
 
+def is_eligible_v5(
+    name: str,
+    shape,
+    dtype,
+    include,
+    exclude,
+    *,
+    rot_in: int = 128,
+    plain8_include=None,
+    row_table_include=None,
+) -> bool:
+    """v5.0 linear eligibility (supports ``plain8_include`` override on e.g. ``lm_head``)."""
+    from .format_v5 import ROW_GROUP_V5
+
+    if (
+        len(shape) != 2
+        or not name.endswith(".weight")
+        or not dtype.is_floating_point
+        or shape[1] <= 0
+        or shape[1] % rot_in != 0
+        or shape[0] < ROW_GROUP_V5
+        or shape[0] % ROW_GROUP_V5 != 0
+    ):
+        return False
+    if row_table_include is not None and row_table_include.search(name) is not None:
+        return False
+    if include is not None and include.search(name) is None:
+        return False
+    if plain8_include is not None and plain8_include.search(name) is not None:
+        return True
+    return exclude.search(name) is None
+
+
 def table_hessian_path(workdir: Path, name: str) -> Path:
     return workdir / "hessian" / (name.replace("/", "_") + ".pt")
 
@@ -224,11 +260,24 @@ def validate_checkpoint(
     require_report: bool = True,
     log=print,
 ) -> dict:
-    """Full CPU structural validation of an HI2 v4.0/v4.1 checkpoint."""
+    """Full CPU structural validation of an HI2 v4.x or v5.0 checkpoint."""
     from .export_v4 import validate_v4_checkpoint
 
     dst = Path(dst)
-    _read_json(_local_path(dst, "config.json"))
+    cfg = _read_json(_local_path(dst, "config.json"))
+    qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
+    if isinstance(qc, dict) and str(qc.get("format_version") or "") == "5.0":
+        from .export_v5 import validate_v5_checkpoint
+
+        result = validate_v5_checkpoint(
+            dst,
+            expected_tensors=expected_tensors,
+            require_report=require_report,
+            log=log,
+        )
+        result["portable_manifest_checked"] = _validate_portable_manifest(dst)
+        return result
+
     report_path = _local_path(dst, "hi2v4_report.json")
     has_report = report_path.exists()
     if require_report and not has_report:
@@ -256,7 +305,7 @@ def validate_checkpoint(
 
 
 def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> dict:
-    """Sampled numerical verification against ``src`` using HI2 v4.x dequantization."""
+    """Sampled numerical verification against ``src`` using HI2 v4.x or v5.0 dequantization."""
     if max_tensors <= 0:
         raise ValueError(
             "max_tensors must be positive; zero-coverage verification is not valid"
@@ -266,6 +315,10 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
     if not isinstance(qc, dict) or qc.get("quant_method") not in QUANT_METHOD_V4_NAMES:
         raise ValueError(f"{dst}/config.json: unsupported HI2 quantization_config")
     ver = str(qc.get("format_version") or qc.get("version") or "")
+    if ver == "5.0":
+        from .export_v5 import verify_v5_sampled
+
+        return verify_v5_sampled(src, dst, max_tensors=max_tensors, log=log)
     if ver not in SUPPORTED_V4_VERSIONS:
         raise ValueError(f"{dst}/config.json: unsupported HI2 v4 version {ver!r}")
 
