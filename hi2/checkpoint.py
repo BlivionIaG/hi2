@@ -38,6 +38,8 @@ DEFAULT_EXCLUDE = (
     r"|engram_layer\.multi_head_embedding|(^|\.)vit\.|(^|\.)vision_tower\.|(^|\.)dfly_layers\."
     r"|hc_(attn|mlp)_layer|(attn|ffn)_hc|hc_head|\.bias$)"
 )
+# Structural non-decoder towers that ``plain8_include`` must never pull in.
+_HARD_EXCLUDE_V5 = re.compile(r"(^|\.)(mtp|visual|vit|vision_tower|dfly_layers)\.")
 SPEC_VERSION = FORMAT_VERSION_V41
 
 
@@ -182,6 +184,8 @@ def is_eligible_v5(
     ):
         return False
     if row_table_include is not None and row_table_include.search(name) is not None:
+        return False
+    if _HARD_EXCLUDE_V5.search(name) is not None:
         return False
     if include is not None and include.search(name) is None:
         return False

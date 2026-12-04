@@ -3,8 +3,10 @@
 """Unit tests for HI2 v5.0 wire packing, block containers, row tables, and encoders."""
 
 import pytest
+import regex as re
 import torch
 
+from hi2.checkpoint import DEFAULT_EXCLUDE, is_eligible_v5
 from hi2.encode_v5 import (
     TensorTableV5,
     allocate_blocks_v5,
@@ -391,3 +393,43 @@ def test_vectorized_assemble_v5_matches_from_blocks():
     assert torch.equal(got.codes, ref.codes)
     assert torch.equal(got.block_off, ref.block_off)
     assert torch.equal(got.row_scale, ref.row_scale)
+
+
+def test_is_eligible_v5_hard_excludes_non_decoder_towers():
+    plain8_include = re.compile(
+        r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+        r"|shared_expert\.(gate_proj|up_proj|down_proj)|lm_head)"
+    )
+    exclude = re.compile(DEFAULT_EXCLUDE)
+    assert not is_eligible_v5(
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+        (2048, 512),
+        torch.bfloat16,
+        None,
+        exclude,
+        plain8_include=plain8_include,
+    )
+    assert not is_eligible_v5(
+        "visual.blocks.0.self_attn.q_proj.weight",
+        (2048, 2048),
+        torch.bfloat16,
+        None,
+        exclude,
+        plain8_include=plain8_include,
+    )
+    assert is_eligible_v5(
+        "lm_head.weight",
+        (248320, 2048),
+        torch.bfloat16,
+        None,
+        exclude,
+        plain8_include=plain8_include,
+    )
+    assert is_eligible_v5(
+        "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+        (2048, 512),
+        torch.bfloat16,
+        None,
+        exclude,
+        plain8_include=plain8_include,
+    )
