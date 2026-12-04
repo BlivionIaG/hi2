@@ -23,6 +23,75 @@ from pathlib import Path
 CHARS_PER_TOKEN = 4  # the estimate when no tokenizer is given
 MIN_DOC_CHARS = 2000  # blocks of a .txt file are grouped up to this size
 
+# Normative HI2 v4.1+ / v5 calibration budgets and hard floors.
+# <= 32k (32,768) calibration tokens is refused by default because sparse MoE
+# experts and activation Hessians are under-sampled (e.g. 41.3% expert starvation
+# measured on 512-expert Hy4-flash at 32k tokens).
+DEFAULT_CALIB_SEQS = 128
+DEFAULT_SEQ_LEN = 2048
+DEFAULT_CALIB_TOKENS = DEFAULT_CALIB_SEQS * DEFAULT_SEQ_LEN  # 262,144 (256k)
+MIN_CALIB_TOKENS_DENSE = 65_536  # 64k strict floor (refuses <= 32k)
+MIN_CALIB_TOKENS_MOE = 131_072  # 128k strict floor for routed/fused MoE models
+
+_EXPERT_COUNT_KEYS = (
+    "n_routed_experts",
+    "num_experts",
+    "num_local_experts",
+    "moe_num_experts",
+)
+
+
+def extract_num_experts(config: dict | None) -> int | None:
+    """Return routed/local expert count from HF ``config.json``, or ``None``."""
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config")
+    sources = (text, config) if isinstance(text, dict) else (config,)
+    for src in sources:
+        for key in _EXPERT_COUNT_KEYS:
+            val = src.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 2:
+                return val
+    return None
+
+
+def is_moe_model(config: dict | None, *, fused_expert_tensors: int = 0) -> bool:
+    """Return whether checkpoint metadata or tensor inventory describes an MoE model."""
+    if fused_expert_tensors > 0:
+        return True
+    if extract_num_experts(config) is not None:
+        return True
+    return bool(isinstance(config, dict) and config.get("model_type") == "hy_v4_flash")
+
+
+def min_calib_tokens(*, is_moe: bool = False) -> int:
+    """Return the minimum conformant calibration token count for dense or MoE models."""
+    return MIN_CALIB_TOKENS_MOE if is_moe else MIN_CALIB_TOKENS_DENSE
+
+
+def validate_calib_budget(
+    calib_tokens: int,
+    *,
+    is_moe: bool = False,
+    allow_short_calib: bool = False,
+) -> int:
+    """Enforce the HI2 minimum calibration token budget unless explicitly bypassed."""
+    required = min_calib_tokens(is_moe=is_moe)
+    if not allow_short_calib and calib_tokens < required:
+        kind = "MoE" if is_moe else "dense"
+        raise ValueError(
+            f"calibration budget of {calib_tokens:,} tokens is below the HI2 {kind} "
+            f"minimum of {required:,} tokens (<= 32k calibration is refused by spec "
+            "because it under-samples activations and starves routed MoE experts). "
+            f"Build a larger mixed-domain corpus with `hi2 calib` (default 540,672 "
+            f"tokens across >=2 domains) and use at least {DEFAULT_CALIB_SEQS}x"
+            f"{DEFAULT_SEQ_LEN} ({DEFAULT_CALIB_TOKENS:,} tokens; >=524,288 recommended "
+            "for high-expert MoEs or QAD). Pass --allow-short-calib "
+            "(allow_short_calib=True) only for quick smoke tests "
+            "(NOT recommended / non-conformant for production checkpoints)."
+        )
+    return required
+
 
 def _chat(record, render_chat=None) -> str | None:
     turns = record.get("messages") or record.get("conversations")
@@ -388,6 +457,8 @@ def build_mix(
             if held_document_tokens
             else 0.0
         )
+    report["source_count"] = len(report["sources"])
+    report["mixed_domain"] = len(report["sources"]) >= 2
     report["tokens"] = got
     report["document_tokens"] = document_tokens
     report["calibration_documents"] = len(cal)

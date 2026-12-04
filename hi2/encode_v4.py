@@ -13,6 +13,7 @@ Credits & Attribution:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 
 import torch
@@ -28,7 +29,7 @@ from .format_v4 import (
 )
 from .hessian import BLOCK_COLUMNS, inverse_factor
 from .hip_ext import get_gptq_block_v4
-from .transform import SEED_COL, rot_1d
+from .transform import SEED_COL, rot_1d, unrot_1d
 
 
 def transform_sigma_v4(
@@ -942,3 +943,119 @@ def probe_sensitivity_v4(
         name: max(sv / med, floor) if med > 0 else 1.0
         for (name, _, _), sv in zip(raw, s_raw)
     }
+
+
+_MOE_W13_RE = re.compile(
+    r"(?:^|\.)experts?(?:\.\d+)?\."
+    r"(?:gate_proj|up_proj|gate_up_proj|gate_up|w1|w3|w13)(?:\.|$)"
+)
+
+
+def is_moe_w13_name(name: str) -> bool:
+    """Return True for MoE gate/up (`w13`) projections that must keep ``col_scale=None``.
+
+    Keeping ``col_scale=None`` on MoE ``w13`` preserves ``R_out = T`` shared-token
+    ``FWHT-128`` activation transforms in ``vllm-rdna`` instead of ``T * top_k``.
+    """
+    return bool(_MOE_W13_RE.search(name))
+
+
+@torch.no_grad()
+def fit_post_gptq_col_scale_v4(
+    w: torch.Tensor,
+    codes: torch.Tensor,
+    row_scale: torch.Tensor,
+    row_nbits: torch.Tensor,
+    sigma: torch.Tensor,
+    *,
+    codebook: str = "gauss_lm",
+    col_scale: torch.Tensor | None = None,
+    col_seed: int = SEED_COL,
+    col_off: int = 0,
+    min_scale: float = 0.05,
+    max_scale: float = 20.0,
+    min_rel_improve: float = 1e-6,
+) -> torch.Tensor | None:
+    """Closed-form Hessian-optimal post-GPTQ ``col_scale`` rescale (``0`` extra bpw).
+
+    Solves ``min_alpha tr((W - U diag(alpha)) H (W - U diag(alpha))^T)`` in the
+    unrotated original space where ``U = unrot_1d(W_rot_q)`` and ``alpha = 1 / s``.
+    Returns updated ``fp16`` ``col_scale`` only when Hessian reconstruction error
+    strictly improves in ``float16`` precision; otherwise returns ``col_scale``.
+    """
+    if codebook not in CODEBOOKS:
+        raise ValueError(f"codebook must be in {CODEBOOKS}, got {codebook!r}")
+    r, k = w.shape
+    if codes.shape != (r, k) or row_scale.numel() != r or row_nbits.numel() != r:
+        return col_scale
+    if k == 0 or r == 0:
+        return col_scale
+
+    dev = codes.device
+    nb_dev = row_nbits.to(dev, dtype=torch.int64)
+    sc_dev = row_scale.to(dev, dtype=torch.float16).float()
+    w_rot_q = torch.zeros((r, k), dtype=torch.float32, device=dev)
+    for nb in sorted({int(x) for x in nb_dev.detach().cpu().unique().tolist()}):
+        rows = (nb_dev == nb).nonzero().flatten()
+        if rows.numel() == 0:
+            continue
+        cb = codebook_fp16(nb, codebook, dev).float()
+        c_vals = cb[codes[rows].to(torch.int64)]
+        w_rot_q[rows] = (sc_dev[rows].unsqueeze(-1) * c_vals).to(torch.float16).float()
+
+    u = unrot_1d(w_rot_q, col_seed=col_seed, col_off=col_off).to(torch.float64)
+    wf = w.to(dev, dtype=torch.float64)
+    h = sigma.to(dev, dtype=torch.float64)
+    h = 0.5 * (h + h.T)
+
+    if col_scale is None:
+        cs0_f64 = torch.ones(k, dtype=torch.float64, device=dev)
+    else:
+        cs0_f64 = col_scale.to(dev, dtype=torch.float16).to(torch.float64)
+        if bool((cs0_f64 <= 0).any()) or not bool(torch.isfinite(cs0_f64).all()):
+            return col_scale
+
+    wh = wf @ h
+    diff0 = wf - u / cs0_f64
+    err0 = float(((diff0 @ h) * diff0).sum().item())
+    if not math.isfinite(err0) or err0 <= 0.0:
+        return col_scale
+
+    a_mat = (u.T @ u) * h
+    b_vec = (u * wh).sum(dim=0)
+    diag_mean = float(a_mat.diagonal().abs().mean().item())
+    if not math.isfinite(diag_mean) or diag_mean <= 0.0:
+        return col_scale
+
+    # Solve the symmetric [K, K] linear system on CPU FP64 for deterministic
+    # bit-exact results across ROCm/CUDA/CPU worker configurations.
+    a_cpu = a_mat.detach().cpu()
+    b_cpu = b_vec.detach().cpu()
+    eye_k = torch.eye(k, dtype=torch.float64)
+    alpha_cpu: torch.Tensor | None = None
+    for ridge_frac in (1e-6, 1e-3):
+        try:
+            alpha_cpu = torch.linalg.solve(
+                a_cpu + (ridge_frac * diag_mean) * eye_k, b_cpu
+            )
+            break
+        except RuntimeError:
+            continue
+    if alpha_cpu is None:
+        return col_scale
+
+    alpha = alpha_cpu.to(dev)
+    fallback_alpha = 1.0 / cs0_f64
+    valid = torch.isfinite(alpha) & (alpha > 0)
+    alpha = torch.where(valid, alpha, fallback_alpha)
+    cs_cand = (1.0 / alpha).clamp(min_scale, max_scale).to(torch.float16)
+    if not bool(torch.isfinite(cs_cand).all()) or bool((cs_cand <= 0).any()):
+        return col_scale
+
+    diff1 = wf - u / cs_cand.to(torch.float64)
+    err1 = float(((diff1 @ h) * diff1).sum().item())
+    if not math.isfinite(err1) or err1 >= err0 * (1.0 - min_rel_improve):
+        return col_scale
+
+    target_dev = col_scale.device if col_scale is not None else torch.device("cpu")
+    return cs_cand.to(target_dev)

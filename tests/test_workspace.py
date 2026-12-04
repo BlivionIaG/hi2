@@ -971,3 +971,24 @@ def test_unsafe_nested_cache_prevents_allocating_a_new_workdir(workspace):
     assert list(work.parent.iterdir()) == [work]
     assert stat.S_IMODE(shared.stat().st_mode) == 0o777
     assert not destination.exists()
+
+
+def test_workspace_recipe_accepts_allow_short_calib_bool_only(workspace):
+    policy, source, corpus, destination = workspace
+    ok = policy.validate_recipe(
+        recipe(
+            source,
+            corpus,
+            destination,
+            allow_short_calib=True,
+            post_gptq_col_scale=False,
+        )
+    )
+    assert ok["config"]["allow_short_calib"] is True
+    assert ok["config"]["post_gptq_col_scale"] is False
+    for bad in (
+        {"allow_short_calib": "yes"},
+        {"post_gptq_col_scale": "yes"},
+    ):
+        with pytest.raises(WorkspacePolicyError):
+            policy.validate_recipe(recipe(source, corpus, destination, **bad))

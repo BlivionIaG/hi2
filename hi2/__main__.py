@@ -15,6 +15,13 @@ from contextlib import contextmanager, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from .calib import (
+    DEFAULT_CALIB_SEQS,
+    DEFAULT_SEQ_LEN,
+    MIN_CALIB_TOKENS_DENSE,
+    validate_calib_budget,
+)
+
 RESULT_SCHEMA_VERSION = 1
 
 
@@ -167,7 +174,8 @@ def _add_quantize_args(
         "--calib",
         default=None,
         help=".txt or text-field .jsonl (comma-separated for multiple files). "
-        "Omit for data-free nearest PTQ. Prepare chat records with `hi2 calib` first",
+        "Prefer a mixed-domain corpus built with `hi2 calib` (>=64k dense / >=128k MoE). "
+        "Omitting --calib runs quick data-free nearest PTQ (NOT recommended for production)",
     )
     common.add_argument(
         "--dry-run",
@@ -198,7 +206,8 @@ def _add_quantize_args(
         "--qad",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="distill every layer after PTQ when calibrated; --no-qad = PTQ only. "
+        help="distill every layer after PTQ when calibrated (recommended); "
+        "--no-qad = quick PTQ-only fallback (NOT recommended for production quality). "
         "Data-free runs fall back to PTQ",
     )
 
@@ -206,8 +215,9 @@ def _add_quantize_args(
     data.add_argument(
         "--calib-seqs",
         type=int,
-        default=16,
-        help="calibration sequences of --seq-len tokens",
+        default=DEFAULT_CALIB_SEQS,
+        help="calibration sequences of --seq-len tokens "
+        "(default 128x2048 = 262,144; <64k dense / <128k MoE refused)",
     )
     data.add_argument(
         "--calib-samples",
@@ -216,7 +226,16 @@ def _add_quantize_args(
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
-    data.add_argument("--seq-len", type=int, default=512, help="tokens per sequence")
+    data.add_argument(
+        "--seq-len", type=int, default=DEFAULT_SEQ_LEN, help="tokens per sequence"
+    )
+    data.add_argument(
+        "--allow-short-calib",
+        action="store_true",
+        default=False,
+        help="allow calibration budgets below the 64k dense / 128k MoE floor "
+        "(quick smoke tests only; NOT recommended / non-conformant for production checkpoints)",
+    )
     data.add_argument(
         "--cache-dir",
         type=Path,
@@ -245,6 +264,13 @@ def _add_quantize_args(
         type=int,
         default=2,
         help="post-GPTQ local code refinement passes",
+    )
+    data.add_argument(
+        "--post-gptq-col-scale",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="closed-form Hessian-optimal post-GPTQ col_scale polish on dense and "
+        "MoE w2 (down_proj) projections (skipped on MoE w13 to preserve R_out=T prefill)",
     )
     data.add_argument(
         "--sensitivity",
@@ -281,7 +307,8 @@ def _add_quantize_args(
         "--qad-mode",
         choices=("auto", "ste", "scales"),
         default="auto",
-        help="streaming QAD mode: auto picks STE latents when VRAM allows, else scales/cb/cs",
+        help="streaming QAD mode: auto picks STE latents when VRAM allows (recommended); "
+        "scales is a faster VRAM-saving fallback (not recommended when STE fits)",
     )
     qad_group.add_argument(
         "--qad-layers",
@@ -421,7 +448,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.epilog = (
         f"Default cost: --devices {q.get_default('devices')} selects every visible GPU,\n"
         f"else CPU. Calibrated runs request QAD={q.get_default('qad')} by default.\n"
-        "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n\n"
+        "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n"
+        "Quick/fast modes (--allow-short-calib, --no-qad, data-free PTQ, QAD fast preset)\n"
+        "are NOT recommended for production checkpoints; use mixed-domain calibration\n"
+        "(>=256k tokens) + QAD.\n\n"
         "Plan:      hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
         "PTQ only:  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
         "Data-free: hi2 quantize MODEL OUT --devices cpu\n"
@@ -506,7 +536,18 @@ def build_parser() -> argparse.ArgumentParser:
         "Direct quantize accepts only text-field JSONL, not chat records",
     )
     k.add_argument(
-        "--tokens", type=int, default=540_672, help="target calibration tokens"
+        "--tokens",
+        type=int,
+        default=540_672,
+        help="target calibration tokens (default 540,672 mixed-domain; "
+        "<65,536 refused unless --allow-short-calib)",
+    )
+    k.add_argument(
+        "--allow-short-calib",
+        action="store_true",
+        default=False,
+        help="allow --tokens below the 65,536-token production calibration floor "
+        "(quick smoke tests / eval splits only; NOT recommended for production calibration)",
     )
     k.add_argument(
         "--tokenizer",
@@ -748,6 +789,13 @@ def dispatch_command(a) -> dict:
         inputs.extend(p for p in (a.tokenizer, a.chat_template_file) if p is not None)
         outputs = [a.out] + ([a.holdout] if a.holdout is not None else [])
         check_output_paths(inputs=inputs, outputs=outputs)
+        if not a.allow_short_calib and a.tokens < MIN_CALIB_TOKENS_DENSE:
+            validate_calib_budget(a.tokens, is_moe=False, allow_short_calib=False)
+        if len(sources) < 2:
+            progress(
+                "warning: single-source calibration input; mix at least 2 domains "
+                "(e.g. docs, code, chat, reasoning) for production HI2 checkpoints"
+            )
         template_requested = a.chat_template or a.chat_template_file is not None
         if template_requested and a.tokenizer is None:
             raise ValueError(
@@ -867,10 +915,12 @@ def dispatch_command(a) -> dict:
             damp=a.damp,
             act_order=a.act_order,
             refine_passes=a.refine_passes,
+            post_gptq_col_scale=a.post_gptq_col_scale,
             use_sensitivity=a.sensitivity,
             calib=calib,
             calib_seqs=a.calib_seqs,
             seq_len=a.seq_len,
+            allow_short_calib=a.allow_short_calib,
             qad=a.qad,
             qad_mode=a.qad_mode,
             qad_layers=a.qad_layers,

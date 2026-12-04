@@ -10,9 +10,13 @@ RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`) GPUs:
   sign-magnitude INT3 + mixed `2/3/4`-bit allocation (`hi2v4_*`). Served natively
   on `gfx1030` via unified INT8 `sdot4` / FP16 `v_dot2` kernels in
   [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna).
-- **HI2 v5 (exploratory design, not implemented):** `v5-A8` zero-LDS wire
-  packing & `v5-W4A4` (`sdot8`) shift-scaled format blueprint in
-  [format-spec-v5.md](docs/format-spec-v5.md) ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)).
+- **HI2 v5.0 (`hi2v5`, future spec, not yet implemented):** Zero-LDS byte-lane
+  `v5-A8` (`sdot4` / RDNA3 `WMMA-INT8`), `R_GROUP = 64` blocks, `plain8` (`8b`),
+  and `int8row` / `packedrow` row tables in [format-spec-v5.md](docs/format-spec-v5.md)
+  (`v5-W4A4` `sdot8` dropped).
+- **HI2 v6 (future research, sub-3.0 bpw):** `2.0–2.75 bpw` 2D/4D vector
+  quantization / RDNA2 `0-imull` split-trellis + QAD for fitting 400B–600B+ MoE
+  models onto `8× V620` (`256 GB` VRAM).
 
 The [published measurements](docs/results.md) and
 [v4.1 spec](docs/format-spec-v4.md) apply to specific models and runtime
@@ -46,12 +50,18 @@ flowchart LR
    Choose [dense export or a separately qualified native runtime](docs/getting-started.md#export-and-native-serving)
    only after validation.
 
-With calibration (`--calib`), `hi2 quantize` collects activation Hessians for
-GPTQ encoding, runs post-GPTQ code refinement, and by default runs **layer-wise
-QAD** against the original model (`--no-qad` selects PTQ only; optional
-`--final-kl STEPS` runs whole-network logit-KL distillation). Neither allocation
-nor QAD guarantees final divergence (KLD). Without `--calib`, `hi2 quantize`
-runs data-free nearest rounding in the `1D FWHT-128` domain.
+With calibration (`--calib`), `hi2 quantize` defaults to `128 x 2048 = 262,144`
+mixed-domain tokens (refusing `<= 32k` calibration budgets; floors are `65,536`
+dense / `131,072` MoE unless `--allow-short-calib` is explicitly passed for quick
+smoke tests — **NOT recommended** for production), collects activation Hessians
+for GPTQ encoding, runs post-GPTQ code refinement, and by default runs **layer-wise
+QAD** against the original model (`--no-qad` PTQ-only, QAD `fast` preset, and
+data-free nearest rounding without `--calib` are quick fallback modes and **NOT
+recommended** for production quality; optional `--final-kl STEPS` runs
+whole-network logit-KL distillation). Build mixed-domain calibration text with
+`hi2 calib` (default `540,672` tokens). Neither allocation nor QAD guarantees
+final divergence (KLD). Without `--calib`, `hi2 quantize` runs data-free
+nearest rounding in the `1D FWHT-128` domain.
 
 [usage.md](docs/usage.md) is the canonical command-line interface (CLI) reference.
 `python -m hi2 ...` and `hi2 ...` use the same entry point.
@@ -69,7 +79,7 @@ runs data-free nearest rounding in the `1D FWHT-128` domain.
 | Run task benchmarks against a server | [bench/README.md](bench/README.md) |
 | Understand how it works | [architecture.md](docs/architecture.md) |
 | Read the HI2 v4.1 normative specification, diagrams, and RDNA2 contract | [format-spec-v4.md](docs/format-spec-v4.md) |
-| Read the HI2 v5 exploratory W4A4 (`sdot8`) & `v5-A8` design blueprint | [format-spec-v5.md](docs/format-spec-v5.md) |
+| Read the HI2 v5.0 future (`v5-A8`, zero-LDS `sdot4` / `plain8`) design specification | [format-spec-v5.md](docs/format-spec-v5.md) |
 | See measured quality and speed | [docs/results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [docs/moe.md](docs/moe.md) |
 | Learn about QAD | [docs/qad.md](docs/qad.md) |

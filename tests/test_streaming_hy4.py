@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -309,6 +310,7 @@ def test_streaming_hy4_calibrated_bf16_mmap_and_expert_fallback(tmp_path):
         dst,
         target_bpw=3.5,
         calib_ids=calib_ids,
+        allow_short_calib=True,
         expert_min_tokens=32,
         moe_layout="stacked",
         model_dtype="auto",
@@ -373,6 +375,7 @@ def test_hy4_dense_dtype_fp16_and_hardlink_engram(tmp_path):
         dst,
         target_bpw=3.5,
         calib_ids=calib_ids,
+        allow_short_calib=True,
         expert_min_tokens=16,
         moe_layout="stacked",
         model_dtype="auto",
@@ -476,6 +479,7 @@ def test_hy4_streaming_qad_ste_and_scales_end_to_end(tmp_path):
             dst,
             target_bpw=3.5,
             calib_ids=calib_ids,
+            allow_short_calib=True,
             expert_min_tokens=16,
             moe_layout="stacked",
             model_dtype="auto",
@@ -577,6 +581,7 @@ def test_hy4_streaming_qad_cleanup_encoded(tmp_path):
         dst,
         target_bpw=3.5,
         calib_ids=calib_ids,
+        allow_short_calib=True,
         expert_min_tokens=16,
         moe_layout="stacked",
         model_dtype="auto",
@@ -724,6 +729,7 @@ def test_hy4_export_hardlinks_hf_symlink_snapshots_and_resumes_after_qad_cleanup
     kwargs = dict(
         target_bpw=3.5,
         calib_ids=calib_ids,
+        allow_short_calib=True,
         expert_min_tokens=16,
         moe_layout="stacked",
         model_dtype="auto",
@@ -904,3 +910,88 @@ def test_hy4_shard_boundary_never_splits_hi2v4_or_engram_groups(tmp_path):
     ):
         shards_for_base = {v for k, v in wmap.items() if k.startswith(base + ".hi2v4_")}
         assert len(shards_for_base) == 1
+
+
+def test_hy4_streaming_refuses_32k_and_64k_moe_calib_without_override(tmp_path):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src_guard")
+    for seqs in (16, 32):
+        calib_ids = torch.randint(0, VOCAB, (seqs, 2048))
+        with pytest.raises(ValueError, match="MoE"):
+            quantize_streaming_v4(
+                src,
+                tmp_path / f"dst_{seqs}",
+                target_bpw=3.5,
+                calib_ids=calib_ids,
+                workdir=tmp_path / f"work_{seqs}",
+                verify=False,
+                log=lambda *_: None,
+            )
+
+
+def test_streaming_post_gptq_col_scale_keeps_w13_clean_and_multigpu_deterministic(
+    tmp_path,
+):
+    src, _ = _build_synthetic_hy4_checkpoint(tmp_path / "src_det")
+
+    def meta_factory():
+        with torch.device("meta"):
+            return _TinyHY4Model()
+
+    torch.manual_seed(1234)
+    calib_ids = torch.randint(0, VOCAB, (4, 16))
+    dst1 = tmp_path / "dst_1w"
+    dst2 = tmp_path / "dst_2w"
+
+    rep1 = quantize_streaming_v4(
+        src,
+        dst1,
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        allow_short_calib=True,
+        post_gptq_col_scale=True,
+        expert_min_tokens=16,
+        moe_layout="stacked",
+        devices=("cpu",),
+        workdir=tmp_path / "work_1w",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+    rep2 = quantize_streaming_v4(
+        src,
+        dst2,
+        target_bpw=3.5,
+        calib_ids=calib_ids,
+        allow_short_calib=True,
+        post_gptq_col_scale=True,
+        expert_min_tokens=16,
+        moe_layout="stacked",
+        devices=("cpu", "cpu"),
+        workdir=tmp_path / "work_2w",
+        verify=True,
+        model_factory=meta_factory,
+        log=lambda *_: None,
+    )
+
+    assert rep1["quantization_config"]["post_gptq_col_scale"] is True
+    assert rep2["quantization_config"]["post_gptq_col_scale"] is True
+
+    wmap1 = weight_map(dst1)
+    wmap2 = weight_map(dst2)
+    assert set(wmap1) == set(wmap2)
+    # Critical prefill-speed invariant: MoE w13 (`gate_up`) MUST NOT receive col_scale!
+    assert "model.layers.1.mlp.experts.gate_up.hi2v4_col_scale" not in wmap1
+    # Dense siblings / MoE `down` may receive post-GPTQ col_scale.
+    assert any(k.endswith(".hi2v4_col_scale") and ".gate_up." not in k for k in wmap1)
+
+    # Multi-worker Gate: 0 tensor diffs across every exported safetensor key.
+    for key in sorted(wmap1):
+        with (
+            safe_open(dst1 / wmap1[key], "pt") as f1,
+            safe_open(dst2 / wmap2[key], "pt") as f2,
+        ):
+            t1, t2 = f1.get_tensor(key), f2.get_tensor(key)
+            assert t1.dtype == t2.dtype and t1.shape == t2.shape
+            assert torch.equal(t1, t2), f"multi-worker mismatch on {key}"
+    assert rep1["actual_quant_bytes"] == rep2["actual_quant_bytes"]
+    assert abs(rep1["modeled_bpw"] - rep2["modeled_bpw"]) == 0.0

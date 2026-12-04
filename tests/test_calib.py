@@ -468,3 +468,46 @@ def test_template_preparation_rejects_nontext_chat_content(tmp_path):
     )
     with pytest.raises(ValueError, match="requires text-only messages"):
         read_documents(path, render_chat=_render_chat)
+
+
+def test_calib_budget_constants_and_floor_validation(tmp_path):
+    from hi2.calib import (
+        DEFAULT_CALIB_SEQS,
+        DEFAULT_CALIB_TOKENS,
+        DEFAULT_SEQ_LEN,
+        MIN_CALIB_TOKENS_DENSE,
+        MIN_CALIB_TOKENS_MOE,
+        extract_num_experts,
+        is_moe_model,
+        validate_calib_budget,
+    )
+
+    assert DEFAULT_CALIB_SEQS == 128
+    assert DEFAULT_SEQ_LEN == 2048
+    assert DEFAULT_CALIB_TOKENS == 262_144
+    assert MIN_CALIB_TOKENS_DENSE == 65_536
+    assert MIN_CALIB_TOKENS_MOE == 131_072
+
+    for bad in (8192, 32768, 65535):
+        with pytest.raises(ValueError, match="32k"):
+            validate_calib_budget(bad, is_moe=False)
+    assert validate_calib_budget(65536, is_moe=False) == 65536
+    assert validate_calib_budget(32768, is_moe=False, allow_short_calib=True) == 65536
+
+    with pytest.raises(ValueError, match="MoE"):
+        validate_calib_budget(65536, is_moe=True)
+    assert validate_calib_budget(131072, is_moe=True) == 131072
+    assert validate_calib_budget(32768, is_moe=True, allow_short_calib=True) == 131072
+
+    assert extract_num_experts({"text_config": {"n_routed_experts": 512}}) == 512
+    assert extract_num_experts({"num_experts": 1}) is None
+    assert is_moe_model({"model_type": "hy_v4_flash"}) is True
+    assert is_moe_model({"vocab_size": 128}, fused_expert_tensors=1) is True
+    assert is_moe_model({"vocab_size": 128}) is False
+
+    a = _jsonl(tmp_path / "a.jsonl", ["alpha beta gamma delta"])
+    b = _jsonl(tmp_path / "b.jsonl", ["one two three four"])
+    _, _, rep_single = build_mix([(a, 1)], 10, count=len)
+    _, _, rep_mixed = build_mix([(a, 1), (b, 1)], 10, count=len)
+    assert rep_single["source_count"] == 1 and rep_single["mixed_domain"] is False
+    assert rep_mixed["source_count"] == 2 and rep_mixed["mixed_domain"] is True

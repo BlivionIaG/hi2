@@ -70,7 +70,8 @@ be shared. Do not assume a single layerwise memory model applies to every phase.
 
 Final-KL means the final **logit-KL training phase**, not independent quality
 evaluation. The `default` and `thorough` presets request it. The `fast` preset
-and explicit `--qad-final-kl 0` disable it.
+(**NOT recommended for production checkpoints**) and explicit `--qad-final-kl 0`
+disable it.
 
 On GPU, the fit check can skip this phase if the estimated per-device memory
 need remains too large after sharding. The estimate uses nominal capacity and

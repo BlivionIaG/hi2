@@ -132,6 +132,7 @@ def test_quantize_v41_qad_roundtrip_preserves_cb_and_col_scale(tmp_path):
         calib_path=calib,
         calib_seqs=6,
         seq_len=64,
+        allow_short_calib=True,
         eval_path=calib,
         eval_seqs=4,
         device="cpu",
@@ -352,3 +353,134 @@ def test_cli_quantize_v4_help_and_validate_json(tmp_path):
     assert payload["ok"] is True
     assert payload["format_version"] == "4.1"
     assert payload["tensors"] == 14
+
+    # Calibrated export_v4 refuses <= 32k tokens unless allow_short_calib=True.
+    calib = _make_calib_txt(tmp_path / "calib_guard.txt", n_tokens=200)
+    with pytest.raises(ValueError, match="32k"):
+        quantize_and_export_v4(
+            src=src,
+            dst=tmp_path / "refused_32k",
+            calib_path=calib,
+            calib_seqs=16,
+            seq_len=512,
+            qad=False,
+            verify=False,
+        )
+
+
+def test_is_moe_w13_name_excludes_w13_and_allows_w2_and_dense():
+    from hi2.encode_v4 import is_moe_w13_name
+
+    assert is_moe_w13_name("model.layers.1.mlp.experts.0.gate_proj.weight") is True
+    assert is_moe_w13_name("model.layers.1.mlp.experts.12.up_proj.weight") is True
+    assert is_moe_w13_name("model.layers.1.mlp.experts.gate_up_proj") is True
+    assert is_moe_w13_name("model.layers.1.mlp.experts.gate_up") is True
+    assert is_moe_w13_name("model.layers.1.mlp.experts.0.w1.weight") is True
+    assert is_moe_w13_name("model.layers.1.mlp.experts.0.w3.weight") is True
+
+    assert is_moe_w13_name("model.layers.1.mlp.experts.0.down_proj.weight") is False
+    assert is_moe_w13_name("model.layers.1.mlp.experts.down_proj") is False
+    assert is_moe_w13_name("model.layers.0.mlp.gate_proj.weight") is False
+    assert is_moe_w13_name("model.layers.0.mlp.down_proj.weight") is False
+    assert is_moe_w13_name("model.layers.0.self_attn.q_proj.weight") is False
+
+
+def test_fit_post_gptq_col_scale_v4_strictly_reduces_hessian_error():
+    from hi2.encode_v4 import fit_post_gptq_col_scale_v4, transform_sigma_v4
+    from hi2.format_v4 import unpack_codes_v4
+    from hi2.hessian import inverse_factor
+    from hi2.transform import unrot_1d
+
+    torch.manual_seed(7)
+    r, k = 64, 128
+    # Channel-skewed activations encourage beneficial column rescaling after GPTQ.
+    col_profile = torch.linspace(0.3, 3.0, k)
+    x = torch.randn(256, k) * col_profile
+    sigma = (x.T @ x) / x.shape[0]
+    w = torch.randn(r, k) * 0.1
+    nb = torch.full((r,), 3, dtype=torch.uint8)
+    qt0 = quantize_linear_v4(w, nb, codebook="gauss_lm", sigma=sigma, act_order=True)
+    codes = unpack_codes_v4(qt0.codes.reshape(r, -1), 3)
+
+    cs = fit_post_gptq_col_scale_v4(
+        w,
+        codes,
+        qt0.row_scale,
+        nb,
+        sigma,
+        codebook="gauss_lm",
+        col_scale=None,
+    )
+    assert cs is not None
+    assert cs.dtype == torch.float16
+    assert bool((cs > 0).all()) and bool(torch.isfinite(cs).all())
+
+    h = sigma.double()
+    u = unrot_1d(dequantize_v4(qt0).double())
+    # Compare exact unscaled vs rescaled Hessian quadratic error using stored decoded U.
+    from hi2.format_v4 import dequantize_stored_v4
+
+    u = unrot_1d(dequantize_stored_v4(qt0))
+    wf = w.double()
+    err0 = float((((wf - u) @ h) * (wf - u)).sum())
+    err1 = float((((wf - u / cs.double()) @ h) * (wf - u / cs.double())).sum())
+    assert err1 < err0
+    # Verify transform_sigma_v4 stays compatible with polished cs.
+    assert torch.isfinite(transform_sigma_v4(sigma, cs)).all()
+    assert torch.isfinite(inverse_factor(transform_sigma_v4(sigma, cs), 0.01)).all()
+
+
+def test_sibling_hessian_grouping_matches_independent_encode(tmp_path):
+    src = _make_tiny_qwen2(tmp_path / "src_sib")
+    calib = _make_calib_txt(tmp_path / "calib_sib.txt", n_tokens=600)
+    dst_pol = tmp_path / "dst_pol"
+    dst_no = tmp_path / "dst_no"
+
+    rep_pol = quantize_and_export_v4(
+        src=src,
+        dst=dst_pol,
+        target_bpw=3.5,
+        calib_path=calib,
+        calib_seqs=4,
+        seq_len=64,
+        allow_short_calib=True,
+        post_gptq_col_scale=True,
+        use_sensitivity=False,
+        qad=False,
+        eval_path=calib,
+        eval_seqs=4,
+        prompts=(),
+        verify=True,
+    )
+    rep_no = quantize_and_export_v4(
+        src=src,
+        dst=dst_no,
+        target_bpw=3.5,
+        calib_path=calib,
+        calib_seqs=4,
+        seq_len=64,
+        allow_short_calib=True,
+        post_gptq_col_scale=False,
+        use_sensitivity=False,
+        qad=False,
+        eval_path=calib,
+        eval_seqs=4,
+        prompts=(),
+        verify=True,
+    )
+    assert rep_pol["quantization_config"]["post_gptq_col_scale"] is True
+    assert rep_no["quantization_config"]["post_gptq_col_scale"] is False
+    # Post-GPTQ col_scale preserves row bit allocation and adds at most 16/R_min bpw when absent before polish.
+    assert rep_pol["frac_by_bits"] == rep_no["frac_by_bits"]
+    assert 0.0 <= rep_pol["modeled_bpw"] - rep_no["modeled_bpw"] <= 16.0 / 128 + 1e-6
+    with (
+        safe_open(dst_pol / "model.safetensors", framework="pt", device="cpu") as fp,
+        safe_open(dst_no / "model.safetensors", framework="pt", device="cpu") as fn,
+    ):
+        pkeys = set(fp.keys())  # noqa: SIM118
+        nkeys = set(fn.keys())  # noqa: SIM118
+        assert any(k.endswith(".hi2v4_col_scale") for k in pkeys)
+        assert not any(k.endswith(".hi2v4_col_scale") for k in nkeys)
+        for k in sorted(nkeys):
+            if k.endswith((".hi2v4_codes", ".hi2v4_row_scale")):
+                assert torch.equal(fp.get_tensor(k), fn.get_tensor(k))

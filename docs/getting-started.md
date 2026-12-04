@@ -126,11 +126,11 @@ quality gate does not fall through to portable publication:
 (
 set -e
 hi2 calib cpu-smoke/calib.txt cpu-smoke/corpus.jsonl \
-  --tokenizer cpu-smoke/model --tokens 256 \
+  --tokenizer cpu-smoke/model --tokens 256 --allow-short-calib \
   --holdout cpu-smoke/holdout.txt --holdout-tokens 128 --min-holdout-tokens 64
 hi2 quantize cpu-smoke/model cpu-smoke/out --workdir cpu-smoke/work \
   --cache-dir cpu-smoke/cache --devices cpu --calib cpu-smoke/calib.txt \
-  --calib-seqs 2 --seq-len 16 --no-sensitivity --target-bpw 3.5 \
+  --calib-seqs 2 --seq-len 16 --allow-short-calib --no-sensitivity --target-bpw 3.5 \
   --qad-steps 4 --qad-batch 1 --qad-val 1 --final-kl 2 --final-batch 1 \
   --no-verify --dry-run --json > cpu-smoke/plan.json
 hi2 recipe save --from-plan cpu-smoke/plan.json --out cpu-smoke/recipe.json
@@ -204,8 +204,8 @@ Perform and save the [global exact-overlap check](evaluation.md#safe-preparation
 ```bash
 hi2 calib calib.txt train-docs.jsonl:2 train-chat.jsonl:1 \
   --tokenizer "$MODEL" --tokens 540672
-hi2 calib tuning.txt tuning-docs.jsonl --tokenizer "$MODEL" --tokens 32768
-hi2 calib final-test.txt final-docs.jsonl --tokenizer "$MODEL" --tokens 32768
+hi2 calib tuning.txt tuning-docs.jsonl --tokenizer "$MODEL" --tokens 32768 --allow-short-calib
+hi2 calib final-test.txt final-docs.jsonl --tokenizer "$MODEL" --tokens 32768 --allow-short-calib
 ```
 
 Success means three nonempty text files with the intended domains and sufficient
@@ -218,12 +218,16 @@ serve both tuning and untouched testing.
 
 ### 3. Plan and run a deliberately small PTQ compatibility smoke
 
+> Quick smoke tests (`--allow-short-calib`, `--no-qad`, data-free PTQ, and QAD
+> `fast` preset) are **NOT recommended** for production checkpoints; use only
+> to validate plumbing and artifact layout.
+
 ```bash
 hi2 quantize "$MODEL" out/smoke --workdir work/smoke --devices "$DEVICES" \
-  --calib calib.txt --calib-seqs 2 --seq-len 64 \
+  --calib calib.txt --calib-seqs 2 --seq-len 64 --allow-short-calib \
   --no-sensitivity --target-bpw 3.5 --no-qad --dry-run
 hi2 quantize "$MODEL" out/smoke --workdir work/smoke --devices "$DEVICES" \
-  --calib calib.txt --calib-seqs 2 --seq-len 64 \
+  --calib calib.txt --calib-seqs 2 --seq-len 64 --allow-short-calib \
   --no-sensitivity --target-bpw 3.5 --no-qad
 hi2 verify "$MODEL" out/smoke --max-tensors 8
 hi2 size out/smoke --src "$MODEL"
@@ -244,9 +248,9 @@ cite its short-input score as final quality.
 
 ```bash
 hi2 quantize "$MODEL" out/model --workdir work/model --devices "$DEVICES" \
-  --calib calib.txt --calib-seqs 16 --seq-len 512 --target-bpw 3.5 --dry-run
+  --calib calib.txt --calib-seqs 128 --seq-len 2048 --target-bpw 3.5 --dry-run
 hi2 quantize "$MODEL" out/model --workdir work/model --devices "$DEVICES" \
-  --calib calib.txt --calib-seqs 16 --seq-len 512 --target-bpw 3.5
+  --calib calib.txt --calib-seqs 128 --seq-len 2048 --target-bpw 3.5
 ```
 
 This recipe requests calibrated HI2 v4.1 GPTQ + sensitivity + layer-wise QAD

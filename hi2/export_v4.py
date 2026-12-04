@@ -28,12 +28,20 @@ from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
 
+from .calib import (
+    DEFAULT_CALIB_SEQS,
+    DEFAULT_SEQ_LEN,
+    is_moe_model,
+    validate_calib_budget,
+)
 from .checkpoint import DEFAULT_EXCLUDE, is_eligible, make_resolver, weight_map
 from .encode_v4 import (
     TensorTableV4,
     allocate_global_v4,
     encode_rows_v4,
-    encode_rows_v4_gptq,
+    encode_rows_v4_gptq_mixed,
+    fit_post_gptq_col_scale_v4,
+    is_moe_w13_name,
     probe_sensitivity_v4,
     transform_sigma_v4,
 )
@@ -273,6 +281,7 @@ class V41Config:
     damp: float = 0.01
     act_order: bool = True
     refine_passes: int = 2
+    post_gptq_col_scale: bool = True
     use_sensitivity: bool = True
     qad: bool = True
     qad_steps: int = 200
@@ -304,14 +313,16 @@ def quantize_and_export_v4(
     dst: Path,
     target_bpw: float = 3.5,
     calib_path: Path | None = None,
-    calib_seqs: int = 16,
-    seq_len: int = 512,
+    calib_seqs: int = DEFAULT_CALIB_SEQS,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    allow_short_calib: bool = False,
     codebook: str = "gauss_lm",
     bits: tuple[int, ...] | None = None,
     smooth: float = 0.0,
     damp: float = 0.01,
     act_order: bool = True,
     refine_passes: int = 2,
+    post_gptq_col_scale: bool = True,
     use_sensitivity: bool = True,
     qad: bool = False,
     qad_steps: int = 200,
@@ -347,6 +358,16 @@ def quantize_and_export_v4(
     t0 = time.time()
     src = Path(src)
     dst = Path(dst)
+    is_moe = False
+    cfg_path = src / "config.json"
+    if cfg_path.is_file():
+        is_moe = is_moe_model(json.loads(cfg_path.read_text()))
+    if calib_path is not None:
+        validate_calib_budget(
+            calib_seqs * seq_len,
+            is_moe=is_moe,
+            allow_short_calib=allow_short_calib,
+        )
     dst.mkdir(parents=True, exist_ok=True)
     if bits is None:
         bits = default_bits_v4(target_bpw)
@@ -392,6 +413,11 @@ def quantize_and_export_v4(
     if calib_path is not None:
         calib_ids = _load_token_windows(Path(calib_path), tok, calib_seqs, seq_len)
         calib_tokens = int(calib_ids.numel())
+        validate_calib_budget(
+            calib_tokens,
+            is_moe=is_moe,
+            allow_short_calib=allow_short_calib,
+        )
         print(f"collecting Hessians over {calib_seqs}x{seq_len} tokens...", flush=True)
         hess_stats, name_to_gid = _collect_hessians(model, elig, calib_ids)
 
@@ -500,40 +526,101 @@ def quantize_and_export_v4(
     tot_qbytes = 0
     modeled_sum = 0.0
 
-    for mod_name, _mod in elig:
-        w_rot, cs16, d, u, perm, hs_ref = prepared[mod_name]
-        r, k = w_rot.shape
-        picks = alloc.picks[mod_name]
-        row_nbits = torch.tensor([bits[i] for i in picks.tolist()], dtype=torch.uint8)
-        pieces = []
-        for ci, nb in enumerate(bits):
-            rows = (picks == ci).nonzero().flatten()
-            if rows.numel() == 0:
-                continue
-            enc = (
-                encode_rows_v4_gptq(
-                    w_rot[rows],
-                    d,
-                    u,
-                    nb,
-                    codebook,
-                    perm=perm,
-                    refine_passes=refine_passes,
-                    hs=hs_ref,
-                )
-                if use_gptq
-                else encode_rows_v4(w_rot[rows], d, nb, codebook)
-            )
-            pieces.append((rows, enc.codes, enc.row_scale))
-            nb_counts[nb] += int(rows.numel())
-        qt = assemble_v4(
-            pieces, row_nbits=row_nbits, k=k, codebook=codebook, col_scale=cs16
-        )
+    def _record_qt(mod_name: str, qt: HI2V4Tensor) -> None:
+        nonlocal tot_rows, tot_weights, tot_qbytes, modeled_sum
+        r_m, k_m = qt.shape
         quant_by_ckpt[mod_to_ckpt[mod_name]] = qt
-        tot_rows += r
-        tot_weights += r * k
+        tot_rows += r_m
+        tot_weights += r_m * k_m
         tot_qbytes += tensor_nbytes_v4(qt)
-        modeled_sum += tensor_bpw_v4(qt) * (r * k)
+        modeled_sum += tensor_bpw_v4(qt) * (r_m * k_m)
+
+    if use_gptq:
+        assert hess_stats is not None
+        grouped: dict[
+            tuple[str, bytes | None, int], list[tuple[str, torch.nn.Linear]]
+        ] = {}
+        for mod_name, mod in elig:
+            w_rot_m, cs16_m = prepared[mod_name][0], prepared[mod_name][1]
+            cs_key = None if cs16_m is None else cs16_m.numpy().tobytes()
+            grouped.setdefault(
+                (name_to_gid[mod_name], cs_key, w_rot_m.shape[1]), []
+            ).append((mod_name, mod))
+
+        for group_items in grouped.values():
+            first_name = group_items[0][0]
+            w0, cs16, d, u, perm, hs_ref = prepared[first_name]
+            assert u is not None
+            k = w0.shape[1]
+            w_cat = torch.cat([prepared[m][0] for m, _ in group_items], dim=0)
+            nb_list = [
+                torch.tensor(
+                    [bits[i] for i in alloc.picks[m].tolist()], dtype=torch.uint8
+                )
+                for m, _ in group_items
+            ]
+            nb_cat = torch.cat(nb_list, dim=0)
+            enc = encode_rows_v4_gptq_mixed(
+                w_cat,
+                d,
+                u,
+                nb_cat,
+                codebook=codebook,
+                perm=perm,
+                refine_passes=refine_passes,
+                hs=hs_ref,
+            )
+            row_off = 0
+            for (mod_name, mod), row_nbits in zip(group_items, nb_list):
+                r_m = row_nbits.numel()
+                c_part = enc.codes[row_off : row_off + r_m]
+                sc_part = enc.row_scale[row_off : row_off + r_m]
+                row_off += r_m
+                cs_out = cs16
+                if post_gptq_col_scale and not is_moe_w13_name(mod_name):
+                    cs_out = fit_post_gptq_col_scale_v4(
+                        mod.weight.detach(),
+                        c_part,
+                        sc_part,
+                        row_nbits,
+                        hess_stats[mod_name].mean(),
+                        codebook=codebook,
+                        col_scale=cs16,
+                    )
+                pieces = []
+                for nb in sorted(set(row_nbits.tolist())):
+                    rows = (row_nbits == nb).nonzero().flatten()
+                    rows_d = rows.to(c_part.device)
+                    pieces.append((rows, c_part[rows_d], sc_part[rows_d]))
+                    nb_counts[nb] += int(rows.numel())
+                qt = assemble_v4(
+                    pieces,
+                    row_nbits=row_nbits,
+                    k=k,
+                    codebook=codebook,
+                    col_scale=cs_out,
+                )
+                _record_qt(mod_name, qt)
+    else:
+        for mod_name, _mod in elig:
+            w_rot, cs16, d, _u, _perm, _hs_ref = prepared[mod_name]
+            r, k = w_rot.shape
+            picks = alloc.picks[mod_name]
+            row_nbits = torch.tensor(
+                [bits[i] for i in picks.tolist()], dtype=torch.uint8
+            )
+            pieces = []
+            for ci, nb in enumerate(bits):
+                rows = (picks == ci).nonzero().flatten()
+                if rows.numel() == 0:
+                    continue
+                enc = encode_rows_v4(w_rot[rows], d, nb, codebook)
+                pieces.append((rows, enc.codes, enc.row_scale))
+                nb_counts[nb] += int(rows.numel())
+            qt = assemble_v4(
+                pieces, row_nbits=row_nbits, k=k, codebook=codebook, col_scale=cs16
+            )
+            _record_qt(mod_name, qt)
 
     # Free PTQ staging before optional QAD and output serialization.
     del prepared, factors, hess_stats
@@ -702,6 +789,7 @@ def quantize_and_export_v4(
         "smooth": smooth,
         "act_order": act_order,
         "refine_passes": refine_passes,
+        "post_gptq_col_scale": bool(post_gptq_col_scale and use_gptq),
         "use_sensitivity": use_sensitivity,
         "target_bpw": target_bpw,
         "rounding": "gptq" if use_gptq else "nearest",
@@ -726,6 +814,7 @@ def quantize_and_export_v4(
         "modified_dense_tensors": sorted(dense_updates),
         "total_linear_weights": tot_weights,
         "calib_tokens": calib_tokens,
+        "allow_short_calib": bool(allow_short_calib),
         "modeled_bpw": modeled_sum / tot_weights,
         "actual_quant_bytes": tot_qbytes,
         "actual_quant_bpw": (tot_qbytes * 8.0) / tot_weights,
@@ -760,8 +849,9 @@ def quantize_v41(
     *,
     config: V41Config | None = None,
     calib_path: Path | None = None,
-    calib_seqs: int = 16,
-    seq_len: int = 512,
+    calib_seqs: int = DEFAULT_CALIB_SEQS,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    allow_short_calib: bool = False,
     eval_path: Path | None = None,
     eval_seqs: int = 8,
     device: str = "cpu",
@@ -778,12 +868,14 @@ def quantize_v41(
         calib_path=calib_path,
         calib_seqs=calib_seqs,
         seq_len=seq_len,
+        allow_short_calib=allow_short_calib,
         codebook=cfg.codebook,
         bits=cfg.bits,
         smooth=cfg.smooth,
         damp=cfg.damp,
         act_order=cfg.act_order,
         refine_passes=cfg.refine_passes,
+        post_gptq_col_scale=cfg.post_gptq_col_scale,
         use_sensitivity=cfg.use_sensitivity,
         qad=cfg.qad and calib_path is not None,
         qad_steps=cfg.qad_steps,
@@ -1327,15 +1419,21 @@ def main() -> None:
     ap.add_argument("--dst", type=Path, required=True)
     ap.add_argument("--target-bpw", type=float, default=3.5)
     ap.add_argument("--calib", type=Path, default=None)
-    ap.add_argument("--calib-seqs", type=int, default=16)
+    ap.add_argument("--calib-seqs", type=int, default=DEFAULT_CALIB_SEQS)
     ap.add_argument("--eval", type=Path, default=None)
     ap.add_argument("--eval-seqs", type=int, default=8)
-    ap.add_argument("--seq-len", type=int, default=512)
+    ap.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    ap.add_argument("--allow-short-calib", action="store_true", default=False)
     ap.add_argument(
         "--codebook", choices=("gauss_lm", "uniform_sym"), default="gauss_lm"
     )
     ap.add_argument("--smooth", type=float, default=0.0)
     ap.add_argument("--damp", type=float, default=0.01)
+    ap.add_argument(
+        "--post-gptq-col-scale",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     args = ap.parse_args()
 
     rep = quantize_and_export_v4(
@@ -1345,9 +1443,11 @@ def main() -> None:
         calib_path=args.calib,
         calib_seqs=args.calib_seqs,
         seq_len=args.seq_len,
+        allow_short_calib=args.allow_short_calib,
         codebook=args.codebook,
         smooth=args.smooth,
         damp=args.damp,
+        post_gptq_col_scale=args.post_gptq_col_scale,
         eval_path=args.eval,
         eval_seqs=args.eval_seqs,
     )

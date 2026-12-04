@@ -145,6 +145,7 @@ def test_calib_json_is_top_level_and_distinct_outputs_work(
         documents,
         "--tokens",
         "10000",
+        "--allow-short-calib",
         "--holdout",
         held,
         "--holdout-tokens",
@@ -243,7 +244,9 @@ def test_calibration_ancestor_collision_fails_before_reading_source(tmp_path):
 
 def test_plain_mode_keeps_result_fields_and_readable_errors(tmp_path, documents):
     out = tmp_path / "plain.txt"
-    proc = _cli("calib", out, documents, "--tokens", "100", no_torch=True)
+    proc = _cli(
+        "calib", out, documents, "--tokens", "100", "--allow-short-calib", no_torch=True
+    )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["tokens"] > 0
     failure = _cli("calib", out, documents, "--holdout", out, no_torch=True)
@@ -274,7 +277,7 @@ try:
             raise ValueError('expected boundary failure')
 except ValueError:
     pass
-raise SystemExit(main(['calib', sys.argv[1], sys.argv[2], '--tokens', '10', '--json']))
+raise SystemExit(main(['calib', sys.argv[1], sys.argv[2], '--tokens', '10', '--allow-short-calib', '--json']))
 """
     proc = subprocess.run(
         [
@@ -349,6 +352,7 @@ def test_explicit_chat_template_and_tokenizer_really_prepare_text(
         source,
         "--tokens",
         "1000",
+        "--allow-short-calib",
         "--tokenizer",
         tokenizer_path,
         *flags,
@@ -376,6 +380,7 @@ def test_explicit_chat_template_and_tokenizer_really_prepare_text(
             source,
             "--tokens",
             "1000",
+            "--allow-short-calib",
             "--tokenizer",
             tokenizer_path,
             "--json",
@@ -547,6 +552,7 @@ def test_calibrated_cli_runs_qad_by_default_and_honors_no_qad(
             "2",
             "--seq-len",
             "16",
+            "--allow-short-calib",
             "--qad-steps",
             "4",
             "--qad-batch",
@@ -566,3 +572,93 @@ def test_calibrated_cli_runs_qad_by_default_and_honors_no_qad(
     else:
         assert report["quantization_config"]["qad"] is True
         assert report["qad"]["enabled"] is True
+
+
+def test_cli_quantize_help_and_calib_floor_refuses_32k_and_marks_quick_not_recommended(
+    cli_model, tmp_path, documents
+):
+    help_proc = _cli("quantize", "--help", no_torch=True)
+    assert help_proc.returncode == 0
+    assert "128" in help_proc.stdout
+    assert "2048" in help_proc.stdout
+    assert "--allow-short-calib" in help_proc.stdout
+    assert "NOT recommended" in help_proc.stdout
+
+    # `hi2 calib` refuses <= 32k unless --allow-short-calib is supplied.
+    refused = _result(
+        _cli(
+            "calib",
+            tmp_path / "short.txt",
+            documents,
+            "--tokens",
+            "32768",
+            "--json",
+            no_torch=True,
+        ),
+        status="error",
+        code=2,
+    )
+    assert refused["error"]["type"] == "ValueError"
+    assert "32k" in refused["error"]["message"]
+    assert "NOT recommended" in refused["error"]["message"]
+
+    allowed_proc = _cli(
+        "calib",
+        tmp_path / "short.txt",
+        documents,
+        "--tokens",
+        "1000",
+        "--allow-short-calib",
+        "--json",
+        no_torch=True,
+    )
+    allowed = _result(allowed_proc)
+    assert allowed["mixed_domain"] is False
+    assert allowed["source_count"] == 1
+    assert "single-source calibration input" in allowed_proc.stderr
+
+    # `hi2 quantize --dry-run` refuses 16x2048 = 32,768 tokens by default.
+    cal = tmp_path / "cal.txt"
+    cal.write_text(" ".join(f"word{i % 20}" for i in range(128)))
+    q_refused = _result(
+        _cli(
+            "quantize",
+            cli_model,
+            tmp_path / "qout",
+            "--calib",
+            cal,
+            "--calib-seqs",
+            "16",
+            "--seq-len",
+            "2048",
+            "--devices",
+            "cpu",
+            "--dry-run",
+            "--json",
+        ),
+        status="error",
+        code=2,
+    )
+    assert q_refused["error"]["type"] == "ValueError"
+    assert "32,768" in q_refused["error"]["message"]
+
+    q_allowed_proc = _cli(
+        "quantize",
+        cli_model,
+        tmp_path / "qout",
+        "--calib",
+        cal,
+        "--calib-seqs",
+        "16",
+        "--seq-len",
+        "2048",
+        "--allow-short-calib",
+        "--devices",
+        "cpu",
+        "--dry-run",
+        "--json",
+    )
+    q_allowed = _result(q_allowed_proc)
+    assert q_allowed["allow_short_calib"] is True
+    assert q_allowed["calib_tokens_requested"] == 32768
+    assert "NOT recommended" in q_allowed_proc.stderr

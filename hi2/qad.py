@@ -28,6 +28,7 @@ import copy
 import math
 import os
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from functools import partial
 
@@ -132,9 +133,11 @@ FINAL_FIELDS = {f for f in QadConfig.__dataclass_fields__ if f.startswith("final
 
 
 # Chosen on Qwen3.5-0.8B at 3.0 bpw (docs/qad.md); everything else default.
-# fast = half the steps spent where layers still gain, with early stopping (better than a
-# uniform 100 steps at the same time); no reduced budget stayed within noise of default.
+# WARNING: "fast" is NOT recommended for production checkpoints (reduced step
+# budget, aggressive early stopping, and no final logit-KL; regressed 27B mix
+# KLD by +36% and tool-calling by 32 points). Use "default" or "thorough".
 FINAL_KL_STEPS = 200  # the Qwen3.5-4B study value (docs/lowbit.md)
+NOT_RECOMMENDED_PRESETS = frozenset({"fast"})
 PRESETS: dict[str, dict] = {
     "fast": dict(budget=0.5, min_gain=0.01, min_steps=75, eval_every=50),
     "default": dict(final_kl=FINAL_KL_STEPS),
@@ -143,8 +146,17 @@ PRESETS: dict[str, dict] = {
 
 
 def make_config(preset: str = "default", overrides: dict | None = None) -> QadConfig:
+    """Build a :class:`QadConfig` from ``preset`` (``'fast'`` is NOT recommended for production)."""
     if preset not in PRESETS:
         raise SystemExit(f"unknown QAD preset {preset!r} (choose {list(PRESETS)})")
+    if preset in NOT_RECOMMENDED_PRESETS:
+        warnings.warn(
+            "QAD preset 'fast' is NOT recommended for production HI2 checkpoints "
+            "(reduced step budget, aggressive early stopping, and no final logit-KL). "
+            "Use 'default' or 'thorough' instead.",
+            UserWarning,
+            stacklevel=2,
+        )
     qc = QadConfig(**PRESETS[preset])
     for k, v in (overrides or {}).items():
         if v is None:

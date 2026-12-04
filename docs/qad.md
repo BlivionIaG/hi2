@@ -126,7 +126,7 @@ Three independent switches, all on the command line of `hi2 quantize`:
 
 | mode | steps per layer | budget | early stop | sequences per layer | final logit-KL | 0.8B time | 0.8B docs/mix ppl ratio |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `fast` | at most 300, weighted by the gain the earlier layers showed | 0.5 | under 1 % per 50 steps (at least 75) | 256 | 0 (the 27B runs set 200) | 17 min | 1.085 / 1.330 |
+| `fast` *(NOT recommended for production)* | at most 300, weighted by the gain the earlier layers showed | 0.5 | under 1 % per 50 steps (at least 75) | 256 | 0 (the 27B runs set 200) | 17 min | 1.085 / 1.330 |
 | `default` | 300 | 1.0 | none | 256 | 200 | 41 min | 1.061 / 1.286 |
 | `thorough` | 600 | 1.0 | none | 512 (batch 8) | 200 | 141 min | 1.047 / 1.267 |
 
@@ -280,7 +280,7 @@ The current scorer forces `enable_thinking=false`; reference generation must mat
 | situation | mode |
 | --- | --- |
 | 4B or smaller, quality first | `default` (41 min at the 0.8B, 3.1 h at the 4B): 2.4x the time of `fast` for a third less error on the mix text |
-| 4B or smaller, a checkpoint in minutes | `fast` |
+| 4B or smaller, a quick bring-up smoke *(NOT recommended for production)* | `fast` |
 | the last percent at the 0.8B, time no object | `thorough` (141 min): about 1.5 % more than `default` |
 | 27B, quality first | **`default` + the final phase** (about 12 h with PTQ on four V620s): docs KLD 0.0593 and mix KLD 0.1837 against PTQ's 0.0975 / 0.2171. The final phase is what makes the QAD pay; `fast` without it is 36 % worse than PTQ on the mix |
 | 27B, no time for QAD | PTQ (3.012 bpw, the same file size) |
@@ -289,7 +289,7 @@ The current scorer forces `enable_thinking=false`; reference generation must mat
 **The recipe the next runs use**: `default` with float32 buffers and float32 math, plus the
 final logit-KL phase (`--qad-final-kl 200`). The half-precision math stays in the code
 (`--qad-dtype float16`) with its measurement attached, because it is 1.43x faster and does not
-learn on this hardware. `fast` is for a checkpoint in minutes, not for a quality target.
+learn on this hardware. `fast` is **NOT recommended for production checkpoints** (it regressed 27B mix KLD by +36 % and tool calls by 32 points) and is reserved strictly for quick debugging/bring-up.
 
 ## Step time
 

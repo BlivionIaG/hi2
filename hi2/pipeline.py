@@ -7,6 +7,7 @@ from pathlib import Path
 
 import regex as re
 
+from .calib import DEFAULT_CALIB_SEQS, DEFAULT_SEQ_LEN, min_calib_tokens
 from .checkpoint import DEFAULT_EXCLUDE, is_eligible, open_source, source_map
 from .export_v4 import default_bits_v4, quantize_and_export_v4
 from .format_v4 import FORMAT_VERSION_V41
@@ -38,10 +39,12 @@ class RunConfig:
     damp: float = 0.01
     act_order: bool = True
     refine_passes: int = 2
+    post_gptq_col_scale: bool = True
     use_sensitivity: bool = True
     calib: Path | list[Path] | None = None
-    calib_seqs: int = 16
-    seq_len: int = 512
+    calib_seqs: int = DEFAULT_CALIB_SEQS
+    seq_len: int = DEFAULT_SEQ_LEN
+    allow_short_calib: bool = False
     qad: bool = True
     qad_mode: str = "auto"
     qad_layers: str | None = None
@@ -172,6 +175,10 @@ def plan(rc: RunConfig, log=print) -> dict:
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
     will_qad = bool(resolved.qad and calibrated)
+    is_moe = bool(
+        resolved._checkpoint_info.get("is_moe")
+        or resolved._input_facts.get("fused_expert_tensors", 0) > 0
+    )
     phases = [
         "preflight",
         "ptq",
@@ -192,7 +199,13 @@ def plan(rc: RunConfig, log=print) -> dict:
         "target_bpw": resolved.target_bpw,
         "bits": bits,
         "rounding": "gptq" if calibrated else "nearest",
+        "post_gptq_col_scale": bool(resolved.post_gptq_col_scale and calibrated),
         "calibrated": calibrated,
+        "calib_tokens_requested": (
+            resolved.calib_seqs * resolved.seq_len if calibrated else 0
+        ),
+        "min_calib_tokens": min_calib_tokens(is_moe=is_moe) if calibrated else 0,
+        "allow_short_calib": resolved.allow_short_calib,
         "qad": will_qad,
         "devices": list(resolved.devices),
         "layers": resolved._checkpoint_info.get("layers"),
@@ -268,12 +281,14 @@ def run(rc: RunConfig, log=print) -> dict:
                 calib_path=calib_file,
                 calib_seqs=resolved.calib_seqs,
                 seq_len=resolved.seq_len,
+                allow_short_calib=resolved.allow_short_calib,
                 codebook=resolved.codebook,
                 bits=bits,
                 smooth=resolved.smooth,
                 damp=resolved.damp,
                 act_order=resolved.act_order,
                 refine_passes=resolved.refine_passes,
+                post_gptq_col_scale=resolved.post_gptq_col_scale,
                 moe_layout=moe_layout,
                 expert_min_tokens=resolved.expert_min_tokens,
                 max_shard_mb=resolved.max_shard_mb,
@@ -305,12 +320,14 @@ def run(rc: RunConfig, log=print) -> dict:
                 calib_path=calib_file,
                 calib_seqs=resolved.calib_seqs,
                 seq_len=resolved.seq_len,
+                allow_short_calib=resolved.allow_short_calib,
                 codebook=resolved.codebook,
                 bits=bits,
                 smooth=resolved.smooth,
                 damp=resolved.damp,
                 act_order=resolved.act_order,
                 refine_passes=resolved.refine_passes,
+                post_gptq_col_scale=resolved.post_gptq_col_scale,
                 use_sensitivity=resolved.use_sensitivity,
                 qad=bool(resolved.qad and calib_file is not None),
                 qad_steps=resolved.qad_steps,

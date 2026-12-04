@@ -25,7 +25,7 @@ import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,12 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from .calib import (
+    DEFAULT_CALIB_SEQS,
+    DEFAULT_SEQ_LEN,
+    is_moe_model,
+    validate_calib_budget,
+)
 from .checkpoint import (
     DEFAULT_EXCLUDE,
     _read_json,
@@ -49,8 +55,10 @@ from .encode_v4 import (
     TensorTableV4,
     allocate_global_v4,
     encode_rows_v4,
-    encode_rows_v4_gptq,
     encode_rows_v4_gptq_batched,
+    encode_rows_v4_gptq_mixed,
+    fit_post_gptq_col_scale_v4,
+    is_moe_w13_name,
     transform_sigma_v4,
 )
 from .executor import Executor, activate
@@ -375,6 +383,7 @@ def _compute_run_fingerprint(
     damp: float,
     act_order: bool,
     refine_passes: int,
+    post_gptq_col_scale: bool = True,
     calib_tokens: int,
     expert_min_tokens: int,
     moe_layout: str,
@@ -391,6 +400,7 @@ def _compute_run_fingerprint(
         "damp": damp,
         "act_order": act_order,
         "refine_passes": refine_passes,
+        "post_gptq_col_scale": bool(post_gptq_col_scale),
         "calib_tokens": calib_tokens,
         "expert_min_tokens": expert_min_tokens,
         "moe_layout": moe_layout,
@@ -981,6 +991,7 @@ def _encode_layer_worker(
     damp: float,
     act_order: bool,
     refine_passes: int,
+    post_gptq_col_scale: bool = True,
     moe_layout: str,
     calibrated: bool,
     dev: torch.device,
@@ -1063,31 +1074,54 @@ def _encode_layer_worker(
         w_rot = rot_1d(wf)
         row_nbits = torch.tensor([bits[i] for i in picks.tolist()], dtype=torch.uint8)
         pieces = []
-        for ci, nb in enumerate(bits):
-            rows = (picks == ci).nonzero().flatten()
-            if rows.numel() == 0:
-                continue
-            enc = (
-                encode_rows_v4_gptq(
-                    w_rot[rows],
-                    d,
-                    u,
-                    nb,
-                    codebook,
-                    perm=perm,
-                    refine_passes=refine_passes,
-                    hs=hs_ref,
-                )
-                if u is not None
-                else encode_rows_v4(w_rot[rows], d, nb, codebook)
+        cs_out = cs16
+        if u is not None:
+            enc = encode_rows_v4_gptq_mixed(
+                w_rot,
+                d,
+                u,
+                row_nbits,
+                codebook=codebook,
+                perm=perm,
+                refine_passes=refine_passes,
+                hs=hs_ref,
             )
-            pieces.append((rows, enc.codes, enc.row_scale))
+            if (
+                post_gptq_col_scale
+                and not is_moe_w13_name(lname)
+                and (lead := leader_map.get(lname)) is not None
+                and lead in sigma_blob
+            ):
+                sig_raw = stager.to_device(
+                    _unpack_upper_tri(sigma_blob[lead]), dev, torch.float32
+                )
+                cs_out = fit_post_gptq_col_scale_v4(
+                    w,
+                    enc.codes,
+                    enc.row_scale,
+                    row_nbits,
+                    sig_raw,
+                    codebook=codebook,
+                    col_scale=cs16,
+                )
+                del sig_raw
+            for nb in sorted(set(row_nbits.tolist())):
+                rows = (row_nbits == nb).nonzero().flatten()
+                rows_d = rows.to(enc.codes.device)
+                pieces.append((rows, enc.codes[rows_d], enc.row_scale[rows_d]))
+        else:
+            for ci, nb in enumerate(bits):
+                rows = (picks == ci).nonzero().flatten()
+                if rows.numel() == 0:
+                    continue
+                enc = encode_rows_v4(w_rot[rows], d, nb, codebook)
+                pieces.append((rows, enc.codes, enc.row_scale))
         return assemble_v4(
             pieces,
             row_nbits=row_nbits,
             k=k,
             codebook=codebook,
-            col_scale=cs16,
+            col_scale=cs_out,
             stager=stager,
         )
 
@@ -1120,12 +1154,155 @@ def _encode_layer_worker(
                 f = files[sh] = es.enter_context(open_source(src, sh))
             return f
 
-        for entry in dense_entries:
-            lname = (
-                entry.ckpt_key
-                if entry.ckpt_key.endswith(".weight")
-                else f"{entry.ckpt_key}.weight"
-            )
+        if calibrated:
+            dense_groups: dict[
+                tuple[str, bytes | None, int], list[tuple[_SourceEntry, str]]
+            ] = {}
+            dense_ungrouped: list[tuple[_SourceEntry, str]] = []
+            for entry in dense_entries:
+                lname = (
+                    entry.ckpt_key
+                    if entry.ckpt_key.endswith(".weight")
+                    else f"{entry.ckpt_key}.weight"
+                )
+                if lname in leader_map:
+                    cs16_e = col_scales.get(lname)
+                    cs_key = None if cs16_e is None else cs16_e.cpu().numpy().tobytes()
+                    dense_groups.setdefault(
+                        (leader_map[lname], cs_key, entry.shape[1]), []
+                    ).append((entry, lname))
+                else:
+                    dense_ungrouped.append((entry, lname))
+
+            for group_items in dense_groups.values():
+                if len(group_items) == 1:
+                    entry, lname = group_items[0]
+                    w = (
+                        get_f(entry.shard)
+                        .get_tensor(entry.ckpt_key)
+                        .to(dev, torch.float32)
+                    )
+                    qt = encode_single(
+                        w, picks_map[lname], lname, col_scales.get(lname)
+                    )
+                    record_qt(qt)
+                    base = entry.ckpt_key.removesuffix(".weight")
+                    layer_tensors.update(to_tensors_v4(qt, base))
+                    del w
+                    continue
+
+                first_entry, first_lname = group_items[0]
+                cs16 = col_scales.get(first_lname)
+                k_dim = first_entry.shape[1]
+                d, u, perm, hs_ref = get_factor(first_lname, k_dim, cs16)
+                if u is None:
+                    for entry, lname in group_items:
+                        w = (
+                            get_f(entry.shard)
+                            .get_tensor(entry.ckpt_key)
+                            .to(dev, torch.float32)
+                        )
+                        qt = encode_single(w, picks_map[lname], lname, cs16)
+                        record_qt(qt)
+                        base = entry.ckpt_key.removesuffix(".weight")
+                        layer_tensors.update(to_tensors_v4(qt, base))
+                        del w
+                    continue
+
+                w_raw_list: list[torch.Tensor] = []
+                w_rot_list: list[torch.Tensor] = []
+                nb_list: list[torch.Tensor] = []
+                cs_dev = cs16.to(dev, torch.float32) if cs16 is not None else None
+                for entry, lname in group_items:
+                    w = (
+                        get_f(entry.shard)
+                        .get_tensor(entry.ckpt_key)
+                        .to(dev, torch.float32)
+                    )
+                    wf = w * cs_dev if cs_dev is not None else w
+                    w_raw_list.append(w)
+                    w_rot_list.append(rot_1d(wf))
+                    nb_list.append(
+                        torch.tensor(
+                            [bits[i] for i in picks_map[lname].tolist()],
+                            dtype=torch.uint8,
+                        )
+                    )
+                enc = encode_rows_v4_gptq_mixed(
+                    torch.cat(w_rot_list, dim=0),
+                    d,
+                    u,
+                    torch.cat(nb_list, dim=0),
+                    codebook=codebook,
+                    perm=perm,
+                    refine_passes=refine_passes,
+                    hs=hs_ref,
+                )
+                del w_rot_list, cs_dev
+                lead = leader_map[first_lname]
+                sig_raw = (
+                    stager.to_device(
+                        _unpack_upper_tri(sigma_blob[lead]), dev, torch.float32
+                    )
+                    if (
+                        post_gptq_col_scale
+                        and lead in sigma_blob
+                        and any(not is_moe_w13_name(ln) for _, ln in group_items)
+                    )
+                    else None
+                )
+                row_off = 0
+                for (entry, lname), w, row_nbits in zip(
+                    group_items, w_raw_list, nb_list
+                ):
+                    r_m = row_nbits.numel()
+                    c_part = enc.codes[row_off : row_off + r_m]
+                    sc_part = enc.row_scale[row_off : row_off + r_m]
+                    row_off += r_m
+                    cs_out = cs16
+                    if (
+                        sig_raw is not None
+                        and post_gptq_col_scale
+                        and not is_moe_w13_name(lname)
+                    ):
+                        cs_out = fit_post_gptq_col_scale_v4(
+                            w,
+                            c_part,
+                            sc_part,
+                            row_nbits,
+                            sig_raw,
+                            codebook=codebook,
+                            col_scale=cs16,
+                        )
+                    pieces = []
+                    for nb in sorted(set(row_nbits.tolist())):
+                        rows = (row_nbits == nb).nonzero().flatten()
+                        rows_d = rows.to(c_part.device)
+                        pieces.append((rows, c_part[rows_d], sc_part[rows_d]))
+                    qt = assemble_v4(
+                        pieces,
+                        row_nbits=row_nbits,
+                        k=k_dim,
+                        codebook=codebook,
+                        col_scale=cs_out,
+                        stager=stager,
+                    )
+                    record_qt(qt)
+                    base = entry.ckpt_key.removesuffix(".weight")
+                    layer_tensors.update(to_tensors_v4(qt, base))
+                del sig_raw, w_raw_list, enc
+        else:
+            dense_ungrouped = [
+                (
+                    entry,
+                    entry.ckpt_key
+                    if entry.ckpt_key.endswith(".weight")
+                    else f"{entry.ckpt_key}.weight",
+                )
+                for entry in dense_entries
+            ]
+
+        for entry, lname in dense_ungrouped:
             w = get_f(entry.shard).get_tensor(entry.ckpt_key).to(dev, torch.float32)
             qt = encode_single(w, picks_map[lname], lname, col_scales.get(lname))
             record_qt(qt)
@@ -1313,9 +1490,32 @@ def _encode_layer_worker(
                                     else None,
                                 )
                                 for idx_l, e in enumerate(range(e0, e1)):
+                                    dname = f"{pre}.{e}.down_proj.weight"
                                     nb_p = nb_list[idx_l].cpu()
                                     c_p = enc_b.codes[idx_l]
                                     s_p = enc_b.row_scale[idx_l]
+                                    cs_out = cs_list[idx_l]
+                                    lead = leader_map.get(dname)
+                                    if (
+                                        post_gptq_col_scale
+                                        and lead is not None
+                                        and lead in sigma_blob
+                                    ):
+                                        sig_raw = stager.to_device(
+                                            _unpack_upper_tri(sigma_blob[lead]),
+                                            dev,
+                                            torch.float32,
+                                        )
+                                        cs_out = fit_post_gptq_col_scale_v4(
+                                            w_blk[idx_l],
+                                            c_p,
+                                            s_p,
+                                            nb_p,
+                                            sig_raw,
+                                            codebook=codebook,
+                                            col_scale=cs_out,
+                                        )
+                                        del sig_raw
                                     pieces = []
                                     for nb_val in sorted(set(nb_p.tolist())):
                                         rows = (nb_p == nb_val).nonzero().flatten()
@@ -1326,7 +1526,7 @@ def _encode_layer_worker(
                                         row_nbits=nb_p,
                                         k=k,
                                         codebook=codebook,
-                                        col_scale=cs_list[idx_l],
+                                        col_scale=cs_out,
                                         stager=stager,
                                     )
                                     record_qt(qt)
@@ -1354,6 +1554,17 @@ def _encode_layer_worker(
                                 record_qt(qt)
                                 members_dn[e].append(qt)
                         del w_blk
+
+                    if any(
+                        p.col_scale is not None for parts in members_dn for p in parts
+                    ):
+                        for parts in members_dn:
+                            for pi, qt in enumerate(parts):
+                                if qt.col_scale is None:
+                                    parts[pi] = replace(
+                                        qt,
+                                        col_scale=torch.ones(k, dtype=torch.float16),
+                                    )
 
                     if moe_layout == "stacked":
                         groups_used.add("down")
@@ -1972,14 +2183,16 @@ def quantize_streaming_v4(
     target_bpw: float = 3.5,
     calib_path: Path | None = None,
     calib_ids: torch.Tensor | None = None,
-    calib_seqs: int = 16,
-    seq_len: int = 512,
+    calib_seqs: int = DEFAULT_CALIB_SEQS,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    allow_short_calib: bool = False,
     codebook: str = "gauss_lm",
     bits: tuple[int, ...] | None = None,
     smooth: float = 0.0,
     damp: float = 0.01,
     act_order: bool = True,
     refine_passes: int = 2,
+    post_gptq_col_scale: bool = True,
     moe_layout: str = "stacked",
     expert_min_tokens: int = 128,
     max_shard_mb: int = 4096,
@@ -2035,6 +2248,20 @@ def quantize_streaming_v4(
     if not dense_entries and not fused_entries:
         raise ValueError(f"{src}: no eligible linear or fused 3-D expert weights found")
 
+    is_moe = bool(fused_entries) or is_moe_model(read_config_dict(src))
+    if calib_ids is not None:
+        validate_calib_budget(
+            int(calib_ids.numel()),
+            is_moe=is_moe,
+            allow_short_calib=allow_short_calib,
+        )
+    elif calib_path is not None:
+        validate_calib_budget(
+            calib_seqs * seq_len,
+            is_moe=is_moe,
+            allow_short_calib=allow_short_calib,
+        )
+
     dev_spec = ",".join(devices) if devices else "cpu"
     ex = Executor(dev_spec)
 
@@ -2046,6 +2273,12 @@ def quantize_streaming_v4(
 
     calibrated = calib_ids is not None
     calib_tokens = int(calib_ids.numel()) if calib_ids is not None else 0
+    if calibrated:
+        validate_calib_budget(
+            calib_tokens,
+            is_moe=is_moe,
+            allow_short_calib=allow_short_calib,
+        )
     fp = _compute_run_fingerprint(
         src=src,
         target_bpw=target_bpw,
@@ -2055,6 +2288,7 @@ def quantize_streaming_v4(
         damp=damp,
         act_order=act_order,
         refine_passes=refine_passes,
+        post_gptq_col_scale=post_gptq_col_scale,
         calib_tokens=calib_tokens,
         expert_min_tokens=expert_min_tokens,
         moe_layout=moe_layout,
@@ -2128,6 +2362,7 @@ def quantize_streaming_v4(
                 damp=damp,
                 act_order=act_order,
                 refine_passes=refine_passes,
+                post_gptq_col_scale=post_gptq_col_scale,
                 moe_layout=moe_layout,
                 calibrated=calibrated,
                 dev=ex.primary,
@@ -2158,6 +2393,7 @@ def quantize_streaming_v4(
                     damp=damp,
                     act_order=act_order,
                     refine_passes=refine_passes,
+                    post_gptq_col_scale=post_gptq_col_scale,
                     moe_layout=moe_layout,
                     calibrated=calibrated,
                     dev=dev,
@@ -2173,8 +2409,12 @@ def quantize_streaming_v4(
                 for dev, bkt in zip(ex.devices, buckets)
                 if bkt
             ]
+            raw_metas: dict[str, dict[str, Any]] = {}
             for fut in futs:
-                layer_metas.update(fut.result())
+                raw_metas.update(fut.result())
+            for li in job_layers:
+                tag = f"layer_{li:03d}" if li is not None else "non_layer"
+                layer_metas[tag] = raw_metas[tag]
 
     qad_summary: dict[str, Any] | None = None
     if qad and calibrated:
@@ -2235,6 +2475,7 @@ def quantize_streaming_v4(
         "smooth": smooth,
         "act_order": act_order,
         "refine_passes": refine_passes,
+        "post_gptq_col_scale": bool(post_gptq_col_scale and calibrated),
         "target_bpw": target_bpw,
         "rounding": "gptq" if calibrated else "nearest",
         "qad": qad_summary is not None,
@@ -2282,6 +2523,7 @@ def quantize_streaming_v4(
         "non_quantized_tensors": non_quant_count,
         "total_linear_weights": q_weights,
         "calib_tokens": calib_tokens,
+        "allow_short_calib": bool(allow_short_calib),
         "calibration": cov_summary,
         "qad": qad_summary,
         "modeled_bpw": modeled_sum / max(q_weights, 1),

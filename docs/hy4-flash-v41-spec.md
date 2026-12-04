@@ -80,8 +80,8 @@ hi2 quantize \
   --moe-layout stacked \
   --expert-min-tokens 128 \
   --calib /path/to/calib_mix.jsonl \
-  --calib-seqs 64 \
-  --seq-len 512 \
+  --calib-seqs 256 \
+  --seq-len 2048 \
   --qad \
   --qad-mode ste \
   --qad-steps 100 \
@@ -89,6 +89,8 @@ hi2 quantize \
   --qad-val 8 \
   --devices cuda:0,cuda:1,cuda:2,cuda:3,cuda:4,cuda:5,cuda:6,cuda:7
 ```
+
+Note: `<= 32k` (`32,768`) calibration tokens are refused by HI2 spec (`MIN_CALIB_TOKENS_MOE = 131,072`); calibrating `512`-expert `Hy4-flash` at `32,768` tokens starved `26,025 / 62,976` (`41.3%`) expert tensors below `expert_min_tokens = 128`. Always prepare a mixed-domain `>= 524k`-token (`256 x 2048`) corpus with `hi2 calib`.
 
 ## 6. vLLM RDNA2 Serving Requirements (`opengfx1030/vllm-rdna#252`)
 

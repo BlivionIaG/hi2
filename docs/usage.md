@@ -25,10 +25,15 @@ The command runs the HI2 v4.1 pipeline (`quant_method: "hi2"`, tensor prefix `hi
 3. Layer-wise v4.1 QAD (training fp32 latents, per-tensor codebooks `cb{2,3,4}`, and `col_scale`).
 
 Defaults: `--target-bpw 3.5`, `--codebook gauss_lm`, `--devices auto` (every visible
-GPU, else CPU), `--workdir OUT.work`, `--calib-seqs 16`, `--seq-len 512`,
-`--act-order`, `--refine-passes 2`, `--sensitivity`, `--qad`, `--qad-steps 200`,
-and `--verify`. Use `--no-qad` for PTQ only, or omit `--calib` for data-free
-nearest PTQ. Add `--dry-run` to inspect the resolved plan before execution.
+GPU, else CPU), `--workdir OUT.work`, `--calib-seqs 128`, `--seq-len 2048`
+(`262,144` tokens), `--act-order`, `--refine-passes 2`, `--sensitivity`, `--qad`,
+`--qad-steps 200`, and `--verify`. Calibrated runs refuse `<= 32k` tokens (hard
+floor: `65,536` dense, `131,072` MoE; `--allow-short-calib` is strictly for
+quick smoke tests and is **NOT recommended** for production checkpoints). Quick/fast
+shortcuts (`--no-qad` PTQ-only, data-free nearest PTQ without `--calib`, and
+QAD `fast` preset) are likewise **NOT recommended** for production quality; use
+mixed-domain calibration with QAD instead. Add `--dry-run` to inspect the resolved
+plan before execution.
 
 ## Commands
 
@@ -66,8 +71,12 @@ and distribution. None substitutes for native-runtime qualification. Use
 
 ## Calibration text
 
-Calibration needs `--calib-samples` sequences of `--seq-len` tokens. QAD needs more: 264
-sequences of 2048 tokens, which is 540 672 tokens. Use text from the domain of your model.
+Calibration defaults to `--calib-seqs 128` and `--seq-len 2048` (`262,144`
+tokens). Runs below **`65,536` tokens (dense)** or **`131,072` tokens (MoE)** —
+including `<= 32k` calibration runs — are refused by default (`--allow-short-calib`
+is reserved for non-conformant synthetic smoke tests). QAD default windows use
+`264 x 2048 = 540,672` tokens; high-expert MoEs (`>= 256` experts) should use at
+least `256 x 2048 = 524,288` tokens so rare experts clear `expert_min_tokens = 128`.
 
 The domain mix matters. A model calibrated only on documentation text had about 3 times the
 KLD on chat and tool-calling text. PTQ reads the first tokens of the file and QAD draws
@@ -84,7 +93,9 @@ hi2 calib calib.txt docs.txt:2 chat.jsonl:1 tools.json:1 --holdout heldout.txt \
 * `:WEIGHT` sets the share of each source (default 1). The tool interleaves the documents by
   token share. This mixes domains through the file; it does not guarantee exact
   proportions or every domain in each window.
-* `--tokens` sets the size (default 540 672). The tool warns when the sources are smaller.
+* `--tokens` sets the size (default 540 672). Budgets below 65 536 tokens are refused
+  unless `--allow-short-calib` is passed (for eval/tuning splits or smoke tests).
+  The tool warns when the sources are smaller or when only a single source is given.
 * `--tokenizer` counts real tokens. Without it, 4 characters count as one token.
 * `--holdout` writes a second text from documents that the calibration text does not contain
   (20 % of each source; `--holdout-share` changes this), with the same mix, up to
@@ -143,12 +154,13 @@ is not a guarantee of final checkpoint quality; always verify independently with
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `--calib` / `--calib-seqs` / `--seq-len` | `None` / `16` / `512` | Calibration text (comma-separated for multiple files), sequence count, and sequence length. Omitting `--calib` selects data-free nearest rounding. |
+| `--calib` / `--calib-seqs` / `--seq-len` | `None` / `128` / `2048` | Mixed-domain calibration text (comma-separated for multiple files), sequence count, and sequence length (`262,144` tokens default; `<64k` dense / `<128k` MoE refused unless `--allow-short-calib`). Omitting `--calib` runs quick data-free nearest rounding (**NOT recommended** for production). |
+| `--allow-short-calib` | `False` | Bypass the `64k` dense / `128k` MoE calibration floor (quick smoke tests only; **NOT recommended** / non-conformant). |
 | `--smooth` / `--damp` | `0.0` / `0.01` | Optional channel smoothing exponent (`0 = off`) and GPTQ Hessian damping. |
 | `--act-order` / `--no-act-order` | `True` | Round columns in descending Hessian-diagonal order. |
 | `--refine-passes N` | `2` | Post-GPTQ coordinate refinement sweeps over quantized codes. |
 | `--sensitivity` / `--no-sensitivity` | `True` | Weight row MSE tables by Hessian diagonal sensitivity during global allocation. |
-| `--qad` / `--no-qad` | `True` | Distill layers after PTQ (`row_scale`, `cb{2,3,4}`, `col_scale`). `--no-qad` selects PTQ only. |
+| `--qad` / `--no-qad` | `True` | Distill layers after PTQ (`row_scale`, `cb{2,3,4}`, `col_scale`). `--no-qad` selects quick PTQ-only (**NOT recommended** for production quality). |
 | `--qad-steps N` / `--qad-batch N` / `--qad-val N` | `200` / `4` / `8` | Optimizer steps per layer, micro-batch size, and held-out validation windows. |
 | `--qad-lr-w` / `--qad-lr-p` | `2e-3` / `1e-3` | Latent weight and codebook/scale learning rates. |
 | `--qad-train-norms` / `--qad-kl-layers N` | `False` / `0` | Optional norm training and tail-layer logit-KL term. |
