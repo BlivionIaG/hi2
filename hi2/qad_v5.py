@@ -53,7 +53,7 @@ from .model_loader import (
     release_module_to_meta,
     resolve_torch_dtype,
 )
-from .moe import expert_parts, unfuse_experts
+from .moe import UnfusedExperts, expert_parts, unfuse_experts
 from .pinned import PinnedWindow, module_to_device
 from .qad_v4 import (
     _codebook_surrogate,
@@ -199,6 +199,7 @@ class FakeQuantLinearV5(nn.Module):
         self.blocks_meta: list[tuple[int, int, int, int]] = []
         widths: set[int] = set()
         lat_parts: list[torch.Tensor] = []
+        unpacked_parts: list[torch.Tensor] = []
         for g, nb in enumerate(bn):
             r0 = g * ROW_GROUP_V5
             br = min(ROW_GROUP_V5, self.r - r0)
@@ -212,14 +213,23 @@ class FakeQuantLinearV5(nn.Module):
                     cb0 = effective_codebook_i8_v5(qt, nb).float()
                     lat_parts.append(cb0[dec.to(torch.int64)])
             else:
-                self.register_buffer(f"blk_codes_{g}", dec)
+                unpacked_parts.append(dec)
             self.blocks_meta.append((g, r0, br, nb))
             widths.add(nb)
 
+        self._uniform_nb: int | None = None
         if self.ste_latents:
             self.w_lat: nn.Parameter | None = nn.Parameter(torch.cat(lat_parts, dim=0))
         else:
             self.w_lat = None
+            if len(widths) == 1:
+                self._uniform_nb = next(iter(widths))
+                self.register_buffer(
+                    "codes_uniform", torch.cat(unpacked_parts, dim=0).contiguous()
+                )
+            else:
+                for (g, _r0, _br, _nb), dec in zip(self.blocks_meta, unpacked_parts):
+                    self.register_buffer(f"blk_codes_{g}", dec)
 
         self.cb_params = nn.ParameterDict()
         for nb in sorted(widths):
@@ -274,7 +284,11 @@ class FakeQuantLinearV5(nn.Module):
                         self.rfs_norm,
                     )
             else:
-                codes = getattr(self, f"blk_codes_{g}")
+                codes = (
+                    self.codes_uniform[r0 : r0 + br]
+                    if self._uniform_nb is not None
+                    else getattr(self, f"blk_codes_{g}")
+                )
                 if nb == 8:
                     qv = codes.float()
                 else:
@@ -287,6 +301,41 @@ class FakeQuantLinearV5(nn.Module):
             w_parts.append(rs[r0 : r0 + br].unsqueeze(-1) * qv)
         return torch.cat(w_parts, dim=0)
 
+    def _forward_from_xq(
+        self, x_q: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        if self._uniform_nb is not None:
+            nb = self._uniform_nb
+            if nb == 8:
+                qv = self.codes_uniform.float()
+            else:
+                nb_s = str(nb)
+                if nb_s in self.cb_params:
+                    cb = _ste_round_i8(
+                        self.cb_params[nb_s],
+                        surrogate=self.surrogate,
+                        rfs_amp=self.rfs_amp,
+                        rfs_norm=self.rfs_norm,
+                    )
+                else:
+                    cb = codebook_i8_v5(nb, self._orig_qt.codebook, x_q.device).float()
+                qv = cb[self.codes_uniform.to(torch.int64)]
+            y = F.linear(x_q, qv) * self.row_scale.clamp_min(1e-8)
+        else:
+            w_stored = self._reconstruct_stored_weight()
+            y = F.linear(x_q, w_stored)
+
+        if self.rot_out > 1:
+            qt0 = self._orig_qt
+            h_out = _get_rot_matrix(self.rot_out, x_q.device)
+            dl = _get_rot_signs(
+                self.rot_rt, qt0.row_seed, qt0.row_off, self.rot_out, x_q.device
+            )
+            y = _unrot_out_diff(y, h_out, dl, self.rot_out)
+        if self.bias is not None:
+            y = y + self.bias
+        return y.to(out_dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         cs = self._effective_cs()
         qt0 = self._orig_qt
@@ -296,17 +345,7 @@ class FakeQuantLinearV5(nn.Module):
         )
         x_rot = _rot_in_diff(x, cs, h_in, dr, self.rot_in)
         x_q = a8_pertok_ste(x_rot)
-        w_stored = self._reconstruct_stored_weight()
-        y = F.linear(x_q, w_stored)
-        if self.rot_out > 1:
-            h_out = _get_rot_matrix(self.rot_out, x.device)
-            dl = _get_rot_signs(
-                self.rot_rt, qt0.row_seed, qt0.row_off, self.rot_out, x.device
-            )
-            y = _unrot_out_diff(y, h_out, dl, self.rot_out)
-        if self.bias is not None:
-            y = y + self.bias
-        return y.to(x.dtype)
+        return self._forward_from_xq(x_q, x.dtype)
 
     @torch.no_grad()
     def export_v5(self) -> HI2V5Tensor:
@@ -342,6 +381,8 @@ class FakeQuantLinearV5(nn.Module):
                     )
                     bounds = 0.5 * (cb[:-1] + cb[1:])
                     codes = torch.bucketize(z.contiguous(), bounds).to(torch.uint8)
+            elif self._uniform_nb is not None:
+                codes = self.codes_uniform[r0 : r0 + br].cpu()
             else:
                 codes = getattr(self, f"blk_codes_{g}").cpu()
             packed_blocks.append(pack_codes_v5(codes, nb).reshape(-1))
@@ -363,6 +404,92 @@ class FakeQuantLinearV5(nn.Module):
             row_off=qt0.row_off,
             codebook_tables=cbt_out,
         )
+
+
+class _PreRotUnfusedExpertsV5(nn.Module):
+    """Pre-rotates & A8-quantizes MoE tokens once before dispatching across experts."""
+
+    def __init__(self, experts: UnfusedExperts):
+        super().__init__()
+        self.experts = experts
+        sample = experts[0].gate_proj
+        assert isinstance(sample, FakeQuantLinearV5)
+        self._rot_in = sample.rot_in
+        self._rot_ct = sample.rot_ct
+        self._col_seed = sample._orig_qt.col_seed
+        self._col_off = sample._orig_qt.col_off
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        experts = self.experts
+        acc = torch.float32 if experts.acc_fp32 else hidden_states.dtype
+        out = torch.zeros_like(hidden_states, dtype=acc)
+        h_in = _get_rot_matrix(self._rot_in, hidden_states.device)
+        dr = _get_rot_signs(
+            self._rot_ct,
+            self._col_seed,
+            self._col_off,
+            self._rot_in,
+            hidden_states.device,
+        )
+        x_q_all = a8_pertok_ste(
+            _rot_in_diff(hidden_states, None, h_in, dr, self._rot_in)
+        )
+        k = top_k_index.shape[-1]
+        flat = top_k_index.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=len(experts)).tolist()
+        start = 0
+        for e, mlp in enumerate(experts):
+            cnt = counts[e]
+            if cnt == 0:
+                continue
+            sel = order[start : start + cnt]
+            start += cnt
+            tok, pos = sel // k, sel % k
+            x_q = x_q_all[tok]
+            gate = mlp.gate_proj._forward_from_xq(x_q, hidden_states.dtype)
+            up = mlp.up_proj._forward_from_xq(x_q, hidden_states.dtype)
+            h = experts.act_fn(gate, up) if experts.gated else experts.act_fn(gate) * up
+            y = mlp.down_proj(h)
+            if experts.acc_fp32:
+                y = y.float()
+            y = y * top_k_weights[tok, pos, None]
+            out.index_add_(0, tok, y.to(out.dtype))
+        return out.to(hidden_states.dtype)
+
+
+def _install_prerot_experts_v5(layer: nn.Module) -> None:
+    targets: list[tuple[str, UnfusedExperts]] = []
+    for mod_name, mod in layer.named_modules():
+        if not isinstance(mod, UnfusedExperts) or len(mod) == 0:
+            continue
+        g0 = mod[0].gate_proj
+        if not isinstance(g0, FakeQuantLinearV5):
+            continue
+        sig = (g0.rot_in, g0._orig_qt.col_seed, g0._orig_qt.col_off)
+        ok = True
+        for mlp in mod:
+            for proj in (mlp.gate_proj, mlp.up_proj):
+                if (
+                    not isinstance(proj, FakeQuantLinearV5)
+                    or proj.col_scale is not None
+                    or getattr(proj, "col_scale_buf", None) is not None
+                    or (proj.rot_in, proj._orig_qt.col_seed, proj._orig_qt.col_off)
+                    != sig
+                ):
+                    ok = False
+                    break
+            if not ok:
+                break
+        if ok:
+            targets.append((mod_name, mod))
+    for mod_name, mod in targets:
+        layer.set_submodule(mod_name, _PreRotUnfusedExpertsV5(mod))
 
 
 def _eval_layer_val(
@@ -507,6 +634,7 @@ def qad_streaming_layerwise_v5(
         if selected_layers is not None and li not in selected_layers:
             continue
 
+        t_layer = time.time()
         layer = layers[li]
         open_handles: dict[str, Any] = {}
         materialize_module_from_safetensors(
@@ -617,6 +745,8 @@ def qad_streaming_layerwise_v5(
             release_module_to_meta(layer)
             open_handles.clear()
             continue
+
+        _install_prerot_experts_v5(layer)
 
         # Freeze non-QAD parameters (norms/routers), optimize only FakeQuantLinearV5 parameters.
         for p in layer.parameters():
@@ -776,7 +906,7 @@ def qad_streaming_layerwise_v5(
         gc.collect()
         log(
             f"[qad v5] layer {li:02d}: val_mse {init_val:.4e} -> {best_val:.4e} "
-            f"avg_bpw={(q_bytes * 8.0 / max(q_w, 1)):.3f}"
+            f"avg_bpw={(q_bytes * 8.0 / max(q_w, 1)):.3f} ({time.time() - t_layer:.1f}s)"
         )
 
     return updated_metas, {

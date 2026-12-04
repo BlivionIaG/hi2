@@ -433,3 +433,56 @@ def test_is_eligible_v5_hard_excludes_non_decoder_towers():
         exclude,
         plain8_include=plain8_include,
     )
+
+
+def test_fake_quant_linear_v5_uniform_fast_path_matches_slow_path():
+    from hi2.qad_v5 import FakeQuantLinearV5
+
+    torch.manual_seed(19)
+    for nb in (4, 8):
+        w = torch.randn(128, 256) * 0.2
+        qt = quantize_linear_v5(
+            w,
+            torch.tensor([nb, nb], dtype=torch.uint8),
+            name="model.layers.0.self_attn.q_proj.weight",
+            col_scale=(0.8 + 0.4 * torch.rand(256)).half(),
+        )
+        fq_fast = FakeQuantLinearV5(qt, name="q_proj.weight")
+        assert fq_fast._uniform_nb == nb
+
+        # Disable uniform fast path on an identical clone as reference.
+        fq_slow = FakeQuantLinearV5(qt, name="q_proj.weight")
+        for g, _r0, _br, _ in fq_slow.blocks_meta:
+            r0, br = g * ROW_GROUP_V5, ROW_GROUP_V5
+            fq_slow.register_buffer(
+                f"blk_codes_{g}", fq_slow.codes_uniform[r0 : r0 + br].clone()
+            )
+        fq_slow._uniform_nb = None
+
+        x_fast = torch.randn(4, 256, requires_grad=True)
+        x_slow = x_fast.detach().clone().requires_grad_(True)
+        w_grad = torch.randn(4, 128)
+
+        y_fast = fq_fast(x_fast)
+        y_slow = fq_slow(x_slow)
+        assert torch.allclose(y_fast, y_slow, atol=1e-4, rtol=1e-4)
+
+        (y_fast * w_grad).sum().backward()
+        (y_slow * w_grad).sum().backward()
+        assert torch.allclose(x_fast.grad, x_slow.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(
+            fq_fast.row_scale.grad, fq_slow.row_scale.grad, atol=1e-4, rtol=1e-4
+        )
+        assert torch.allclose(
+            fq_fast.col_scale.grad, fq_slow.col_scale.grad, atol=1e-4, rtol=1e-4
+        )
+        if nb == 4:
+            assert torch.allclose(
+                fq_fast.cb_params["4"].grad,
+                fq_slow.cb_params["4"].grad,
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+        qt_exp = fq_fast.export_v5()
+        assert torch.equal(qt_exp.codes, qt.codes)
