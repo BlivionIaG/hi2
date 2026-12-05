@@ -215,6 +215,10 @@ def test_streaming_v5_qwen4_layout_and_determinism(tmp_path):
     # Validate structural + manifest + conformance
     assert rep1["format_version"] == "5.0"
     assert rep1["row_tables"]["tables"] == 3  # embed_tokens + 2 PLE shards
+    cfg1 = json.loads((dst1 / "config.json").read_text())
+    qcfg1 = cfg1["quantization_config"]
+    assert qcfg1["bit_widths"] == [4]
+    assert "bits" not in qcfg1
     val = validate_checkpoint(dst1)
     assert val["ok"] is True
     assert val["row_tables"] == 3

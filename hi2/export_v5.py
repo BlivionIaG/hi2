@@ -1029,7 +1029,7 @@ def quantize_and_export_v5(
         "row_seed": SEED_ROW,
         "tile": rot_in,
         "row_group": ROW_GROUP_V5,
-        "bits": list(bits),
+        "bit_widths": list(bits),
         "smooth": smooth,
         "act_order": act_order,
         "refine_passes": refine_passes,

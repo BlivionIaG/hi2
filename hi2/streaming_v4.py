@@ -2471,7 +2471,7 @@ def quantize_streaming_v4(
         "transform": "fwht128_1d",
         "col_seed": SEED_COL,
         "tile": TILE,
-        "bits": list(bits),
+        "bit_widths": list(bits),
         "smooth": smooth,
         "act_order": act_order,
         "refine_passes": refine_passes,
