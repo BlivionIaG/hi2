@@ -171,7 +171,8 @@ class FakeQuantLinearV5(nn.Module):
         else:
             self.bias = None
 
-        self.row_scale = nn.Parameter(qt.row_scale.detach().clone().float())
+        self.register_buffer("base_row_scale", qt.row_scale.detach().clone().float())
+        self.scale_mult = nn.Parameter(torch.ones_like(self.base_row_scale))
         can_cs = (not is_moe_w13_name(name)) and (
             qt.col_scale is not None or train_col_scale
         )
@@ -237,6 +238,9 @@ class FakeQuantLinearV5(nn.Module):
                 cb0 = effective_codebook_i8_v5(qt, nb).float()
                 self.cb_params[str(nb)] = nn.Parameter(cb0)
 
+    def _effective_rs(self) -> torch.Tensor:
+        return (self.base_row_scale * self.scale_mult.clamp(0.1, 10.0)).clamp_min(1e-8)
+
     def _effective_cs(self) -> torch.Tensor | None:
         if self.col_scale is not None:
             return self.col_scale.clamp(0.05, 20.0)
@@ -253,7 +257,7 @@ class FakeQuantLinearV5(nn.Module):
                 rfs_norm=self.rfs_norm,
             )
 
-        rs = self.row_scale.clamp_min(1e-8)
+        rs = self._effective_rs()
         for g, r0, br, nb in self.blocks_meta:
             if self.ste_latents and self.w_lat is not None:
                 z = self.w_lat[r0 : r0 + br]
@@ -320,7 +324,7 @@ class FakeQuantLinearV5(nn.Module):
                 else:
                     cb = codebook_i8_v5(nb, self._orig_qt.codebook, x_q.device).float()
                 qv = cb[self.codes_uniform.to(torch.int64)]
-            y = F.linear(x_q, qv) * self.row_scale.clamp_min(1e-8)
+            y = F.linear(x_q, qv) * self._effective_rs()
         else:
             w_stored = self._reconstruct_stored_weight()
             y = F.linear(x_q, w_stored)
@@ -350,7 +354,12 @@ class FakeQuantLinearV5(nn.Module):
     @torch.no_grad()
     def export_v5(self) -> HI2V5Tensor:
         qt0 = self._orig_qt
-        rs_out = self.row_scale.detach().clamp_min(0.0).to(torch.float32).cpu()
+        rs_out = (
+            (self.base_row_scale * self.scale_mult.detach().clamp(0.1, 10.0))
+            .clamp_min(0.0)
+            .to(torch.float32)
+            .cpu()
+        )
         cs_raw = self._effective_cs()
         cs_out = None
         if cs_raw is not None and not is_moe_w13_name(self.name):
@@ -762,8 +771,8 @@ def qad_streaming_layerwise_v5(
         scale_params = []
         cb_params = []
         for _mname, (_base, fq, _is_st, _ref) in wrapped.items():
-            fq.row_scale.requires_grad_(True)
-            scale_params.append(fq.row_scale)
+            fq.scale_mult.requires_grad_(True)
+            scale_params.append(fq.scale_mult)
             if fq.col_scale is not None:
                 fq.col_scale.requires_grad_(True)
                 scale_params.append(fq.col_scale)

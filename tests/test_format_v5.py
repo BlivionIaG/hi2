@@ -471,7 +471,7 @@ def test_fake_quant_linear_v5_uniform_fast_path_matches_slow_path():
         (y_slow * w_grad).sum().backward()
         assert torch.allclose(x_fast.grad, x_slow.grad, atol=1e-4, rtol=1e-4)
         assert torch.allclose(
-            fq_fast.row_scale.grad, fq_slow.row_scale.grad, atol=1e-4, rtol=1e-4
+            fq_fast.scale_mult.grad, fq_slow.scale_mult.grad, atol=1e-4, rtol=1e-4
         )
         assert torch.allclose(
             fq_fast.col_scale.grad, fq_slow.col_scale.grad, atol=1e-4, rtol=1e-4
@@ -550,8 +550,39 @@ def test_install_prerot_experts_v5_handles_module_act_fn():
     (y_opt * grad_out).sum().backward()
     assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
     assert torch.allclose(
-        opt_blk.experts.experts[0].gate_proj.row_scale.grad,
-        ref_blk.experts[0].gate_proj.row_scale.grad,
+        opt_blk.experts.experts[0].gate_proj.scale_mult.grad,
+        ref_blk.experts[0].gate_proj.scale_mult.grad,
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+def test_fake_quant_linear_v5_scale_mult_converges_on_small_scale():
+    from torch import nn
+
+    from hi2.qad_v5 import FakeQuantLinearV5
+
+    torch.manual_seed(37)
+    w = torch.randn(64, 128) * 1e-3
+    qt = quantize_linear_v5(
+        w,
+        torch.tensor([4], dtype=torch.uint8),
+        name="model.layers.0.self_attn.q_proj.weight",
+    )
+    # Deliberately perturb scale_mult away from 1.0 and ensure Adam lr=1e-3 improves MSE.
+    fq = FakeQuantLinearV5(qt, name="q_proj.weight", train_codebook=False)
+    with torch.no_grad():
+        fq.scale_mult.fill_(1.05)
+    x = torch.randn(8, 128)
+    y_tgt = nn.functional.linear(x, w)
+    opt = torch.optim.Adam([fq.scale_mult], lr=1e-3)
+    with torch.no_grad():
+        init_mse = float(nn.functional.mse_loss(fq(x), y_tgt).item())
+    for _ in range(5):
+        opt.zero_grad()
+        loss = nn.functional.mse_loss(fq(x), y_tgt)
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        fin_mse = float(nn.functional.mse_loss(fq(x), y_tgt).item())
+    assert fin_mse < init_mse
