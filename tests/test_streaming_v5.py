@@ -856,3 +856,133 @@ def test_v5_standard_compliance_metadata():
     )
     assert scales_only["production_conformant"] is False
     assert "qad_without_ste_latents" in scales_only["non_conformant_reasons"]
+
+
+def test_prerot_experts_v5_cached_step_parity():
+    """Verify prepare_step/finish_step matches uncached forward outputs and gradients."""
+    import torch.nn.functional as F
+    from torch import nn
+
+    from hi2.encode_v5 import encode_rows_v5
+    from hi2.format_v5 import assemble_v5_from_blocks
+    from hi2.moe import unfuse_experts
+    from hi2.qad_v5 import FakeQuantLinearV5, _PreRotUnfusedExpertsV5
+
+    class _DummyFusedMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(4, 256, 128) * 0.1)
+            self.down_proj = nn.Parameter(torch.randn(4, 128, 128) * 0.1)
+            self.act_fn = F.silu
+
+    class _Blk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _DummyFusedMoE()
+
+    def _build_quantized_blk() -> _Blk:
+        torch.manual_seed(13)
+        blk = _Blk()
+        unfuse_experts(blk)
+        for mname, mod in list(blk.named_modules()):
+            if not isinstance(mod, nn.Linear):
+                continue
+            enc = encode_rows_v5(
+                mod.weight.detach(), torch.ones(128), 4, codebook="gauss_lm_i8"
+            )
+            qt = assemble_v5_from_blocks(
+                [enc.codes[:64], enc.codes[64:]],
+                torch.tensor([4, 4], dtype=torch.uint8),
+                enc.row_scale,
+                128,
+                128,
+                codebook="gauss_lm_i8",
+            )
+            blk.set_submodule(
+                mname,
+                FakeQuantLinearV5(
+                    qt,
+                    name=f"model.layers.0.mlp.{mname}.weight",
+                    ste_latents=True,
+                    train_codebook=True,
+                    train_col_scale=True,
+                ),
+            )
+        return blk
+
+    blk_u = _build_quantized_blk()
+    blk_c = _build_quantized_blk()
+    wrap_u = _PreRotUnfusedExpertsV5(
+        blk_u.experts, devs=[torch.device("cpu"), torch.device("cpu")]
+    )
+    wrap_c = _PreRotUnfusedExpertsV5(
+        blk_c.experts, devs=[torch.device("cpu"), torch.device("cpu")]
+    )
+    try:
+        torch.manual_seed(29)
+        x1 = torch.randn(8, 128)
+        idx1 = torch.tensor(
+            [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3], [2, 0], [3, 1]],
+            dtype=torch.int64,
+        )
+        w1 = torch.full((8, 2), 0.5)
+        x2 = torch.randn(8, 128)
+        idx2 = idx1.flip(-1)
+        w2 = torch.full((8, 2), 0.25)
+
+        wrap_c.prepare_step(grad=False)
+        with torch.no_grad():
+            out_u_ng = wrap_u(x1, idx1, w1)
+            out_c_ng = wrap_c(x1, idx1, w1)
+        wrap_c.clear_cache()
+        assert not out_c_ng.requires_grad
+        assert torch.allclose(out_c_ng, out_u_ng, atol=1e-4, rtol=1e-4)
+
+        out_u1 = wrap_u(x1, idx1, w1)
+        out_u2 = wrap_u(x2, idx2, w2)
+        ((out_u1**2).sum() + (out_u2**2).sum()).backward()
+
+        wrap_c.prepare_step(grad=True)
+        out_c1 = wrap_c(x1, idx1, w1)
+        out_c2 = wrap_c(x2, idx2, w2)
+        ((out_c1**2).sum() + (out_c2**2).sum()).backward()
+        wrap_c.finish_step()
+
+        assert torch.allclose(out_c1, out_u1, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(out_c2, out_u2, atol=1e-4, rtol=1e-4)
+
+        for ei in range(4):
+            eu = blk_u.experts[ei]
+            ec = blk_c.experts[ei]
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                lu = getattr(eu, proj)
+                lc = getattr(ec, proj)
+                assert lu.w_lat.grad is not None and lc.w_lat.grad is not None
+                assert torch.allclose(
+                    lc.w_lat.grad, lu.w_lat.grad, atol=1e-4, rtol=1e-4
+                )
+                assert lu.scale_mult.grad is not None and lc.scale_mult.grad is not None
+                assert torch.allclose(
+                    lc.scale_mult.grad, lu.scale_mult.grad, atol=1e-4, rtol=1e-4
+                )
+                assert torch.allclose(
+                    lc.cb_params["4"].grad,
+                    lu.cb_params["4"].grad,
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+                if proj == "down_proj":
+                    assert (
+                        lu.cs_mult is not None
+                        and lc.cs_mult is not None
+                        and lu.cs_mult.grad is not None
+                        and lc.cs_mult.grad is not None
+                    )
+                    assert torch.allclose(
+                        lc.cs_mult.grad, lu.cs_mult.grad, atol=1e-4, rtol=1e-4
+                    )
+                else:
+                    assert lu.cs_mult is None and lc.cs_mult is None
+    finally:
+        wrap_u.close()
+        wrap_c.close()
