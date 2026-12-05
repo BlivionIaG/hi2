@@ -677,20 +677,40 @@ def _clip_grad_norm_devices(
                 torch._foreach_mul_(grads, scale)
 
 
+def _pack_cpu_cached(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        return val.detach().cpu()
+    if isinstance(val, tuple):
+        return tuple(_pack_cpu_cached(v) for v in val)
+    return val
+
+
+def _unpack_cpu_cached(val: Any, device: torch.device) -> Any:
+    if isinstance(val, torch.Tensor):
+        return val.to(device=device)
+    if isinstance(val, tuple):
+        return tuple(_unpack_cpu_cached(v, device) for v in val)
+    return val
+
+
 @contextmanager
 def _frozen_qad_fastpaths(
-    layer: nn.Module, seq_idx_ref: list[int | None] | None = None
+    layer: nn.Module,
+    seq_idx_ref: list[int | None] | None = None,
+    *,
+    cache_attn: bool = False,
 ):
-    """Apply bit-exact QAD/Hessian speedups to frozen sparse indexer and PLE blocks.
+    """Apply bit-exact QAD/Hessian speedups to frozen sparse indexer, PLE, and attention blocks.
 
     - ``self_attn.indexer``: when ``past_key_values is None`` and ``kv_length // compress_ratio <= block_topk``,
       all complete blocks fit inside ``block_topk`` so every visible causal token is selected; skip the
       O(seq_len) Python ``torch.nonzero()`` loop in O(1).
-    - ``ple``: when frozen and fed constant sequence inputs (``not hidden_states.requires_grad``),
-      run under ``torch.no_grad()`` and cache CPU outputs keyed by ``seq_idx_ref[0]``.
+    - ``ple`` (and ``self_attn`` / ``linear_attn`` when ``cache_attn=True``): when frozen and fed
+      constant sequence inputs (``not hidden_states.requires_grad``), run under ``torch.no_grad()`` and
+      cache CPU outputs keyed by ``seq_idx_ref[0]``.
     """
     restores: list[tuple[nn.Module, str, Any]] = []
-    ple_cache: dict[int, torch.Tensor] = {}
+    caches: list[dict[int, Any]] = []
 
     sa = getattr(layer, "self_attn", None)
     idx_mod = getattr(sa, "indexer", None) if sa is not None else None
@@ -698,6 +718,7 @@ def _frozen_qad_fastpaths(
         isinstance(idx_mod, nn.Module)
         and hasattr(idx_mod, "compress_ratio")
         and hasattr(idx_mod, "block_topk")
+        and not getattr(idx_mod.forward, "_hi2_fast", False)
     ):
         orig_idx_fwd = idx_mod.forward
 
@@ -740,54 +761,70 @@ def _frozen_qad_fastpaths(
                 **kwargs,
             )
 
+        _fast_indexer_fwd._hi2_fast = True  # type: ignore[attr-defined]
         restores.append((idx_mod, "forward", orig_idx_fwd))
         idx_mod.forward = _fast_indexer_fwd  # type: ignore[method-assign]
 
-    ple_mod = getattr(layer, "ple", None)
-    if isinstance(ple_mod, nn.Module) and seq_idx_ref is not None:
-        orig_ple_fwd = ple_mod.forward
+    def _attach_seq_cache(mod: nn.Module) -> None:
+        if seq_idx_ref is None or getattr(mod.forward, "_hi2_fast", False):
+            return
+        orig_fwd = mod.forward
+        mod_cache: dict[int, Any] = {}
+        caches.append(mod_cache)
 
-        def _fast_ple_fwd(
+        def _cached_fwd(
             hidden_states: torch.Tensor,
-            ple_input_ids: Any = None,
-            past_key_values: Any = None,
             *args: Any,
-            _mod: nn.Module = ple_mod,
-            _orig: Any = orig_ple_fwd,
+            _mod: nn.Module = mod,
+            _orig: Any = orig_fwd,
+            _cache: dict[int, Any] = mod_cache,
+            _seq_ref: list[int | None] = seq_idx_ref,
             **kwargs: Any,
-        ) -> torch.Tensor:
-            seq_idx = seq_idx_ref[0]
+        ) -> Any:
+            frozen = not any(p.requires_grad for p in _mod.parameters())
+            has_kv = (
+                kwargs.get("past_key_values") is not None
+                or kwargs.get("cache_params") is not None
+            )
+            seq_idx = _seq_ref[0]
             if (
-                seq_idx is not None
-                and past_key_values is None
+                frozen
+                and seq_idx is not None
+                and not has_kv
                 and not hidden_states.requires_grad
-                and not any(p.requires_grad for p in _mod.parameters())
             ):
-                cached = ple_cache.get(seq_idx)
+                cached = _cache.get(seq_idx)
                 if cached is not None:
-                    return cached.to(device=hidden_states.device)
+                    return _unpack_cpu_cached(cached, hidden_states.device)
                 with torch.no_grad():
-                    out = _orig(
-                        hidden_states, ple_input_ids, past_key_values, *args, **kwargs
-                    )
-                ple_cache[seq_idx] = out.detach().cpu()
+                    out = _orig(hidden_states, *args, **kwargs)
+                _cache[seq_idx] = _pack_cpu_cached(out)
                 return out
-            if not any(p.requires_grad for p in _mod.parameters()):
+            if frozen:
                 with torch.no_grad():
-                    return _orig(
-                        hidden_states, ple_input_ids, past_key_values, *args, **kwargs
-                    )
-            return _orig(hidden_states, ple_input_ids, past_key_values, *args, **kwargs)
+                    return _orig(hidden_states, *args, **kwargs)
+            return _orig(hidden_states, *args, **kwargs)
 
-        restores.append((ple_mod, "forward", orig_ple_fwd))
-        ple_mod.forward = _fast_ple_fwd  # type: ignore[method-assign]
+        _cached_fwd._hi2_fast = True  # type: ignore[attr-defined]
+        restores.append((mod, "forward", orig_fwd))
+        mod.forward = _cached_fwd  # type: ignore[method-assign]
+
+    ple_mod = getattr(layer, "ple", None)
+    if isinstance(ple_mod, nn.Module):
+        _attach_seq_cache(ple_mod)
+    if cache_attn:
+        for attr in ("self_attn", "linear_attn"):
+            sub = getattr(layer, attr, None)
+            if isinstance(sub, nn.Module):
+                _attach_seq_cache(sub)
 
     try:
         yield
     finally:
         for mod, attr, orig in restores:
             setattr(mod, attr, orig)
-        ple_cache.clear()
+        for c in caches:
+            c.clear()
 
 
 def _quantize_ste_batched(
@@ -2289,12 +2326,19 @@ def qad_streaming_layerwise_v5(
                 for mname in pool_mod.consumed_mnames:
                     wrapped.pop(mname, None)
 
-            # Freeze non-QAD parameters (norms/routers), optimize only QAD parameters.
+            # Freeze non-QAD parameters (norms/routers/plain8), optimize only <=4-bit parameters.
             for p in layer.parameters():
                 p.requires_grad_(False)
             dev_groups: dict[torch.device, dict[str, list[nn.Parameter]]] = {}
             dense_wrapped: list[FakeQuantLinearV5] = []
+            plain8_mnames = {
+                mname
+                for mname, (_b, fq, _is_st, _ref) in wrapped.items()
+                if all(int(b) == 8 for b in fq._orig_qt.block_nbits.tolist())
+            }
             for mname, (_base, fq, _is_st, _ref) in wrapped.items():
+                if mname in plain8_mnames:
+                    continue
                 p_dev = fq.scale_mult.device
                 bucket = dev_groups.setdefault(p_dev, {"w": [], "cb": [], "p": []})
                 if fq.w_lat is not None:
@@ -2317,6 +2361,7 @@ def qad_streaming_layerwise_v5(
                 _wrapped: dict[
                     str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
                 ] = wrapped,
+                _plain8: set[str] = plain8_mnames,
                 _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
             ) -> dict[str, Any]:
                 snap: dict[str, Any] = {
@@ -2329,6 +2374,7 @@ def qad_streaming_layerwise_v5(
                         or "cb_params" in k
                     }
                     for mname, (_b, fq, _s, _r) in _wrapped.items()
+                    if mname not in _plain8
                 }
                 snap["__pools__"] = [pool_mod.snapshot_state() for pool_mod in _pools]
                 return snap
@@ -2338,9 +2384,12 @@ def qad_streaming_layerwise_v5(
                 _wrapped: dict[
                     str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
                 ] = wrapped,
+                _plain8: set[str] = plain8_mnames,
                 _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
             ) -> None:
                 for mname, (_b, fq, _s, _r) in _wrapped.items():
+                    if mname in _plain8:
+                        continue
                     sd = fq.state_dict()
                     m_dev = fq.scale_mult.device
                     for k, v in state[mname].items():
@@ -2378,153 +2427,163 @@ def qad_streaming_layerwise_v5(
                     for pool_mod in _pools:
                         pool_mod.clear_cache()
 
-            init_val = _eval_cached()
-            best_val = init_val
-            best_state = _snapshot_trainable()
+            with _frozen_qad_fastpaths(layer, seq_idx_ref, cache_attn=True):
+                init_val = _eval_cached()
+                best_val = init_val
+                best_state = _snapshot_trainable()
 
-            optimizers: list[torch.optim.Optimizer] = []
-            for p_dev, bucket in dev_groups.items():
-                pgs: list[dict[str, Any]] = []
-                if bucket["w"]:
-                    pgs.append({"params": bucket["w"], "lr": qad_lr_w})
-                if bucket["cb"]:
-                    pgs.append({"params": bucket["cb"], "lr": qad_lr_cb})
-                if bucket["p"]:
-                    pgs.append({"params": bucket["p"], "lr": qad_lr_p})
-                if pgs:
-                    with (
-                        torch.cuda.device(p_dev)
-                        if p_dev.type == "cuda"
-                        else nullcontext()
-                    ):
-                        try:
-                            optimizers.append(
-                                torch.optim.AdamW(
-                                    pgs,
-                                    weight_decay=0.0,
-                                    eps=1e-12,
-                                    fused=(p_dev.type == "cuda"),
-                                )
-                            )
-                        except (RuntimeError, ValueError):
-                            optimizers.append(
-                                torch.optim.AdamW(pgs, weight_decay=0.0, eps=1e-12)
-                            )
-
-            warm = max(1, int(0.1 * max(qad_steps, 1)))
-
-            def _lr_scale(
-                s: int, w_s: int = warm, tot_s: int = max(qad_steps, 1)
-            ) -> float:
-                if s < w_s:
-                    return (s + 1) / w_s
-                return 0.5 * (1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s)))
-
-            schedulers = [
-                torch.optim.lr_scheduler.LambdaLR(opt, _lr_scale) for opt in optimizers
-            ]
-
-            accepted = False
-            if optimizers and qad_steps > 0:
-                val_every = max(1, qad_steps // 4)
-                for step in range(qad_steps):
-                    layer.train()
-                    for opt in optimizers:
-                        opt.zero_grad(set_to_none=True)
-                    perm = torch.randperm(len(idx_tr), generator=rng).tolist()[
-                        :eff_batch
-                    ]
-                    for pool_mod in prerot_pools:
-                        pool_mod.prepare_step(grad=True)
-                    try:
-                        for p_idx in perm:
-                            bi = idx_tr[p_idx]
-                            seq_idx_ref[0] = bi
-                            h_in = stager.to_device(hidden[bi], dev, ldtype)
-                            kw = _move_obj(seq_kwargs[bi], dev)
-                            if override_mask is not None:
-                                kw["attention_mask"] = _move_obj(override_mask, dev)
-                            if lt is not None and lt in pos_emb_per_seq[bi]:
-                                kw["position_embeddings"] = _move_obj(
-                                    pos_emb_per_seq[bi][lt], dev
-                                )
-                            out = layer(h_in, **kw)
-                            out_t = (out[0] if isinstance(out, tuple) else out).float()
-                            tgt = teacher_out[bi].to(dev).float()
-                            loss = _nmse(out_t, tgt) / len(perm)
-                            loss.backward()
-                            del h_in, kw, out, out_t, tgt, loss
-                    finally:
-                        seq_idx_ref[0] = None
-                        for pool_mod in prerot_pools:
-                            pool_mod.finish_step()
-
-                    _clip_grad_norm_devices(optimizers, 1.0)
-                    for opt in optimizers:
-                        p_dev = opt.param_groups[0]["params"][0].device
+                optimizers: list[torch.optim.Optimizer] = []
+                for p_dev, bucket in dev_groups.items():
+                    pgs: list[dict[str, Any]] = []
+                    if bucket["w"]:
+                        pgs.append({"params": bucket["w"], "lr": qad_lr_w})
+                    if bucket["cb"]:
+                        pgs.append({"params": bucket["cb"], "lr": qad_lr_cb})
+                    if bucket["p"]:
+                        pgs.append({"params": bucket["p"], "lr": qad_lr_p})
+                    if pgs:
                         with (
                             torch.cuda.device(p_dev)
                             if p_dev.type == "cuda"
                             else nullcontext()
                         ):
-                            opt.step()
-                    for fq in dense_wrapped:
-                        with (
-                            torch.cuda.device(fq.scale_mult.device)
-                            if fq.scale_mult.device.type == "cuda"
-                            else nullcontext()
-                        ):
-                            fq.project()
-                    for pool_mod in prerot_pools:
-                        pool_mod.project_all()
-                    for sc in schedulers:
-                        sc.step()
-
-                    if (step + 1) % val_every == 0 or (step + 1) == qad_steps:
-                        layer.eval()
-                        v_cur = _eval_cached()
-                        if v_cur < best_val:
-                            best_val = v_cur
-                            best_state = _snapshot_trainable()
-
-                layer.eval()
-                accepted = best_val < init_val
-                if accepted:
-                    improved_layers += 1
-                else:
-                    kept_layers += 1
-                _restore_trainable(best_state)
-
-            # Advance closed-loop hidden states through QAD-refined quantized layer.
-            if li < last_needed:
-                for pool_mod in prerot_pools:
-                    pool_mod.prepare_step(grad=False)
-                try:
-                    with torch.no_grad():
-                        for bi in range(n_seq):
-                            seq_idx_ref[0] = bi
-                            h_in = stager.to_device(hidden[bi], dev, ldtype)
-                            kw = _move_obj(seq_kwargs[bi], dev)
-                            if override_mask is not None:
-                                kw["attention_mask"] = _move_obj(override_mask, dev)
-                            if lt is not None and lt in pos_emb_per_seq[bi]:
-                                kw["position_embeddings"] = _move_obj(
-                                    pos_emb_per_seq[bi][lt], dev
+                            try:
+                                optimizers.append(
+                                    torch.optim.AdamW(
+                                        pgs,
+                                        weight_decay=0.0,
+                                        eps=1e-12,
+                                        fused=(p_dev.type == "cuda"),
+                                    )
                                 )
-                            out = layer(h_in, **kw)
-                            out_t = out[0] if isinstance(out, tuple) else out
-                            hidden[bi] = stager.to_host(out_t.detach())
-                            del h_in, kw, out, out_t
-                finally:
-                    seq_idx_ref[0] = None
+                            except (RuntimeError, ValueError):
+                                optimizers.append(
+                                    torch.optim.AdamW(pgs, weight_decay=0.0, eps=1e-12)
+                                )
+
+                warm = max(1, int(0.1 * max(qad_steps, 1)))
+
+                def _lr_scale(
+                    s: int, w_s: int = warm, tot_s: int = max(qad_steps, 1)
+                ) -> float:
+                    if s < w_s:
+                        return (s + 1) / w_s
+                    return 0.5 * (
+                        1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s))
+                    )
+
+                schedulers = [
+                    torch.optim.lr_scheduler.LambdaLR(opt, _lr_scale)
+                    for opt in optimizers
+                ]
+
+                accepted = False
+                if optimizers and qad_steps > 0:
+                    val_every = max(1, qad_steps // 4)
+                    for step in range(qad_steps):
+                        layer.train()
+                        for opt in optimizers:
+                            opt.zero_grad(set_to_none=True)
+                        perm = torch.randperm(len(idx_tr), generator=rng).tolist()[
+                            :eff_batch
+                        ]
+                        for pool_mod in prerot_pools:
+                            pool_mod.prepare_step(grad=True)
+                        try:
+                            for p_idx in perm:
+                                bi = idx_tr[p_idx]
+                                seq_idx_ref[0] = bi
+                                h_in = stager.to_device(hidden[bi], dev, ldtype)
+                                kw = _move_obj(seq_kwargs[bi], dev)
+                                if override_mask is not None:
+                                    kw["attention_mask"] = _move_obj(override_mask, dev)
+                                if lt is not None and lt in pos_emb_per_seq[bi]:
+                                    kw["position_embeddings"] = _move_obj(
+                                        pos_emb_per_seq[bi][lt], dev
+                                    )
+                                out = layer(h_in, **kw)
+                                out_t = (
+                                    out[0] if isinstance(out, tuple) else out
+                                ).float()
+                                tgt = teacher_out[bi].to(dev).float()
+                                loss = _nmse(out_t, tgt) / len(perm)
+                                loss.backward()
+                                del h_in, kw, out, out_t, tgt, loss
+                        finally:
+                            seq_idx_ref[0] = None
+                            for pool_mod in prerot_pools:
+                                pool_mod.finish_step()
+
+                        _clip_grad_norm_devices(optimizers, 1.0)
+                        for opt in optimizers:
+                            p_dev = opt.param_groups[0]["params"][0].device
+                            with (
+                                torch.cuda.device(p_dev)
+                                if p_dev.type == "cuda"
+                                else nullcontext()
+                            ):
+                                opt.step()
+                        for fq in dense_wrapped:
+                            with (
+                                torch.cuda.device(fq.scale_mult.device)
+                                if fq.scale_mult.device.type == "cuda"
+                                else nullcontext()
+                            ):
+                                fq.project()
+                        for pool_mod in prerot_pools:
+                            pool_mod.project_all()
+                        for sc in schedulers:
+                            sc.step()
+
+                        if (step + 1) % val_every == 0 or (step + 1) == qad_steps:
+                            layer.eval()
+                            v_cur = _eval_cached()
+                            if v_cur < best_val:
+                                best_val = v_cur
+                                best_state = _snapshot_trainable()
+
+                    layer.eval()
+                    accepted = best_val < init_val
+                    if accepted:
+                        improved_layers += 1
+                    else:
+                        kept_layers += 1
+                    _restore_trainable(best_state)
+
+                # Advance closed-loop hidden states through QAD-refined quantized layer.
+                if li < last_needed:
                     for pool_mod in prerot_pools:
-                        pool_mod.clear_cache()
+                        pool_mod.prepare_step(grad=False)
+                    try:
+                        with torch.no_grad():
+                            for bi in range(n_seq):
+                                seq_idx_ref[0] = bi
+                                h_in = stager.to_device(hidden[bi], dev, ldtype)
+                                kw = _move_obj(seq_kwargs[bi], dev)
+                                if override_mask is not None:
+                                    kw["attention_mask"] = _move_obj(override_mask, dev)
+                                if lt is not None and lt in pos_emb_per_seq[bi]:
+                                    kw["position_embeddings"] = _move_obj(
+                                        pos_emb_per_seq[bi][lt], dev
+                                    )
+                                out = layer(h_in, **kw)
+                                out_t = out[0] if isinstance(out, tuple) else out
+                                hidden[bi] = stager.to_host(out_t.detach())
+                                del h_in, kw, out, out_t
+                    finally:
+                        seq_idx_ref[0] = None
+                        for pool_mod in prerot_pools:
+                            pool_mod.clear_cache()
 
         # Export updated layer safetensors (keep exact original PTQ container if not improved).
         new_tensors: dict[str, torch.Tensor] = {}
         new_qts: list[HI2V5Tensor] = []
-        for _mname, (base, fq, is_stacked, stack_ref) in wrapped.items():
-            qt_new = fq.export_v5() if accepted else fq._orig_qt
+        for mname, (base, fq, is_stacked, stack_ref) in wrapped.items():
+            qt_new = (
+                fq.export_v5()
+                if (accepted and mname not in plain8_mnames)
+                else fq._orig_qt
+            )
             new_qts.append(qt_new)
             if is_stacked and stack_ref is not None:
                 sbase, e_i, pidx = stack_ref
