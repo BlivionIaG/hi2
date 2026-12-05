@@ -122,11 +122,10 @@ def _sha256_tensor(t: torch.Tensor) -> str:
     tc = t.detach().cpu().contiguous()
     if tc.numel() == 0:
         return _sha256_bytes(b"")
-    # Convert to unsigned bytes view cleanly via uint8 / numpy bytes.
-    raw = bytes(tc.untyped_storage())
-    offset = tc.storage_offset() * tc.element_size()
-    nbytes = tc.numel() * tc.element_size()
-    return _sha256_bytes(raw[offset : offset + nbytes])
+    # Zero-copy uint8 view works for all dtypes (including bfloat16/bool/0-D)
+    # without Python byte-by-byte iteration over UntypedStorage.
+    flat_u8 = tc.reshape(-1).view(torch.uint8)
+    return hashlib.sha256(memoryview(flat_u8.numpy())).hexdigest()
 
 
 def _sha256_file(path: Path) -> str:

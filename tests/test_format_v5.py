@@ -586,3 +586,34 @@ def test_fake_quant_linear_v5_scale_mult_converges_on_small_scale():
     with torch.no_grad():
         fin_mse = float(nn.functional.mse_loss(fq(x), y_tgt).item())
     assert fin_mse < init_mse
+
+
+def test_sha256_tensor_matches_storage_bytes():
+    import hashlib
+
+    from hi2.conformance_v5 import _sha256_tensor
+
+    def _ref(t: torch.Tensor) -> str:
+        tc = t.detach().cpu().contiguous()
+        if tc.numel() == 0:
+            return hashlib.sha256(b"").hexdigest()
+        raw = bytes(tc.untyped_storage())
+        off = tc.storage_offset() * tc.element_size()
+        nb = tc.numel() * tc.element_size()
+        return hashlib.sha256(raw[off : off + nb]).hexdigest()
+
+    torch.manual_seed(101)
+    samples = [
+        torch.randn(17, 13, dtype=torch.float32),
+        torch.randn(9, 11, dtype=torch.float16),
+        torch.randn(9, 11, dtype=torch.bfloat16),
+        torch.randint(-1000, 1000, (7, 5), dtype=torch.int32),
+        torch.randint(-127, 128, (8, 16), dtype=torch.int8),
+        torch.randint(0, 255, (8, 16), dtype=torch.uint8),
+        torch.tensor([[True, False], [False, True]], dtype=torch.bool),
+        torch.tensor(3.5, dtype=torch.float32),
+        torch.empty(0, dtype=torch.float16),
+        torch.arange(20, dtype=torch.int32)[5:15],
+    ]
+    for s in samples:
+        assert _sha256_tensor(s) == _ref(s)
