@@ -363,6 +363,7 @@ def _add_quantize_args(
     qad_group.add_argument("--qad-val", type=int, default=8)
     qad_group.add_argument("--qad-lr-w", type=float, default=2e-3)
     qad_group.add_argument("--qad-lr-p", type=float, default=1e-3)
+    qad_group.add_argument("--qad-lr-cb", type=float, default=5e-3)
     qad_group.add_argument(
         "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
     )
@@ -1015,6 +1016,7 @@ def dispatch_command(a) -> dict:
             qad_val=a.qad_val,
             qad_lr_w=a.qad_lr_w,
             qad_lr_p=a.qad_lr_p,
+            qad_lr_cb=a.qad_lr_cb,
             qad_train_norms=a.qad_train_norms,
             qad_kl_layers=a.qad_kl_layers,
             qad_surrogate=a.qad_surrogate,

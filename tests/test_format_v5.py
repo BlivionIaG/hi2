@@ -474,7 +474,7 @@ def test_fake_quant_linear_v5_uniform_fast_path_matches_slow_path():
             fq_fast.scale_mult.grad, fq_slow.scale_mult.grad, atol=1e-4, rtol=1e-4
         )
         assert torch.allclose(
-            fq_fast.col_scale.grad, fq_slow.col_scale.grad, atol=1e-4, rtol=1e-4
+            fq_fast.cs_mult.grad, fq_slow.cs_mult.grad, atol=1e-4, rtol=1e-4
         )
         if nb == 4:
             assert torch.allclose(
