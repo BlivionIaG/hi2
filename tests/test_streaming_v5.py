@@ -1246,3 +1246,82 @@ def test_frozen_qad_fastpaths_indexer_and_ple_parity():
 
     assert layer.self_attn.indexer.forward == orig_idx_fwd
     assert layer.ple.forward == orig_ple_fwd
+
+
+def test_frozen_qad_fastpaths_caches_frozen_attn_and_skips_trainable():
+    """Verify cache_attn=True caches frozen self_attn/linear_attn outputs and skips trainable ones."""
+    from torch import nn
+
+    from hi2.qad_v5 import _frozen_qad_fastpaths
+
+    class _DummySelfAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+            for p in self.parameters():
+                p.requires_grad_(False)
+            self.calls = 0
+
+        def forward(self, hidden_states, past_key_values=None):
+            self.calls += 1
+            return self.proj(hidden_states), None
+
+    class _DummyLinAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+            for p in self.parameters():
+                p.requires_grad_(False)
+            self.calls = 0
+
+        def forward(self, hidden_states, cache_params=None):
+            self.calls += 1
+            return self.proj(hidden_states)
+
+    class _DummyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _DummySelfAttn()
+            self.linear_attn = _DummyLinAttn()
+
+    layer = _DummyLayer()
+    x0 = torch.randn(1, 8, 8)
+    seq_ref: list[int | None] = [0]
+
+    ref_sa0, ref_sa1 = layer.self_attn(x0)
+    ref_la = layer.linear_attn(x0)
+    layer.self_attn.calls = 0
+    layer.linear_attn.calls = 0
+
+    with _frozen_qad_fastpaths(layer, seq_ref, cache_attn=False):
+        _ = layer.self_attn(x0)
+        _ = layer.self_attn(x0)
+        _ = layer.linear_attn(x0)
+        _ = layer.linear_attn(x0)
+        assert layer.self_attn.calls == 2
+        assert layer.linear_attn.calls == 2
+
+        with _frozen_qad_fastpaths(layer, seq_ref, cache_attn=True):
+            sa_a0, sa_a1 = layer.self_attn(x0)
+            sa_b0, sa_b1 = layer.self_attn(x0)
+            la_a = layer.linear_attn(x0)
+            la_b = layer.linear_attn(x0)
+            assert sa_a1 is None and sa_b1 is None and ref_sa1 is None
+            assert torch.allclose(sa_a0, ref_sa0, atol=1e-6)
+            assert torch.allclose(sa_b0, ref_sa0, atol=1e-6)
+            assert torch.allclose(la_a, ref_la, atol=1e-6)
+            assert torch.allclose(la_b, ref_la, atol=1e-6)
+            assert layer.self_attn.calls == 3
+            assert layer.linear_attn.calls == 3
+
+            # Non-None cache / KV bypasses cache cleanly
+            _ = layer.self_attn(x0, past_key_values=object())
+            _ = layer.linear_attn(x0, cache_params=object())
+            assert layer.self_attn.calls == 4
+            assert layer.linear_attn.calls == 4
+
+            # Trainable module skips cache and preserves gradients
+            layer.self_attn.proj.weight.requires_grad_(True)
+            sa_t, _ = layer.self_attn(x0)
+            assert sa_t.requires_grad
+            assert layer.self_attn.calls == 5
