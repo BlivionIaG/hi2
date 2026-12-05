@@ -480,3 +480,71 @@ def test_sharded_mmap_embedding_table_lookup_and_rematerialize(tmp_path):
     out2 = mod.ple.ple_embedding.ngram_embedding(ids)
     assert torch.equal(out2, full[ids])
     handles2.clear()
+
+
+def test_materialize_preserves_non_persistent_rope_buffers(tmp_path):
+    """Non-persistent RoPE buffers must not be zero-filled before re-initialization."""
+    from types import SimpleNamespace
+
+    import pytest
+    import torch.nn as nn
+
+    from hi2.model_loader import (
+        materialize_module_from_safetensors,
+        release_module_to_meta,
+    )
+
+    class _FakeRotary(nn.Module):
+        def __init__(self, config, device=None):
+            super().__init__()
+            self.config = config
+            self.rope_type = "default"
+            inv_freq = 1.0 / (
+                config.rope_theta
+                ** (torch.arange(0, config.dim, 2, dtype=torch.float32, device=device) / config.dim)
+            )
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
+
+    class _FakeOtherNonPersistent(nn.Module):
+        def __init__(self, device=None):
+            super().__init__()
+            self.register_buffer("scratch", torch.ones(4, device=device), persistent=False)
+
+    src = tmp_path / "rope_src"
+    src.mkdir()
+    save_file({"model.embed_tokens.weight": torch.randn(4, 8)}, str(src / "model.safetensors"))
+    wmap = {"model.embed_tokens.weight": "model.safetensors"}
+
+    cfg = SimpleNamespace(rope_theta=10000.0, dim=8)
+    expected_inv_freq = _FakeRotary(cfg, device="cpu").inv_freq
+
+    with torch.device("meta"):
+        mod = nn.Module()
+        mod.embed_tokens = nn.Embedding(4, 8)
+        mod.rotary_emb = _FakeRotary(cfg)
+        mod.other = _FakeOtherNonPersistent()
+
+    handles = materialize_module_from_safetensors(mod, "model", src, wmap)
+    assert torch.allclose(mod.rotary_emb.inv_freq, expected_inv_freq)
+    assert torch.allclose(mod.rotary_emb.original_inv_freq, expected_inv_freq)
+    assert float(mod.rotary_emb.inv_freq[0]) == pytest.approx(1.0)
+    assert "inv_freq" in mod.rotary_emb._non_persistent_buffers_set
+    assert "original_inv_freq" in mod.rotary_emb._non_persistent_buffers_set
+    assert mod.other.scratch.device.type == "cpu"
+    assert torch.equal(mod.other.scratch, torch.zeros(4))
+    assert "scratch" in mod.other._non_persistent_buffers_set
+
+    release_module_to_meta(mod)
+    assert mod.rotary_emb.inv_freq.device.type == "meta"
+    assert "inv_freq" in mod.rotary_emb._non_persistent_buffers_set
+    assert "scratch" in mod.other._non_persistent_buffers_set
+    handles.clear()
+
+    handles2 = materialize_module_from_safetensors(mod, "model", src, wmap)
+    assert torch.allclose(mod.rotary_emb.inv_freq, expected_inv_freq)
+    assert torch.allclose(mod.rotary_emb.original_inv_freq, expected_inv_freq)
+    assert "inv_freq" in mod.rotary_emb._non_persistent_buffers_set
+    assert mod.other.scratch.device.type == "cpu"
+    assert "scratch" in mod.other._non_persistent_buffers_set
+    handles2.clear()

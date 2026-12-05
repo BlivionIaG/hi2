@@ -569,11 +569,15 @@ def materialize_module_from_safetensors(
         parent = module.get_submodule(parent_path) if parent_path else module
         setattr(parent, attr, nn.Parameter(t, requires_grad=False))
 
-    # Materialize persistent buffers
+    # Materialize persistent buffers (leave missing non-persistent meta buffers for
+    # _reinit_non_persistent_buffers, e.g. rotary_emb.inv_freq).
     for rel_name, buf in list(module.named_buffers(recurse=True)):
         if buf.device.type != "meta":
             continue
         full_name = f"{module_prefix}.{rel_name}" if module_prefix else rel_name
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        is_persistent = attr not in getattr(parent, "_non_persistent_buffers_set", ())
         ckpt_key = resolve_key(full_name)
         if ckpt_key is not None:
             handle = get_handle(wmap[ckpt_key])
@@ -583,11 +587,10 @@ def materialize_module_from_safetensors(
                 if (target_dtype is not None and tensor.is_floating_point())
                 else tensor
             ).to(target_dev)
-        else:
+            parent.register_buffer(attr, t, persistent=is_persistent)
+        elif is_persistent:
             t = torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
-        parent_path, _, attr = rel_name.rpartition(".")
-        parent = module.get_submodule(parent_path) if parent_path else module
-        parent.register_buffer(attr, t, persistent=True)
+            parent.register_buffer(attr, t, persistent=True)
 
     # Swap mmap-backed embedding modules (e.g. Engram multi_head_embedding.embedding)
     for mod_rel_path, wrapper in mmap_replacements:
@@ -616,6 +619,20 @@ def materialize_module_from_safetensors(
                     break
 
     _reinit_non_persistent_buffers(module, target_dev)
+
+    # Zero-fill any remaining non-persistent meta buffers that _reinit_non_persistent_buffers
+    # did not recompute, while preserving their non-persistent status.
+    for rel_name, buf in list(module.named_buffers(recurse=True)):
+        if buf.device.type != "meta":
+            continue
+        parent_path, _, attr = rel_name.rpartition(".")
+        parent = module.get_submodule(parent_path) if parent_path else module
+        is_persistent = attr not in getattr(parent, "_non_persistent_buffers_set", ())
+        parent.register_buffer(
+            attr,
+            torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev),
+            persistent=is_persistent,
+        )
     return kept_handles
 
 
@@ -638,8 +655,9 @@ def release_module_to_meta(module: nn.Module) -> None:
     for rel_name, buf in list(module.named_buffers(recurse=True)):
         parent_path, _, attr = rel_name.rpartition(".")
         parent = module.get_submodule(parent_path) if parent_path else module
+        is_persistent = attr not in getattr(parent, "_non_persistent_buffers_set", ())
         parent.register_buffer(
             attr,
             torch.empty(buf.shape, dtype=buf.dtype, device="meta"),
-            persistent=True,
+            persistent=is_persistent,
         )
