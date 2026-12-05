@@ -15,7 +15,7 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -677,10 +677,567 @@ def _clip_grad_norm_devices(
                 torch._foreach_mul_(grads, scale)
 
 
+@contextmanager
+def _frozen_qad_fastpaths(
+    layer: nn.Module, seq_idx_ref: list[int | None] | None = None
+):
+    """Apply bit-exact QAD/Hessian speedups to frozen sparse indexer and PLE blocks.
+
+    - ``self_attn.indexer``: when ``past_key_values is None`` and ``kv_length // compress_ratio <= block_topk``,
+      all complete blocks fit inside ``block_topk`` so every visible causal token is selected; skip the
+      O(seq_len) Python ``torch.nonzero()`` loop in O(1).
+    - ``ple``: when frozen and fed constant sequence inputs (``not hidden_states.requires_grad``),
+      run under ``torch.no_grad()`` and cache CPU outputs keyed by ``seq_idx_ref[0]``.
+    """
+    restores: list[tuple[nn.Module, str, Any]] = []
+    ple_cache: dict[int, torch.Tensor] = {}
+
+    sa = getattr(layer, "self_attn", None)
+    idx_mod = getattr(sa, "indexer", None) if sa is not None else None
+    if (
+        isinstance(idx_mod, nn.Module)
+        and hasattr(idx_mod, "compress_ratio")
+        and hasattr(idx_mod, "block_topk")
+    ):
+        orig_idx_fwd = idx_mod.forward
+
+        def _fast_indexer_fwd(
+            hidden_states: torch.Tensor,
+            position_embeddings: Any,
+            attention_mask: torch.Tensor | None,
+            past_key_values: Any = None,
+            *args: Any,
+            _mod: nn.Module = idx_mod,
+            _orig: Any = orig_idx_fwd,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            if (
+                past_key_values is None
+                and attention_mask is not None
+                and attention_mask.ndim == 4
+                and attention_mask.shape[1] == 1
+                and not any(p.requires_grad for p in _mod.parameters())
+            ):
+                kv_len = int(attention_mask.shape[-1])
+                comp = int(getattr(_mod, "compress_ratio", 1))
+                topk = int(getattr(_mod, "block_topk", 0))
+                if comp > 0 and (kv_len // comp) <= topk:
+                    if attention_mask.dtype == torch.bool:
+                        return attention_mask
+                    if attention_mask.is_floating_point():
+                        min_dt = torch.finfo(attention_mask.dtype).min
+                        return torch.where(
+                            attention_mask == 0,
+                            attention_mask.new_zeros(()),
+                            min_dt,
+                        )
+            return _orig(
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                past_key_values,
+                *args,
+                **kwargs,
+            )
+
+        restores.append((idx_mod, "forward", orig_idx_fwd))
+        idx_mod.forward = _fast_indexer_fwd  # type: ignore[method-assign]
+
+    ple_mod = getattr(layer, "ple", None)
+    if isinstance(ple_mod, nn.Module) and seq_idx_ref is not None:
+        orig_ple_fwd = ple_mod.forward
+
+        def _fast_ple_fwd(
+            hidden_states: torch.Tensor,
+            ple_input_ids: Any = None,
+            past_key_values: Any = None,
+            *args: Any,
+            _mod: nn.Module = ple_mod,
+            _orig: Any = orig_ple_fwd,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            seq_idx = seq_idx_ref[0]
+            if (
+                seq_idx is not None
+                and past_key_values is None
+                and not hidden_states.requires_grad
+                and not any(p.requires_grad for p in _mod.parameters())
+            ):
+                cached = ple_cache.get(seq_idx)
+                if cached is not None:
+                    return cached.to(device=hidden_states.device)
+                with torch.no_grad():
+                    out = _orig(
+                        hidden_states, ple_input_ids, past_key_values, *args, **kwargs
+                    )
+                ple_cache[seq_idx] = out.detach().cpu()
+                return out
+            if not any(p.requires_grad for p in _mod.parameters()):
+                with torch.no_grad():
+                    return _orig(
+                        hidden_states, ple_input_ids, past_key_values, *args, **kwargs
+                    )
+            return _orig(hidden_states, ple_input_ids, past_key_values, *args, **kwargs)
+
+        restores.append((ple_mod, "forward", orig_ple_fwd))
+        ple_mod.forward = _fast_ple_fwd  # type: ignore[method-assign]
+
+    try:
+        yield
+    finally:
+        for mod, attr, orig in restores:
+            setattr(mod, attr, orig)
+        ple_cache.clear()
+
+
+def _quantize_ste_batched(
+    z_i8: torch.Tensor,
+    cb: torch.Tensor,
+    surrogate: str,
+    rfs_amp: float,
+    rfs_norm: bool,
+) -> torch.Tensor:
+    """Vectorized codebook STE/RFS quantization for ``[E_s, R, K]`` latents with ``[E_s, C]`` codebooks."""
+    cb_d = cb.detach()
+    lo = cb_d[:, :1].unsqueeze(-1)
+    hi = cb_d[:, -1:].unsqueeze(-1)
+    zc = torch.minimum(torch.maximum(z_i8, lo), hi)
+    bounds = 0.5 * (cb_d[:, :-1] + cb_d[:, 1:])
+    e_s = zc.shape[0]
+    q_flat = torch.searchsorted(bounds, zc.detach().reshape(e_s, -1), right=False)
+    q_val = torch.gather(cb, 1, q_flat).reshape_as(zc)
+    diff = zc - zc.detach()
+    if surrogate == "rfs" and rfs_amp > 0.0 and cb_d.shape[-1] >= 2:
+        with torch.no_grad():
+            zd = zc.detach()
+            idx_lo = (
+                torch.searchsorted(cb_d, zd.reshape(e_s, -1), right=True) - 1
+            ).clamp(0, cb_d.shape[-1] - 2)
+            c_lo = torch.gather(cb_d, 1, idx_lo).reshape_as(zd)
+            c_hi = torch.gather(cb_d, 1, idx_lo + 1).reshape_as(zd)
+            delta = (c_hi - c_lo).clamp_min(1e-12)
+            x_norm = ((zd - c_lo) / delta).clamp(0.0, 1.0)
+            x_q = torch.round(x_norm)
+            alpha = math.sqrt(2.0) * math.pi * float(rfs_amp)
+            cos_t = torch.cos(math.pi * (x_norm + x_q))
+            g = (1.0 - alpha * cos_t) / (1.0 + alpha * cos_t)
+            if rfs_norm and zd.numel() > 0:
+                g = g / g.mean(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+        return q_val + g * diff
+    return q_val + diff
+
+
+class _StackedProjGroupV5(nn.Module):
+    """Batched ``[E_s, ...]`` QAD state for one MoE projection slot on a GPU shard."""
+
+    def __init__(
+        self,
+        fqs: list[FakeQuantLinearV5],
+        *,
+        bases: list[str],
+        stack_refs: list[tuple[str, int, int] | None],
+        mnames: list[str],
+    ):
+        super().__init__()
+        fq0 = fqs[0]
+        assert fq0._uniform_ste_nb is not None and fq0.w_lat is not None
+        self.nb = int(fq0._uniform_ste_nb)
+        self.r = fq0.r
+        self.k = fq0.k
+        self.rot_in = fq0.rot_in
+        self.rot_ct = fq0.rot_ct
+        self.col_seed = fq0._orig_qt.col_seed
+        self.col_off = fq0._orig_qt.col_off
+        self.codebook = fq0._orig_qt.codebook
+        self.surrogate = fq0.surrogate
+        self.rfs_amp = fq0.rfs_amp
+        self.rfs_norm = fq0.rfs_norm
+        self.cb_step = float(fq0._cb_step[self.nb])
+        self.orig_qts = [fq._orig_qt for fq in fqs]
+        self.blocks_metas = [fq.blocks_meta for fq in fqs]
+        self.names = [fq.name for fq in fqs]
+        self.bases = list(bases)
+        self.stack_refs = list(stack_refs)
+        self.mnames = list(mnames)
+
+        nb_s = str(self.nb)
+        self.register_buffer(
+            "base_row_scale",
+            torch.stack([fq.base_row_scale.detach() for fq in fqs], dim=0),
+        )
+        self.register_buffer(
+            "step_unit", torch.stack([fq.step_unit.detach() for fq in fqs], dim=0)
+        )
+        self.scale_mult = nn.Parameter(
+            torch.stack([fq.scale_mult.detach() for fq in fqs], dim=0)
+        )
+        self.w_lat = nn.Parameter(
+            torch.stack([fq.w_lat.detach() for fq in fqs], dim=0)  # type: ignore[misc]
+        )
+        self.cb_param = nn.Parameter(
+            torch.stack([fq.cb_params[nb_s].detach() for fq in fqs], dim=0)
+        )
+        if fq0.col_scale_base is not None:
+            self.register_buffer(
+                "col_scale_base",
+                torch.stack([fq.col_scale_base.detach() for fq in fqs], dim=0),  # type: ignore[misc]
+            )
+            self.cs_mult: nn.Parameter | None = (
+                nn.Parameter(
+                    torch.stack([fq.cs_mult.detach() for fq in fqs], dim=0)  # type: ignore[misc]
+                )
+                if fq0.cs_mult is not None
+                else None
+            )
+        else:
+            self.col_scale_base = None
+            self.cs_mult = None
+
+    def _effective_rs_all(self) -> torch.Tensor:
+        return (self.base_row_scale * self.scale_mult.clamp(0.1, 10.0)).clamp_min(1e-8)
+
+    def _effective_cs_all(self) -> torch.Tensor | None:
+        if self.col_scale_base is None:
+            return None
+        if self.cs_mult is None:
+            return self.col_scale_base
+        return (self.col_scale_base * self.cs_mult).clamp(0.05, 20.0)
+
+    def _cb_i8_all(self) -> torch.Tensor:
+        if self.surrogate == "rfs" and self.rfs_amp > 0.0:
+            return torch.stack(
+                [
+                    _ste_round_i8(
+                        self.cb_param[e] * self.cb_step,
+                        surrogate=self.surrogate,
+                        rfs_amp=self.rfs_amp,
+                        rfs_norm=self.rfs_norm,
+                    )
+                    for e in range(self.cb_param.shape[0])
+                ],
+                dim=0,
+            )
+        return _ste_round_i8(self.cb_param * self.cb_step)
+
+    def _effective_stored_weight_all(self) -> torch.Tensor:
+        rs = self._effective_rs_all().unsqueeze(-1)
+        cb = self._cb_i8_all()
+        qv = _quantize_ste_batched(
+            self.w_lat * self.step_unit, cb, self.surrogate, self.rfs_amp, self.rfs_norm
+        )
+        return qv * rs
+
+    @torch.no_grad()
+    def project(self) -> None:
+        self.scale_mult.clamp_(0.1, 10.0)
+        if self.cs_mult is not None and self.col_scale_base is not None:
+            base = self.col_scale_base.clamp_min(1e-12)
+            self.cs_mult.clamp_(0.05 / base, 20.0 / base)
+        lim = 127.0 / self.cb_step
+        self.cb_param.clamp_(-lim, lim)
+        self.cb_param.copy_(self.cb_param.sort(dim=-1).values)
+
+    @torch.no_grad()
+    def export_all_v5(self, accepted: bool) -> list[HI2V5Tensor]:
+        if not accepted:
+            return list(self.orig_qts)
+        work_dev = self.scale_mult.device
+        e_s = len(self.orig_qts)
+        rs_all = (
+            (self.base_row_scale * self.scale_mult.detach().clamp(0.1, 10.0))
+            .clamp_min(0.0)
+            .to(torch.float32)
+            .cpu()
+        )
+        cs_raw = self._effective_cs_all()
+        cs_all = (
+            cs_raw.detach().clamp(0.05, 20.0).to(torch.float16).cpu()
+            if (cs_raw is not None and not is_moe_w13_name(self.names[0]))
+            else None
+        )
+        cbt_cpu = (
+            (self.cb_param.detach() * self.cb_step)
+            .round()
+            .clamp(-127, 127)
+            .to(torch.int8)
+            .cpu()
+        )
+        for i in range(1, cbt_cpu.shape[1]):
+            cbt_cpu[:, i] = torch.maximum(cbt_cpu[:, i], cbt_cpu[:, i - 1])
+        cbt_dev = cbt_cpu.to(work_dev, dtype=torch.float32)
+        bounds = 0.5 * (cbt_dev[:, :-1] + cbt_dev[:, 1:])
+        z_all = self.w_lat.detach() * self.step_unit.detach()
+        codes_all = (
+            torch.searchsorted(bounds, z_all.reshape(e_s, -1), right=False)
+            .reshape(e_s * self.r, self.k)
+            .to(torch.uint8)
+        )
+        packed_cpu = pack_codes_v5(codes_all, self.nb).reshape(e_s, self.r, -1).cpu()
+
+        out: list[HI2V5Tensor] = []
+        for e, qt0 in enumerate(self.orig_qts):
+            packed_blocks = [
+                packed_cpu[e, r0 : r0 + br].reshape(-1)
+                for _g, r0, br, _nb in self.blocks_metas[e]
+            ]
+            out.append(
+                assemble_v5_from_blocks(
+                    packed_blocks,
+                    qt0.block_nbits.clone(),
+                    rs_all[e],
+                    self.r,
+                    self.k,
+                    already_packed=True,
+                    codebook=qt0.codebook,
+                    rot_in=qt0.rot_in,
+                    rot_out=qt0.rot_out,
+                    col_scale=cs_all[e] if cs_all is not None else None,
+                    col_seed=qt0.col_seed,
+                    row_seed=qt0.row_seed,
+                    col_off=qt0.col_off,
+                    row_off=qt0.row_off,
+                    codebook_tables={self.nb: cbt_cpu[e]},
+                )
+            )
+        return out
+
+
+class _StackedMoEShardV5(nn.Module):
+    """GPU-resident stacked MoE shard for ``_PreRotUnfusedExpertsV5``."""
+
+    def __init__(
+        self,
+        shard_dev: torch.device,
+        e0: int,
+        e1: int,
+        gate: _StackedProjGroupV5,
+        up: _StackedProjGroupV5,
+        down: _StackedProjGroupV5,
+    ):
+        super().__init__()
+        self.s_dev = shard_dev
+        self.e0 = e0
+        self.e1 = e1
+        self.gate = gate
+        self.up = up
+        self.down = down
+
+    @classmethod
+    def from_expert_mlps(
+        cls,
+        shard_mlps: list[ExpertMLP],
+        *,
+        shard_dev: torch.device,
+        e0: int,
+        e1: int,
+        meta_by_id: dict[int, tuple[str, str, tuple[str, int, int] | None]],
+    ) -> _StackedMoEShardV5:
+        with (
+            torch.cuda.device(shard_dev) if shard_dev.type == "cuda" else nullcontext()
+        ):
+            groups: dict[str, _StackedProjGroupV5] = {}
+            for attr in ("gate_proj", "up_proj", "down_proj"):
+                fqs: list[FakeQuantLinearV5] = []
+                bases: list[str] = []
+                refs: list[tuple[str, int, int] | None] = []
+                mnames: list[str] = []
+                for mlp in shard_mlps:
+                    fq = getattr(mlp, attr)
+                    assert isinstance(fq, FakeQuantLinearV5)
+                    mname, base, stack_ref = meta_by_id[id(fq)]
+                    fqs.append(fq)
+                    mnames.append(mname)
+                    bases.append(base)
+                    refs.append(stack_ref)
+                groups[attr] = _StackedProjGroupV5(
+                    fqs, bases=bases, stack_refs=refs, mnames=mnames
+                )
+        return cls(
+            shard_dev,
+            e0,
+            e1,
+            groups["gate_proj"],
+            groups["up_proj"],
+            groups["down_proj"],
+        )
+
+    def param_buckets(
+        self, out_groups: dict[torch.device, dict[str, list[nn.Parameter]]]
+    ) -> None:
+        bucket = out_groups.setdefault(self.s_dev, {"w": [], "cb": [], "p": []})
+        for grp in (self.gate, self.up, self.down):
+            grp.w_lat.requires_grad_(True)
+            bucket["w"].append(grp.w_lat)
+            grp.cb_param.requires_grad_(True)
+            bucket["cb"].append(grp.cb_param)
+            grp.scale_mult.requires_grad_(True)
+            bucket["p"].append(grp.scale_mult)
+            if grp.cs_mult is not None:
+                grp.cs_mult.requires_grad_(True)
+                bucket["p"].append(grp.cs_mult)
+
+    @torch.no_grad()
+    def prepare_step(
+        self, grad: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        with (
+            torch.cuda.device(self.s_dev)
+            if self.s_dev.type == "cuda"
+            else nullcontext()
+        ):
+            wg = self.gate._effective_stored_weight_all().detach()
+            wu = self.up._effective_stored_weight_all().detach()
+            wd = self.down._effective_stored_weight_all().detach()
+            csd_raw = self.down._effective_cs_all()
+            csd = csd_raw.detach() if csd_raw is not None else None
+            if grad:
+                if any(p.requires_grad for p in self.gate.parameters()):
+                    wg.requires_grad_(True)
+                if any(p.requires_grad for p in self.up.parameters()):
+                    wu.requires_grad_(True)
+                if any(p.requires_grad for p in self.down.parameters()):
+                    wd.requires_grad_(True)
+                if (
+                    csd is not None
+                    and self.down.cs_mult is not None
+                    and self.down.cs_mult.requires_grad
+                ):
+                    csd.requires_grad_(True)
+            return wg, wu, wd, csd
+
+    def finish_step(
+        self,
+        cached: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+    ) -> None:
+        wg, wu, wd, csd = cached
+        with (
+            torch.cuda.device(self.s_dev)
+            if self.s_dev.type == "cuda"
+            else nullcontext()
+        ):
+            for grp, wc in ((self.gate, wg), (self.up, wu), (self.down, wd)):
+                if wc.grad is not None:
+                    with torch.enable_grad():
+                        torch.autograd.backward(
+                            grp._effective_stored_weight_all(), wc.grad
+                        )
+            if csd is not None and csd.grad is not None:
+                with torch.enable_grad():
+                    cs_diff = self.down._effective_cs_all()
+                    assert cs_diff is not None
+                    torch.autograd.backward(cs_diff, csd.grad)
+
+    @torch.no_grad()
+    def project(self) -> None:
+        with (
+            torch.cuda.device(self.s_dev)
+            if self.s_dev.type == "cuda"
+            else nullcontext()
+        ):
+            self.gate.project()
+            self.up.project()
+            self.down.project()
+
+    @torch.no_grad()
+    def snapshot_state(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.state_dict().items()}
+
+    @torch.no_grad()
+    def restore_state(self, state: dict[str, torch.Tensor]) -> None:
+        sd = self.state_dict()
+        for k, v in state.items():
+            if k in sd:
+                sd[k].copy_(v.to(sd[k].device) if v.device != sd[k].device else v)
+
+    @torch.no_grad()
+    def export_v5(
+        self, accepted: bool
+    ) -> list[tuple[str, tuple[str, int, int] | None, HI2V5Tensor]]:
+        out: list[tuple[str, tuple[str, int, int] | None, HI2V5Tensor]] = []
+        for grp in (self.gate, self.up, self.down):
+            qts = grp.export_all_v5(accepted)
+            for base, stack_ref, qt in zip(grp.bases, grp.stack_refs, qts):
+                out.append((base, stack_ref, qt))
+        return out
+
+
+def _can_stack_shard(shard_mlps: list[ExpertMLP]) -> bool:
+    if not shard_mlps:
+        return False
+    dn0 = shard_mlps[0].down_proj
+    if not isinstance(dn0, FakeQuantLinearV5):
+        return False
+    dn_sig = (dn0.rot_in, dn0.rot_ct, dn0._orig_qt.col_seed, dn0._orig_qt.col_off)
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        p0 = getattr(shard_mlps[0], attr)
+        if (
+            not isinstance(p0, FakeQuantLinearV5)
+            or p0._uniform_ste_nb is None
+            or p0._uniform_ste_nb not in QUANT_NBITS_V5
+            or p0.w_lat is None
+            or p0.rot_out != 1
+            or p0.bias is not None
+            or str(p0._uniform_ste_nb) not in p0.cb_params
+        ):
+            return False
+        sig = (
+            p0._uniform_ste_nb,
+            p0.r,
+            p0.k,
+            p0.rot_in,
+            p0.rot_out,
+            p0._orig_qt.codebook,
+            p0.surrogate,
+            p0.rfs_amp,
+            p0.rfs_norm,
+            p0.col_scale_base is not None,
+            p0.cs_mult is not None,
+            p0._cb_step[p0._uniform_ste_nb],
+        )
+        for mlp in shard_mlps[1:]:
+            p = getattr(mlp, attr)
+            if (
+                not isinstance(p, FakeQuantLinearV5)
+                or p._uniform_ste_nb != sig[0]
+                or p.w_lat is None
+                or p.bias is not None
+                or str(p._uniform_ste_nb) not in p.cb_params
+                or (
+                    p._uniform_ste_nb,
+                    p.r,
+                    p.k,
+                    p.rot_in,
+                    p.rot_out,
+                    p._orig_qt.codebook,
+                    p.surrogate,
+                    p.rfs_amp,
+                    p.rfs_norm,
+                    p.col_scale_base is not None,
+                    p.cs_mult is not None,
+                    p._cb_step[p._uniform_ste_nb],
+                )
+                != sig
+            ):
+                return False
+            if attr == "down_proj" and (
+                (p.rot_in, p.rot_ct, p._orig_qt.col_seed, p._orig_qt.col_off) != dn_sig
+            ):
+                return False
+    return True
+
+
 class _PreRotUnfusedExpertsV5(nn.Module):
     """Pre-rotates & A8-quantizes MoE tokens once and shards checkpointed experts across GPUs."""
 
-    def __init__(self, experts: UnfusedExperts, devs: list[torch.device] | None = None):
+    def __init__(
+        self,
+        experts: UnfusedExperts,
+        devs: list[torch.device] | None = None,
+        *,
+        stacked_shards: bool = False,
+        meta_by_id: dict[int, tuple[str, str, tuple[str, int, int] | None]]
+        | None = None,
+    ):
         super().__init__()
         self.experts = experts
         expert_list = [m for m in experts if isinstance(m, ExpertMLP)]
@@ -701,12 +1258,55 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         self._devs = dev_list[:n_shards]
         base_n, rem = divmod(len(expert_list), n_shards)
         self._shards: list[tuple[torch.device, int, int]] = []
+        self._stacked_list: list[_StackedMoEShardV5 | None] = []
+        self.stacked_shards = nn.ModuleList()
+        self.consumed_mnames: list[str] = []
+
+        if stacked_shards and meta_by_id is None:
+            meta_by_id = {
+                id(getattr(mlp, attr)): (
+                    f"experts.{ei}.{attr}",
+                    getattr(mlp, attr).name.removesuffix(".weight"),
+                    None,
+                )
+                for ei, mlp in enumerate(expert_list)
+                for attr in ("gate_proj", "up_proj", "down_proj")
+                if isinstance(getattr(mlp, attr), FakeQuantLinearV5)
+            }
+
         pos = 0
         for s_i in range(n_shards):
             cnt = base_n + (1 if s_i < rem else 0)
             shard_dev = self._devs[s_i]
-            for e_i in range(pos, pos + cnt):
-                expert_list[e_i].to(shard_dev)
+            shard_mlps = expert_list[pos : pos + cnt]
+            for mlp in shard_mlps:
+                mlp.to(shard_dev)
+            stacked_mod: _StackedMoEShardV5 | None = None
+            if (
+                stacked_shards
+                and meta_by_id is not None
+                and _can_stack_shard(shard_mlps)
+                and all(
+                    id(getattr(mlp, attr)) in meta_by_id
+                    for mlp in shard_mlps
+                    for attr in ("gate_proj", "up_proj", "down_proj")
+                )
+            ):
+                stacked_mod = _StackedMoEShardV5.from_expert_mlps(
+                    shard_mlps,
+                    shard_dev=shard_dev,
+                    e0=pos,
+                    e1=pos + cnt,
+                    meta_by_id=meta_by_id,
+                )
+                self.stacked_shards.append(stacked_mod)
+                for grp in (stacked_mod.gate, stacked_mod.up, stacked_mod.down):
+                    self.consumed_mnames.extend(grp.mnames)
+                for mlp in shard_mlps:
+                    mlp.gate_proj = nn.Identity()  # type: ignore[assignment]
+                    mlp.up_proj = nn.Identity()  # type: ignore[assignment]
+                    mlp.down_proj = nn.Identity()  # type: ignore[assignment]
+            self._stacked_list.append(stacked_mod)
             self._shards.append((shard_dev, pos, pos + cnt))
             pos += cnt
         self._pool: ThreadPoolExecutor | None = (
@@ -720,6 +1320,7 @@ class _PreRotUnfusedExpertsV5(nn.Module):
                         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
                     ],
                 ]
+                | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]
             ]
             | None
         ) = None
@@ -735,20 +1336,52 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         self._step_cache = None
         self._cache_grad = False
 
+    def add_param_groups(
+        self, dev_groups: dict[torch.device, dict[str, list[nn.Parameter]]]
+    ) -> None:
+        for st in self._stacked_list:
+            if st is not None:
+                st.param_buckets(dev_groups)
+
+    @torch.no_grad()
+    def snapshot_state(self) -> list[dict[str, torch.Tensor] | None]:
+        return [
+            st.snapshot_state() if st is not None else None for st in self._stacked_list
+        ]
+
+    @torch.no_grad()
+    def restore_state(self, states: list[dict[str, torch.Tensor] | None]) -> None:
+        for st, state in zip(self._stacked_list, states):
+            if st is not None and state is not None:
+                st.restore_state(state)
+
+    @torch.no_grad()
+    def export_stacked_v5(
+        self, accepted: bool
+    ) -> list[tuple[str, tuple[str, int, int] | None, HI2V5Tensor]]:
+        out: list[tuple[str, tuple[str, int, int] | None, HI2V5Tensor]] = []
+        for st in self._stacked_list:
+            if st is not None:
+                out.extend(st.export_v5(accepted))
+        return out
+
     @torch.no_grad()
     def prepare_step(self, grad: bool = True) -> None:
         expert_list = self._expert_list
         n_s = len(self._shards)
-        caches: list[
-            dict[
-                int,
-                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
-            ]
-        ] = [{} for _ in range(n_s)]
+        caches: list[Any] = [None for _ in range(n_s)]
 
         def prep_shard(s_i: int) -> None:
+            st = self._stacked_list[s_i]
+            if st is not None:
+                caches[s_i] = st.prepare_step(grad)
+                return
             s_dev, e0, e1 = self._shards[s_i]
-            out_d = caches[s_i]
+            out_d: dict[
+                int,
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+            ] = {}
+            caches[s_i] = out_d
             with torch.cuda.device(s_dev) if s_dev.type == "cuda" else nullcontext():
                 for e in range(e0, e1):
                     mlp = expert_list[e]
@@ -791,8 +1424,15 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         n_s = len(self._shards)
 
         def bwd_shard(s_i: int) -> None:
+            st = self._stacked_list[s_i]
+            if st is not None:
+                c_tup = caches[s_i]
+                assert isinstance(c_tup, tuple)
+                st.finish_step(c_tup)
+                return
             s_dev, e0, e1 = self._shards[s_i]
             c_map = caches[s_i]
+            assert isinstance(c_map, dict)
             with torch.cuda.device(s_dev) if s_dev.type == "cuda" else nullcontext():
                 for e in range(e0, e1):
                     wg, wu, wd, csd = c_map[e]
@@ -824,6 +1464,10 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         n_s = len(self._shards)
 
         def proj_shard(s_i: int) -> None:
+            st = self._stacked_list[s_i]
+            if st is not None:
+                st.project()
+                return
             s_dev, e0, e1 = self._shards[s_i]
             with torch.cuda.device(s_dev) if s_dev.type == "cuda" else nullcontext():
                 for e in range(e0, e1):
@@ -852,7 +1496,76 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         return mlp.down_proj(h)
 
     @staticmethod
+    def _run_expert_weights(
+        x_q: torch.Tensor,
+        wg: torch.Tensor,
+        wu: torch.Tensor,
+        wd: torch.Tensor,
+        csd: torch.Tensor | None,
+        *,
+        dn_rot_in: int,
+        dn_rot_ct: int,
+        dn_col_seed: int,
+        dn_col_off: int,
+        out_dtype: torch.dtype,
+        act_fn: Any,
+        gated: bool,
+        gp_meta: tuple[torch.Tensor | None, int, int, int, int] = (None, 1, 0, 0, 0),
+        up_meta: tuple[torch.Tensor | None, int, int, int, int] = (None, 1, 0, 0, 0),
+        dn_out_meta: tuple[torch.Tensor | None, int, int, int, int] = (
+            None,
+            1,
+            0,
+            0,
+            0,
+        ),
+    ) -> torch.Tensor:
+        gate = F.linear(x_q, wg, gp_meta[0])
+        if gp_meta[1] > 1:
+            _, ro, rt, rseed, roff = gp_meta
+            gate = _unrot_out_diff(
+                gate,
+                _get_rot_matrix(ro, x_q.device),
+                _get_rot_signs(rt, rseed, roff, ro, x_q.device),
+                ro,
+            )
+        up = F.linear(x_q, wu, up_meta[0])
+        if up_meta[1] > 1:
+            _, ro, rt, rseed, roff = up_meta
+            up = _unrot_out_diff(
+                up,
+                _get_rot_matrix(ro, x_q.device),
+                _get_rot_signs(rt, rseed, roff, ro, x_q.device),
+                ro,
+            )
+        h = (
+            act_fn(gate.to(out_dtype), up.to(out_dtype))
+            if gated
+            else (act_fn(gate.to(out_dtype)) * up.to(out_dtype))
+        )
+        h_rot = _rot_in_diff(
+            h,
+            csd,
+            _get_rot_matrix(dn_rot_in, h.device),
+            _get_rot_signs(dn_rot_ct, dn_col_seed, dn_col_off, dn_rot_in, h.device),
+            dn_rot_in,
+        )
+        y = F.linear(a8_pertok_ste(h_rot), wd)
+        if dn_out_meta[1] > 1:
+            _, ro, rt, rseed, roff = dn_out_meta
+            y = _unrot_out_diff(
+                y,
+                _get_rot_matrix(ro, h.device),
+                _get_rot_signs(rt, rseed, roff, ro, h.device),
+                ro,
+            )
+        if dn_out_meta[0] is not None:
+            y = y + dn_out_meta[0]
+        return y.to(out_dtype)
+
+    @classmethod
     def _run_expert_cached(
+        cls,
         mlp: ExpertMLP,
         x_q: torch.Tensor,
         w_tup: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
@@ -861,72 +1574,42 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         gated: bool,
     ) -> torch.Tensor:
         wg, wu, wd, csd = w_tup
-        gate = F.linear(x_q, wg, mlp.gate_proj.bias)
-        if mlp.gate_proj.rot_out > 1:
-            gp = mlp.gate_proj
-            gate = _unrot_out_diff(
-                gate,
-                _get_rot_matrix(gp.rot_out, x_q.device),
-                _get_rot_signs(
-                    gp.rot_rt,
-                    gp._orig_qt.row_seed,
-                    gp._orig_qt.row_off,
-                    gp.rot_out,
-                    x_q.device,
-                ),
-                gp.rot_out,
-            )
-        up = F.linear(x_q, wu, mlp.up_proj.bias)
-        if mlp.up_proj.rot_out > 1:
-            up_m = mlp.up_proj
-            up = _unrot_out_diff(
-                up,
-                _get_rot_matrix(up_m.rot_out, x_q.device),
-                _get_rot_signs(
-                    up_m.rot_rt,
-                    up_m._orig_qt.row_seed,
-                    up_m._orig_qt.row_off,
-                    up_m.rot_out,
-                    x_q.device,
-                ),
-                up_m.rot_out,
-            )
-        h = (
-            act_fn(gate.to(out_dtype), up.to(out_dtype))
-            if gated
-            else (act_fn(gate.to(out_dtype)) * up.to(out_dtype))
-        )
-        dn = mlp.down_proj
-        h_rot = _rot_in_diff(
-            h,
+        gp, up_m, dn = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+        return cls._run_expert_weights(
+            x_q,
+            wg,
+            wu,
+            wd,
             csd,
-            _get_rot_matrix(dn.rot_in, h.device),
-            _get_rot_signs(
-                dn.rot_ct,
-                dn._orig_qt.col_seed,
-                dn._orig_qt.col_off,
-                dn.rot_in,
-                h.device,
+            dn_rot_in=dn.rot_in,
+            dn_rot_ct=dn.rot_ct,
+            dn_col_seed=dn._orig_qt.col_seed,
+            dn_col_off=dn._orig_qt.col_off,
+            out_dtype=out_dtype,
+            act_fn=act_fn,
+            gated=gated,
+            gp_meta=(
+                gp.bias,
+                gp.rot_out,
+                gp.rot_rt,
+                gp._orig_qt.row_seed,
+                gp._orig_qt.row_off,
             ),
-            dn.rot_in,
-        )
-        y = F.linear(a8_pertok_ste(h_rot), wd)
-        if dn.rot_out > 1:
-            y = _unrot_out_diff(
-                y,
-                _get_rot_matrix(dn.rot_out, h.device),
-                _get_rot_signs(
-                    dn.rot_rt,
-                    dn._orig_qt.row_seed,
-                    dn._orig_qt.row_off,
-                    dn.rot_out,
-                    h.device,
-                ),
+            up_meta=(
+                up_m.bias,
+                up_m.rot_out,
+                up_m.rot_rt,
+                up_m._orig_qt.row_seed,
+                up_m._orig_qt.row_off,
+            ),
+            dn_out_meta=(
+                dn.bias,
                 dn.rot_out,
-            )
-        if dn.bias is not None:
-            y = y + dn.bias
-        return y.to(out_dtype)
+                dn.rot_rt,
+                dn._orig_qt.row_seed,
+                dn._orig_qt.row_off,
+            ),
+        )
 
     def forward(
         self,
@@ -960,6 +1643,7 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         # Fast path when all experts reside on dev0 (1-GPU or CPU).
         if len(self._shards) == 1 and self._shards[0][0] == dev0:
             c0 = caches[0] if caches is not None else None
+            st0 = self._stacked_list[0]
             start = 0
             for e, mlp in enumerate(expert_list):
                 cnt = counts[e]
@@ -969,7 +1653,23 @@ class _PreRotUnfusedExpertsV5(nn.Module):
                 start += cnt
                 tok, pos = sel // k, sel % k
                 x_e = x_q_all[tok]
-                if c0 is not None:
+                if c0 is not None and st0 is not None and isinstance(c0, tuple):
+                    dn_g = st0.down
+                    y = self._run_expert_weights(
+                        x_e,
+                        c0[0][e],
+                        c0[1][e],
+                        c0[2][e],
+                        c0[3][e] if c0[3] is not None else None,
+                        dn_rot_in=dn_g.rot_in,
+                        dn_rot_ct=dn_g.rot_ct,
+                        dn_col_seed=dn_g.col_seed,
+                        dn_col_off=dn_g.col_off,
+                        out_dtype=hidden_states.dtype,
+                        act_fn=experts.act_fn,
+                        gated=experts.gated,
+                    )
+                elif c0 is not None and isinstance(c0, dict):
                     y = self._run_expert_cached(
                         mlp,
                         x_e,
@@ -998,7 +1698,7 @@ class _PreRotUnfusedExpertsV5(nn.Module):
                 out.index_add_(0, tok, y.to(out.dtype))
             return out.to(hidden_states.dtype)
 
-        # Multi-device expert shard execution (cached step weights or checkpointed direct).
+        # Multi-device expert shard execution (stacked shard weights, per-module cached, or checkpointed).
         e_starts: list[int] = []
         cur = 0
         for cnt in counts:
@@ -1024,7 +1724,7 @@ class _PreRotUnfusedExpertsV5(nn.Module):
                 for e in range(e0, e1)
                 if counts[e] > 0
             ]
-            jobs.append((s_i, s_dev, x_s, w_s, tok_dev, e_ranges))
+            jobs.append((s_i, e0, s_dev, x_s, w_s, tok_dev, e_ranges))
 
         if not jobs:
             return out.to(out_dtype)
@@ -1032,8 +1732,10 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         grad_enabled = torch.is_grad_enabled()
 
         def run_shard(job):
-            s_i, s_dev, x_s, w_s, tok_dev, e_ranges = job
+            s_i, e0, s_dev, x_s, w_s, tok_dev, e_ranges = job
             c_map = caches[s_i] if caches is not None else None
+            st_s = self._stacked_list[s_i]
+            dn_g = st_s.down if st_s is not None else None
             with (
                 torch.set_grad_enabled(grad_enabled),
                 torch.cuda.device(s_dev) if s_dev.type == "cuda" else nullcontext(),
@@ -1042,7 +1744,27 @@ class _PreRotUnfusedExpertsV5(nn.Module):
                 for e, r0, r1 in e_ranges:
                     mlp = expert_list[e]
                     x_e = x_s[r0:r1]
-                    if c_map is not None:
+                    if (
+                        c_map is not None
+                        and dn_g is not None
+                        and isinstance(c_map, tuple)
+                    ):
+                        le = e - e0
+                        y = self._run_expert_weights(
+                            x_e,
+                            c_map[0][le],
+                            c_map[1][le],
+                            c_map[2][le],
+                            c_map[3][le] if c_map[3] is not None else None,
+                            dn_rot_in=dn_g.rot_in,
+                            dn_rot_ct=dn_g.rot_ct,
+                            dn_col_seed=dn_g.col_seed,
+                            dn_col_off=dn_g.col_off,
+                            out_dtype=out_dtype,
+                            act_fn=experts.act_fn,
+                            gated=experts.gated,
+                        )
+                    elif c_map is not None and isinstance(c_map, dict):
                         y = self._run_expert_cached(
                             mlp,
                             x_e,
@@ -1082,7 +1804,11 @@ class _PreRotUnfusedExpertsV5(nn.Module):
 
 
 def _install_prerot_experts_v5(
-    layer: nn.Module, devs: list[torch.device] | None = None
+    layer: nn.Module,
+    devs: list[torch.device] | None = None,
+    *,
+    stacked_shards: bool = False,
+    meta_by_id: dict[int, tuple[str, str, tuple[str, int, int] | None]] | None = None,
 ) -> list[_PreRotUnfusedExpertsV5]:
     targets: list[tuple[str, UnfusedExperts]] = []
     for mod_name, mod in layer.named_modules():
@@ -1112,7 +1838,9 @@ def _install_prerot_experts_v5(
             targets.append((mod_name, mod))
     installed: list[_PreRotUnfusedExpertsV5] = []
     for mod_name, mod in targets:
-        wrapper = _PreRotUnfusedExpertsV5(mod, devs=devs)
+        wrapper = _PreRotUnfusedExpertsV5(
+            mod, devs=devs, stacked_shards=stacked_shards, meta_by_id=meta_by_id
+        )
         layer.set_submodule(mod_name, wrapper)
         installed.append(wrapper)
     return installed
@@ -1130,12 +1858,15 @@ def _eval_layer_val(
     dev: torch.device,
     ldtype: torch.dtype,
     stager: PinnedWindow,
+    seq_idx_ref: list[int | None] | None = None,
 ) -> float:
     from .streaming_v4 import _move_obj
 
     tot = 0.0
     with torch.no_grad():
         for bi in idx_val:
+            if seq_idx_ref is not None:
+                seq_idx_ref[0] = bi
             h_in = stager.to_device(hidden[bi], dev, ldtype)
             kw = _move_obj(seq_kwargs[bi], dev)
             if override_mask is not None:
@@ -1147,6 +1878,8 @@ def _eval_layer_val(
             tgt = teacher_out[bi].to(dev).float()
             tot += float(_nmse(out_t, tgt).item())
             del h_in, kw, out, out_t, tgt
+    if seq_idx_ref is not None:
+        seq_idx_ref[0] = None
     return tot / max(len(idx_val), 1)
 
 
@@ -1168,9 +1901,9 @@ def qad_streaming_layerwise_v5(
     qad_steps: int = 100,
     qad_batch: int = 4,
     qad_val: int = 8,
-    qad_lr_w: float = 5e-3,
-    qad_lr_p: float = 1e-3,
-    qad_lr_cb: float = 2e-3,
+    qad_lr_w: float = 1e-2,
+    qad_lr_p: float = 5e-4,
+    qad_lr_cb: float = 1e-3,
     ste_latents: bool = True,
     qad_seqs: int | None = None,
     qad_surrogate: str = "ste",
@@ -1301,329 +2034,369 @@ def qad_streaming_layerwise_v5(
         lt = getattr(layer, "attention_type", None)
         override_mask = mask_by_type.get(lt) if lt is not None else None
         ldtype = _layer_activation_dtype(layer, hidden[0].dtype)
+        seq_idx_ref: list[int | None] = [None]
 
-        # Capture exact teacher outputs per sequence on CPU
-        teacher_out: list[torch.Tensor] = []
-        with torch.no_grad():
-            for bi in range(n_seq):
-                h_in = stager.to_device(hidden[bi], dev, ldtype)
-                kw = _move_obj(seq_kwargs[bi], dev)
-                if override_mask is not None:
-                    kw["attention_mask"] = _move_obj(override_mask, dev)
-                if lt is not None and lt in pos_emb_per_seq[bi]:
-                    kw["position_embeddings"] = _move_obj(pos_emb_per_seq[bi][lt], dev)
-                out = layer(h_in, **kw)
-                out_t = out[0] if isinstance(out, tuple) else out
-                teacher_out.append(out_t.detach().cpu())
-                del h_in, kw, out, out_t
-
-        # Load encoded v5 tensors for this layer and replace linears with FakeQuantLinearV5.
-        src_st = Path(meta.get("dir", enc_dir)) / meta["file"]
-        raw_tensors: dict[str, torch.Tensor] = {}
-        with safe_open(src_st, framework="pt", device="cpu") as f:
-            for k in f.keys():  # noqa: SIM118
-                raw_tensors[k] = f.get_tensor(k)
-
-        stacks_loaded: dict[str, list[list[HI2V5Tensor]]] = {}
-        if moe_layout == "stacked":
-            stack_bases = {
-                k.rsplit(mark, 1)[0]
-                for k in raw_tensors
-                if k.endswith(f"{mark}part_off")
-            }
-            for sbase in sorted(stack_bases):
-                grp = sbase.rpartition(".")[2]
-                parts = GROUPS_V5[grp]
-                ov = layer_overrides.get(sbase, {})
-                s_dict = {
-                    k[len(f"{sbase}{mark}") :]: v
-                    for k, v in raw_tensors.items()
-                    if k.startswith(f"{sbase}{mark}")
-                }
-                stacks_loaded[sbase] = split_stack_v5(
-                    s_dict,
-                    len(parts),
-                    codebook=codebook,
-                    rot_in=int(ov.get("rot_in", rot_in)),
-                    rot_out=int(ov.get("rot_out", rot_out)),
-                )
-
-        # Pre-compute expert shard device assignment so unpack allocates directly on target GPU.
-        expert_dev_map: dict[str, torch.device] = {}
-        for mod_name, mod in layer.named_modules():
-            if not isinstance(mod, UnfusedExperts):
-                continue
-            n_exp = len(mod)
-            n_sh = min(len(devs), n_exp) if n_exp else 1
-            if n_sh <= 1:
-                continue
-            b_n, r_n = divmod(n_exp, n_sh)
-            pos = 0
-            for s_i in range(n_sh):
-                cnt = b_n + (1 if s_i < r_n else 0)
-                s_d = devs[s_i]
-                for e_i in range(pos, pos + cnt):
-                    for p_name in ("gate_proj", "up_proj", "down_proj"):
-                        expert_dev_map[f"{mod_name}.{e_i}.{p_name}"] = s_d
-                pos += cnt
-
-        wrapped: dict[str, tuple[str, FakeQuantLinearV5, bool, tuple | None]] = {}
-        for mod_name, mod in list(layer.named_modules()):
-            if not isinstance(mod, nn.Linear):
-                continue
-            full = f"{layers_prefix}.{li}.{mod_name}.weight"
-            ckpt_w = resolve_ckpt(full) or full
-            base = ckpt_w.removesuffix(".weight")
-            qt: HI2V5Tensor | None = None
-            stack_ref = None
-            if f"{base}{mark}codes" in raw_tensors:
-                ov = layer_overrides.get(base, {})
-                qt = from_tensors_v5(
-                    raw_tensors,
-                    base,
-                    codebook=codebook,
-                    rot_in=int(ov.get("rot_in", rot_in)),
-                    rot_out=int(ov.get("rot_out", rot_out)),
-                )
-            else:
-                ep = expert_parts(ckpt_w)
-                if ep is not None and ep[2] in PART_GROUP_V5:
-                    grp, pidx = PART_GROUP_V5[ep[2]]
-                    sbase = f"{ep[0]}.{grp}"
-                    if sbase in stacks_loaded:
-                        qt = stacks_loaded[sbase][ep[1]][pidx]
-                        stack_ref = (sbase, ep[1], pidx)
-            if qt is None:
-                continue
-            is_plain8 = all(int(b) == 8 for b in qt.block_nbits.tolist())
-            target_dev = expert_dev_map.get(mod_name, dev)
-            fq = FakeQuantLinearV5(
-                qt,
-                name=ckpt_w,
-                bias=mod.bias,
-                ste_latents=(ste_latents and not is_plain8),
-                train_codebook=(not is_plain8),
-                train_col_scale=(not is_moe_w13_name(ckpt_w)),
-                surrogate=qad_surrogate,
-                rfs_amp=qad_rfs_amp,
-                rfs_norm=qad_rfs_norm,
-                device=target_dev,
-            )
-            layer.set_submodule(mod_name, fq)
-            wrapped[mod_name] = (base, fq, stack_ref is not None, stack_ref)
-
-        if not wrapped:
-            release_module_to_meta(layer)
-            open_handles.clear()
-            continue
-
-        prerot_pools = _install_prerot_experts_v5(layer, devs=devs)
-
-        # Freeze non-QAD parameters (norms/routers), optimize only FakeQuantLinearV5 parameters.
-        for p in layer.parameters():
-            p.requires_grad_(False)
-        dev_groups: dict[torch.device, dict[str, list[nn.Parameter]]] = {}
-        dense_wrapped: list[FakeQuantLinearV5] = []
-        for mname, (_base, fq, _is_st, _ref) in wrapped.items():
-            p_dev = fq.scale_mult.device
-            bucket = dev_groups.setdefault(p_dev, {"w": [], "cb": [], "p": []})
-            if fq.w_lat is not None:
-                fq.w_lat.requires_grad_(True)
-                bucket["w"].append(fq.w_lat)
-            fq.scale_mult.requires_grad_(True)
-            bucket["p"].append(fq.scale_mult)
-            if fq.cs_mult is not None:
-                fq.cs_mult.requires_grad_(True)
-                bucket["p"].append(fq.cs_mult)
-            for p in fq.cb_params.values():
-                p.requires_grad_(True)
-                bucket["cb"].append(p)
-            if mname not in expert_dev_map:
-                dense_wrapped.append(fq)
-
-        def _snapshot_trainable(
-            _wrapped: dict[
-                str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
-            ] = wrapped,
-        ) -> dict[str, dict[str, torch.Tensor]]:
-            return {
-                mname: {
-                    k: v.detach().clone()
-                    for k, v in fq.state_dict().items()
-                    if "w_lat" in k
-                    or "scale" in k
-                    or "cs_mult" in k
-                    or "cb_params" in k
-                }
-                for mname, (_b, fq, _s, _r) in _wrapped.items()
-            }
-
-        def _restore_trainable(
-            state: dict[str, dict[str, torch.Tensor]],
-            _wrapped: dict[
-                str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
-            ] = wrapped,
-        ) -> None:
-            for mname, (_b, fq, _s, _r) in _wrapped.items():
-                sd = fq.state_dict()
-                m_dev = fq.scale_mult.device
-                for k, v in state[mname].items():
-                    sd[k].copy_(v.to(m_dev) if v.device != m_dev else v)
-
-        def _eval_cached(
-            _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
-            _layer: nn.Module = layer,
-            _teacher_out: list[torch.Tensor] = teacher_out,
-            _override_mask: Any = override_mask,
-            _lt: Any = lt,
-            _ldtype: torch.dtype = ldtype,
-        ) -> float:
-            for pool_mod in _pools:
-                pool_mod.prepare_step(grad=False)
-            try:
-                return _eval_layer_val(
-                    _layer,
-                    idx_val,
-                    hidden,
-                    seq_kwargs,
-                    _teacher_out,
-                    _override_mask,
-                    _lt,
-                    pos_emb_per_seq,
-                    dev,
-                    _ldtype,
-                    stager,
-                )
-            finally:
-                for pool_mod in _pools:
-                    pool_mod.clear_cache()
-
-        init_val = _eval_cached()
-        best_val = init_val
-        best_state = _snapshot_trainable()
-
-        optimizers: list[torch.optim.Optimizer] = []
-        for p_dev, bucket in dev_groups.items():
-            pgs: list[dict[str, Any]] = []
-            if bucket["w"]:
-                pgs.append({"params": bucket["w"], "lr": qad_lr_w})
-            if bucket["cb"]:
-                pgs.append({"params": bucket["cb"], "lr": qad_lr_cb})
-            if bucket["p"]:
-                pgs.append({"params": bucket["p"], "lr": qad_lr_p})
-            if pgs:
-                with (
-                    torch.cuda.device(p_dev) if p_dev.type == "cuda" else nullcontext()
-                ):
-                    try:
-                        optimizers.append(
-                            torch.optim.AdamW(
-                                pgs, weight_decay=0.0, fused=(p_dev.type == "cuda")
-                            )
+        with _frozen_qad_fastpaths(layer, seq_idx_ref):
+            # Capture exact teacher outputs per sequence on CPU
+            teacher_out: list[torch.Tensor] = []
+            with torch.no_grad():
+                for bi in range(n_seq):
+                    seq_idx_ref[0] = bi
+                    h_in = stager.to_device(hidden[bi], dev, ldtype)
+                    kw = _move_obj(seq_kwargs[bi], dev)
+                    if override_mask is not None:
+                        kw["attention_mask"] = _move_obj(override_mask, dev)
+                    if lt is not None and lt in pos_emb_per_seq[bi]:
+                        kw["position_embeddings"] = _move_obj(
+                            pos_emb_per_seq[bi][lt], dev
                         )
-                    except (RuntimeError, ValueError):
-                        optimizers.append(torch.optim.AdamW(pgs, weight_decay=0.0))
+                    out = layer(h_in, **kw)
+                    out_t = out[0] if isinstance(out, tuple) else out
+                    teacher_out.append(out_t.detach().cpu())
+                    del h_in, kw, out, out_t
+            seq_idx_ref[0] = None
 
-        warm = max(1, int(0.1 * max(qad_steps, 1)))
+            # Load encoded v5 tensors for this layer and replace linears with FakeQuantLinearV5.
+            src_st = Path(meta.get("dir", enc_dir)) / meta["file"]
+            raw_tensors: dict[str, torch.Tensor] = {}
+            with safe_open(src_st, framework="pt", device="cpu") as f:
+                for k in f.keys():  # noqa: SIM118
+                    raw_tensors[k] = f.get_tensor(k)
 
-        def _lr_scale(s: int, w_s: int = warm, tot_s: int = max(qad_steps, 1)) -> float:
-            if s < w_s:
-                return (s + 1) / w_s
-            return 0.5 * (1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s)))
+            stacks_loaded: dict[str, list[list[HI2V5Tensor]]] = {}
+            if moe_layout == "stacked":
+                stack_bases = {
+                    k.rsplit(mark, 1)[0]
+                    for k in raw_tensors
+                    if k.endswith(f"{mark}part_off")
+                }
+                for sbase in sorted(stack_bases):
+                    grp = sbase.rpartition(".")[2]
+                    parts = GROUPS_V5[grp]
+                    ov = layer_overrides.get(sbase, {})
+                    s_dict = {
+                        k[len(f"{sbase}{mark}") :]: v
+                        for k, v in raw_tensors.items()
+                        if k.startswith(f"{sbase}{mark}")
+                    }
+                    stacks_loaded[sbase] = split_stack_v5(
+                        s_dict,
+                        len(parts),
+                        codebook=codebook,
+                        rot_in=int(ov.get("rot_in", rot_in)),
+                        rot_out=int(ov.get("rot_out", rot_out)),
+                    )
 
-        schedulers = [
-            torch.optim.lr_scheduler.LambdaLR(opt, _lr_scale) for opt in optimizers
-        ]
+            # Pre-compute expert shard device assignment so unpack allocates directly on target GPU.
+            expert_dev_map: dict[str, torch.device] = {}
+            for mod_name, mod in layer.named_modules():
+                if not isinstance(mod, UnfusedExperts):
+                    continue
+                n_exp = len(mod)
+                n_sh = min(len(devs), n_exp) if n_exp else 1
+                if n_sh <= 1:
+                    continue
+                b_n, r_n = divmod(n_exp, n_sh)
+                pos = 0
+                for s_i in range(n_sh):
+                    cnt = b_n + (1 if s_i < r_n else 0)
+                    s_d = devs[s_i]
+                    for e_i in range(pos, pos + cnt):
+                        for p_name in ("gate_proj", "up_proj", "down_proj"):
+                            expert_dev_map[f"{mod_name}.{e_i}.{p_name}"] = s_d
+                    pos += cnt
 
-        accepted = False
-        if optimizers and qad_steps > 0:
-            val_every = max(1, qad_steps // 4)
-            for step in range(qad_steps):
-                layer.train()
-                for opt in optimizers:
-                    opt.zero_grad(set_to_none=True)
-                perm = torch.randperm(len(idx_tr), generator=rng).tolist()[:eff_batch]
-                for pool_mod in prerot_pools:
-                    pool_mod.prepare_step(grad=True)
+            wrapped: dict[str, tuple[str, FakeQuantLinearV5, bool, tuple | None]] = {}
+            for mod_name, mod in list(layer.named_modules()):
+                if not isinstance(mod, nn.Linear):
+                    continue
+                full = f"{layers_prefix}.{li}.{mod_name}.weight"
+                ckpt_w = resolve_ckpt(full) or full
+                base = ckpt_w.removesuffix(".weight")
+                qt: HI2V5Tensor | None = None
+                stack_ref = None
+                if f"{base}{mark}codes" in raw_tensors:
+                    ov = layer_overrides.get(base, {})
+                    qt = from_tensors_v5(
+                        raw_tensors,
+                        base,
+                        codebook=codebook,
+                        rot_in=int(ov.get("rot_in", rot_in)),
+                        rot_out=int(ov.get("rot_out", rot_out)),
+                    )
+                else:
+                    ep = expert_parts(ckpt_w)
+                    if ep is not None and ep[2] in PART_GROUP_V5:
+                        grp, pidx = PART_GROUP_V5[ep[2]]
+                        sbase = f"{ep[0]}.{grp}"
+                        if sbase in stacks_loaded:
+                            qt = stacks_loaded[sbase][ep[1]][pidx]
+                            stack_ref = (sbase, ep[1], pidx)
+                if qt is None:
+                    continue
+                is_plain8 = all(int(b) == 8 for b in qt.block_nbits.tolist())
+                target_dev = expert_dev_map.get(mod_name, dev)
+                fq = FakeQuantLinearV5(
+                    qt,
+                    name=ckpt_w,
+                    bias=mod.bias,
+                    ste_latents=(ste_latents and not is_plain8),
+                    train_codebook=(not is_plain8),
+                    train_col_scale=(not is_moe_w13_name(ckpt_w)),
+                    surrogate=qad_surrogate,
+                    rfs_amp=qad_rfs_amp,
+                    rfs_norm=qad_rfs_norm,
+                    device=target_dev,
+                )
+                layer.set_submodule(mod_name, fq)
+                wrapped[mod_name] = (base, fq, stack_ref is not None, stack_ref)
+
+            if not wrapped:
+                release_module_to_meta(layer)
+                open_handles.clear()
+                continue
+
+            meta_by_id = {
+                id(fq): (mname, base, stack_ref)
+                for mname, (base, fq, _is_st, stack_ref) in wrapped.items()
+            }
+            prerot_pools = _install_prerot_experts_v5(
+                layer, devs=devs, stacked_shards=True, meta_by_id=meta_by_id
+            )
+            for pool_mod in prerot_pools:
+                for mname in pool_mod.consumed_mnames:
+                    wrapped.pop(mname, None)
+
+            # Freeze non-QAD parameters (norms/routers), optimize only QAD parameters.
+            for p in layer.parameters():
+                p.requires_grad_(False)
+            dev_groups: dict[torch.device, dict[str, list[nn.Parameter]]] = {}
+            dense_wrapped: list[FakeQuantLinearV5] = []
+            for mname, (_base, fq, _is_st, _ref) in wrapped.items():
+                p_dev = fq.scale_mult.device
+                bucket = dev_groups.setdefault(p_dev, {"w": [], "cb": [], "p": []})
+                if fq.w_lat is not None:
+                    fq.w_lat.requires_grad_(True)
+                    bucket["w"].append(fq.w_lat)
+                fq.scale_mult.requires_grad_(True)
+                bucket["p"].append(fq.scale_mult)
+                if fq.cs_mult is not None:
+                    fq.cs_mult.requires_grad_(True)
+                    bucket["p"].append(fq.cs_mult)
+                for p in fq.cb_params.values():
+                    p.requires_grad_(True)
+                    bucket["cb"].append(p)
+                if mname not in expert_dev_map:
+                    dense_wrapped.append(fq)
+            for pool_mod in prerot_pools:
+                pool_mod.add_param_groups(dev_groups)
+
+            def _snapshot_trainable(
+                _wrapped: dict[
+                    str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
+                ] = wrapped,
+                _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
+            ) -> dict[str, Any]:
+                snap: dict[str, Any] = {
+                    mname: {
+                        k: v.detach().clone()
+                        for k, v in fq.state_dict().items()
+                        if "w_lat" in k
+                        or "scale" in k
+                        or "cs_mult" in k
+                        or "cb_params" in k
+                    }
+                    for mname, (_b, fq, _s, _r) in _wrapped.items()
+                }
+                snap["__pools__"] = [pool_mod.snapshot_state() for pool_mod in _pools]
+                return snap
+
+            def _restore_trainable(
+                state: dict[str, Any],
+                _wrapped: dict[
+                    str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
+                ] = wrapped,
+                _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
+            ) -> None:
+                for mname, (_b, fq, _s, _r) in _wrapped.items():
+                    sd = fq.state_dict()
+                    m_dev = fq.scale_mult.device
+                    for k, v in state[mname].items():
+                        sd[k].copy_(v.to(m_dev) if v.device != m_dev else v)
+                for pool_mod, p_state in zip(_pools, state.get("__pools__", [])):
+                    pool_mod.restore_state(p_state)
+
+            def _eval_cached(
+                _pools: list[_PreRotUnfusedExpertsV5] = prerot_pools,
+                _layer: nn.Module = layer,
+                _teacher_out: list[torch.Tensor] = teacher_out,
+                _override_mask: Any = override_mask,
+                _lt: Any = lt,
+                _ldtype: torch.dtype = ldtype,
+                _seq_ref: list[int | None] = seq_idx_ref,
+            ) -> float:
+                for pool_mod in _pools:
+                    pool_mod.prepare_step(grad=False)
                 try:
-                    for p_idx in perm:
-                        bi = idx_tr[p_idx]
-                        h_in = stager.to_device(hidden[bi], dev, ldtype)
-                        kw = _move_obj(seq_kwargs[bi], dev)
-                        if override_mask is not None:
-                            kw["attention_mask"] = _move_obj(override_mask, dev)
-                        if lt is not None and lt in pos_emb_per_seq[bi]:
-                            kw["position_embeddings"] = _move_obj(
-                                pos_emb_per_seq[bi][lt], dev
-                            )
-                        out = layer(h_in, **kw)
-                        out_t = (out[0] if isinstance(out, tuple) else out).float()
-                        tgt = teacher_out[bi].to(dev).float()
-                        loss = _nmse(out_t, tgt) / len(perm)
-                        loss.backward()
-                        del h_in, kw, out, out_t, tgt, loss
+                    return _eval_layer_val(
+                        _layer,
+                        idx_val,
+                        hidden,
+                        seq_kwargs,
+                        _teacher_out,
+                        _override_mask,
+                        _lt,
+                        pos_emb_per_seq,
+                        dev,
+                        _ldtype,
+                        stager,
+                        seq_idx_ref=_seq_ref,
+                    )
                 finally:
-                    for pool_mod in prerot_pools:
-                        pool_mod.finish_step()
+                    for pool_mod in _pools:
+                        pool_mod.clear_cache()
 
-                _clip_grad_norm_devices(optimizers, 1.0)
-                for opt in optimizers:
-                    p_dev = opt.param_groups[0]["params"][0].device
+            init_val = _eval_cached()
+            best_val = init_val
+            best_state = _snapshot_trainable()
+
+            optimizers: list[torch.optim.Optimizer] = []
+            for p_dev, bucket in dev_groups.items():
+                pgs: list[dict[str, Any]] = []
+                if bucket["w"]:
+                    pgs.append({"params": bucket["w"], "lr": qad_lr_w})
+                if bucket["cb"]:
+                    pgs.append({"params": bucket["cb"], "lr": qad_lr_cb})
+                if bucket["p"]:
+                    pgs.append({"params": bucket["p"], "lr": qad_lr_p})
+                if pgs:
                     with (
                         torch.cuda.device(p_dev)
                         if p_dev.type == "cuda"
                         else nullcontext()
                     ):
-                        opt.step()
-                for fq in dense_wrapped:
-                    with (
-                        torch.cuda.device(fq.scale_mult.device)
-                        if fq.scale_mult.device.type == "cuda"
-                        else nullcontext()
-                    ):
-                        fq.project()
-                for pool_mod in prerot_pools:
-                    pool_mod.project_all()
-                for sc in schedulers:
-                    sc.step()
-
-                if (step + 1) % val_every == 0 or (step + 1) == qad_steps:
-                    layer.eval()
-                    v_cur = _eval_cached()
-                    if v_cur < best_val:
-                        best_val = v_cur
-                        best_state = _snapshot_trainable()
-
-            layer.eval()
-            accepted = best_val < init_val
-            if accepted:
-                improved_layers += 1
-            else:
-                kept_layers += 1
-            _restore_trainable(best_state)
-
-        # Advance closed-loop hidden states through QAD-refined quantized layer.
-        if li < last_needed:
-            for pool_mod in prerot_pools:
-                pool_mod.prepare_step(grad=False)
-            try:
-                with torch.no_grad():
-                    for bi in range(n_seq):
-                        h_in = stager.to_device(hidden[bi], dev, ldtype)
-                        kw = _move_obj(seq_kwargs[bi], dev)
-                        if override_mask is not None:
-                            kw["attention_mask"] = _move_obj(override_mask, dev)
-                        if lt is not None and lt in pos_emb_per_seq[bi]:
-                            kw["position_embeddings"] = _move_obj(
-                                pos_emb_per_seq[bi][lt], dev
+                        try:
+                            optimizers.append(
+                                torch.optim.AdamW(
+                                    pgs,
+                                    weight_decay=0.0,
+                                    eps=1e-12,
+                                    fused=(p_dev.type == "cuda"),
+                                )
                             )
-                        out = layer(h_in, **kw)
-                        out_t = out[0] if isinstance(out, tuple) else out
-                        hidden[bi] = stager.to_host(out_t.detach())
-                        del h_in, kw, out, out_t
-            finally:
+                        except (RuntimeError, ValueError):
+                            optimizers.append(
+                                torch.optim.AdamW(pgs, weight_decay=0.0, eps=1e-12)
+                            )
+
+            warm = max(1, int(0.1 * max(qad_steps, 1)))
+
+            def _lr_scale(
+                s: int, w_s: int = warm, tot_s: int = max(qad_steps, 1)
+            ) -> float:
+                if s < w_s:
+                    return (s + 1) / w_s
+                return 0.5 * (1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s)))
+
+            schedulers = [
+                torch.optim.lr_scheduler.LambdaLR(opt, _lr_scale) for opt in optimizers
+            ]
+
+            accepted = False
+            if optimizers and qad_steps > 0:
+                val_every = max(1, qad_steps // 4)
+                for step in range(qad_steps):
+                    layer.train()
+                    for opt in optimizers:
+                        opt.zero_grad(set_to_none=True)
+                    perm = torch.randperm(len(idx_tr), generator=rng).tolist()[
+                        :eff_batch
+                    ]
+                    for pool_mod in prerot_pools:
+                        pool_mod.prepare_step(grad=True)
+                    try:
+                        for p_idx in perm:
+                            bi = idx_tr[p_idx]
+                            seq_idx_ref[0] = bi
+                            h_in = stager.to_device(hidden[bi], dev, ldtype)
+                            kw = _move_obj(seq_kwargs[bi], dev)
+                            if override_mask is not None:
+                                kw["attention_mask"] = _move_obj(override_mask, dev)
+                            if lt is not None and lt in pos_emb_per_seq[bi]:
+                                kw["position_embeddings"] = _move_obj(
+                                    pos_emb_per_seq[bi][lt], dev
+                                )
+                            out = layer(h_in, **kw)
+                            out_t = (out[0] if isinstance(out, tuple) else out).float()
+                            tgt = teacher_out[bi].to(dev).float()
+                            loss = _nmse(out_t, tgt) / len(perm)
+                            loss.backward()
+                            del h_in, kw, out, out_t, tgt, loss
+                    finally:
+                        seq_idx_ref[0] = None
+                        for pool_mod in prerot_pools:
+                            pool_mod.finish_step()
+
+                    _clip_grad_norm_devices(optimizers, 1.0)
+                    for opt in optimizers:
+                        p_dev = opt.param_groups[0]["params"][0].device
+                        with (
+                            torch.cuda.device(p_dev)
+                            if p_dev.type == "cuda"
+                            else nullcontext()
+                        ):
+                            opt.step()
+                    for fq in dense_wrapped:
+                        with (
+                            torch.cuda.device(fq.scale_mult.device)
+                            if fq.scale_mult.device.type == "cuda"
+                            else nullcontext()
+                        ):
+                            fq.project()
+                    for pool_mod in prerot_pools:
+                        pool_mod.project_all()
+                    for sc in schedulers:
+                        sc.step()
+
+                    if (step + 1) % val_every == 0 or (step + 1) == qad_steps:
+                        layer.eval()
+                        v_cur = _eval_cached()
+                        if v_cur < best_val:
+                            best_val = v_cur
+                            best_state = _snapshot_trainable()
+
+                layer.eval()
+                accepted = best_val < init_val
+                if accepted:
+                    improved_layers += 1
+                else:
+                    kept_layers += 1
+                _restore_trainable(best_state)
+
+            # Advance closed-loop hidden states through QAD-refined quantized layer.
+            if li < last_needed:
                 for pool_mod in prerot_pools:
-                    pool_mod.clear_cache()
+                    pool_mod.prepare_step(grad=False)
+                try:
+                    with torch.no_grad():
+                        for bi in range(n_seq):
+                            seq_idx_ref[0] = bi
+                            h_in = stager.to_device(hidden[bi], dev, ldtype)
+                            kw = _move_obj(seq_kwargs[bi], dev)
+                            if override_mask is not None:
+                                kw["attention_mask"] = _move_obj(override_mask, dev)
+                            if lt is not None and lt in pos_emb_per_seq[bi]:
+                                kw["position_embeddings"] = _move_obj(
+                                    pos_emb_per_seq[bi][lt], dev
+                                )
+                            out = layer(h_in, **kw)
+                            out_t = out[0] if isinstance(out, tuple) else out
+                            hidden[bi] = stager.to_host(out_t.detach())
+                            del h_in, kw, out, out_t
+                finally:
+                    seq_idx_ref[0] = None
+                    for pool_mod in prerot_pools:
+                        pool_mod.clear_cache()
 
         # Export updated layer safetensors (keep exact original PTQ container if not improved).
         new_tensors: dict[str, torch.Tensor] = {}
@@ -1636,6 +2409,14 @@ def qad_streaming_layerwise_v5(
                 stacks_loaded[sbase][e_i][pidx] = qt_new
             else:
                 new_tensors.update(to_tensors_v5(qt_new, base))
+        for pool_mod in prerot_pools:
+            for base, stack_ref, qt_new in pool_mod.export_stacked_v5(accepted):
+                new_qts.append(qt_new)
+                if stack_ref is not None:
+                    sbase, e_i, pidx = stack_ref
+                    stacks_loaded[sbase][e_i][pidx] = qt_new
+                else:
+                    new_tensors.update(to_tensors_v5(qt_new, base))
 
         for sbase, members in stacks_loaded.items():
             st_dict = build_stack_v5(members)

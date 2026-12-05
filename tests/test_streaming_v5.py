@@ -7,6 +7,7 @@ and bit-exact 1-worker == N-worker export determinism.
 import json
 from pathlib import Path
 
+import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -986,3 +987,262 @@ def test_prerot_experts_v5_cached_step_parity():
     finally:
         wrap_u.close()
         wrap_c.close()
+
+
+@pytest.mark.parametrize("surrogate", ["ste", "rfs"])
+def test_stacked_moe_shard_v5_parity(surrogate: str):
+    """Verify _StackedMoEShardV5 matches per-module FakeQuantLinearV5 on fwd, bwd, project, export."""
+    import torch.nn.functional as F
+    from torch import nn
+
+    from hi2.encode_v5 import encode_rows_v5
+    from hi2.format_v5 import assemble_v5_from_blocks
+    from hi2.moe import unfuse_experts
+    from hi2.qad_v5 import FakeQuantLinearV5, _PreRotUnfusedExpertsV5
+
+    class _DummyFusedMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(4, 256, 128) * 0.1)
+            self.down_proj = nn.Parameter(torch.randn(4, 128, 128) * 0.1)
+            self.act_fn = F.silu
+
+    class _Blk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _DummyFusedMoE()
+
+    def _build_quantized_blk() -> _Blk:
+        torch.manual_seed(17)
+        blk = _Blk()
+        unfuse_experts(blk)
+        for mname, mod in list(blk.named_modules()):
+            if not isinstance(mod, nn.Linear):
+                continue
+            enc = encode_rows_v5(
+                mod.weight.detach(), torch.ones(128), 4, codebook="gauss_lm_i8"
+            )
+            qt = assemble_v5_from_blocks(
+                [enc.codes[:64], enc.codes[64:]],
+                torch.tensor([4, 4], dtype=torch.uint8),
+                enc.row_scale,
+                128,
+                128,
+                codebook="gauss_lm_i8",
+            )
+            blk.set_submodule(
+                mname,
+                FakeQuantLinearV5(
+                    qt,
+                    name=f"model.layers.0.mlp.{mname}.weight",
+                    ste_latents=True,
+                    train_codebook=True,
+                    train_col_scale=True,
+                    surrogate=surrogate,
+                ),
+            )
+        return blk
+
+    blk_ref = _build_quantized_blk()
+    blk_stk = _build_quantized_blk()
+    wrap_ref = _PreRotUnfusedExpertsV5(
+        blk_ref.experts,
+        devs=[torch.device("cpu"), torch.device("cpu")],
+        stacked_shards=False,
+    )
+    wrap_stk = _PreRotUnfusedExpertsV5(
+        blk_stk.experts,
+        devs=[torch.device("cpu"), torch.device("cpu")],
+        stacked_shards=True,
+    )
+    try:
+        assert all(st is not None for st in wrap_stk._stacked_list)
+        assert len(wrap_stk.consumed_mnames) == 12
+
+        torch.manual_seed(31)
+        x1 = torch.randn(8, 128)
+        idx1 = torch.tensor(
+            [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3], [2, 0], [3, 1]],
+            dtype=torch.int64,
+        )
+        w1 = torch.full((8, 2), 0.5)
+        x2 = torch.randn(8, 128)
+        idx2 = idx1.flip(-1)
+        w2 = torch.full((8, 2), 0.25)
+
+        wrap_ref.prepare_step(grad=True)
+        out_r1 = wrap_ref(x1, idx1, w1)
+        out_r2 = wrap_ref(x2, idx2, w2)
+        ((out_r1**2).sum() + (out_r2**2).sum()).backward()
+        wrap_ref.finish_step()
+
+        wrap_stk.prepare_step(grad=True)
+        out_s1 = wrap_stk(x1, idx1, w1)
+        out_s2 = wrap_stk(x2, idx2, w2)
+        ((out_s1**2).sum() + (out_s2**2).sum()).backward()
+        wrap_stk.finish_step()
+
+        assert torch.allclose(out_s1, out_r1, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(out_s2, out_r2, atol=1e-4, rtol=1e-4)
+
+        for ei in range(4):
+            s_i = ei // 2
+            le = ei % 2
+            st = wrap_stk._stacked_list[s_i]
+            assert st is not None
+            eu = blk_ref.experts[ei]
+            for proj, grp in (
+                ("gate_proj", st.gate),
+                ("up_proj", st.up),
+                ("down_proj", st.down),
+            ):
+                lu = getattr(eu, proj)
+                assert torch.allclose(
+                    grp.w_lat.grad[le], lu.w_lat.grad, atol=1e-4, rtol=1e-4
+                )
+                assert torch.allclose(
+                    grp.scale_mult.grad[le], lu.scale_mult.grad, atol=1e-4, rtol=1e-4
+                )
+                assert torch.allclose(
+                    grp.cb_param.grad[le], lu.cb_params["4"].grad, atol=1e-4, rtol=1e-4
+                )
+                if proj == "down_proj":
+                    assert torch.allclose(
+                        grp.cs_mult.grad[le], lu.cs_mult.grad, atol=1e-4, rtol=1e-4
+                    )
+
+        opt_ref = torch.optim.AdamW(blk_ref.parameters(), lr=2e-2, eps=1e-12)
+        opt_stk = torch.optim.AdamW(wrap_stk.parameters(), lr=2e-2, eps=1e-12)
+        opt_ref.step()
+        opt_stk.step()
+        wrap_ref.project_all()
+        wrap_stk.project_all()
+
+        stk_exported = {
+            qt_base: qt for qt_base, _ref, qt in wrap_stk.export_stacked_v5(True)
+        }
+        for ei in range(4):
+            eu = blk_ref.experts[ei]
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                lu = getattr(eu, proj)
+                qt_ref = lu.export_v5()
+                qt_stk = stk_exported[f"model.layers.0.mlp.experts.{ei}.{proj}"]
+                assert torch.equal(qt_stk.codes, qt_ref.codes)
+                assert torch.allclose(qt_stk.row_scale, qt_ref.row_scale, atol=1e-5)
+                assert (
+                    qt_stk.codebook_tables is not None
+                    and qt_ref.codebook_tables is not None
+                )
+                assert torch.equal(qt_stk.codebook_tables[4], qt_ref.codebook_tables[4])
+                if qt_ref.col_scale is not None:
+                    assert torch.allclose(qt_stk.col_scale, qt_ref.col_scale, atol=1e-4)
+    finally:
+        wrap_ref.close()
+        wrap_stk.close()
+
+
+def test_frozen_qad_fastpaths_indexer_and_ple_parity():
+    """Verify indexer causal mask short-circuit and PLE sequence cache match unpatched outputs."""
+    from torch import nn
+
+    from hi2.qad_v5 import _frozen_qad_fastpaths
+
+    class _DummyIndexer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.compress_ratio = 4
+            self.block_topk = 4
+            self.p = nn.Parameter(torch.ones(1), requires_grad=False)
+            self.calls = 0
+
+        def forward(
+            self,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            past_key_values=None,
+        ):
+            self.calls += 1
+            if attention_mask.dtype == torch.bool:
+                return attention_mask
+            min_dt = torch.finfo(attention_mask.dtype).min
+            return torch.where(
+                attention_mask == 0, attention_mask.new_zeros(()), min_dt
+            )
+
+    class _DummyAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.indexer = _DummyIndexer()
+
+    class _DummyPLE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+            for p in self.parameters():
+                p.requires_grad_(False)
+            self.calls = 0
+
+        def forward(
+            self,
+            hidden_states,
+            ple_input_ids=None,
+            past_key_values=None,
+            conv_mask=None,
+        ):
+            self.calls += 1
+            return self.proj(hidden_states)
+
+    class _DummyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _DummyAttn()
+            self.ple = _DummyPLE()
+
+    layer = _DummyLayer()
+    x0 = torch.randn(1, 16, 8)
+    x1 = torch.randn(1, 16, 8)
+    bool_mask = torch.tril(torch.ones(16, 16, dtype=torch.bool)).reshape(1, 1, 16, 16)
+    f_mask = torch.where(
+        bool_mask, torch.zeros(1, 1, 16, 16), torch.finfo(torch.float32).min
+    )
+    big_mask = torch.tril(torch.ones(20, 20, dtype=torch.bool)).reshape(1, 1, 20, 20)
+
+    ref_b = layer.self_attn.indexer(x0, None, bool_mask)
+    ref_f = layer.self_attn.indexer(x0, None, f_mask)
+    ref_ple0 = layer.ple(x0)
+    ref_ple1 = layer.ple(x1)
+    layer.self_attn.indexer.calls = 0
+    layer.ple.calls = 0
+
+    seq_ref: list[int | None] = [None]
+    orig_idx_fwd = layer.self_attn.indexer.forward
+    orig_ple_fwd = layer.ple.forward
+    with _frozen_qad_fastpaths(layer, seq_ref):
+        out_b = layer.self_attn.indexer(x0, None, bool_mask)
+        out_f = layer.self_attn.indexer(x0, None, f_mask)
+        assert torch.equal(out_b, ref_b)
+        assert torch.equal(out_f, ref_f)
+        assert layer.self_attn.indexer.calls == 0
+
+        # Exceeds compress_ratio * block_topk -> falls back cleanly
+        _ = layer.self_attn.indexer(x0, None, big_mask)
+        assert layer.self_attn.indexer.calls == 1
+        # Non-empty past_key_values -> falls back cleanly
+        _ = layer.self_attn.indexer(x0, None, bool_mask, past_key_values=object())
+        assert layer.self_attn.indexer.calls == 2
+
+        seq_ref[0] = 0
+        p0_a = layer.ple(x0)
+        p0_b = layer.ple(x0)
+        seq_ref[0] = 1
+        p1_a = layer.ple(x1)
+        p1_b = layer.ple(x1)
+        assert torch.allclose(p0_a, ref_ple0, atol=1e-6)
+        assert torch.allclose(p0_b, ref_ple0, atol=1e-6)
+        assert torch.allclose(p1_a, ref_ple1, atol=1e-6)
+        assert torch.allclose(p1_b, ref_ple1, atol=1e-6)
+        assert layer.ple.calls == 2
+
+    assert layer.self_attn.indexer.forward == orig_idx_fwd
+    assert layer.ple.forward == orig_ple_fwd
