@@ -266,7 +266,9 @@ def _collect_layer_hessians_fp64(
         dev_ctx = (
             torch.cuda.device(slice_dev) if slice_dev.type == "cuda" else nullcontext()
         )
-        with dev_ctx, torch.no_grad():
+        from .qad_v5 import _frozen_qad_fastpaths
+
+        with dev_ctx, torch.no_grad(), _frozen_qad_fastpaths(slice_layer):
             for bi in slice_indices:
                 h_in = stager.to_device(hidden[bi], slice_dev, ldtype)
                 kw = _move_obj(seq_kwargs[bi], slice_dev)
@@ -861,19 +863,22 @@ def _collect_and_tabulate_calibrated_v5(
                     )
                     del wf, w_rot, qt_tmp
 
-                for bi in range(len(hidden)):
-                    h_in = stager.to_device(hidden[bi], dev, ldtype)
-                    kw = _move_obj(seq_kwargs[bi], dev)
-                    if override_mask is not None:
-                        kw["attention_mask"] = _move_obj(override_mask, dev)
-                    if lt is not None and lt in pos_emb_per_seq[bi]:
-                        kw["position_embeddings"] = _move_obj(
-                            pos_emb_per_seq[bi][lt], dev
-                        )
-                    out = layer(h_in, **kw)
-                    out_t = out[0] if isinstance(out, tuple) else out
-                    hidden[bi] = stager.to_host(out_t.detach())
-                    del h_in, kw, out, out_t
+                from .qad_v5 import _frozen_qad_fastpaths
+
+                with _frozen_qad_fastpaths(layer):
+                    for bi in range(len(hidden)):
+                        h_in = stager.to_device(hidden[bi], dev, ldtype)
+                        kw = _move_obj(seq_kwargs[bi], dev)
+                        if override_mask is not None:
+                            kw["attention_mask"] = _move_obj(override_mask, dev)
+                        if lt is not None and lt in pos_emb_per_seq[bi]:
+                            kw["position_embeddings"] = _move_obj(
+                                pos_emb_per_seq[bi][lt], dev
+                            )
+                        out = layer(h_in, **kw)
+                        out_t = out[0] if isinstance(out, tuple) else out
+                        hidden[bi] = stager.to_host(out_t.detach())
+                        del h_in, kw, out, out_t
 
         ldir.mkdir(parents=True, exist_ok=True)
         atomic_torch_save(packed_sigmas, ldir / "sigma.pt")
@@ -1947,9 +1952,9 @@ def quantize_streaming_v5(
     qad_steps: int = 100,
     qad_batch: int = 4,
     qad_val: int = 8,
-    qad_lr_w: float = 2e-3,
-    qad_lr_p: float = 1e-3,
-    qad_lr_cb: float = 5e-3,
+    qad_lr_w: float = 1e-2,
+    qad_lr_p: float = 5e-4,
+    qad_lr_cb: float = 1e-3,
     qad_seqs: int | None = None,
     qad_surrogate: str = "ste",
     qad_rfs_amp: float = 0.184,

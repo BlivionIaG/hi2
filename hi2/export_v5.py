@@ -626,7 +626,7 @@ def _run_v5_ste_qad_in_memory(
     qad_batch: int,
     qad_lr_w: float,
     qad_lr_p: float,
-    qad_lr_cb: float = 5e-3,
+    qad_lr_cb: float = 1e-3,
     qad_surrogate: str = "ste",
     qad_rfs_amp: float = 0.184,
     dev: torch.device | None = None,
@@ -706,7 +706,7 @@ def _run_v5_ste_qad_in_memory(
             pgs.append({"params": [fq.w_lat], "lr": qad_lr_w})
         if len(fq.cb_params) > 0:
             pgs.append({"params": list(fq.cb_params.values()), "lr": qad_lr_cb})
-        opt = torch.optim.AdamW(pgs, weight_decay=0.0)
+        opt = torch.optim.AdamW(pgs, weight_decay=0.0, eps=1e-12)
         steps = min(qad_steps, 40)
         tot_s = max(steps, 1)
         warm = max(1, int(0.1 * tot_s))
@@ -767,9 +767,9 @@ def quantize_and_export_v5(
     qad: bool = True,
     qad_steps: int = 100,
     qad_batch: int = 4,
-    qad_lr_w: float = 2e-3,
-    qad_lr_p: float = 1e-3,
-    qad_lr_cb: float = 5e-3,
+    qad_lr_w: float = 1e-2,
+    qad_lr_p: float = 5e-4,
+    qad_lr_cb: float = 1e-3,
     qad_surrogate: str = "ste",
     qad_rfs_amp: float = 0.184,
     device: str = "cpu",
