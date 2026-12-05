@@ -24,7 +24,15 @@ _DTYPE_ALIASES: dict[str, str | torch.dtype] = {
 }
 
 _MULTIMODAL_MODEL_TYPES = frozenset(
-    {"hy_v4_flash", "hy_v4_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe"}
+    {
+        "hy_v4_flash",
+        "hy_v4_vl",
+        "qwen3_vl",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
 )
 
 _MULTIMODAL_ARCH_SUFFIXES = (
@@ -55,6 +63,8 @@ HY_V4_FLASH_KEY_RENAMES: tuple[tuple[str, str], ...] = (
 
 DEFAULT_MMAP_PATTERNS: tuple[str, ...] = (
     r"engram_layer\.multi_head_embedding\.embedding\.weight$",
+    r"ngram_embedding\.shard_\d+\.weight$",
+    r"ple_embedding\..*\.weight$",
 )
 
 
@@ -85,6 +95,26 @@ def is_multimodal_config(cfg: dict[str, Any]) -> bool:
     return any(
         isinstance(a, str) and a.endswith(_MULTIMODAL_ARCH_SUFFIXES) for a in archs
     )
+
+
+def load_tokenizer(src: Path | str, *, trust_remote_code: bool = False):
+    """Load tokenizer without hanging on interactive ``auto_map`` confirmation prompts."""
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    src_p = Path(src)
+    if not trust_remote_code and src_p.is_dir():
+        tok_cfg_p = src_p / "tokenizer_config.json"
+        if tok_cfg_p.is_file():
+            tok_cfg = json.loads(tok_cfg_p.read_text(encoding="utf-8"))
+            if "auto_map" in tok_cfg:
+                compat = src_p / "tokenizer-compat"
+                if (compat / "tokenizer.json").is_file():
+                    return AutoTokenizer.from_pretrained(
+                        compat, trust_remote_code=False
+                    )
+                if (src_p / "tokenizer.json").is_file():
+                    return PreTrainedTokenizerFast.from_pretrained(src_p)
+    return AutoTokenizer.from_pretrained(src, trust_remote_code=trust_remote_code)
 
 
 def _auto_model_class(cfg: dict[str, Any]):
@@ -147,6 +177,21 @@ def load_hf_model(
         raise
 
 
+def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
+    """Instantiate Qwen4Exp meta model when ``transformers`` lacks ``qwen4_moe`` alias."""
+    try:
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpForConditionalGeneration,
+        )
+    except ImportError as exc:
+        raise KeyError("qwen4_moe") from exc
+
+    cfg = Qwen4ExpConfig(**raw_cfg)
+    with torch.device("meta"):
+        return Qwen4ExpForConditionalGeneration(cfg)
+
+
 def build_meta_model(src: Path, *, trust_remote_code: bool = False):
     """Instantiate the model architecture on ``meta`` device (zero weight RAM allocated)."""
     from transformers import (
@@ -160,6 +205,8 @@ def build_meta_model(src: Path, *, trust_remote_code: bool = False):
     try:
         cfg = AutoConfig.from_pretrained(src, trust_remote_code=trust_remote_code)
     except (KeyError, ValueError) as exc:
+        if str(raw_cfg.get("model_type") or "") in ("qwen4_moe", "qwen4_moe_text"):
+            return _build_qwen4_exp_meta(raw_cfg)
         _re_raise_if_hy_v4_flash_missing(exc, raw_cfg)
         raise
 
@@ -262,6 +309,58 @@ class _MmapEmbeddingTable(nn.Module):
         return self
 
 
+class _ShardedMmapEmbeddingTable(nn.Module):
+    """Mmap-backed row-sharded embedding table (``shard_0..shard_{M-1}.weight``)."""
+
+    def __init__(
+        self,
+        shards: list[tuple[int, int, Any, Any]],
+        total_rows: int,
+        dim: int,
+        weight_name: str = "",
+        *,
+        out_dtype: torch.dtype | None = None,
+    ):
+        super().__init__()
+        self._shards = shards  # list of (r0, r1, PySafeSlice, safe_open_handle)
+        self._total_rows = int(total_rows)
+        self._dim = int(dim)
+        self._out_dtype = out_dtype or torch.bfloat16
+        self.weight_name = weight_name
+        self._dummy_meta = torch.empty((0,), dtype=self._out_dtype, device="cpu")
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._dummy_meta
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        shape = ids.shape
+        flat = ids.detach().to("cpu", dtype=torch.int64).reshape(-1)
+        if flat.numel() == 0:
+            return torch.empty(
+                (*shape, self._dim), dtype=self._out_dtype, device=ids.device
+            )
+        uniq, inv = torch.unique(flat, sorted=True, return_inverse=True)
+        uniq_emb = torch.empty((uniq.numel(), self._dim), dtype=self._out_dtype)
+        for r0, r1, sl, _handle in self._shards:
+            mask = (uniq >= r0) & (uniq < r1)
+            if not bool(mask.any()):
+                continue
+            local_idx = (uniq[mask] - r0).tolist()
+            gathered = sl[local_idx]
+            if gathered.dtype != self._out_dtype:
+                gathered = gathered.to(self._out_dtype)
+            uniq_emb[mask] = gathered
+        out = uniq_emb[inv].reshape(*shape, self._dim)
+        return out.to(ids.device)
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def _apply(self, fn, recurse=True):
+        return self
+
+
 def _reinit_non_persistent_buffers(
     module: nn.Module, target_device: torch.device | str
 ) -> None:
@@ -300,6 +399,67 @@ def _reinit_non_persistent_buffers(
                 fresh = type(sub)(sub.config)
             for bname, buf in fresh.named_buffers(recurse=False):
                 sub.register_buffer(bname, buf.to(target_dev), persistent=False)
+
+
+_SAFE_DTYPE_MAP: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+}
+
+
+def _maybe_build_sharded_mmap(
+    full_name: str,
+    model_type: str | None,
+    wmap: dict[str, str],
+    get_handle,
+    target_dtype: torch.dtype | None,
+    kept_handles: list[Any],
+) -> _ShardedMmapEmbeddingTable | None:
+    """Build a :class:`_ShardedMmapEmbeddingTable` when disk stores ``shard_0..N.weight``."""
+    candidates: list[str] = []
+    for cand in candidate_checkpoint_keys(full_name, model_type=model_type):
+        if cand.endswith(".weight"):
+            candidates.append(cand.removesuffix(".weight"))
+    matched_base = None
+    for base in candidates:
+        if f"{base}.shard_0.weight" in wmap:
+            matched_base = base
+            break
+    if matched_base is None:
+        return None
+
+    pat = re.compile(rf"^{re.escape(matched_base)}\.shard_(\d+)\.weight$")
+    shard_items: list[tuple[int, str]] = []
+    for key in wmap:
+        m = pat.match(key)
+        if m is not None:
+            shard_items.append((int(m.group(1)), key))
+    if not shard_items:
+        return None
+    shard_items.sort(key=lambda item: item[0])
+
+    shards: list[tuple[int, int, Any, Any]] = []
+    r0 = 0
+    dim = 0
+    eff_dtype = target_dtype
+    for _idx, skey in shard_items:
+        handle = get_handle(wmap[skey])
+        kept_handles.append(handle)
+        sl = handle.get_slice(skey)
+        shape = tuple(int(d) for d in sl.get_shape())
+        if len(shape) != 2:
+            return None
+        if dim == 0:
+            dim = shape[1]
+        if eff_dtype is None:
+            eff_dtype = _SAFE_DTYPE_MAP.get(str(sl.get_dtype()), torch.bfloat16)
+        r1 = r0 + shape[0]
+        shards.append((r0, r1, sl, handle))
+        r0 = r1
+    return _ShardedMmapEmbeddingTable(
+        shards, r0, dim, f"{matched_base}.weight", out_dtype=eff_dtype
+    )
 
 
 def materialize_module_from_safetensors(
@@ -344,12 +504,35 @@ def materialize_module_from_safetensors(
             tensor = tensor.to(target_dtype)
         return tensor.to(target_dev)
 
+    # Refresh any sharded mmap wrappers from an earlier streaming/QAD pass on this module.
+    mmap_replacements: list[tuple[str, nn.Module]] = []
+    for rel_mod, sub in list(module.named_modules()):
+        if isinstance(sub, _ShardedMmapEmbeddingTable) and rel_mod:
+            refreshed = _maybe_build_sharded_mmap(
+                f"{module_prefix}.{rel_mod}.weight"
+                if module_prefix
+                else f"{rel_mod}.weight",
+                model_type,
+                wmap,
+                get_handle,
+                target_dtype,
+                kept_handles,
+            )
+            if refreshed is not None:
+                mmap_replacements.append((rel_mod, refreshed))
+
     # Materialize parameters
-    mmap_replacements: list[tuple[str, _MmapEmbeddingTable]] = []
     for rel_name, prm in list(module.named_parameters(recurse=True)):
         full_name = f"{module_prefix}.{rel_name}" if module_prefix else rel_name
         ckpt_key = resolve_key(full_name)
         if ckpt_key is None:
+            parent_path, _, attr = rel_name.rpartition(".")
+            if attr == "weight" and parent_path:
+                sharded_wrapper = _maybe_build_sharded_mmap(
+                    full_name, model_type, wmap, get_handle, target_dtype, kept_handles
+                )
+                if sharded_wrapper is not None:
+                    mmap_replacements.append((parent_path, sharded_wrapper))
             continue
         handle = get_handle(wmap[ckpt_key])
         if any(rx.search(full_name) or rx.search(ckpt_key) for rx in mmap_res):
@@ -438,6 +621,9 @@ def materialize_module_from_safetensors(
 
 def release_module_to_meta(module: nn.Module) -> None:
     """Drop materialized weights of a single module/layer back to ``meta`` to free host RAM."""
+    for sub in module.modules():
+        if isinstance(sub, _ShardedMmapEmbeddingTable):
+            sub._shards = []
     for rel_name, prm in list(module.named_parameters(recurse=True)):
         parent_path, _, attr = rel_name.rpartition(".")
         parent = module.get_submodule(parent_path) if parent_path else module

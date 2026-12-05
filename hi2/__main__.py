@@ -103,9 +103,9 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--format-version",
-        choices=("4.0", "4.1"),
+        choices=("4.0", "4.1", "5.0"),
         default="4.1",
-        help="HI2 v4 checkpoint format version",
+        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8 / R_GROUP=64 / plain8 / row tables)",
     )
     common.add_argument(
         "--mode",
@@ -160,15 +160,52 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--codebook",
-        choices=("gauss_lm", "uniform_sym"),
+        choices=("gauss_lm", "uniform_sym", "gauss_lm_i8"),
         default="gauss_lm",
-        help="centroid codebook table",
+        help="centroid codebook table (v5.0 uses gauss_lm_i8)",
     )
     common.add_argument(
         "--bits",
         nargs="+",
         default=None,
-        help="allowed bit widths from {2,3,4}; omitted selects (3,4) at >=3.2 bpw else (2,3,4)",
+        help="allowed bit widths from {2,3,4} (or {2,3,4,8} for v5.0); omitted selects (3,4) at >=3.2 bpw else (2,3,4)",
+    )
+    common.add_argument(
+        "--rot-in",
+        type=int,
+        choices=(128, 256, 512),
+        default=128,
+        help="v5.0 input FWHT block size (default 128; must divide K and K/TP)",
+    )
+    common.add_argument(
+        "--rot-out",
+        type=int,
+        choices=(1, 128),
+        default=1,
+        help="v5.0 selective output rotation on w2/down_proj/o_proj only (never w13)",
+    )
+    common.add_argument(
+        "--plain8-include",
+        default=None,
+        help="v5.0 regex matching sensitive linear projections to pin to plain8 (8-bit direct int8)",
+    )
+    common.add_argument(
+        "--row-table-quant",
+        choices=("none", "int8row", "packedrow"),
+        default="none",
+        help="v5.0 unrotated row lookup table compression for embeddings / PLE / engram tables",
+    )
+    common.add_argument(
+        "--row-table-include",
+        default=None,
+        help="v5.0 regex selecting 2-D lookup tables for --row-table-quant (default: embeddings + PLE/engram)",
+    )
+    common.add_argument(
+        "--row-table-bits",
+        type=int,
+        choices=(2, 3, 4),
+        default=4,
+        help="bit width when --row-table-quant packedrow is selected",
     )
     common.add_argument(
         "--calib",
@@ -631,6 +668,29 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("workdir", type=Path)
     validate = command("validate", "fully validate every tensor in an HI2 artifact")
     validate.add_argument("path", type=Path)
+    vspec = command(
+        "verify-spec",
+        "run normative HI2 v5.0 conformance vectors and optional checkpoint / --plant-fault check",
+    )
+    vspec.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="optional HI2 v5.0 checkpoint directory to validate against wire spec + SHA-256 manifest",
+    )
+    vspec.add_argument(
+        "--plant-fault",
+        choices=(
+            "payload_bit",
+            "scale_byte",
+            "header_rot_in",
+            "header_rot_out",
+            "block_nbits",
+            "row_table_bit",
+        ),
+        default=None,
+        help="negative control: plant a single-bit corruption and verify detection (must exit non-zero)",
+    )
     portable = command(
         "export-portable",
         "materialize a portable HI2 artifact without dense conversion",
@@ -721,6 +781,13 @@ def dispatch_command(a) -> dict:
         from .checkpoint import validate_checkpoint
 
         return validate_checkpoint(a.path, log=progress)
+    if a.cmd == "verify-spec":
+        from .conformance_v5 import run_spec_conformance_v5
+
+        return run_spec_conformance_v5(
+            checkpoint=a.checkpoint,
+            plant_fault=a.plant_fault,
+        )
     if a.cmd == "export-portable":
         from .checkpoint import export_portable
 
@@ -961,6 +1028,12 @@ def dispatch_command(a) -> dict:
             eval_seqs=a.eval_seqs,
             include=a.include,
             exclude=DEFAULT_EXCLUDE if a.exclude is None else a.exclude,
+            rot_in=a.rot_in,
+            rot_out=a.rot_out,
+            plain8_include=a.plain8_include,
+            row_table_quant=a.row_table_quant,
+            row_table_include=a.row_table_include,
+            row_table_bits=a.row_table_bits,
         )
         out = plan_run(rc, log=progress) if a.dry_run else execute_run(rc, log=progress)
     elif a.cmd == "verify":

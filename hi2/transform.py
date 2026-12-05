@@ -136,17 +136,29 @@ def rot_2d(
     return z.reshape(rows, cols).to(w.dtype)
 
 
+def _validate_tile(tile: int) -> int:
+    if (
+        isinstance(tile, bool)
+        or not isinstance(tile, int)
+        or tile < 2
+        or tile & (tile - 1)
+    ):
+        raise ValueError(f"tile must be a power of two >= 2, got {tile!r}")
+    return tile
+
+
 def _col_signs(
     ct: int,
     col_seed: int,
     col_off: int,
     dtype: torch.dtype,
     device: torch.device | str,
+    tile: int = TILE,
 ) -> torch.Tensor:
-    """``[ct, TILE]`` Rademacher signs keyed by global column index."""
+    """``[ct, tile]`` Rademacher signs keyed by global index."""
     return torch.tensor(
         [
-            [_sgn(col_seed, col_off + ci * TILE + j) for j in range(TILE)]
+            [_sgn(col_seed, col_off + ci * tile + j) for j in range(tile)]
             for ci in range(ct)
         ],
         dtype=dtype,
@@ -154,34 +166,43 @@ def _col_signs(
     )
 
 
-@functools.lru_cache(maxsize=16)
+@functools.lru_cache(maxsize=32)
+def _h_cached(tile: int, dtype: torch.dtype, dev_str: str) -> torch.Tensor:
+    """Cached ``tile x tile`` orthonormal Walsh-Hadamard matrix for fast matmul."""
+    _validate_tile(tile)
+    return fwht_ortho(
+        torch.eye(tile, dtype=dtype, device=torch.device(dev_str)), axis=-1
+    )
+
+
 def _h128_cached(dtype: torch.dtype, dev_str: str) -> torch.Tensor:
     """Cached 128x128 orthonormal Walsh-Hadamard matrix for fast matmul."""
-    return fwht_ortho(
-        torch.eye(TILE, dtype=dtype, device=torch.device(dev_str)), axis=-1
-    )
+    return _h_cached(TILE, dtype, dev_str)
 
 
 def rot_1d(
     w: torch.Tensor,
     col_seed: int = SEED_COL,
     col_off: int = 0,
+    tile: int = TILE,
 ) -> torch.Tensor:
-    """``W~ = W D_R H`` on every ``128``-wide column strip of ``w[..., N, K]``.
+    """``W~ = W D_R H`` on every ``tile``-wide column strip of ``w[..., N, K]``.
 
-    Input-side-only 1D FWHT-128: orthogonal along K, so decode needs only
-    ``rot_activation(x)`` before the GEMM and **no** ``unrot_output`` after it.
+    Input-side-only 1D FWHT-``tile``: orthogonal along K, so decode needs only
+    ``rot_activation(x, tile=tile)`` before the GEMM and **no** ``unrot_output``
+    after it unless selective output rotation (``rot_out > 1``) is enabled.
     """
+    _validate_tile(tile)
     if w.dim() < 2:
         raise ValueError("expected at least 2-D weights")
     cols = w.shape[-1]
-    if cols % TILE:
-        raise ValueError(f"K={cols} must be a multiple of {TILE}")
-    ct = cols // TILE
+    if cols % tile:
+        raise ValueError(f"K={cols} must be a multiple of {tile}")
+    ct = cols // tile
     work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
-    z = w.to(work).reshape(*w.shape[:-1], ct, TILE)
-    dr = _col_signs(ct, col_seed, col_off, work, w.device)
-    z = torch.matmul(z * dr, _h128_cached(work, str(w.device)))
+    z = w.to(work).reshape(*w.shape[:-1], ct, tile)
+    dr = _col_signs(ct, col_seed, col_off, work, w.device, tile=tile)
+    z = torch.matmul(z * dr, _h_cached(tile, work, str(w.device)))
     return z.reshape(w.shape).to(w.dtype)
 
 
@@ -189,52 +210,91 @@ def unrot_1d(
     w_rot: torch.Tensor,
     col_seed: int = SEED_COL,
     col_off: int = 0,
+    tile: int = TILE,
 ) -> torch.Tensor:
-    """Inverse of :func:`rot_1d`: ``W = (W~) H D_R`` per ``128``-wide column strip."""
+    """Inverse of :func:`rot_1d`: ``W = (W~) H D_R`` per ``tile``-wide column strip."""
+    _validate_tile(tile)
     if w_rot.dim() < 2:
         raise ValueError("expected at least 2-D weights")
     cols = w_rot.shape[-1]
-    if cols % TILE:
-        raise ValueError(f"K={cols} must be a multiple of {TILE}")
-    ct = cols // TILE
+    if cols % tile:
+        raise ValueError(f"K={cols} must be a multiple of {tile}")
+    ct = cols // tile
     work = (
         w_rot.dtype if w_rot.dtype in (torch.float32, torch.float64) else torch.float64
     )
-    z = w_rot.to(work).reshape(*w_rot.shape[:-1], ct, TILE)
-    dr = _col_signs(ct, col_seed, col_off, work, w_rot.device)
-    z = torch.matmul(z, _h128_cached(work, str(w_rot.device))) * dr
+    z = w_rot.to(work).reshape(*w_rot.shape[:-1], ct, tile)
+    dr = _col_signs(ct, col_seed, col_off, work, w_rot.device, tile=tile)
+    z = torch.matmul(z, _h_cached(tile, work, str(w_rot.device))) * dr
     return z.reshape(w_rot.shape).to(w_rot.dtype)
 
 
+def rot_rows_1d(
+    w: torch.Tensor,
+    row_seed: int = SEED_ROW,
+    row_off: int = 0,
+    tile: int = TILE,
+) -> torch.Tensor:
+    """``W~ = H D_L W`` on every ``tile``-wide row strip along axis ``-2``."""
+    return rot_1d(
+        w.transpose(-2, -1),
+        col_seed=row_seed,
+        col_off=row_off,
+        tile=tile,
+    ).transpose(-2, -1)
+
+
+def unrot_rows_1d(
+    w_rot: torch.Tensor,
+    row_seed: int = SEED_ROW,
+    row_off: int = 0,
+    tile: int = TILE,
+) -> torch.Tensor:
+    """Inverse of :func:`rot_rows_1d`: ``W = D_L H W~`` per ``tile``-wide row strip."""
+    return unrot_1d(
+        w_rot.transpose(-2, -1),
+        col_seed=row_seed,
+        col_off=row_off,
+        tile=tile,
+    ).transpose(-2, -1)
+
+
 def rot_activation(
-    x: torch.Tensor, col_seed: int = SEED_COL, col_off: int = 0
+    x: torch.Tensor,
+    col_seed: int = SEED_COL,
+    col_off: int = 0,
+    tile: int = TILE,
 ) -> torch.Tensor:
     """``H D_R x`` for a ``[..., K]`` activation, the pre-GEMM rotation."""
+    _validate_tile(tile)
     k = x.shape[-1]
-    if k % TILE:
-        raise ValueError(f"K={k} must be a multiple of {TILE}")
+    if k % tile:
+        raise ValueError(f"K={k} must be a multiple of {tile}")
     work = x.dtype if x.dtype in (torch.float32, torch.float64) else torch.float64
-    y = x.to(work)
-    parts = []
-    for c0 in range(0, k, TILE):
-        dr = rademacher(TILE, col_seed, offset=col_off + c0).to(
-            dtype=work, device=x.device
-        )
-        parts.append(fwht_ortho(y[..., c0 : c0 + TILE] * dr))
-    return torch.cat(parts, dim=-1).to(x.dtype)
+    ct = k // tile
+    y = x.to(work).reshape(*x.shape[:-1], ct, tile)
+    dr = _col_signs(ct, col_seed, col_off, work, x.device, tile=tile)
+    z = torch.matmul(y * dr, _h_cached(tile, work, str(x.device)))
+    return z.reshape(x.shape).to(x.dtype)
 
 
-def unrot_output(y: torch.Tensor, row_seed: int = SEED_ROW) -> torch.Tensor:
+def unrot_output(
+    y: torch.Tensor,
+    row_seed: int = SEED_ROW,
+    row_off: int = 0,
+    tile: int = TILE,
+) -> torch.Tensor:
     """``D_L H y`` for a ``[..., N]`` GEMM output; the post-GEMM un-rotation."""
+    _validate_tile(tile)
     n = y.shape[-1]
-    if n % TILE:
-        raise ValueError(f"N={n} must be a multiple of {TILE}")
+    if n % tile:
+        raise ValueError(f"N={n} must be a multiple of {tile}")
     work = y.dtype if y.dtype in (torch.float32, torch.float64) else torch.float64
-    parts = []
-    for r0 in range(0, n, TILE):
-        dl = rademacher(TILE, row_seed, offset=r0).to(dtype=work, device=y.device)
-        parts.append(dl * fwht_ortho(y.to(work)[..., r0 : r0 + TILE]))
-    return torch.cat(parts, dim=-1).to(y.dtype)
+    rt = n // tile
+    z = y.to(work).reshape(*y.shape[:-1], rt, tile)
+    dl = _col_signs(rt, row_seed, row_off, work, y.device, tile=tile)
+    z = torch.matmul(z, _h_cached(tile, work, str(y.device))) * dl
+    return z.reshape(y.shape).to(y.dtype)
 
 
 def block_rms(w: torch.Tensor) -> torch.Tensor:

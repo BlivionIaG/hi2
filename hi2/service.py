@@ -19,7 +19,12 @@ from .calib import extract_num_experts, is_moe_model, validate_calib_budget
 from .runtime import SCHEMA_VERSION, atomic_json, environment, file_digest, read_run
 
 _ALLOWED_V4_BITS = {2, 3, 4}
+_ALLOWED_V5_BITS = {2, 3, 4, 8}
+_ALLOWED_ROT_IN_V5 = {128, 256, 512}
+_ALLOWED_ROT_OUT_V5 = {1, 128}
+_ALLOWED_ROW_TABLE_MODES_V5 = {"none", "int8row", "packedrow"}
 SUPPORTED_V4_VERSIONS = ("4.0", "4.1")
+SUPPORTED_FORMAT_VERSIONS = ("4.0", "4.1", "5.0")
 
 
 def config_dict(rc) -> dict:
@@ -70,17 +75,17 @@ def config_from_dict(document: dict, overrides: dict | None = None):
         )
     if values.get("bits") is not None:
         raw_bits = values["bits"]
+        fmt_ver = str(values.get("format_version") or "4.1")
+        allowed_bits = _ALLOWED_V5_BITS if fmt_ver == "5.0" else _ALLOWED_V4_BITS
         if (
             not isinstance(raw_bits, (list, tuple))
             or not raw_bits
             or any(
-                isinstance(b, bool)
-                or not isinstance(b, int)
-                or b not in _ALLOWED_V4_BITS
+                isinstance(b, bool) or not isinstance(b, int) or b not in allowed_bits
                 for b in raw_bits
             )
         ):
-            raise ValueError("bits must be a nonempty list of 2, 3, or 4")
+            raise ValueError(f"bits must be a nonempty list of {sorted(allowed_bits)}")
         values["bits"] = tuple(raw_bits)
     try:
         return RunConfig(**values)
@@ -170,21 +175,51 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
     _positive("max_shard_mb", rc.max_shard_mb)
     if not isinstance(rc.max_shard_mb, int) or isinstance(rc.max_shard_mb, bool):
         raise ValueError("max_shard_mb must be an integer")
-    if rc.format_version not in SUPPORTED_V4_VERSIONS:
+    if rc.format_version not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
-            f"unsupported HI2 v4 format_version {rc.format_version!r}; "
-            f"expected one of {sorted(SUPPORTED_V4_VERSIONS)}"
+            f"unsupported HI2 format_version {rc.format_version!r}; "
+            f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
         )
-    if rc.codebook not in ("gauss_lm", "uniform_sym"):
-        raise ValueError("codebook must be 'gauss_lm' or 'uniform_sym'")
+    if rc.format_version == "5.0":
+        if rc.codebook == "gauss_lm":
+            rc.codebook = "gauss_lm_i8"
+        if rc.codebook != "gauss_lm_i8":
+            raise ValueError("v5.0 codebook must be 'gauss_lm_i8'")
+        allowed_bits = _ALLOWED_V5_BITS
+        if isinstance(rc.rot_in, bool) or rc.rot_in not in _ALLOWED_ROT_IN_V5:
+            raise ValueError(f"rot_in must be in {sorted(_ALLOWED_ROT_IN_V5)}")
+        if isinstance(rc.rot_out, bool) or rc.rot_out not in _ALLOWED_ROT_OUT_V5:
+            raise ValueError(f"rot_out must be in {sorted(_ALLOWED_ROT_OUT_V5)}")
+        if rc.row_table_quant not in _ALLOWED_ROW_TABLE_MODES_V5:
+            raise ValueError(
+                f"row_table_quant must be in {sorted(_ALLOWED_ROW_TABLE_MODES_V5)}"
+            )
+        if isinstance(rc.row_table_bits, bool) or rc.row_table_bits not in (2, 3, 4):
+            raise ValueError("row_table_bits must be 2, 3, or 4")
+        if rc.plain8_include is not None:
+            regex.compile(rc.plain8_include)
+        if rc.row_table_include is not None:
+            regex.compile(rc.row_table_include)
+    else:
+        if rc.codebook not in ("gauss_lm", "uniform_sym"):
+            raise ValueError("codebook must be 'gauss_lm' or 'uniform_sym'")
+        allowed_bits = _ALLOWED_V4_BITS
+        if rc.rot_in != 128 or rc.rot_out != 1:
+            raise ValueError(
+                "rot_in != 128 and rot_out != 1 require --format-version 5.0"
+            )
+        if rc.plain8_include is not None or rc.row_table_quant != "none":
+            raise ValueError("plain8/row tables require --format-version 5.0")
     _positive("target_bpw", rc.target_bpw)
     if rc.bits is not None:
         bits = tuple(rc.bits)
         if not bits or any(
-            isinstance(b, bool) or not isinstance(b, int) or b not in _ALLOWED_V4_BITS
+            isinstance(b, bool) or not isinstance(b, int) or b not in allowed_bits
             for b in bits
         ):
-            raise ValueError("bits must be a nonempty subset of {2, 3, 4}")
+            raise ValueError(
+                f"bits must be a nonempty subset of {sorted(allowed_bits)}"
+            )
         rc.bits = bits
 
     for key in ("calib_seqs", "seq_len", "qad_batch", "final_batch", "eval_seqs"):
@@ -441,9 +476,11 @@ def inspect_artifact(path: Path) -> dict:
     if result["quantization_config"]:
         result["validation"] = validate_checkpoint(path, log=lambda _: None)
         result["size"] = size_report(path)
-    report_path = path / "hi2v4_report.json"
-    if report_path.exists():
-        result["report"] = json.loads(report_path.read_text())
+    for report_name in ("hi2v5_report.json", "hi2v4_report.json"):
+        report_path = path / report_name
+        if report_path.exists():
+            result["report"] = json.loads(report_path.read_text())
+            break
     marker = path / "hi2_run.json"
     if marker.exists():
         result["run"] = json.loads(marker.read_text())
