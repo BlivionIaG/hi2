@@ -14,6 +14,7 @@ Features:
 
 from __future__ import annotations
 
+import copy
 import gc
 import hashlib
 import json
@@ -21,7 +22,7 @@ import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,9 @@ from safetensors.torch import save_file
 from .calib import (
     DEFAULT_CALIB_SEQS,
     DEFAULT_SEQ_LEN,
+    RECOMMENDED_CALIB_TOKENS_LARGE_MOE,
+    assess_v5_standard_compliance,
+    extract_num_experts,
     is_moe_model,
     validate_calib_budget,
 )
@@ -180,99 +184,176 @@ def _collect_layer_hessians_fp64(
     dev: torch.device,
     stager: PinnedWindow,
     advance_hidden: bool = True,
+    devs: list[torch.device] | None = None,
 ) -> tuple[dict[str, HessianStats], dict[str, int], dict[str, str], dict[str, str]]:
     """Gather layer Hessians in FP64 host buffers without corrupting ``hidden`` prior to closed-loop quantization."""
-    ptr_to_gid: dict[tuple[str, int, tuple[int, ...]], str] = {}
-    lname_to_gid: dict[str, str] = {}
-    leader_of: dict[str, str] = {}
-    unique_hess: dict[str, HessianStats] = {}
-    keep_refs: list[torch.Tensor] = []
-    recording_ptrs = True
-
-    def _alloc_hess(k_dim: int, *, is_expert: bool) -> HessianStats:
-        if dev.type == "cuda" and torch.cuda.mem_get_info(dev)[0] >= 2 * 1024**3:
-            return HessianStats(
-                k_dim,
-                device=dev,
-                dtype=torch.float32 if is_expert else torch.float64,
-            )
-        return HessianStats(k_dim, device="cpu", dtype=torch.float64)
-
-    def make_hook(mname: str):
-        lname, _entry, k_dim = mod_info[mname]
-        ep = expert_parts(lname)
-        is_expert = ep is not None
-        fixed_gid = (
-            f"moe_gu_{ep[0]}_{ep[1]}"
-            if ep is not None and ep[2] in ("gate_proj", "up_proj", "w1", "w3")
-            else None
-        )
-        parent = mname.rsplit(".", 1)[0] if "." in mname else ""
-
-        def hook(_mod, inp):
-            x = inp[0].detach()
-            if x.numel() == 0:
-                return
-            if fixed_gid is not None:
-                gid = fixed_gid
-                if gid not in unique_hess:
-                    leader_of[gid] = lname
-                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=True)
-                lname_to_gid[lname] = gid
-            elif recording_ptrs:
-                keep_refs.append(x)
-                pk = (parent, int(x.data_ptr()), tuple(x.shape))
-                gid = ptr_to_gid.get(pk)
-                if gid is None:
-                    gid = f"g{len(unique_hess)}_{lname}"
-                    ptr_to_gid[pk] = gid
-                    leader_of[gid] = lname
-                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
-                lname_to_gid[lname] = gid
-            else:
-                gid = lname_to_gid.get(lname)
-                if gid is None:
-                    gid = f"g{len(unique_hess)}_{lname}"
-                    leader_of[gid] = lname
-                    unique_hess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
-                    lname_to_gid[lname] = gid
-            if leader_of[gid] == lname:
-                unique_hess[gid].update(x)
-
-        return hook
-
-    handles = [
-        layer.get_submodule(mname).register_forward_pre_hook(make_hook(mname))
-        for mname in mod_info
-    ]
-
     lt = getattr(layer, "attention_type", None)
     override_mask = mask_by_type.get(lt) if lt is not None else None
     ldtype = _layer_activation_dtype(layer, hidden[0].dtype)
 
-    with torch.no_grad():
+    def _run_slice(
+        slice_layer: torch.nn.Module,
+        slice_indices: list[int],
+        slice_dev: torch.device,
+        out_hidden: dict[int, torch.Tensor],
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, HessianStats]]:
+        ptr_to_gid: dict[tuple[str, int, tuple[int, ...]], str] = {}
+        l2g: dict[str, str] = {}
+        ldr: dict[str, str] = {}
+        uhess: dict[str, HessianStats] = {}
+        keep_refs: list[torch.Tensor] = []
+        recording_ptrs = True
+
+        def _alloc_hess(k_dim: int, *, is_expert: bool) -> HessianStats:
+            if (
+                slice_dev.type == "cuda"
+                and torch.cuda.mem_get_info(slice_dev)[0] >= 2 * 1024**3
+            ):
+                return HessianStats(
+                    k_dim,
+                    device=slice_dev,
+                    dtype=torch.float32 if is_expert else torch.float64,
+                )
+            return HessianStats(k_dim, device="cpu", dtype=torch.float64)
+
+        def make_hook(mname: str):
+            lname, _entry, k_dim = mod_info[mname]
+            ep = expert_parts(lname)
+            is_expert = ep is not None
+            fixed_gid = (
+                f"moe_gu_{ep[0]}_{ep[1]}"
+                if ep is not None and ep[2] in ("gate_proj", "up_proj", "w1", "w3")
+                else None
+            )
+            parent = mname.rsplit(".", 1)[0] if "." in mname else ""
+
+            def hook(_mod, inp):
+                x = inp[0].detach()
+                if x.numel() == 0:
+                    return
+                if fixed_gid is not None:
+                    gid = fixed_gid
+                    if gid not in uhess:
+                        ldr[gid] = lname
+                        uhess[gid] = _alloc_hess(k_dim, is_expert=True)
+                    l2g[lname] = gid
+                elif recording_ptrs:
+                    keep_refs.append(x)
+                    pk = (parent, int(x.data_ptr()), tuple(x.shape))
+                    gid = ptr_to_gid.get(pk)
+                    if gid is None:
+                        gid = f"g{len(uhess)}_{lname}"
+                        ptr_to_gid[pk] = gid
+                        ldr[gid] = lname
+                        uhess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
+                    l2g[lname] = gid
+                else:
+                    gid = l2g.get(lname)
+                    if gid is None:
+                        gid = f"g{len(uhess)}_{lname}"
+                        ldr[gid] = lname
+                        uhess[gid] = _alloc_hess(k_dim, is_expert=is_expert)
+                        l2g[lname] = gid
+                if ldr[gid] == lname:
+                    uhess[gid].update(x)
+
+            return hook
+
+        handles = [
+            slice_layer.get_submodule(mname).register_forward_pre_hook(make_hook(mname))
+            for mname in mod_info
+        ]
+        dev_ctx = (
+            torch.cuda.device(slice_dev)
+            if slice_dev.type == "cuda"
+            else nullcontext()
+        )
+        with dev_ctx, torch.no_grad():
+            for bi in slice_indices:
+                h_in = stager.to_device(hidden[bi], slice_dev, ldtype)
+                kw = _move_obj(seq_kwargs[bi], slice_dev)
+                if override_mask is not None:
+                    kw["attention_mask"] = _move_obj(override_mask, slice_dev)
+                if lt is not None and lt in pos_emb_per_seq[bi]:
+                    kw["position_embeddings"] = _move_obj(
+                        pos_emb_per_seq[bi][lt], slice_dev
+                    )
+                out = slice_layer(h_in, **kw)
+                out_t = out[0] if isinstance(out, tuple) else out
+                if advance_hidden:
+                    out_hidden[bi] = stager.to_host(out_t.detach())
+                keep_refs.clear()
+                recording_ptrs = False
+                del h_in, kw, out, out_t
+
+        for h in handles:
+            h.remove()
+
+        for h_stat in uhess.values():
+            if h_stat.S.device.type != "cpu" or h_stat.S.dtype != torch.float64:
+                h_stat.S = h_stat.S.to(device="cpu", dtype=torch.float64)
+        return l2g, ldr, uhess
+
+    out_hidden: dict[int, torch.Tensor] = {}
+    has_ple = getattr(layer, "ple", None) is not None
+    active_devs = (
+        [torch.device(d) for d in devs]
+        if (devs and len(devs) > 1 and devs[0].type == "cuda" and not has_ple and len(hidden) >= len(devs))
+        else [dev]
+    )
+
+    if len(active_devs) == 1:
+        lname_to_gid, leader_of, unique_hess = _run_slice(
+            layer, list(range(len(hidden))), dev, out_hidden
+        )
+    else:
+        n_w = len(active_devs)
+        replicas: list[torch.nn.Module] = [layer]
+        for s_dev in active_devs[1:]:
+            with torch.cuda.device(s_dev):
+                rep = copy.deepcopy(layer)
+                module_to_device(rep, s_dev)
+                rep.eval()
+                replicas.append(rep)
+        shards: list[list[int]] = [[] for _ in range(n_w)]
         for bi in range(len(hidden)):
-            h_in = stager.to_device(hidden[bi], dev, ldtype)
-            kw = _move_obj(seq_kwargs[bi], dev)
-            if override_mask is not None:
-                kw["attention_mask"] = _move_obj(override_mask, dev)
-            if lt is not None and lt in pos_emb_per_seq[bi]:
-                kw["position_embeddings"] = _move_obj(pos_emb_per_seq[bi][lt], dev)
-            out = layer(h_in, **kw)
-            out_t = out[0] if isinstance(out, tuple) else out
-            if advance_hidden:
-                hidden[bi] = stager.to_host(out_t.detach())
-            keep_refs.clear()
-            recording_ptrs = False
-            del h_in, kw, out, out_t
+            shards[bi % n_w].append(bi)
+        with ThreadPoolExecutor(max_workers=n_w) as pool:
+            results = list(
+                pool.map(
+                    lambda idx: _run_slice(
+                        replicas[idx], shards[idx], active_devs[idx], out_hidden
+                    ),
+                    range(n_w),
+                )
+            )
+        for rep, s_dev in zip(replicas[1:], active_devs[1:]):
+            del rep
+            with torch.cuda.device(s_dev):
+                torch.cuda.empty_cache()
+        del replicas
 
-    for h in handles:
-        h.remove()
+        lname_to_gid = {}
+        leader_of = {}
+        unique_hess = {}
+        for l2g_s, ldr_s, uhess_s in results:
+            # Canonicalize by fixed moe_gu group or leader parameter name across shards.
+            local_to_canon: dict[str, str] = {}
+            for gid_s, ldr_name in ldr_s.items():
+                canon = gid_s if gid_s.startswith("moe_gu_") else f"canon_{ldr_name}"
+                local_to_canon[gid_s] = canon
+                h_stat = uhess_s[gid_s]
+                if canon not in unique_hess:
+                    leader_of[canon] = ldr_name
+                    unique_hess[canon] = h_stat
+                else:
+                    unique_hess[canon].merge(h_stat)
+            for lname, gid_s in l2g_s.items():
+                lname_to_gid[lname] = local_to_canon[gid_s]
 
-    # Flush GPU accumulators once to host FP64 before inverse_factor/serialization.
-    for h_stat in unique_hess.values():
-        if h_stat.S.device.type != "cpu" or h_stat.S.dtype != torch.float64:
-            h_stat.S = h_stat.S.to(device="cpu", dtype=torch.float64)
+    if advance_hidden:
+        for bi, h_out in out_hidden.items():
+            hidden[bi] = h_out
     if dev.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -646,6 +727,7 @@ def _collect_and_tabulate_calibrated_v5(
                 dev=dev,
                 stager=stager,
                 advance_hidden=(li == n_layers - 1),
+                devs=list(ex.devices),
             )
         )
 
@@ -1851,17 +1933,20 @@ def quantize_streaming_v5(
     refine_passes: int = 2,
     post_gptq_col_scale: bool = True,
     moe_layout: str = "stacked",
-    expert_min_tokens: int = 0,
+    expert_min_tokens: int = 128,
     max_shard_mb: int = 4096,
     model_dtype: str = "auto",
     dense_dtype: str = "preserve",
     hardlink_untouched: bool = True,
-    qad: bool = False,
+    qad: bool = True,
+    qad_mode: str = "auto",
     qad_steps: int = 100,
     qad_batch: int = 4,
     qad_val: int = 8,
     qad_lr_w: float = 2e-3,
     qad_lr_p: float = 1e-3,
+    qad_lr_cb: float = 5e-3,
+    qad_seqs: int | None = None,
     qad_surrogate: str = "ste",
     qad_rfs_amp: float = 0.184,
     qad_rfs_norm: bool = True,
@@ -1916,7 +2001,9 @@ def quantize_streaming_v5(
     if not dense_entries and not fused_entries:
         raise ValueError(f"{src}: no eligible weights found for HI2 v5.0")
 
-    is_moe = bool(fused_entries) or is_moe_model(read_config_dict(src))
+    src_cfg = read_config_dict(src)
+    num_experts = extract_num_experts(src_cfg)
+    is_moe = bool(fused_entries) or is_moe_model(src_cfg)
     if calib_ids is not None:
         validate_calib_budget(
             int(calib_ids.numel()), is_moe=is_moe, allow_short_calib=allow_short_calib
@@ -1938,6 +2025,25 @@ def quantize_streaming_v5(
         validate_calib_budget(
             calib_tokens, is_moe=is_moe, allow_short_calib=allow_short_calib
         )
+        if (
+            num_experts is not None
+            and num_experts >= 256
+            and calib_tokens < RECOMMENDED_CALIB_TOKENS_LARGE_MOE
+        ):
+            log(
+                f"warning: {num_experts}-expert MoE calibrated with {calib_tokens:,} tokens; "
+                f"spec recommends >= {RECOMMENDED_CALIB_TOKENS_LARGE_MOE:,} tokens for production HI2 v5.0"
+            )
+        if not qad:
+            log(
+                "warning: PTQ-only mode (qad=False) skips HI2 v5.0 QAD distillation "
+                "(NOT recommended / non-conformant for production checkpoints)"
+            )
+        elif qad_mode == "scales":
+            log(
+                "warning: qad_mode='scales' disables STE weight latents; "
+                "use qad_mode='ste' or 'auto' for full HI2 v5.0 production quality"
+            )
 
     damp_override = None if damp == 0.01 else float(damp)
     fp = _compute_run_fingerprint_v5(
@@ -2118,10 +2224,19 @@ def quantize_streaming_v5(
                 base = f"{ep[0]}.{grp}"
             layer_overrides[base] = {"rot_in": ri, "rot_out": ro}
 
+    if qad_mode not in ("auto", "ste", "scales"):
+        raise ValueError(f"qad_mode must be 'auto', 'ste', or 'scales', got {qad_mode!r}")
+
     qad_summary: dict[str, Any] | None = None
     if qad and calibrated:
         from .qad_v5 import qad_streaming_layerwise_v5
 
+        eff_ste_latents = qad_mode != "scales"
+        eff_qad_seqs = (
+            int(qad_seqs)
+            if qad_seqs is not None
+            else min(int(calib_ids.shape[0]), 128)  # type: ignore[union-attr]
+        )
         layer_metas, qad_summary = qad_streaming_layerwise_v5(
             src=src,
             workdir=workdir,
@@ -2141,6 +2256,9 @@ def quantize_streaming_v5(
             qad_val=qad_val,
             qad_lr_w=qad_lr_w,
             qad_lr_p=qad_lr_p,
+            qad_lr_cb=qad_lr_cb,
+            ste_latents=eff_ste_latents,
+            qad_seqs=eff_qad_seqs,
             qad_surrogate=qad_surrogate,
             qad_rfs_amp=qad_rfs_amp,
             qad_rfs_norm=qad_rfs_norm,
@@ -2220,6 +2338,15 @@ def quantize_streaming_v5(
     manifest_path = write_sha256_manifest(dst)
     src_shards = sorted(set(wmap.values()))
     src_bytes = sum((src / sh).stat().st_size for sh in src_shards)
+    compliance = assess_v5_standard_compliance(
+        calibrated=calibrated,
+        calib_tokens=calib_tokens,
+        is_moe=is_moe,
+        num_experts=num_experts,
+        allow_short_calib=allow_short_calib,
+        qad_enabled=qad_summary is not None,
+        qad_ste_latents=bool(qad_summary and qad_summary.get("mode") == "ste"),
+    )
     report: dict[str, Any] = {
         "source": str(src),
         "destination": str(dst),
@@ -2229,6 +2356,7 @@ def quantize_streaming_v5(
         "row_tables": rt_summary,
         "format_version": FORMAT_VERSION_V50,
         "quantization_config": qcfg,
+        "standard_compliance": compliance,
         "quantized_layers": q_count,
         "non_quantized_tensors": non_quant_count,
         "total_linear_weights": q_weights,

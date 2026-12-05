@@ -548,3 +548,291 @@ def test_materialize_preserves_non_persistent_rope_buffers(tmp_path):
     assert mod.other.scratch.device.type == "cpu"
     assert "scratch" in mod.other._non_persistent_buffers_set
     handles2.clear()
+
+
+def test_fake_quant_v5_ste_latents_and_cb_i8_improve_and_roundtrip():
+    """Verify STE latents + cb_i8 actually flip codes, refine codebooks, and round-trip cleanly."""
+    import math
+
+    import torch.nn.functional as F
+
+    from hi2.encode_v5 import quantize_linear_v5
+    from hi2.format_v5 import (
+        codebook_i8_v5,
+        dequantize_stored_v5,
+        unpack_i8_stored_v5,
+    )
+    from hi2.qad_v5 import FakeQuantLinearV5, _nmse
+
+    torch.manual_seed(42)
+    eig = torch.logspace(-2, 1.5, 128)
+    q_orth, _ = torch.linalg.qr(torch.randn(128, 128))
+    x_tr = (torch.randn(512, 128) * eig) @ q_orth.T
+    x_va = (torch.randn(256, 128) * eig) @ q_orth.T
+    w_init = torch.randn(128, 128, dtype=torch.float32) * 0.2
+    qt0 = quantize_linear_v5(
+        w_init,
+        torch.tensor([4, 4], dtype=torch.uint8),
+        name="model.layers.0.self_attn.q_proj.weight",
+        codebook="gauss_lm_i8",
+    )
+    with torch.no_grad():
+        y_tr = F.linear(x_tr, w_init)
+        y_va = F.linear(x_va, w_init)
+
+    cb_orig = codebook_i8_v5(4, "gauss_lm_i8", "cpu")
+    for surrogate in ("ste", "rfs"):
+        fq = FakeQuantLinearV5(
+            qt0,
+            name="model.layers.0.self_attn.q_proj.weight",
+            ste_latents=True,
+            train_codebook=True,
+            train_col_scale=True,
+            surrogate=surrogate,
+        )
+        # Step-0 export preserves exact GPTQ codes prior to gradient steps.
+        assert torch.equal(fq.export_v5().codes, qt0.codes)
+
+        with torch.no_grad():
+            loss0 = float(_nmse(fq(x_va), y_va).item())
+
+        opt = torch.optim.AdamW(
+            [
+                {"params": [fq.w_lat], "lr": 1e-2},
+                {"params": list(fq.cb_params.values()), "lr": 2e-3},
+                {"params": [fq.scale_mult, fq.cs_mult], "lr": 2e-3},
+            ],
+            weight_decay=0.0,
+        )
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt,
+            lambda s: (s + 1) / 8 if s < 8 else 0.5 * (1.0 + math.cos(math.pi * (s - 8) / 72)),
+        )
+        for _ in range(80):
+            opt.zero_grad(set_to_none=True)
+            loss = _nmse(fq(x_tr), y_tr)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(fq.parameters(), 1.0)
+            opt.step()
+            fq.project()
+            sched.step()
+
+        with torch.no_grad():
+            loss1 = float(_nmse(fq(x_va), y_va).item())
+        assert loss1 < loss0 * 0.5, (
+            f"{surrogate}: expected >2x val nMSE drop, got {loss0:.4e} -> {loss1:.4e}"
+        )
+
+        qt_new = fq.export_v5()
+        assert not torch.equal(qt_new.codes, qt0.codes), (
+            f"{surrogate}: STE latents did not flip any 4-bit codes"
+        )
+        assert qt_new.codebook_tables is not None and 4 in qt_new.codebook_tables
+        assert not torch.equal(qt_new.codebook_tables[4], cb_orig), (
+            f"{surrogate}: cb4_i8 did not update"
+        )
+
+        w_deq = dequantize_stored_v5(qt_new).float()
+        assert w_deq.shape == (128, 128)
+        assert torch.isfinite(w_deq).all()
+        assert torch.isfinite(unpack_i8_stored_v5(qt_new)).all()
+
+
+def test_prerot_experts_v5_no_grad_isolation():
+    """Verify multi-shard _PreRotUnfusedExpertsV5 respects torch.no_grad() across pool threads."""
+    import torch.nn.functional as F
+    from torch import nn
+
+    from hi2.encode_v5 import encode_rows_v5
+    from hi2.format_v5 import assemble_v5_from_blocks
+    from hi2.moe import unfuse_experts
+    from hi2.qad_v5 import FakeQuantLinearV5, _PreRotUnfusedExpertsV5
+
+    class _DummyFusedMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(4, 256, 128) * 0.1)
+            self.down_proj = nn.Parameter(torch.randn(4, 128, 128) * 0.1)
+            self.act_fn = F.silu
+
+    class _Blk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _DummyFusedMoE()
+
+    torch.manual_seed(7)
+    blk = _Blk()
+    unfuse_experts(blk)
+    for mname, mod in list(blk.named_modules()):
+        if not isinstance(mod, nn.Linear):
+            continue
+        enc = encode_rows_v5(mod.weight.detach(), torch.ones(128), 4, codebook="gauss_lm_i8")
+        qt = assemble_v5_from_blocks(
+            [enc.codes[:64], enc.codes[64:]],
+            torch.tensor([4, 4], dtype=torch.uint8),
+            enc.row_scale,
+            128,
+            128,
+            codebook="gauss_lm_i8",
+        )
+        blk.set_submodule(
+            mname,
+            FakeQuantLinearV5(
+                qt,
+                name=f"model.layers.0.mlp.{mname}.weight",
+                ste_latents=True,
+                train_col_scale=False,
+            ),
+        )
+    wrapper = _PreRotUnfusedExpertsV5(
+        blk.experts, devs=[torch.device("cpu"), torch.device("cpu")]
+    )
+    try:
+        x = torch.randn(8, 128)
+        idx = torch.randint(0, 4, (8, 2))
+        w = torch.full((8, 2), 0.5)
+        with torch.no_grad():
+            out_ng = wrapper(x, idx, w)
+        assert not out_ng.requires_grad
+        assert out_ng.grad_fn is None
+        out_g = wrapper(x, idx, w)
+        assert out_g.requires_grad
+        out_g.sum().backward()
+        assert blk.experts[0].gate_proj.w_lat.grad is not None
+    finally:
+        wrapper.close()
+
+
+def test_qad_streaming_v5_ste_improves_val_nmse(tmp_path):
+    """Verify qad_streaming_v5 with ste_latents=True lowers validation nMSE and exports valid checkpoints."""
+    src = _make_qwen4_like_checkpoint(tmp_path / "src_ste", experts=2, layers=2)
+    # Give routed experts larger signal over residual + anisotropic embeddings so
+    # 4-bit PTQ error is material and QAD improvement on validation nMSE is decisive.
+    for sh_p in sorted(src.glob("model-*.safetensors")):
+        with safe_open(sh_p, framework="pt", device="cpu") as f:
+            sd = {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
+        changed = False
+        if "model.language_model.embed_tokens.weight" in sd:
+            torch.manual_seed(99)
+            scale_c = torch.logspace(-1.0, 1.0, 128, dtype=torch.float16)
+            sd["model.language_model.embed_tokens.weight"] = (
+                torch.randn(128, 128, dtype=torch.float16) * 0.2 * scale_c
+            )
+            changed = True
+        for k in list(sd):
+            if "mlp.experts." in k:
+                sd[k] = (sd[k].float() * 4.0).to(torch.float16)
+                changed = True
+        if changed:
+            save_file(sd, str(sh_p), metadata={"format": "pt"})
+
+    calib_ids = torch.randint(0, 128, (12, 32), dtype=torch.long)
+
+    def make_model():
+        m = _build_meta_qwen4_model(experts=2, layers=2)
+        for mod in m.modules():
+            if isinstance(mod, torch.nn.LayerNorm):
+                mod.bias = None
+        return m
+
+    work = tmp_path / "work_ste"
+    dst = tmp_path / "dst_ste"
+    rep = quantize_streaming_v5(
+        src,
+        dst,
+        target_bpw=4.0,
+        bits=(4,),
+        calib_ids=calib_ids,
+        allow_short_calib=True,
+        plain8_include=r"(?:self_attn\.(?:q|k|v|o)_proj|shared_expert\.(?:gate|up|down)_proj|lm_head)",
+        row_table_quant="int8row",
+        moe_layout="stacked",
+        qad=True,
+        qad_steps=100,
+        qad_batch=4,
+        qad_val=4,
+        qad_lr_w=1e-2,
+        qad_lr_p=1e-3,
+        qad_lr_cb=2e-3,
+        qad_surrogate="ste",
+        devices=("cpu",),
+        workdir=work,
+        model_factory=make_model,
+    )
+    assert rep["qad"]["enabled"] is True
+    assert rep["qad"]["mode"] == "ste"
+    assert rep["qad"]["improved_layers"] >= 1
+    assert rep["standard_compliance"]["calibrated"] is True
+    assert rep["standard_compliance"]["qad_ste_latents"] is True
+    assert rep["standard_compliance"]["production_conformant"] is False  # allow_short_calib (<128k)
+    assert any("short_calib_below_" in r for r in rep["standard_compliance"]["non_conformant_reasons"])
+    assert validate_checkpoint(dst)["ok"] is True
+    assert verify_checkpoint(src, dst, max_tensors=6)["status"] == "ok"
+    m0 = json.loads((work / "qad_encoded" / "layer_000.json").read_text())
+    assert m0["qad_final_val"] < m0["qad_init_val"]
+    with (
+        safe_open(work / "encoded" / "layer_000.safetensors", "pt") as f_enc,
+        safe_open(work / "qad_encoded" / "layer_000.safetensors", "pt") as f_qad,
+    ):
+        f_qad_keys = set(f_qad.keys())  # noqa: SIM118
+        flips = sum(
+            int((f_enc.get_tensor(k) != f_qad.get_tensor(k)).sum())
+            for k in f_enc.keys()  # noqa: SIM118
+            if k.endswith("hi2v5_codes") and k in f_qad_keys
+        )
+        cb4_keys = [k for k in f_qad_keys if k.endswith("hi2v5_cb4_i8")]
+        assert flips > 0, "expected real 4-bit code flips from STE QAD"
+        assert cb4_keys, "expected learned hi2v5_cb4_i8 codebook tables"
+
+
+def test_v5_standard_compliance_metadata():
+    """Verify standard_compliance flags short calib, data-free, PTQ-only, scales-only, and full QAD."""
+    from hi2.calib import assess_v5_standard_compliance
+
+    ok = assess_v5_standard_compliance(
+        calibrated=True,
+        calib_tokens=524_288,
+        is_moe=True,
+        num_experts=256,
+        allow_short_calib=False,
+        qad_enabled=True,
+        qad_ste_latents=True,
+    )
+    assert ok["production_conformant"] is True
+    assert ok["non_conformant_reasons"] == []
+
+    no_qad = assess_v5_standard_compliance(
+        calibrated=True,
+        calib_tokens=524_288,
+        is_moe=True,
+        num_experts=256,
+        allow_short_calib=False,
+        qad_enabled=False,
+        qad_ste_latents=False,
+    )
+    assert no_qad["production_conformant"] is False
+    assert "ptq_only_no_qad" in no_qad["non_conformant_reasons"]
+
+    small_calib_moe = assess_v5_standard_compliance(
+        calibrated=True,
+        calib_tokens=262_144,
+        is_moe=True,
+        num_experts=256,
+        allow_short_calib=False,
+        qad_enabled=True,
+        qad_ste_latents=True,
+    )
+    assert small_calib_moe["production_conformant"] is False
+    assert any("large_moe_calib_below_" in r for r in small_calib_moe["non_conformant_reasons"])
+
+    scales_only = assess_v5_standard_compliance(
+        calibrated=True,
+        calib_tokens=524_288,
+        is_moe=True,
+        num_experts=256,
+        allow_short_calib=False,
+        qad_enabled=True,
+        qad_ste_latents=False,
+    )
+    assert scales_only["production_conformant"] is False
+    assert "qad_without_ste_latents" in scales_only["non_conformant_reasons"]

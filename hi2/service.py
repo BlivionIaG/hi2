@@ -240,6 +240,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         "damp",
         "qad_lr_w",
         "qad_lr_p",
+        "qad_lr_cb",
         "qad_rfs_amp",
         "final_lr_p",
         "final_lr_cb",

@@ -32,6 +32,7 @@ DEFAULT_SEQ_LEN = 2048
 DEFAULT_CALIB_TOKENS = DEFAULT_CALIB_SEQS * DEFAULT_SEQ_LEN  # 262,144 (256k)
 MIN_CALIB_TOKENS_DENSE = 65_536  # 64k strict floor (refuses <= 32k)
 MIN_CALIB_TOKENS_MOE = 131_072  # 128k strict floor for routed/fused MoE models
+RECOMMENDED_CALIB_TOKENS_LARGE_MOE = 524_288  # >= 512k recommended for >= 256-expert MoEs / QAD
 
 _EXPERT_COUNT_KEYS = (
     "n_routed_experts",
@@ -91,6 +92,60 @@ def validate_calib_budget(
             "(NOT recommended / non-conformant for production checkpoints)."
         )
     return required
+
+
+def assess_v5_standard_compliance(
+    *,
+    calibrated: bool,
+    calib_tokens: int,
+    is_moe: bool,
+    num_experts: int | None,
+    allow_short_calib: bool,
+    qad_enabled: bool,
+    qad_ste_latents: bool,
+) -> dict[str, object]:
+    """Assess conformance with the HI2 v5.0 production quality standard."""
+    required_min = min_calib_tokens(is_moe=is_moe) if calibrated else 0
+    calib_floor_ok = bool(
+        calibrated
+        and calib_tokens >= required_min
+        and not (allow_short_calib and calib_tokens < required_min)
+    )
+    large_moe = num_experts is not None and num_experts >= 256
+    high_expert_moe_calib_ok = (not large_moe) or (
+        calibrated and calib_tokens >= RECOMMENDED_CALIB_TOKENS_LARGE_MOE
+    )
+    reasons: list[str] = []
+    if not calibrated:
+        reasons.append("uncalibrated_datafree_ptq")
+    else:
+        if not calib_floor_ok:
+            reasons.append(f"short_calib_below_{required_min}")
+        if large_moe and not high_expert_moe_calib_ok:
+            reasons.append(
+                f"large_moe_calib_below_{RECOMMENDED_CALIB_TOKENS_LARGE_MOE}"
+            )
+        if not qad_enabled:
+            reasons.append("ptq_only_no_qad")
+        elif not qad_ste_latents:
+            reasons.append("qad_without_ste_latents")
+    production_conformant = bool(
+        calibrated
+        and calib_floor_ok
+        and high_expert_moe_calib_ok
+        and qad_enabled
+        and qad_ste_latents
+    )
+    return {
+        "production_conformant": production_conformant,
+        "calibrated": bool(calibrated),
+        "calib_tokens": int(calib_tokens),
+        "calib_floor_ok": calib_floor_ok,
+        "high_expert_moe_calib_ok": high_expert_moe_calib_ok,
+        "qad_enabled": bool(qad_enabled),
+        "qad_ste_latents": bool(qad_ste_latents),
+        "non_conformant_reasons": reasons,
+    }
 
 
 def _chat(record, render_chat=None) -> str | None:

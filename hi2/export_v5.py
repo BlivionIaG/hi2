@@ -18,6 +18,9 @@ from safetensors.torch import save_file
 from .calib import (
     DEFAULT_CALIB_SEQS,
     DEFAULT_SEQ_LEN,
+    RECOMMENDED_CALIB_TOKENS_LARGE_MOE,
+    assess_v5_standard_compliance,
+    extract_num_experts,
     is_moe_model,
     validate_calib_budget,
 )
@@ -623,17 +626,22 @@ def _run_v5_ste_qad_in_memory(
     qad_batch: int,
     qad_lr_w: float,
     qad_lr_p: float,
-    qad_surrogate: str,
-    qad_rfs_amp: float,
-    dev: torch.device,
+    qad_lr_cb: float = 5e-3,
+    qad_surrogate: str = "ste",
+    qad_rfs_amp: float = 0.184,
+    dev: torch.device | None = None,
     log=print,
 ) -> None:
-    """Block-wise ``A8-STE`` + ``cb_i8`` / RFS QAD over quantized linears in-memory."""
+    """Block-wise ``A8-STE`` + ``STE latents`` + ``cb_i8`` / RFS QAD over quantized linears in-memory."""
     if qad_steps <= 0 or not quant_by_ckpt:
         return
+    if dev is None:
+        dev = torch.device("cpu")
+    import math
+
     import torch.nn.functional as F
 
-    from .qad_v5 import FakeQuantLinearV5
+    from .qad_v5 import FakeQuantLinearV5, _nmse
 
     model.to(dev)
     inputs_by_name: dict[str, list[torch.Tensor]] = {
@@ -676,42 +684,52 @@ def _run_v5_ste_qad_in_memory(
         with torch.no_grad():
             y_ref = F.linear(x_dev, w_ref, b_ref)
 
+        is_plain8 = all(int(b) == 8 for b in qt0.block_nbits.tolist())
         fq = FakeQuantLinearV5(
             qt0,
             name=wname,
             bias=mod.bias,
-            ste_latents=True,
-            train_codebook=True,
+            ste_latents=(not is_plain8),
+            train_codebook=(not is_plain8),
             train_col_scale=(not is_moe_w13_name(wname)),
             surrogate=qad_surrogate,
             rfs_amp=qad_rfs_amp,
         ).to(dev)
         with torch.no_grad():
-            init_loss = float(F.mse_loss(fq(x_dev), y_ref).item())
+            init_loss = float(_nmse(fq(x_dev), y_ref).item())
 
-        params = [
-            {
-                "params": [fq.scale_mult]
-                + ([fq.col_scale] if fq.col_scale is not None else []),
-                "lr": qad_lr_p,
-            },
-            {
-                "params": ([fq.w_lat] if fq.w_lat is not None else [])
-                + list(fq.cb_params.values()),
-                "lr": qad_lr_w,
-            },
-        ]
-        opt = torch.optim.Adam(params)
+        scale_params = [fq.scale_mult] + (
+            [fq.cs_mult] if fq.cs_mult is not None else []
+        )
+        pgs: list[dict[str, Any]] = [{"params": scale_params, "lr": qad_lr_p}]
+        if fq.w_lat is not None:
+            pgs.append({"params": [fq.w_lat], "lr": qad_lr_w})
+        if len(fq.cb_params) > 0:
+            pgs.append({"params": list(fq.cb_params.values()), "lr": qad_lr_cb})
+        opt = torch.optim.AdamW(pgs, weight_decay=0.0)
         steps = min(qad_steps, 40)
+        tot_s = max(steps, 1)
+        warm = max(1, int(0.1 * tot_s))
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt,
+            lambda s, w_s=warm, t_s=tot_s: (
+                (s + 1) / w_s
+                if s < w_s
+                else 0.5 * (1.0 + math.cos(math.pi * (s - w_s) / max(1, t_s - w_s)))
+            ),
+        )
         fq.train()
         for _ in range(steps):
             opt.zero_grad(set_to_none=True)
-            loss = F.mse_loss(fq(x_dev), y_ref)
+            loss = _nmse(fq(x_dev), y_ref)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(fq.parameters(), 1.0)
             opt.step()
+            fq.project()
+            sched.step()
         fq.eval()
         with torch.no_grad():
-            fin_loss = float(F.mse_loss(fq(x_dev), y_ref).item())
+            fin_loss = float(_nmse(fq(x_dev), y_ref).item())
         if fin_loss < init_loss:
             quant_by_ckpt[wname] = fq.export_v5()
             improved += 1
@@ -745,12 +763,13 @@ def quantize_and_export_v5(
     refine_passes: int = 2,
     post_gptq_col_scale: bool = True,
     use_sensitivity: bool = True,
-    expert_min_tokens: int = 0,
-    qad: bool = False,
+    expert_min_tokens: int = 128,
+    qad: bool = True,
     qad_steps: int = 100,
     qad_batch: int = 4,
     qad_lr_w: float = 2e-3,
     qad_lr_p: float = 1e-3,
+    qad_lr_cb: float = 5e-3,
     qad_surrogate: str = "ste",
     qad_rfs_amp: float = 0.184,
     device: str = "cpu",
@@ -792,7 +811,9 @@ def quantize_and_export_v5(
     )
     rt_re = re.compile(rt_pat) if row_table_quant != "none" else None
 
-    is_moe = is_moe_model(json.loads((src / "config.json").read_text()))
+    src_cfg = json.loads((src / "config.json").read_text())
+    num_experts = extract_num_experts(src_cfg)
+    is_moe = is_moe_model(src_cfg)
     if calib_ids is None and calib_path is not None:
         validate_calib_budget(
             calib_seqs * seq_len, is_moe=is_moe, allow_short_calib=allow_short_calib
@@ -806,6 +827,20 @@ def quantize_and_export_v5(
         validate_calib_budget(
             calib_tokens, is_moe=is_moe, allow_short_calib=allow_short_calib
         )
+        if (
+            num_experts is not None
+            and num_experts >= 256
+            and calib_tokens < RECOMMENDED_CALIB_TOKENS_LARGE_MOE
+        ):
+            log(
+                f"warning: {num_experts}-expert MoE calibrated with {calib_tokens:,} tokens; "
+                f"spec recommends >= {RECOMMENDED_CALIB_TOKENS_LARGE_MOE:,} tokens for production HI2 v5.0"
+            )
+        if not qad:
+            log(
+                "warning: PTQ-only mode (qad=False) skips HI2 v5.0 QAD distillation "
+                "(NOT recommended / non-conformant for production checkpoints)"
+            )
 
     model = load_hf_model(src, model_dtype=model_dtype)
     model.eval()
@@ -953,6 +988,7 @@ def quantize_and_export_v5(
             qad_batch=qad_batch,
             qad_lr_w=qad_lr_w,
             qad_lr_p=qad_lr_p,
+            qad_lr_cb=qad_lr_cb,
             qad_surrogate=qad_surrogate,
             qad_rfs_amp=qad_rfs_amp,
             dev=dev,
@@ -1053,11 +1089,22 @@ def quantize_and_export_v5(
     )
     manifest_path = write_sha256_manifest(dst)
 
+    qad_eff = bool(qad and calibrated and qad_steps > 0)
+    compliance = assess_v5_standard_compliance(
+        calibrated=calibrated,
+        calib_tokens=calib_tokens,
+        is_moe=is_moe,
+        num_experts=num_experts,
+        allow_short_calib=allow_short_calib,
+        qad_enabled=qad_eff,
+        qad_ste_latents=qad_eff,
+    )
     report: dict[str, Any] = {
         "source": str(src),
         "destination": str(dst),
         "format_version": FORMAT_VERSION_V50,
         "quantization_config": qcfg,
+        "standard_compliance": compliance,
         "quantized_layers": len(quant_by_ckpt),
         "row_tables": row_table_metrics,
         "non_quantized_tensors": non_quant_count,
