@@ -928,6 +928,88 @@ class _StackedProjGroupV5(nn.Module):
         return qv * rs
 
     @torch.no_grad()
+    def _effective_stored_weight_and_codes(self) -> tuple[torch.Tensor, torch.Tensor]:
+        z_i8 = self.w_lat.detach() * self.step_unit
+        cb_d = self._cb_i8_all().detach()
+        lo = cb_d[:, :1].unsqueeze(-1)
+        hi = cb_d[:, -1:].unsqueeze(-1)
+        zc = torch.minimum(torch.maximum(z_i8, lo), hi)
+        bounds = 0.5 * (cb_d[:, :-1] + cb_d[:, 1:])
+        e_s = zc.shape[0]
+        q_flat = torch.searchsorted(bounds, zc.reshape(e_s, -1), right=False)
+        q_val = torch.gather(cb_d, 1, q_flat).reshape_as(zc)
+        rs = self._effective_rs_all().unsqueeze(-1)
+        return q_val * rs, q_flat.to(torch.uint8).reshape_as(zc)
+
+    def backward_from_dw(self, g_w: torch.Tensor, q_u8: torch.Tensor) -> None:
+        """Analytic atomic-free backward from effective weight gradients ``g_w [E_s, R, K]``."""
+        with torch.no_grad():
+            rs = self._effective_rs_all().detach()
+            cb_d = self._cb_i8_all().detach()
+            z_i8 = self.w_lat.detach() * self.step_unit
+            e_s = z_i8.shape[0]
+            q_i64 = q_u8.to(torch.int64).reshape(e_s, -1)
+            q_val = torch.gather(cb_d, 1, q_i64).reshape_as(z_i8)
+            d_rs = (g_w * q_val).sum(dim=-1)
+            d_qv = g_w * rs.unsqueeze(-1)
+
+            if self.w_lat.requires_grad:
+                lo = cb_d[:, :1].unsqueeze(-1)
+                hi = cb_d[:, -1:].unsqueeze(-1)
+                # Match torch.minimum(torch.maximum(z_i8, lo), hi) boundary subgradient (0.5 on exact tie).
+                clamp_mask = ((z_i8 >= lo) & (z_i8 <= hi)).to(d_qv.dtype) - 0.5 * (
+                    (z_i8 == lo) | (z_i8 == hi)
+                ).to(d_qv.dtype)
+                if (
+                    self.surrogate == "rfs"
+                    and self.rfs_amp > 0.0
+                    and cb_d.shape[-1] >= 2
+                ):
+                    zd = torch.minimum(torch.maximum(z_i8, lo), hi)
+                    idx_lo = (
+                        torch.searchsorted(cb_d, zd.reshape(e_s, -1), right=True) - 1
+                    ).clamp(0, cb_d.shape[-1] - 2)
+                    c_lo = torch.gather(cb_d, 1, idx_lo).reshape_as(zd)
+                    c_hi = torch.gather(cb_d, 1, idx_lo + 1).reshape_as(zd)
+                    delta = (c_hi - c_lo).clamp_min(1e-12)
+                    x_norm = ((zd - c_lo) / delta).clamp(0.0, 1.0)
+                    x_q = torch.round(x_norm)
+                    alpha = math.sqrt(2.0) * math.pi * float(self.rfs_amp)
+                    cos_t = torch.cos(math.pi * (x_norm + x_q))
+                    g_surr = (1.0 - alpha * cos_t) / (1.0 + alpha * cos_t)
+                    if self.rfs_norm and zd.numel() > 0:
+                        g_surr = g_surr / g_surr.mean(
+                            dim=(1, 2), keepdim=True
+                        ).clamp_min(1e-12)
+                    d_w_lat = d_qv * g_surr * clamp_mask * self.step_unit
+                else:
+                    d_w_lat = d_qv * clamp_mask * self.step_unit
+                if self.w_lat.grad is None:
+                    self.w_lat.grad = d_w_lat
+                else:
+                    self.w_lat.grad.add_(d_w_lat)
+
+            d_cb: torch.Tensor | None = None
+            if self.cb_param.requires_grad:
+                n_c = int(cb_d.shape[-1])
+                d_cb = d_qv.new_zeros((e_s, n_c))
+                zero_v = d_qv.new_zeros(())
+                for c in range(n_c):
+                    d_cb[:, c] = torch.where(q_u8 == c, d_qv, zero_v).sum(dim=(1, 2))
+
+        with torch.enable_grad():
+            outs: list[torch.Tensor] = []
+            g_outs: list[torch.Tensor] = []
+            if self.scale_mult.requires_grad:
+                outs.append(self._effective_rs_all())
+                g_outs.append(d_rs)
+            if d_cb is not None and self.cb_param.requires_grad:
+                outs.append(self._cb_i8_all())
+                g_outs.append(d_cb)
+            if outs:
+                torch.autograd.backward(outs, g_outs)
+
+    @torch.no_grad()
     def project(self) -> None:
         self.scale_mult.clamp_(0.1, 10.0)
         if self.cs_mult is not None and self.col_scale_base is not None:
@@ -1079,53 +1161,93 @@ class _StackedMoEShardV5(nn.Module):
     @torch.no_grad()
     def prepare_step(
         self, grad: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[torch.Tensor] | None,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         with (
             torch.cuda.device(self.s_dev)
             if self.s_dev.type == "cuda"
             else nullcontext()
         ):
-            wg = self.gate._effective_stored_weight_all().detach()
-            wu = self.up._effective_stored_weight_all().detach()
-            wd = self.down._effective_stored_weight_all().detach()
+            wg_all, q_g = self.gate._effective_stored_weight_and_codes()
+            wu_all, q_u = self.up._effective_stored_weight_and_codes()
+            wd_all, q_d = self.down._effective_stored_weight_and_codes()
             csd_raw = self.down._effective_cs_all()
-            csd = csd_raw.detach() if csd_raw is not None else None
+            wg = [t.detach() for t in wg_all.unbind(0)]
+            wu = [t.detach() for t in wu_all.unbind(0)]
+            wd = [t.detach() for t in wd_all.unbind(0)]
+            csd = (
+                [t.detach() for t in csd_raw.unbind(0)] if csd_raw is not None else None
+            )
             if grad:
                 if any(p.requires_grad for p in self.gate.parameters()):
-                    wg.requires_grad_(True)
+                    for t in wg:
+                        t.requires_grad_(True)
                 if any(p.requires_grad for p in self.up.parameters()):
-                    wu.requires_grad_(True)
+                    for t in wu:
+                        t.requires_grad_(True)
                 if any(p.requires_grad for p in self.down.parameters()):
-                    wd.requires_grad_(True)
+                    for t in wd:
+                        t.requires_grad_(True)
                 if (
                     csd is not None
                     and self.down.cs_mult is not None
                     and self.down.cs_mult.requires_grad
                 ):
-                    csd.requires_grad_(True)
-            return wg, wu, wd, csd
+                    for t in csd:
+                        t.requires_grad_(True)
+            return wg, wu, wd, csd, q_g, q_u, q_d
 
     def finish_step(
         self,
-        cached: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+        cached: tuple[
+            list[torch.Tensor],
+            list[torch.Tensor],
+            list[torch.Tensor],
+            list[torch.Tensor] | None,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ],
     ) -> None:
-        wg, wu, wd, csd = cached
+        wg, wu, wd, csd, q_g, q_u, q_d = cached
         with (
             torch.cuda.device(self.s_dev)
             if self.s_dev.type == "cuda"
             else nullcontext()
         ):
-            for grp, wc in ((self.gate, wg), (self.up, wu), (self.down, wd)):
-                if wc.grad is not None:
-                    with torch.enable_grad():
-                        torch.autograd.backward(
-                            grp._effective_stored_weight_all(), wc.grad
-                        )
-            if csd is not None and csd.grad is not None:
+            for grp, wlist, q_u8 in (
+                (self.gate, wg, q_g),
+                (self.up, wu, q_u),
+                (self.down, wd, q_d),
+            ):
+                if any(t.grad is not None for t in wlist):
+                    g_all = torch.stack(
+                        [
+                            t.grad if t.grad is not None else torch.zeros_like(t)
+                            for t in wlist
+                        ],
+                        dim=0,
+                    )
+                    grp.backward_from_dw(g_all, q_u8)
+            if csd is not None and any(t.grad is not None for t in csd):
+                g_cs = torch.stack(
+                    [
+                        t.grad if t.grad is not None else torch.zeros_like(t)
+                        for t in csd
+                    ],
+                    dim=0,
+                )
                 with torch.enable_grad():
                     cs_diff = self.down._effective_cs_all()
                     assert cs_diff is not None
-                    torch.autograd.backward(cs_diff, csd.grad)
+                    torch.autograd.backward(cs_diff, g_cs)
 
     @torch.no_grad()
     def project(self) -> None:
