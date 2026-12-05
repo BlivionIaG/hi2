@@ -470,6 +470,10 @@ def test_sibling_hessian_grouping_matches_independent_encode(tmp_path):
     )
     assert rep_pol["quantization_config"]["post_gptq_col_scale"] is True
     assert rep_no["quantization_config"]["post_gptq_col_scale"] is False
+    cfg_pol = json.loads((dst_pol / "config.json").read_text())
+    assert isinstance(cfg_pol["quantization_config"]["bit_widths"], list)
+    assert all(isinstance(b, int) for b in cfg_pol["quantization_config"]["bit_widths"])
+    assert "bits" not in cfg_pol["quantization_config"]
     # Post-GPTQ col_scale preserves row bit allocation and adds at most 16/R_min bpw when absent before polish.
     assert rep_pol["frac_by_bits"] == rep_no["frac_by_bits"]
     assert 0.0 <= rep_pol["modeled_bpw"] - rep_no["modeled_bpw"] <= 16.0 / 128 + 1e-6
