@@ -501,19 +501,28 @@ def test_materialize_preserves_non_persistent_rope_buffers(tmp_path):
             self.rope_type = "default"
             inv_freq = 1.0 / (
                 config.rope_theta
-                ** (torch.arange(0, config.dim, 2, dtype=torch.float32, device=device) / config.dim)
+                ** (
+                    torch.arange(0, config.dim, 2, dtype=torch.float32, device=device)
+                    / config.dim
+                )
             )
             self.register_buffer("inv_freq", inv_freq, persistent=False)
-            self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
+            self.register_buffer(
+                "original_inv_freq", inv_freq.clone(), persistent=False
+            )
 
     class _FakeOtherNonPersistent(nn.Module):
         def __init__(self, device=None):
             super().__init__()
-            self.register_buffer("scratch", torch.ones(4, device=device), persistent=False)
+            self.register_buffer(
+                "scratch", torch.ones(4, device=device), persistent=False
+            )
 
     src = tmp_path / "rope_src"
     src.mkdir()
-    save_file({"model.embed_tokens.weight": torch.randn(4, 8)}, str(src / "model.safetensors"))
+    save_file(
+        {"model.embed_tokens.weight": torch.randn(4, 8)}, str(src / "model.safetensors")
+    )
     wmap = {"model.embed_tokens.weight": "model.safetensors"}
 
     cfg = SimpleNamespace(rope_theta=10000.0, dim=8)
@@ -606,7 +615,9 @@ def test_fake_quant_v5_ste_latents_and_cb_i8_improve_and_roundtrip():
         )
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt,
-            lambda s: (s + 1) / 8 if s < 8 else 0.5 * (1.0 + math.cos(math.pi * (s - 8) / 72)),
+            lambda s: (
+                (s + 1) / 8 if s < 8 else 0.5 * (1.0 + math.cos(math.pi * (s - 8) / 72))
+            ),
         )
         for _ in range(80):
             opt.zero_grad(set_to_none=True)
@@ -666,7 +677,9 @@ def test_prerot_experts_v5_no_grad_isolation():
     for mname, mod in list(blk.named_modules()):
         if not isinstance(mod, nn.Linear):
             continue
-        enc = encode_rows_v5(mod.weight.detach(), torch.ones(128), 4, codebook="gauss_lm_i8")
+        enc = encode_rows_v5(
+            mod.weight.detach(), torch.ones(128), 4, codebook="gauss_lm_i8"
+        )
         qt = assemble_v5_from_blocks(
             [enc.codes[:64], enc.codes[64:]],
             torch.tensor([4, 4], dtype=torch.uint8),
@@ -764,8 +777,13 @@ def test_qad_streaming_v5_ste_improves_val_nmse(tmp_path):
     assert rep["qad"]["improved_layers"] >= 1
     assert rep["standard_compliance"]["calibrated"] is True
     assert rep["standard_compliance"]["qad_ste_latents"] is True
-    assert rep["standard_compliance"]["production_conformant"] is False  # allow_short_calib (<128k)
-    assert any("short_calib_below_" in r for r in rep["standard_compliance"]["non_conformant_reasons"])
+    assert (
+        rep["standard_compliance"]["production_conformant"] is False
+    )  # allow_short_calib (<128k)
+    assert any(
+        "short_calib_below_" in r
+        for r in rep["standard_compliance"]["non_conformant_reasons"]
+    )
     assert validate_checkpoint(dst)["ok"] is True
     assert verify_checkpoint(src, dst, max_tensors=6)["status"] == "ok"
     m0 = json.loads((work / "qad_encoded" / "layer_000.json").read_text())
@@ -823,7 +841,9 @@ def test_v5_standard_compliance_metadata():
         qad_ste_latents=True,
     )
     assert small_calib_moe["production_conformant"] is False
-    assert any("large_moe_calib_below_" in r for r in small_calib_moe["non_conformant_reasons"])
+    assert any(
+        "large_moe_calib_below_" in r for r in small_calib_moe["non_conformant_reasons"]
+    )
 
     scales_only = assess_v5_standard_compliance(
         calibrated=True,

@@ -32,7 +32,9 @@ DEFAULT_SEQ_LEN = 2048
 DEFAULT_CALIB_TOKENS = DEFAULT_CALIB_SEQS * DEFAULT_SEQ_LEN  # 262,144 (256k)
 MIN_CALIB_TOKENS_DENSE = 65_536  # 64k strict floor (refuses <= 32k)
 MIN_CALIB_TOKENS_MOE = 131_072  # 128k strict floor for routed/fused MoE models
-RECOMMENDED_CALIB_TOKENS_LARGE_MOE = 524_288  # >= 512k recommended for >= 256-expert MoEs / QAD
+RECOMMENDED_CALIB_TOKENS_LARGE_MOE = (
+    524_288  # >= 512k recommended for >= 256-expert MoEs / QAD
+)
 
 _EXPERT_COUNT_KEYS = (
     "n_routed_experts",

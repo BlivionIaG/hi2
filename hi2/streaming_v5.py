@@ -264,9 +264,7 @@ def _collect_layer_hessians_fp64(
             for mname in mod_info
         ]
         dev_ctx = (
-            torch.cuda.device(slice_dev)
-            if slice_dev.type == "cuda"
-            else nullcontext()
+            torch.cuda.device(slice_dev) if slice_dev.type == "cuda" else nullcontext()
         )
         with dev_ctx, torch.no_grad():
             for bi in slice_indices:
@@ -298,7 +296,13 @@ def _collect_layer_hessians_fp64(
     has_ple = getattr(layer, "ple", None) is not None
     active_devs = (
         [torch.device(d) for d in devs]
-        if (devs and len(devs) > 1 and devs[0].type == "cuda" and not has_ple and len(hidden) >= len(devs))
+        if (
+            devs
+            and len(devs) > 1
+            and devs[0].type == "cuda"
+            and not has_ple
+            and len(hidden) >= len(devs)
+        )
         else [dev]
     )
 
@@ -2225,7 +2229,9 @@ def quantize_streaming_v5(
             layer_overrides[base] = {"rot_in": ri, "rot_out": ro}
 
     if qad_mode not in ("auto", "ste", "scales"):
-        raise ValueError(f"qad_mode must be 'auto', 'ste', or 'scales', got {qad_mode!r}")
+        raise ValueError(
+            f"qad_mode must be 'auto', 'ste', or 'scales', got {qad_mode!r}"
+        )
 
     qad_summary: dict[str, Any] | None = None
     if qad and calibrated:
@@ -2233,9 +2239,7 @@ def quantize_streaming_v5(
 
         eff_ste_latents = qad_mode != "scales"
         eff_qad_seqs = (
-            int(qad_seqs)
-            if qad_seqs is not None
-            else min(int(calib_ids.shape[0]), 128)  # type: ignore[union-attr]
+            int(qad_seqs) if qad_seqs is not None else min(int(calib_ids.shape[0]), 128)  # type: ignore[union-attr]
         )
         layer_metas, qad_summary = qad_streaming_layerwise_v5(
             src=src,

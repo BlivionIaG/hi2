@@ -203,7 +203,11 @@ class FakeQuantLinearV5(nn.Module):
 
         z_true_all: torch.Tensor | None = None
         if self.ste_latents and init_weight is not None:
-            w_dev = init_weight.device if init_weight.device.type != "meta" else torch.device("cpu")
+            w_dev = (
+                init_weight.device
+                if init_weight.device.type != "meta"
+                else torch.device("cpu")
+            )
             wf = init_weight.detach().to(w_dev, dtype=torch.float32)
             if qt.col_scale is not None:
                 wf = wf * qt.col_scale.detach().to(w_dev, dtype=torch.float32)
@@ -245,9 +249,7 @@ class FakeQuantLinearV5(nn.Module):
                 if nb not in cb_steps:
                     cb0 = effective_codebook_i8_v5(qt, nb).float().cpu()
                     cb_tables_f[nb] = cb0
-                    cb_steps[nb] = max(
-                        float((cb0[1:] - cb0[:-1]).mean().item()), 1e-6
-                    )
+                    cb_steps[nb] = max(float((cb0[1:] - cb0[:-1]).mean().item()), 1e-6)
                 step_nb = cb_steps[nb]
             step_parts.append(torch.full((br, 1), step_nb, dtype=torch.float32))
 
@@ -546,9 +548,7 @@ def _clip_grad_norm_devices(
 class _PreRotUnfusedExpertsV5(nn.Module):
     """Pre-rotates & A8-quantizes MoE tokens once and shards checkpointed experts across GPUs."""
 
-    def __init__(
-        self, experts: UnfusedExperts, devs: list[torch.device] | None = None
-    ):
+    def __init__(self, experts: UnfusedExperts, devs: list[torch.device] | None = None):
         super().__init__()
         self.experts = experts
         expert_list = [m for m in experts if isinstance(m, ExpertMLP)]
@@ -562,7 +562,9 @@ class _PreRotUnfusedExpertsV5(nn.Module):
         self._col_seed = sample._orig_qt.col_seed
         self._col_off = sample._orig_qt.col_off
 
-        dev_list = [torch.device(d) for d in devs] if devs else [sample.scale_mult.device]
+        dev_list = (
+            [torch.device(d) for d in devs] if devs else [sample.scale_mult.device]
+        )
         n_shards = min(len(dev_list), len(expert_list))
         self._devs = dev_list[:n_shards]
         base_n, rem = divmod(len(expert_list), n_shards)
@@ -900,7 +902,11 @@ def qad_streaming_layerwise_v5(
     last_needed = -1
     if selected_layers is not None:
         last_needed = max(
-            (i for i in range(n_layers) if i in selected_layers and f"layer_{i:03d}" in layer_metas),
+            (
+                i
+                for i in range(n_layers)
+                if i in selected_layers and f"layer_{i:03d}" in layer_metas
+            ),
             default=-1,
         )
     else:
@@ -1062,20 +1068,27 @@ def qad_streaming_layerwise_v5(
                 bucket["cb"].append(p)
 
         def _snapshot_trainable(
-            _wrapped: dict[str, tuple[str, FakeQuantLinearV5, bool, tuple | None]] = wrapped,
+            _wrapped: dict[
+                str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
+            ] = wrapped,
         ) -> dict[str, dict[str, torch.Tensor]]:
             return {
                 mname: {
                     k: v.detach().cpu().clone()
                     for k, v in fq.state_dict().items()
-                    if "w_lat" in k or "scale" in k or "cs_mult" in k or "cb_params" in k
+                    if "w_lat" in k
+                    or "scale" in k
+                    or "cs_mult" in k
+                    or "cb_params" in k
                 }
                 for mname, (_b, fq, _s, _r) in _wrapped.items()
             }
 
         def _restore_trainable(
             state: dict[str, dict[str, torch.Tensor]],
-            _wrapped: dict[str, tuple[str, FakeQuantLinearV5, bool, tuple | None]] = wrapped,
+            _wrapped: dict[
+                str, tuple[str, FakeQuantLinearV5, bool, tuple | None]
+            ] = wrapped,
         ) -> None:
             for mname, (_b, fq, _s, _r) in _wrapped.items():
                 sd = fq.state_dict()
@@ -1109,7 +1122,9 @@ def qad_streaming_layerwise_v5(
             if bucket["p"]:
                 pgs.append({"params": bucket["p"], "lr": qad_lr_p})
             if pgs:
-                with torch.cuda.device(p_dev) if p_dev.type == "cuda" else nullcontext():
+                with (
+                    torch.cuda.device(p_dev) if p_dev.type == "cuda" else nullcontext()
+                ):
                     optimizers.append(torch.optim.AdamW(pgs, weight_decay=0.0))
 
         warm = max(1, int(0.1 * max(qad_steps, 1)))
@@ -1117,9 +1132,7 @@ def qad_streaming_layerwise_v5(
         def _lr_scale(s: int, w_s: int = warm, tot_s: int = max(qad_steps, 1)) -> float:
             if s < w_s:
                 return (s + 1) / w_s
-            return 0.5 * (
-                1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s))
-            )
+            return 0.5 * (1.0 + math.cos(math.pi * (s - w_s) / max(1, tot_s - w_s)))
 
         schedulers = [
             torch.optim.lr_scheduler.LambdaLR(opt, _lr_scale) for opt in optimizers
@@ -1153,11 +1166,19 @@ def qad_streaming_layerwise_v5(
                 _clip_grad_norm_devices(optimizers, 1.0)
                 for opt in optimizers:
                     p_dev = opt.param_groups[0]["params"][0].device
-                    with torch.cuda.device(p_dev) if p_dev.type == "cuda" else nullcontext():
+                    with (
+                        torch.cuda.device(p_dev)
+                        if p_dev.type == "cuda"
+                        else nullcontext()
+                    ):
                         opt.step()
                 for _mname, (_b, fq, _s, _r) in wrapped.items():
                     p_dev = fq.scale_mult.device
-                    with torch.cuda.device(p_dev) if p_dev.type == "cuda" else nullcontext():
+                    with (
+                        torch.cuda.device(p_dev)
+                        if p_dev.type == "cuda"
+                        else nullcontext()
+                    ):
                         fq.project()
                 for sc in schedulers:
                     sc.step()
