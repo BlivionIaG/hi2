@@ -691,7 +691,7 @@ def _run_v5_ste_qad_in_memory(
 
         params = [
             {
-                "params": [fq.row_scale]
+                "params": [fq.scale_mult]
                 + ([fq.col_scale] if fq.col_scale is not None else []),
                 "lr": qad_lr_p,
             },
