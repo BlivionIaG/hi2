@@ -1,6 +1,6 @@
 # HadamardINT2-FP16 v4.1 (`hi2v4`) — Normative Specification & RDNA2 Execution Contract
 
-Status: **normative format specification, Python reference implementation, and shipped RDNA2 (`gfx1030`) execution contract for HI2 v4.1** (`hi2/format_v4.py`, `hi2/encode_v4.py`, `hi2/export_v4.py`, `hi2/qad_v4.py`, `hi2/qad_looped_v4.py`).
+Status: **legacy normative format specification, Python reference implementation, and shipped RDNA2 (`gfx1030`) execution contract for HI2 v4.1** (`hi2/format_v4.py`, `hi2/encode_v4.py`, `hi2/export_v4.py`, `hi2/qad_v4.py`, `hi2/qad_looped_v4.py`). HI2 v5.0 is the current spec ([`format-spec-v5.md`](./format-spec-v5.md)); `hi2 quantize` still defaults to v4.1.
 Sections 2–3 define the `1D FWHT-128` transform, `gauss_lm` / per-tensor QAD codebooks, `2+1` split INT3 packing, stacked MoE layout, locked `V41Config` pipeline, and the shipped native `gfx1030` runtime in [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`PR #240`, `PR #242`). Section 4 records CPU reference studies, `Qwen3.5-0.8B` v4.1 QAD, and published **Inkling-2-Mini-HI2-3.5bpw** end-to-end serving benchmarks.
 
 | Property | Scope |
@@ -9,7 +9,7 @@ Sections 2–3 define the `1D FWHT-128` transform, `gauss_lm` / per-tensor QAD c
 | Reference implementation | [`hi2/format_v4.py`](../hi2/format_v4.py), [`hi2/encode_v4.py`](../hi2/encode_v4.py), [`hi2/export_v4.py`](../hi2/export_v4.py), [`hi2/qad_v4.py`](../hi2/qad_v4.py), [`hi2/qad_looped_v4.py`](../hi2/qad_looped_v4.py), [`hi2/transform.py`](../hi2/transform.py), [`hi2/datafree.py`](../hi2/datafree.py); tested in [`tests/test_format_v4.py`](../tests/test_format_v4.py) & [`tests/test_export_v4.py`](../tests/test_export_v4.py). |
 | Compatibility | Self-contained alongside v3.2 (`hi2_*` tensors and `hi2/format.py` remain untouched). v4.0/v4.1 emits `hi2v4_*` tensor suffixes, `format_version: "4.1"`, `spec_version: "4.0"`, and canonical `quant_method: "hi2"` (`"rdna_hint_flex_v4"` supported as a legacy read alias). |
 | Target hardware | Shipped native kernels for AMD RDNA2 (`gfx1030` V620 / RX 6900 XT) in `opengfx1030/vllm-rdna` (`csrc/rocm/hi2_rdna2.cu`): default A8 (`v_dot4c_i32_i8` / `sdot4`) and opt-in A16 (`v_dot2_f32_f16`) on the identical checkpoint. |
-| Next exploration | Exploratory v5 (`v5-A8` byte-lane wire packing and `v5-W4A4` shift-scaled `sdot8`, issue [`#121`](https://github.com/BlivionIaG/hi2/issues/121)) is specified separately in [`format-spec-v5.md`](./format-spec-v5.md). |
+| Current format | HI2 v5.0 (`v5-A8` integer-native `sdot4`/`v_dot2`, `plain8`, row tables) is specified in [`format-spec-v5.md`](./format-spec-v5.md) and implemented in `hi2` and `vllm-rdna`; HI2 v6.0 (`u24_trellis`) follows. |
 
 ---
 
@@ -18,8 +18,9 @@ Sections 2–3 define the `1D FWHT-128` transform, `gauss_lm` / per-tensor QAD c
 | Version | Status | Transform & Scales | Code Widths & Codebooks | Execution / Serving Status |
 | --- | --- | --- | --- | --- |
 | **HI2 v4.0** | Base v4 wire spec (`hi2/format_v4.py`) | Mandatory `1D FWHT-128` (`SEED_COL=0x12345678`) + 1 `fp16` `row_scale`, optional `col_scale` | `2, 3, 4` (`2+1` sign-mag INT3); global `gauss_lm` / `uniform_sym` | Superseded by v4.1 QAD/export + kernels |
-| **HI2 v4.1** (this doc) | **Shipped default (`hi2 quantize` / `quantize-v4`)** | `1D FWHT-128` + `transform_sigma_v4`, `smooth=0.0` default (`col_scale` optional / QAD-trained) | `(3, 4)` at `>=3.2 bpw` else `(2,3,4)`; per-tensor QAD `hi2v4_cb{2,3,4}` | **Shipped in `vllm-rdna` (`PR #240`/`#242`)**: unified A8 `sdot4` default + A16 `v_dot2`, `0 B` spills |
-| **HI2 v5** ([`format-spec-v5.md`](./format-spec-v5.md)) | Exploratory blueprint ([`#121`](https://github.com/BlivionIaG/hi2/issues/121)) | `v5-A8` lossless wire repack (`64/128`-row buckets); `v5-W4A4` `G_sub` 2-bit shift + `col_scale` | Byte-lane-interleaved 2/3/4b `gauss_lm_i8` or dual-mode `[-7,+7]` integer subset | **Not implemented**; gated on V620 Gate 1/2 |
+| **HI2 v4.1** (this doc) | **Legacy; still the CLI default (`hi2 quantize` / `quantize-v4`)** | `1D FWHT-128` + `transform_sigma_v4`, `smooth=0.0` default (`col_scale` optional / QAD-trained) | `(3, 4)` at `>=3.2 bpw` else `(2,3,4)`; per-tensor QAD `hi2v4_cb{2,3,4}` | **Shipped in `vllm-rdna` (`PR #240`/`#242`)**: unified A8 `sdot4` default + A16 `v_dot2`, `0 B` spills |
+| **HI2 v5.0** ([`format-spec-v5.md`](./format-spec-v5.md)) | **Current spec (`--format-version 5.0`)** | `v5-A8` byte-lane packing; `R_GROUP=64` blocks; `rot_in ∈ {128,256,512}`; `plain8`, `int8row`/`packedrow` | Byte-lane 2/3/4b `gauss_lm_i8` + `plain8` | **Shipped in `vllm-rdna` (`#265`/`#268`)**; `v5-W4A4` dropped |
+| **HI2 v6.0** | Ready (runtime) | 16×16 `u24_trellis` tiles | 33 codecs (1.5–7.0 bpw), `plain6`/`plain7`/`plain8` | **Shipped in `vllm-rdna` (`#270`)**; `hi2` quantizer pending |
 
 ### Diagram 1: HI2 v4.1 Quantization & QAD Pipeline
 
@@ -318,7 +319,7 @@ Protocol: `Qwen/Qwen3.5-0.8B` (`fp32` teacher PPL = `18.3231`), all `186` eligib
 | **`#111`** | Is INT3 worthwhile for HI2? | **Adopt `2+1` sign-magnitude INT3:** without INT3, `v4_gptq_lm_24` only slightly edges `v3.2` KL (`0.3591` vs `0.3784` at `3.5`); adding INT3 drops KL **-42.5%** (`0.2177` vs `0.3784` CLI-default v3.2) and cuts data-free KL **-17.3% to -23.9%** (`effort="normal"`). |
 | **`#112`** | Nonlinear scalar LUT (`gauss_lm`) vs linear grid? | **Adopt `gauss_lm` (4-mag `v_perm_b32` INT3 / 8-mag INT4, zero trellis/2D coset):** `gauss_lm` beats `uniform_sym` by **`-0.124` KL** at `3.5` bpw (`0.2177` vs `0.3416`) and **`-0.087` KL** at `3.0` bpw (`0.4467` vs `0.5338`). |
 | **`#119`** | Larger transform + data-free + GPTQ in transformed domain? | **Adopted as HI2 v4.0/v4.1** and shipped end-to-end with QAD and native `gfx1030` A8/A16 kernels. |
-| **`#121`** | HI2 v5 (`v5-A8` wire packing & `v5-W4A4` shift-scaled `sdot8`)? | **Open exploratory blueprint** documented in [`format-spec-v5.md`](./format-spec-v5.md); gated on V620 microbench & quality rollout gates. |
+| **`#121`** | HI2 v5 (`v5-A8` wire packing & `v5-W4A4` shift-scaled `sdot8`)? | **Adopted `v5-A8` as HI2 v5.0** and shipped in `hi2` + `vllm-rdna`; `v5-W4A4` dropped. See [`format-spec-v5.md`](./format-spec-v5.md). |
 
 ### 4.4 `Qwen3.5-0.8B` v4.1 Layer-Wise QAD ([`qwen35_08b_v41_stage2b.json`](../experiments/results/qwen35_08b_v41_stage2b.json))
 

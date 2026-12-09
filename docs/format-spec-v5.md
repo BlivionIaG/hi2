@@ -1,17 +1,17 @@
 # HadamardINT2-INT8/FP16 v5.0 (`hi2v5`) — Normative Specification
 
-> **Status (`format_version: "5.0"`, `hi2v5_*` schema): Quantizer, Wire Container, Conformance Verifier (`hi2 verify-spec`), & SHA-256 Manifest IMPLEMENTED in `BlivionIaG/hi2`; Native Serving (`vllm-rdna`) Pending.**
+> **Status (`format_version: "5.0"`, `hi2v5_*` schema): Quantizer, Wire Container, Conformance Verifier (`hi2 verify-spec`), SHA-256 Manifest, and native serving (`vllm-rdna` `#265`/`#268`) IMPLEMENTED.**
 >
-> **Default production format remains `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`) until native `hi2v5` HIP runtime kernels and live `Qwen4-35B-A3B` served qualification complete. Existing `HI2 v4.1` checkpoints already execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
+> **`hi2 quantize` still defaults to legacy `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`); select v5.0 with `--format-version 5.0`. Existing `HI2 v4.1` checkpoints also execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
 
 | Property | Scope |
 |---|---|
-| **Status** | **Implemented in `hi2` (`--format-version 5.0`); `vllm-rdna` runtime pending** |
-| **Default production** | [`HI2 v4.1`](./format-spec-v4.md) (`hi2v4_*`, `quant_method: "hi2"`) — remains the shipped default |
+| **Status** | **Implemented in `hi2` (`--format-version 5.0`) and `vllm-rdna` (`--quantization hi2`)** |
+| **CLI default** | [`HI2 v4.1`](./format-spec-v4.md) (`hi2v4_*`, `quant_method: "hi2"`) — legacy; pass `--format-version 5.0` for the current format |
 | Primary target | AMD RDNA2 (`gfx1030` `v_dot4c_i32_i8` + `v_dot2_f32_f16` fallback) and RDNA3 (`gfx1100` `WMMA-INT8` / `v_dot4_i32_iu8`). |
 | Compatibility | Major format bump (`"format_version": "5.0"`, `hi2v5_*` tensors). Not backwards-compatible on disk with `hi2v4_*` (replaces `2+1` INT3, LSB INT2/INT4, per-row `row_nbits`/`code_off`, and `fp16`-only codebooks with integer-native block layouts). Existing `v4.1` checkpoints can run `A8 pertok` via load-time repack without re-quantizing weights. |
 | Scope | Linear weight matrices (`K % rot_in == 0`, `rot_in ∈ {128, 256, 512}`, partitioned into `R_GROUP = 64` blocks at `2/3/4/8` bits, plus optional shared `rot_out = 128` on `w2`/`o_proj`) AND optional unrotated row lookup tables (`int8row` / `packedrow` for embeddings & PLE/engram tables). Activation handling defines both default **A8 (`pertok_sym_int8`)** and exact **A16 (`fp16`)** fallback paths. KV cache is out of scope. |
-| Dropped / Future | **`v5-W4A4` (`sdot8`) is DROPPED** (regressed decode and quality). **`HI2 v6` (sub-3.0 bpw)**: `2.0–2.75 bpw` VQ / RDNA2 `0-imull` split-trellis + QAD targeting 400B–600B+ MoEs in `8× V620` (`256 GB`) VRAM (`#112`, `#108`). |
+| Dropped / Next | **`v5-W4A4` (`sdot8`) is DROPPED** (regressed decode and quality). **`HI2 v6.0`**: 16×16 tiles, `u24_trellis` 33-codec vector quantization (1.5–7.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`; native `vllm-rdna` runtime (`#270`) and `Qwen4-35B-A3B-HI2-v6-4bpw` published; `hi2` quantizer support pending (`#112`, `#108`). |
 
 ---
 
@@ -50,7 +50,7 @@ HI2 v4.0/v4.1 was engineered around `fp16` `v_dot2_f32_f16` (A16), which sustain
 
 ---
 
-## 2. Normative Format Specification (`v5.0`, Future)
+## 2. Normative Format Specification (`v5.0`, Current)
 
 ### 2.1 Tensor Geometry & Block-Row Allocation (`R_GROUP = 64`)
 
@@ -309,11 +309,11 @@ The `hi2v5` quantizer pairs the zero-LDS `v5-A8` layout above with zero-prefill-
 
 ---
 
-## 5. Generational Summary (`v3.2` vs `v4.1` [Default Production] vs `v5.0` [`v5-A8`, Future])
+## 5. Generational Summary (`v3.2` vs `v4.1` [Legacy] vs `v5.0` [`v5-A8`, Current])
 
-| Dimension | `HI2 v3.2` *(legacy)* | **`HI2 v4.1`** *(default production)* | `HI2 v5.0` *(`v5-A8`, future spec)* |
+| Dimension | `HI2 v3.2` *(legacy)* | **`HI2 v4.1`** *(legacy; CLI default)* | `HI2 v5.0` *(`v5-A8`, current spec)* |
 |---|---|---|---|
-| **Status** | Legacy | **Shipped & Serving (Default)** | **Future Spec (Not Implemented)** |
+| **Status** | Legacy | **Shipped & Serving (Legacy; CLI default)** | **Shipped & Serving (Current)** |
 | **Tensor prefix** | `hi2_*` | `hi2v4_*` (`quant_method: "hi2"`) | `hi2v5_*` (`format_version: "5.0"`) |
 | **Primary ISA target** | `v_dot2_f32_f16` (`37.8 T`) | `sdot4` (`64.3 T`) & `v_dot2` fallback | `sdot4` (`64.3 T`) & RDNA3 `WMMA-INT8` |
 | **Rotation** | Optional `had16` | `1D FWHT-128` (`0` LDS) | `FWHT-{128,256,512}` in + optional shared `rot_out=128` (`w2`/`o_proj`) |
@@ -332,9 +332,9 @@ Earlier `HI2 v5.1` exploratory notes (`BlivionIaG/hi2#121`) considered a dual-mo
 - Even before adding runtime dispatch complexity, INT4 activations (`[-7, +7]`, `~19.3 dB` Gaussian SQNR) regressed decode (`0.52–0.87x`), degraded KL (`+43%` to `+67%`), collapsed `w2` math rollouts (`mean_fd = 8.2`), and halved throughput under per-group float flushes (`G=32` `13.2 T` vs `A8_pt` `11–14 T`).
 - HI2 commits to **`A8 pertok` (`sdot4` / `WMMA-INT8`)** across prefill and decode and does not trade decode/prefill stability or quality for `sdot8`.
 
-### 6.2 Future Track: `HI2 v6` Sub-3.0 bpw (`2.0–2.75 bpw`) Vector Quantization (`#112`, `#108`)
+### 6.2 Next Track: `HI2 v6.0` `u24_trellis` Vector Quantization (`#112`, `#108`)
 
-`HI2 v5.0` (`v5-A8`) intentionally focuses on **`>= 3.0 bpw` throughput** via scalar `gauss_lm_i8` LUTs and `plain8`, leaving pure `0-imull` register unpacking intact. Pushing down into **`2.0–2.75 bpw`** to fit **400B–600B+ MoE models into `8× V620 = 256 GB` VRAM** is the target scope of **`HI2 v6`**:
+`HI2 v5.0` (`v5-A8`) intentionally focuses on **`>= 3.0 bpw` throughput** via scalar `gauss_lm_i8` LUTs and `plain8`, leaving pure `0-imull` register unpacking intact. `HI2 v6.0` is implemented in the `vllm-rdna` runtime (`#270`): 16×16 tiles packed with 33 `u24_trellis` codecs (1.5–7.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`, optional `outer_svh`, FWHT-{128,256,512} and A8 per-token activations. The sub-3.0 bpw target remains fitting **400B–600B+ MoE models into `8× V620 = 256 GB` VRAM**:
 - Pair **2D/4D vector or lattice quantization (`#112`)** / **RDNA2 `0-imull` coarse split-trellis (`v_perm_b32`/`v_lshl_add_u32`) + planar 2-bit fine bits** with **wider/2D Hadamard rotations (`#108`)** (`+2.25 dB` Frobenius SNR over `1D FWHT-128` in [`format-spec-v4.md` §4.1](./format-spec-v4.md)) and **QAD**, closing the sub-3.0 bpw quality gap without FITQ's quarter-rate `v_mul_lo_u32` penalty.
 
 ### 6.3 Out-of-Scope Serving Note: Rotated Scalar KV Cache (`Polar K4V4 / K3V4`)
