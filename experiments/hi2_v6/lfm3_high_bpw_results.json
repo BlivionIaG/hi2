@@ -1,0 +1,265 @@
+{
+  "meta": {},
+  "arms": [
+    {
+      "arm": "bf16_ref",
+      "eff_linear_bpw": 16.0,
+      "raw_a16": {
+        "wikitext2_ppl": 20.0781,
+        "heldout_kl": 0.0,
+        "heldout_top1_pct": 100.0
+      },
+      "raw_a8": {
+        "wikitext2_ppl": 20.421,
+        "heldout_kl": 0.025232,
+        "heldout_top1_pct": 92.91
+      },
+      "rot128_a8": {
+        "wikitext2_ppl": 20.1042,
+        "heldout_kl": 0.002595,
+        "heldout_top1_pct": 97.53
+      },
+      "total_s": 686.81
+    },
+    {
+      "arm": "plain8",
+      "eff_linear_bpw": 8.0127,
+      "quant_s": 1034.44,
+      "total_s": 1904.66,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.0845,
+        "heldout_kl": 0.003035,
+        "heldout_top1_pct": 97.26
+      },
+      "a16": {
+        "wikitext2_ppl": 20.0751,
+        "heldout_kl": 0.002636,
+        "heldout_top1_pct": 97.62
+      }
+    },
+    {
+      "arm": "plain6",
+      "eff_linear_bpw": 6.0127,
+      "quant_s": 1032.77,
+      "total_s": 1902.5,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.2432,
+        "heldout_kl": 0.01281,
+        "heldout_top1_pct": 94.92
+      },
+      "a16": {
+        "wikitext2_ppl": 20.2647,
+        "heldout_kl": 0.011997,
+        "heldout_top1_pct": 94.9
+      }
+    },
+    {
+      "arm": "u24_p3sum_f4",
+      "eff_linear_bpw": 6.0127,
+      "quant_s": 568.88,
+      "total_s": 1550.72,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.2143,
+        "heldout_kl": 0.006209,
+        "heldout_top1_pct": 96.53
+      },
+      "a16": {
+        "wikitext2_ppl": 20.2063,
+        "heldout_kl": 0.005511,
+        "heldout_top1_pct": 96.81
+      }
+    },
+    {
+      "arm": "u24_p4sum_f4",
+      "eff_linear_bpw": 6.0127,
+      "quant_s": 567.49,
+      "total_s": 1545.0,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.1465,
+        "heldout_kl": 0.005825,
+        "heldout_top1_pct": 96.37
+      },
+      "a16": {
+        "wikitext2_ppl": 20.1137,
+        "heldout_kl": 0.004829,
+        "heldout_top1_pct": 96.58
+      }
+    },
+    {
+      "arm": "plain5",
+      "eff_linear_bpw": 5.0127,
+      "quant_s": 274.77,
+      "total_s": 1131.37,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.7481,
+        "heldout_kl": 0.035272,
+        "heldout_top1_pct": 91.54
+      },
+      "a16": {
+        "wikitext2_ppl": 20.6637,
+        "heldout_kl": 0.034737,
+        "heldout_top1_pct": 91.69
+      }
+    },
+    {
+      "arm": "u24_p3sum_f3",
+      "eff_linear_bpw": 5.0127,
+      "quant_s": 566.64,
+      "total_s": 1545.04,
+      "a8_pertok": {
+        "wikitext2_ppl": 19.7882,
+        "heldout_kl": 0.014321,
+        "heldout_top1_pct": 94.45
+      },
+      "a16": {
+        "wikitext2_ppl": 19.8517,
+        "heldout_kl": 0.013791,
+        "heldout_top1_pct": 94.56
+      }
+    },
+    {
+      "arm": "u24_p4sum_f3",
+      "eff_linear_bpw": 5.0127,
+      "quant_s": 566.51,
+      "total_s": 1549.84,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.3181,
+        "heldout_kl": 0.014007,
+        "heldout_top1_pct": 94.45
+      },
+      "a16": {
+        "wikitext2_ppl": 20.3217,
+        "heldout_kl": 0.014006,
+        "heldout_top1_pct": 94.43
+      }
+    },
+    {
+      "arm": "u24_p3sum_f3_k5p25",
+      "eff_linear_bpw": 5.2627,
+      "quant_s": 901.55,
+      "total_s": 2006.79,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.3437,
+        "heldout_kl": 0.012896,
+        "heldout_top1_pct": 94.64
+      },
+      "a16": {
+        "wikitext2_ppl": 20.3359,
+        "heldout_kl": 0.012096,
+        "heldout_top1_pct": 95.03
+      }
+    },
+    {
+      "arm": "u24_p4sum_f3_k5p25",
+      "eff_linear_bpw": 5.2627,
+      "quant_s": 812.8,
+      "total_s": 1909.71,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.0677,
+        "heldout_kl": 0.010155,
+        "heldout_top1_pct": 95.2
+      },
+      "a16": {
+        "wikitext2_ppl": 20.0654,
+        "heldout_kl": 0.009622,
+        "heldout_top1_pct": 95.62
+      }
+    },
+    {
+      "arm": "plain7",
+      "eff_linear_bpw": 7.0127,
+      "quant_s": 1079.32,
+      "total_s": 1981.06,
+      "a8_pertok": {
+        "wikitext2_ppl": 19.921,
+        "heldout_kl": 0.004931,
+        "heldout_top1_pct": 96.67
+      },
+      "a16": {
+        "wikitext2_ppl": 19.9747,
+        "heldout_kl": 0.004584,
+        "heldout_top1_pct": 97.14
+      }
+    },
+    {
+      "arm": "mix_50_p4f4_plain8",
+      "eff_linear_bpw": 6.9826,
+      "quant_s": 488.45,
+      "total_s": 1379.85,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.0276,
+        "heldout_kl": 0.003811,
+        "heldout_top1_pct": 97.2
+      },
+      "a16": {
+        "wikitext2_ppl": 19.9583,
+        "heldout_kl": 0.003592,
+        "heldout_top1_pct": 97.09
+      }
+    },
+    {
+      "arm": "u24_p3sum_f5",
+      "eff_linear_bpw": 7.0127,
+      "quant_s": 653.02,
+      "total_s": 1680.38,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.2026,
+        "heldout_kl": 0.004081,
+        "heldout_top1_pct": 97.07
+      },
+      "a16": {
+        "wikitext2_ppl": 20.1227,
+        "heldout_kl": 0.002916,
+        "heldout_top1_pct": 97.47
+      }
+    },
+    {
+      "arm": "u24_p4sum_f5",
+      "eff_linear_bpw": 7.0127,
+      "quant_s": 590.81,
+      "total_s": 1602.05,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.1422,
+        "heldout_kl": 0.00378,
+        "heldout_top1_pct": 96.96
+      },
+      "a16": {
+        "wikitext2_ppl": 20.1194,
+        "heldout_kl": 0.003036,
+        "heldout_top1_pct": 97.37
+      }
+    },
+    {
+      "arm": "u24_tri_f2_k4p25_d2",
+      "eff_linear_bpw": 4.2627,
+      "quant_s": 698.78,
+      "total_s": 1750.66,
+      "a8_pertok": {
+        "wikitext2_ppl": 20.8964,
+        "heldout_kl": 0.032413,
+        "heldout_top1_pct": 91.87
+      },
+      "a16": {
+        "wikitext2_ppl": 20.9031,
+        "heldout_kl": 0.031558,
+        "heldout_top1_pct": 91.8
+      }
+    },
+    {
+      "arm": "u24_p4sum_k4p25",
+      "eff_linear_bpw": 4.2627,
+      "quant_s": 813.88,
+      "total_s": 1914.73,
+      "a8_pertok": {
+        "wikitext2_ppl": 21.2765,
+        "heldout_kl": 0.03845,
+        "heldout_top1_pct": 91.14
+      },
+      "a16": {
+        "wikitext2_ppl": 21.2635,
+        "heldout_kl": 0.03763,
+        "heldout_top1_pct": 91.23
+      }
+    }
+  ]
+}

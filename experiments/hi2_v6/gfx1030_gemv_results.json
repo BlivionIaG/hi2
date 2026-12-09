@@ -1,0 +1,870 @@
+{
+  "benchmarks": [
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "plain8",
+      "bpw": 8.0,
+      "gemv_us": 30.4,
+      "gemv_gbps": 552.56,
+      "deq_us": 61.44,
+      "deq_gbps": 546.13,
+      "parity_mismatches": 0,
+      "max_y_err": 8.185002e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "plain7",
+      "bpw": 7.0,
+      "gemv_us": 22.16,
+      "gemv_gbps": 663.38,
+      "deq_us": 36.16,
+      "deq_gbps": 869.95,
+      "parity_mismatches": 0,
+      "max_y_err": 3.832636e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "plain6",
+      "bpw": 6.0,
+      "gemv_us": 20.64,
+      "gemv_gbps": 610.63,
+      "deq_us": 35.96,
+      "deq_gbps": 816.47,
+      "parity_mismatches": 0,
+      "max_y_err": 2.295831e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_tri_k2",
+      "bpw": 2.0,
+      "gemv_us": 19.04,
+      "gemv_gbps": 221.36,
+      "deq_us": 21.4,
+      "deq_gbps": 979.98,
+      "parity_mismatches": 0,
+      "max_y_err": 5.430121e-06
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_tri_k3",
+      "bpw": 3.0,
+      "gemv_us": 30.4,
+      "gemv_gbps": 207.63,
+      "deq_us": 52.96,
+      "deq_gbps": 435.59,
+      "parity_mismatches": 0,
+      "max_y_err": 5.036582e-06
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_tri_f1_k3_d3",
+      "bpw": 3.0,
+      "gemv_us": 30.32,
+      "gemv_gbps": 208.18,
+      "deq_us": 30.36,
+      "deq_gbps": 759.84,
+      "parity_mismatches": 0,
+      "max_y_err": 7.86205e-06
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_ih4s_k3p5_d3",
+      "bpw": 3.5,
+      "gemv_us": 37.0,
+      "gemv_gbps": 198.93,
+      "deq_us": 49.76,
+      "deq_gbps": 484.67,
+      "parity_mismatches": 0,
+      "max_y_err": 8.607812e-06
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_tri_f2_k4_d2",
+      "bpw": 4.0,
+      "gemv_us": 21.16,
+      "gemv_gbps": 397.4,
+      "deq_us": 30.36,
+      "deq_gbps": 828.91,
+      "parity_mismatches": 0,
+      "max_y_err": 5.850743e-06
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p3sum_k3",
+      "bpw": 3.0,
+      "gemv_us": 30.4,
+      "gemv_gbps": 207.63,
+      "deq_us": 30.4,
+      "deq_gbps": 758.84,
+      "parity_mismatches": 0,
+      "max_y_err": 3.128713e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_k3_reg",
+      "bpw": 3.0,
+      "gemv_us": 33.64,
+      "gemv_gbps": 187.63,
+      "deq_us": 31.16,
+      "deq_gbps": 740.33,
+      "parity_mismatches": 0,
+      "max_y_err": 3.605531e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_k3_lds",
+      "bpw": 3.0,
+      "gemv_us": 37.44,
+      "gemv_gbps": 168.59,
+      "deq_us": 34.2,
+      "deq_gbps": 674.52,
+      "parity_mismatches": 0,
+      "max_y_err": 3.943287e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p3sum_f3",
+      "bpw": 5.0,
+      "gemv_us": 33.36,
+      "gemv_gbps": 314.94,
+      "deq_us": 66.12,
+      "deq_gbps": 412.33,
+      "parity_mismatches": 0,
+      "max_y_err": 3.826796e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_f3_reg",
+      "bpw": 5.0,
+      "gemv_us": 38.84,
+      "gemv_gbps": 270.5,
+      "deq_us": 64.4,
+      "deq_gbps": 423.34,
+      "parity_mismatches": 0,
+      "max_y_err": 4.876128e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p3sum_f4",
+      "bpw": 6.0,
+      "gemv_us": 30.32,
+      "gemv_gbps": 415.68,
+      "deq_us": 32.16,
+      "deq_gbps": 912.94,
+      "parity_mismatches": 0,
+      "max_y_err": 5.645043e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_f4_reg",
+      "bpw": 6.0,
+      "gemv_us": 33.6,
+      "gemv_gbps": 375.1,
+      "deq_us": 32.28,
+      "deq_gbps": 909.55,
+      "parity_mismatches": 0,
+      "max_y_err": 5.486973e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_f4_lds",
+      "bpw": 6.0,
+      "gemv_us": 37.8,
+      "gemv_gbps": 333.42,
+      "deq_us": 32.32,
+      "deq_gbps": 908.42,
+      "parity_mismatches": 0,
+      "max_y_err": 5.486973e-05
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p3sum_f5",
+      "bpw": 7.0,
+      "gemv_us": 36.4,
+      "gemv_gbps": 403.86,
+      "deq_us": 69.16,
+      "deq_gbps": 454.85,
+      "parity_mismatches": 0,
+      "max_y_err": 0.0001170221
+    },
+    {
+      "shape": [
+        4096,
+        4096
+      ],
+      "codec": "u24_p4sum_f5_reg",
+      "bpw": 7.0,
+      "gemv_us": 41.08,
+      "gemv_gbps": 357.85,
+      "deq_us": 68.72,
+      "deq_gbps": 457.76,
+      "parity_mismatches": 0,
+      "max_y_err": 0.000113257
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "plain8",
+      "bpw": 8.0,
+      "gemv_us": 30.64,
+      "gemv_gbps": 514.41,
+      "deq_us": 52.72,
+      "deq_gbps": 596.69,
+      "parity_mismatches": 0,
+      "max_y_err": 4.294044e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "plain7",
+      "bpw": 7.0,
+      "gemv_us": 21.96,
+      "gemv_gbps": 628.2,
+      "deq_us": 34.32,
+      "deq_gbps": 859.3,
+      "parity_mismatches": 0,
+      "max_y_err": 2.058418e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "plain6",
+      "bpw": 6.0,
+      "gemv_us": 20.96,
+      "gemv_gbps": 564.37,
+      "deq_us": 34.4,
+      "deq_gbps": 800.15,
+      "parity_mismatches": 0,
+      "max_y_err": 1.262197e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_tri_k2",
+      "bpw": 2.0,
+      "gemv_us": 19.64,
+      "gemv_gbps": 201.88,
+      "deq_us": 30.36,
+      "deq_gbps": 647.59,
+      "parity_mismatches": 0,
+      "max_y_err": 3.253258e-06
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_tri_k3",
+      "bpw": 3.0,
+      "gemv_us": 30.44,
+      "gemv_gbps": 194.84,
+      "deq_us": 52.72,
+      "deq_gbps": 410.22,
+      "parity_mismatches": 0,
+      "max_y_err": 3.808701e-06
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_tri_f1_k3_d3",
+      "bpw": 3.0,
+      "gemv_us": 30.36,
+      "gemv_gbps": 195.36,
+      "deq_us": 30.36,
+      "deq_gbps": 712.35,
+      "parity_mismatches": 0,
+      "max_y_err": 4.353898e-06
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_ih4s_k3p5_d3",
+      "bpw": 3.5,
+      "gemv_us": 35.92,
+      "gemv_gbps": 192.48,
+      "deq_us": 50.2,
+      "deq_gbps": 450.4,
+      "parity_mismatches": 0,
+      "max_y_err": 6.582223e-06
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_tri_f2_k4_d2",
+      "bpw": 4.0,
+      "gemv_us": 30.4,
+      "gemv_gbps": 259.77,
+      "deq_us": 31.28,
+      "deq_gbps": 754.25,
+      "parity_mismatches": 0,
+      "max_y_err": 3.765692e-06
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p3sum_k3",
+      "bpw": 3.0,
+      "gemv_us": 30.36,
+      "gemv_gbps": 195.36,
+      "deq_us": 30.36,
+      "deq_gbps": 712.35,
+      "parity_mismatches": 0,
+      "max_y_err": 2.07029e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_k3_reg",
+      "bpw": 3.0,
+      "gemv_us": 33.64,
+      "gemv_gbps": 176.31,
+      "deq_us": 31.361,
+      "deq_gbps": 689.61,
+      "parity_mismatches": 0,
+      "max_y_err": 2.057192e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_k3_lds",
+      "bpw": 3.0,
+      "gemv_us": 36.68,
+      "gemv_gbps": 161.7,
+      "deq_us": 34.36,
+      "deq_gbps": 629.42,
+      "parity_mismatches": 0,
+      "max_y_err": 2.057192e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p3sum_f3",
+      "bpw": 5.0,
+      "gemv_us": 34.481,
+      "gemv_gbps": 286.05,
+      "deq_us": 64.68,
+      "deq_gbps": 395.16,
+      "parity_mismatches": 0,
+      "max_y_err": 2.433365e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_f3_reg",
+      "bpw": 5.0,
+      "gemv_us": 39.4,
+      "gemv_gbps": 250.33,
+      "deq_us": 62.12,
+      "deq_gbps": 411.45,
+      "parity_mismatches": 0,
+      "max_y_err": 3.504186e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p3sum_f4",
+      "bpw": 6.0,
+      "gemv_us": 30.4,
+      "gemv_gbps": 389.12,
+      "deq_us": 31.24,
+      "deq_gbps": 881.09,
+      "parity_mismatches": 0,
+      "max_y_err": 3.170715e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_f4_reg",
+      "bpw": 6.0,
+      "gemv_us": 33.64,
+      "gemv_gbps": 351.64,
+      "deq_us": 31.961,
+      "deq_gbps": 861.21,
+      "parity_mismatches": 0,
+      "max_y_err": 2.548463e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_f4_lds",
+      "bpw": 6.0,
+      "gemv_us": 37.68,
+      "gemv_gbps": 313.94,
+      "deq_us": 32.44,
+      "deq_gbps": 848.49,
+      "parity_mismatches": 0,
+      "max_y_err": 2.548463e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p3sum_f5",
+      "bpw": 7.0,
+      "gemv_us": 37.6,
+      "gemv_gbps": 366.9,
+      "deq_us": 61.84,
+      "deq_gbps": 476.9,
+      "parity_mismatches": 0,
+      "max_y_err": 6.058698e-05
+    },
+    {
+      "shape": [
+        7680,
+        2048
+      ],
+      "codec": "u24_p4sum_f5_reg",
+      "bpw": 7.0,
+      "gemv_us": 41.4,
+      "gemv_gbps": 333.22,
+      "deq_us": 62.0,
+      "deq_gbps": 475.66,
+      "parity_mismatches": 0,
+      "max_y_err": 6.794205e-05
+    }
+  ],
+  "isa": [
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi0Ei",
+      "spill": 0,
+      "vgpr": 45,
+      "sgpr": 10,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi0E",
+      "spill": 0,
+      "vgpr": 25,
+      "sgpr": 17,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi1Ei",
+      "spill": 0,
+      "vgpr": 66,
+      "sgpr": 10,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi1E",
+      "spill": 0,
+      "vgpr": 38,
+      "sgpr": 17,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi2Ei",
+      "spill": 0,
+      "vgpr": 57,
+      "sgpr": 10,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi2E",
+      "spill": 0,
+      "vgpr": 30,
+      "sgpr": 17,
+      "v_mul_u32_u24": 0,
+      "v_perm_b32": 0,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi3Ei",
+      "spill": 0,
+      "vgpr": 12,
+      "sgpr": 10,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi3E",
+      "spill": 0,
+      "vgpr": 33,
+      "sgpr": 36,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi4Ei",
+      "spill": 0,
+      "vgpr": 16,
+      "sgpr": 12,
+      "v_mul_u32_u24": 2,
+      "v_perm_b32": 0,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi4E",
+      "spill": 0,
+      "vgpr": 32,
+      "sgpr": 36,
+      "v_mul_u32_u24": 2,
+      "v_perm_b32": 0,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi5Ei",
+      "spill": 0,
+      "vgpr": 21,
+      "sgpr": 10,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi5E",
+      "spill": 0,
+      "vgpr": 39,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi6Ei",
+      "spill": 0,
+      "vgpr": 19,
+      "sgpr": 13,
+      "v_mul_u32_u24": 2,
+      "v_perm_b32": 0,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi6E",
+      "spill": 0,
+      "vgpr": 32,
+      "sgpr": 36,
+      "v_mul_u32_u24": 2,
+      "v_perm_b32": 0,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi7Ei",
+      "spill": 0,
+      "vgpr": 16,
+      "sgpr": 10,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi7E",
+      "spill": 0,
+      "vgpr": 40,
+      "sgpr": 38,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 3,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi8Ei",
+      "spill": 0,
+      "vgpr": 23,
+      "sgpr": 12,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi8E",
+      "spill": 0,
+      "vgpr": 41,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi9Ei",
+      "spill": 0,
+      "vgpr": 29,
+      "sgpr": 13,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi9E",
+      "spill": 0,
+      "vgpr": 42,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi10Ei",
+      "spill": 0,
+      "vgpr": 33,
+      "sgpr": 10,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 7,
+      "ds_read": 32,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi10E",
+      "spill": 0,
+      "vgpr": 43,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 7,
+      "ds_read": 33,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi11Ei",
+      "spill": 0,
+      "vgpr": 19,
+      "sgpr": 16,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi11E",
+      "spill": 0,
+      "vgpr": 42,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi12Ei",
+      "spill": 0,
+      "vgpr": 19,
+      "sgpr": 18,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi12E",
+      "spill": 0,
+      "vgpr": 44,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi13Ei",
+      "spill": 0,
+      "vgpr": 22,
+      "sgpr": 12,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi13E",
+      "spill": 0,
+      "vgpr": 43,
+      "sgpr": 43,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi14Ei",
+      "spill": 0,
+      "vgpr": 30,
+      "sgpr": 16,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi14E",
+      "spill": 0,
+      "vgpr": 51,
+      "sgpr": 43,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi15Ei",
+      "spill": 0,
+      "vgpr": 50,
+      "sgpr": 12,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 7,
+      "ds_read": 32,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi15E",
+      "spill": 0,
+      "vgpr": 59,
+      "sgpr": 43,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 7,
+      "ds_read": 33,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi16Ei",
+      "spill": 0,
+      "vgpr": 17,
+      "sgpr": 14,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi16E",
+      "spill": 0,
+      "vgpr": 39,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 11,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "28hi2v6_dequant_scratch_kernelILi17Ei",
+      "spill": 0,
+      "vgpr": 18,
+      "sgpr": 16,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 0,
+      "v_dot4_i32_i8": 0
+    },
+    {
+      "kernel": "17hi2v6_gemv_kernelILi17E",
+      "spill": 0,
+      "vgpr": 44,
+      "sgpr": 37,
+      "v_mul_u32_u24": 4,
+      "v_perm_b32": 19,
+      "ds_read": 1,
+      "v_dot4_i32_i8": 0
+    }
+  ]
+}

@@ -270,7 +270,19 @@ def validate_checkpoint(
     dst = Path(dst)
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
-    if isinstance(qc, dict) and str(qc.get("format_version") or "") == "5.0":
+    fmt_ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
+    if fmt_ver == "6.0":
+        from .export_v6 import validate_v6_checkpoint
+
+        result = validate_v6_checkpoint(
+            dst,
+            expected_tensors=expected_tensors,
+            require_report=require_report,
+            log=log,
+        )
+        result["portable_manifest_checked"] = _validate_portable_manifest(dst)
+        return result
+    if fmt_ver == "5.0":
         from .export_v5 import validate_v5_checkpoint
 
         result = validate_v5_checkpoint(
@@ -319,6 +331,10 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
     if not isinstance(qc, dict) or qc.get("quant_method") not in QUANT_METHOD_V4_NAMES:
         raise ValueError(f"{dst}/config.json: unsupported HI2 quantization_config")
     ver = str(qc.get("format_version") or qc.get("version") or "")
+    if ver == "6.0":
+        from .export_v6 import verify_v6_sampled
+
+        return verify_v6_sampled(src, dst, max_tensors=max_tensors, log=log)
     if ver == "5.0":
         from .export_v5 import verify_v5_sampled
 
@@ -420,8 +436,20 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
 
 
 def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
-    """Dense fp32 state dict of an HI2 v4.x checkpoint (single or stacked MoE)."""
+    """Dense fp32 state dict of an HI2 v4.x/v5.0/v6.0 checkpoint."""
     from safetensors import safe_open
+
+    cfg = _read_json(_local_path(dst, "config.json"))
+    qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
+    ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
+    if ver == "6.0":
+        from .export_v6 import load_dequantized_v6
+
+        return load_dequantized_v6(dst)
+    if ver == "5.0":
+        from .export_v5 import load_dequantized_v5
+
+        return load_dequantized_v5(dst)
 
     ck = HI2V4Checkpoint(dst)
     mark = f".{TENSOR_PREFIX_V4}"

@@ -20,11 +20,13 @@ from .runtime import SCHEMA_VERSION, atomic_json, environment, file_digest, read
 
 _ALLOWED_V4_BITS = {2, 3, 4}
 _ALLOWED_V5_BITS = {2, 3, 4, 8}
+_ALLOWED_V6_BITS = {2, 3, 4, 6, 8}
+_ALLOWED_V6_PROFILES = ("fast", "quality")
 _ALLOWED_ROT_IN_V5 = {128, 256, 512}
 _ALLOWED_ROT_OUT_V5 = {1, 128}
 _ALLOWED_ROW_TABLE_MODES_V5 = {"none", "int8row", "packedrow"}
 SUPPORTED_V4_VERSIONS = ("4.0", "4.1")
-SUPPORTED_FORMAT_VERSIONS = ("4.0", "4.1", "5.0")
+SUPPORTED_FORMAT_VERSIONS = ("4.0", "4.1", "5.0", "6.0")
 
 
 def config_dict(rc) -> dict:
@@ -76,7 +78,11 @@ def config_from_dict(document: dict, overrides: dict | None = None):
     if values.get("bits") is not None:
         raw_bits = values["bits"]
         fmt_ver = str(values.get("format_version") or "4.1")
-        allowed_bits = _ALLOWED_V5_BITS if fmt_ver == "5.0" else _ALLOWED_V4_BITS
+        allowed_bits = (
+            _ALLOWED_V6_BITS
+            if fmt_ver == "6.0"
+            else (_ALLOWED_V5_BITS if fmt_ver == "5.0" else _ALLOWED_V4_BITS)
+        )
         if (
             not isinstance(raw_bits, (list, tuple))
             or not raw_bits
@@ -180,7 +186,39 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             f"unsupported HI2 format_version {rc.format_version!r}; "
             f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
         )
-    if rc.format_version == "5.0":
+    if rc.format_version == "6.0":
+        if rc.codebook in ("gauss_lm", "gauss_lm_i8"):
+            rc.codebook = "u24_trellis"
+        if rc.codebook != "u24_trellis":
+            raise ValueError("v6.0 codebook must be 'u24_trellis'")
+        if rc.v6_profile not in _ALLOWED_V6_PROFILES:
+            raise ValueError(
+                f"v6_profile must be in {_ALLOWED_V6_PROFILES}, got {rc.v6_profile!r}"
+            )
+        if float(rc.target_bpw) < 1.5 or float(rc.target_bpw) > 8.0:
+            raise ValueError(
+                f"v6.0 target_bpw must lie in [1.5, 8.0], got {rc.target_bpw}"
+            )
+        allowed_bits = _ALLOWED_V6_BITS
+        if isinstance(rc.rot_in, bool) or rc.rot_in not in _ALLOWED_ROT_IN_V5:
+            raise ValueError(f"rot_in must be in {sorted(_ALLOWED_ROT_IN_V5)}")
+        if isinstance(rc.rot_out, bool) or rc.rot_out not in _ALLOWED_ROT_OUT_V5:
+            raise ValueError(f"rot_out must be in {sorted(_ALLOWED_ROT_OUT_V5)}")
+        if rc.row_table_quant not in _ALLOWED_ROW_TABLE_MODES_V5:
+            raise ValueError(
+                f"row_table_quant must be in {sorted(_ALLOWED_ROW_TABLE_MODES_V5)}"
+            )
+        if isinstance(rc.row_table_bits, bool) or rc.row_table_bits not in (2, 3, 4):
+            raise ValueError("row_table_bits must be 2, 3, or 4")
+        if rc.plain6_include is not None:
+            regex.compile(rc.plain6_include)
+        if rc.tier6_include is not None:
+            regex.compile(rc.tier6_include)
+        if rc.plain8_include is not None:
+            regex.compile(rc.plain8_include)
+        if rc.row_table_include is not None:
+            regex.compile(rc.row_table_include)
+    elif rc.format_version == "5.0":
         if rc.codebook == "gauss_lm":
             rc.codebook = "gauss_lm_i8"
         if rc.codebook != "gauss_lm_i8":
@@ -200,16 +238,32 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             regex.compile(rc.plain8_include)
         if rc.row_table_include is not None:
             regex.compile(rc.row_table_include)
+        if (
+            rc.plain6_include is not None
+            or rc.tier6_include is not None
+            or rc.qad_manifest
+        ):
+            raise ValueError(
+                "plain6_include / tier6_include / qad_manifest require --format-version 6.0"
+            )
     else:
         if rc.codebook not in ("gauss_lm", "uniform_sym"):
             raise ValueError("codebook must be 'gauss_lm' or 'uniform_sym'")
         allowed_bits = _ALLOWED_V4_BITS
         if rc.rot_in != 128 or rc.rot_out != 1:
             raise ValueError(
-                "rot_in != 128 and rot_out != 1 require --format-version 5.0"
+                "rot_in != 128 and rot_out != 1 require --format-version 5.0 or 6.0"
             )
-        if rc.plain8_include is not None or rc.row_table_quant != "none":
-            raise ValueError("plain8/row tables require --format-version 5.0")
+        if (
+            rc.plain8_include is not None
+            or rc.plain6_include is not None
+            or rc.tier6_include is not None
+            or rc.row_table_quant != "none"
+            or rc.qad_manifest
+        ):
+            raise ValueError(
+                "plain6/plain8/row tables require --format-version 5.0 or 6.0"
+            )
     _positive("target_bpw", rc.target_bpw)
     if rc.bits is not None:
         bits = tuple(rc.bits)
@@ -477,7 +531,7 @@ def inspect_artifact(path: Path) -> dict:
     if result["quantization_config"]:
         result["validation"] = validate_checkpoint(path, log=lambda _: None)
         result["size"] = size_report(path)
-    for report_name in ("hi2v5_report.json", "hi2v4_report.json"):
+    for report_name in ("hi2v6_report.json", "hi2v5_report.json", "hi2v4_report.json"):
         report_path = path / report_name
         if report_path.exists():
             result["report"] = json.loads(report_path.read_text())
