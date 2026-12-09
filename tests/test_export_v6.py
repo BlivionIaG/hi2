@@ -325,10 +325,11 @@ def test_is_eligible_v6_hard_excludes_indexer_and_gdn_ab():
     )
 
 
-def test_streaming_v6_qad_validation_rollback_and_report(tmp_path):
+def test_streaming_v6_qad_validation_rollback_and_report(tmp_path, monkeypatch):
     from safetensors import safe_open
 
     from hi2.checkpoint import source_map
+    from hi2.qad_v6 import QuantizedLinearV6QAD
 
     src = _make_tiny_qwen2(tmp_path / "src_qad")
     calib = _write_calib_txt(tmp_path / "calib_qad.txt", n_lines=16)
@@ -347,6 +348,19 @@ def test_streaming_v6_qad_validation_rollback_and_report(tmp_path):
         devices=("cpu",),
         workdir=tmp_path / "wk_noqad",
     )
+
+    qad_checked_updates = 0
+    orig_to_updated = QuantizedLinearV6QAD.to_updated_v6_tensor
+
+    def _spy_to_updated(self):
+        nonlocal qad_checked_updates
+        updated = orig_to_updated(self)
+        assert torch.equal(updated.codes, self._base_tensor.codes)
+        qad_checked_updates += 1
+        return updated
+
+    monkeypatch.setattr(QuantizedLinearV6QAD, "to_updated_v6_tensor", _spy_to_updated)
+
     rep = quantize_streaming_v6(
         src,
         dst_qad,
@@ -371,17 +385,28 @@ def test_streaming_v6_qad_validation_rollback_and_report(tmp_path):
     assert qad_rep["qad_seqs"] == 6
     assert qad_rep["improved_layers"] + qad_rep["kept_layers"] == len(qad_rep["layers"])
     assert len(qad_rep["layers"]) >= 1
+    if qad_rep["improved_layers"] > 0:
+        assert qad_checked_updates > 0
     for lmeta in qad_rep["layers"].values():
         assert lmeta["base_val_mse"] is not None and lmeta["post_val_mse"] is not None
         if lmeta["accepted"]:
             assert lmeta["post_val_mse"] < lmeta["base_val_mse"]
 
-    # Frozen bitstream codes must stay identical whether QAD runs or not.
+    # Frozen bitstream codes must stay identical within each layer (spy above).
+    # Across runs, layer 0 sees identical inputs so all layer-0 codes must match
+    # qad=False; downstream layers only match when layer 0 QAD was rolled back
+    # because closed-loop propagation feeds QAD-updated layer outputs forward.
     idx_n = source_map(dst_noqad)
     idx_q = source_map(dst_qad)
     code_keys = sorted(k for k in idx_n if k.endswith(".hi2v6_codes"))
     assert code_keys == sorted(k for k in idx_q if k.endswith(".hi2v6_codes"))
+    assert any(k.startswith("model.layers.0.") for k in code_keys)
+    layer0_accepted = bool(
+        qad_rep["layers"].get("layer_000", {}).get("accepted", False)
+    )
     for k in code_keys:
+        if not k.startswith("model.layers.0.") and layer0_accepted:
+            continue
         with (
             safe_open(dst_noqad / idx_n[k], "pt") as fn,
             safe_open(dst_qad / idx_q[k], "pt") as fq,
