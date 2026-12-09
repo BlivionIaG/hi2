@@ -35,16 +35,20 @@ FIELD_GROUP = {
     "cb2_i8": "row constants",
     "cb3_i8": "row constants",
     "cb4_i8": "row constants",
+    "cb3_a": "row constants",
+    "cb3_b": "row constants",
     "col_scale": "smoothing vector",
     "code_off": "row index",
     "row_nbits": "row index",
     "block_off": "row index",
     "block_nbits": "row index",
+    "tile_off": "row index",
+    "tile_code_id": "row index",
     "part_off": "row index",
 }
 GROUPS = ("codes", "row constants", "smoothing vector", "row index")
 
-_HI2 = re.compile(r"^(?P<base>.+)\.hi2v(?P<ver>[45])_(?P<field>[a-z0-9_]+)$")
+_HI2 = re.compile(r"^(?P<base>.+)\.hi2v(?P<ver>[456])_(?P<field>[a-z0-9_]+)$")
 _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
@@ -115,6 +119,22 @@ def _precision_weights_v5(
     return counts
 
 
+def _precision_weights_v6(cid_path: Path, cid_name: str) -> dict[int, int]:
+    """Weights per rounded bit precision of an HI2 v6.0 base (reads ``tile_code_id``)."""
+    import torch
+    from safetensors import safe_open
+
+    from .format_v6 import code_spec_v6
+
+    with safe_open(cid_path, "pt") as f:
+        cids = f.get_tensor(cid_name).to(torch.int64)
+    counts: dict[int, int] = {}
+    for cid in cids.unique().tolist():
+        nb = int(round(code_spec_v6(int(cid)).bpw))
+        counts[nb] = counts.get(nb, 0) + int((cids == cid).sum()) * 256
+    return counts
+
+
 def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
     from safetensors import safe_open
 
@@ -165,6 +185,9 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
             b["nbits_at"] = (path, name)
         elif field == "block_nbits":
             b["block_nbits_at"] = (path, name)
+        elif field == "tile_code_id":
+            b["tile_code_id_at"] = (path, name)
+            b["n_tiles"] = shape[0]
         elif field == "row_scale":
             b["rows"] = shape[0]
         elif field == "row_i8":
@@ -195,6 +218,13 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
             if b["k"] == 0 and b.get("row_codes_len", 0) and b["rows"]:
                 b["k"] = ((b["row_codes_len"] // b["rows"]) * 32) // nb0
             b["prec"] = _precision_weights(nb_path, nb_name, b["k"])
+        elif b["ver"] == "6":
+            n_tiles = b.get("n_tiles", 0)
+            if b["k"] == 0 and b["rows"] and n_tiles:
+                b["k"] = (n_tiles // (b["rows"] // 16)) * 16
+            b["prec"] = _precision_weights_v6(*b["tile_code_id_at"])
+            b["weights"] = n_tiles * 256
+            continue
         elif b["ver"] == "5":
             if b["k"] == 0 and "block_off_at" in b:
                 b["k"] = _v5_k(b["block_off_at"], b["block_nbits_at"], b["rows"])

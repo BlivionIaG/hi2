@@ -5,7 +5,7 @@
 ``quantize`` runs HI2 v4.1 quantization by default (1D FWHT-128, Gaussian LM codebooks,
 GPTQ when calibrated, and layer-wise QAD by default when calibration text is given;
 ``--no-qad`` for PTQ only). ``--format-version 5.0`` selects the current HI2 v5.0
-format.
+format; ``--format-version 6.0`` selects HI2 v6.0.
 """
 
 import argparse
@@ -104,9 +104,9 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--format-version",
-        choices=("4.0", "4.1", "5.0"),
+        choices=("4.0", "4.1", "5.0", "6.0"),
         default="4.1",
-        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8 / R_GROUP=64 / plain8 / row tables)",
+        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8; 6.0 = v6 u24-trellis + plain6/plain8 + A8)",
     )
     common.add_argument(
         "--mode",
@@ -186,9 +186,30 @@ def _add_quantize_args(
         help="v5.0 selective output rotation on w2/down_proj/o_proj only (never w13)",
     )
     common.add_argument(
+        "--v6-profile",
+        choices=("fast", "quality"),
+        default="fast",
+        help="v6.0 u24-trellis code schedule profile (fast = 1..2-VALU u24 LUTs; quality = L16/L24 mixed)",
+    )
+    common.add_argument(
+        "--plain6-include",
+        default=None,
+        help="v6.0 regex matching linear projections to pin to plain6 (6-bit signed int6)",
+    )
+    common.add_argument(
+        "--tier6-include",
+        default=None,
+        help="v6.0 regex matching linear projections to pin to 6.0 bpw trellis (u24_p3sum_f4/u24_p4sum_f4)",
+    )
+    common.add_argument(
         "--plain8-include",
         default=None,
-        help="v5.0 regex matching sensitive linear projections to pin to plain8 (8-bit direct int8)",
+        help="v5.0/v6.0 regex matching sensitive linear projections to pin to plain8 (8-bit direct int8)",
+    )
+    common.add_argument(
+        "--qad-manifest",
+        action="store_true",
+        help="v6.0 emit qheal manifest alongside checkpoint when in-memory QAD runs",
     )
     common.add_argument(
         "--row-table-quant",
@@ -448,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
         prog="hi2",
         formatter_class=_HelpFormatter,
-        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v5.0 or legacy v4.1, then verify or evaluate.",
+        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v5.0, v6.0 or legacy v4.1, then verify or evaluate.",
         epilog=(
             "Start here:\n"
             "  hi2 calib calib.txt corpus.jsonl --holdout heldout.txt\n"
@@ -499,7 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = command(
         "quantize",
-        "HF checkpoint -> HI2 checkpoint (v4.1 default; --format-version 5.0 selects v5-A8)",
+        "HF checkpoint -> HI2 checkpoint (v4.1 default; --format-version 5.0 selects v5-A8, 6.0 selects v6 u24-trellis)",
     )
     _add_quantize_args(q, is_alias=False)
     q.epilog = (
@@ -672,13 +693,19 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("path", type=Path)
     vspec = command(
         "verify-spec",
-        "run normative HI2 v5.0 conformance vectors and optional checkpoint / --plant-fault check",
+        "run normative HI2 v5.0 / v6.0 conformance vectors and optional checkpoint / --plant-fault check",
+    )
+    vspec.add_argument(
+        "--format-version",
+        choices=("5.0", "6.0"),
+        default=None,
+        help="spec conformance version (defaults to checkpoint's format_version or 5.0)",
     )
     vspec.add_argument(
         "--checkpoint",
         type=Path,
         default=None,
-        help="optional HI2 v5.0 checkpoint directory to validate against wire spec + SHA-256 manifest",
+        help="optional HI2 v5.0 or v6.0 checkpoint directory to validate against wire spec + SHA-256 manifest",
     )
     vspec.add_argument(
         "--plant-fault",
@@ -689,6 +716,10 @@ def build_parser() -> argparse.ArgumentParser:
             "header_rot_out",
             "block_nbits",
             "row_table_bit",
+            "fine_word",
+            "tile_code_id",
+            "cb3_byte",
+            "plain6_bit",
         ),
         default=None,
         help="negative control: plant a single-bit corruption and verify detection (must exit non-zero)",
@@ -784,6 +815,29 @@ def dispatch_command(a) -> dict:
 
         return validate_checkpoint(a.path, log=progress)
     if a.cmd == "verify-spec":
+        spec_ver = a.format_version
+        if spec_ver is None and a.checkpoint is not None:
+            import json as _json
+
+            cfg_p = Path(a.checkpoint) / "config.json"
+            if cfg_p.is_file():
+                qc = _json.loads(cfg_p.read_text()).get("quantization_config", {})
+                if isinstance(qc, dict) and qc.get("format_version") in ("5.0", "6.0"):
+                    spec_ver = str(qc["format_version"])
+        if spec_ver is None and a.plant_fault in {
+            "fine_word",
+            "tile_code_id",
+            "cb3_byte",
+            "plain6_bit",
+        }:
+            spec_ver = "6.0"
+        if spec_ver == "6.0":
+            from .conformance_v6 import run_spec_conformance_v6
+
+            return run_spec_conformance_v6(
+                checkpoint=a.checkpoint,
+                plant_fault=a.plant_fault,
+            )
         from .conformance_v5 import run_spec_conformance_v5
 
         return run_spec_conformance_v5(
@@ -1033,10 +1087,14 @@ def dispatch_command(a) -> dict:
             exclude=DEFAULT_EXCLUDE if a.exclude is None else a.exclude,
             rot_in=a.rot_in,
             rot_out=a.rot_out,
+            v6_profile=a.v6_profile,
+            plain6_include=a.plain6_include,
+            tier6_include=a.tier6_include,
             plain8_include=a.plain8_include,
             row_table_quant=a.row_table_quant,
             row_table_include=a.row_table_include,
             row_table_bits=a.row_table_bits,
+            qad_manifest=a.qad_manifest,
         )
         out = plan_run(rc, log=progress) if a.dry_run else execute_run(rc, log=progress)
     elif a.cmd == "verify":

@@ -75,10 +75,14 @@ class RunConfig:
     exclude: str = DEFAULT_EXCLUDE
     rot_in: int = 128
     rot_out: int = 1
+    v6_profile: str = "fast"
+    plain6_include: str | None = None
+    tier6_include: str | None = None
     plain8_include: str | None = None
     row_table_quant: str = "none"
     row_table_include: str | None = None
     row_table_bits: int = 4
+    qad_manifest: bool = False
 
 
 def calib_paths(value: Path | list[Path] | tuple[Path, ...] | str) -> list[Path]:
@@ -93,20 +97,25 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
 
     from .checkpoint import is_eligible_v5
     from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
+    from .export_v6 import is_eligible_v6
 
     src = Path(rc.src)
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
     is_v5 = rc.format_version == "5.0"
-    p8_re = re.compile(rc.plain8_include) if (is_v5 and rc.plain8_include) else None
+    is_v6 = rc.format_version == "6.0"
+    is_v56 = is_v5 or is_v6
+    p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
+    t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
+    p8_re = re.compile(rc.plain8_include) if (is_v56 and rc.plain8_include) else None
     rt_re = (
         re.compile(
             rc.row_table_include
             if rc.row_table_include is not None
             else DEFAULT_ROW_TABLE_INCLUDE
         )
-        if (is_v5 and rc.row_table_quant != "none")
+        if (is_v56 and rc.row_table_quant != "none")
         else None
     )
     eligible = 0
@@ -126,18 +135,33 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
                     fused_logical_tensors += len(logical)
                     total_weights += shape[0] * shape[1] * shape[2]
                 elif (
-                    is_eligible_v5(
+                    is_eligible_v6(
                         name,
                         shape,
                         dt,
                         inc,
                         exc,
                         rot_in=rc.rot_in,
+                        plain6_include=p6_re,
+                        tier6_include=t6_re,
                         plain8_include=p8_re,
                         row_table_include=rt_re,
                     )
-                    if is_v5
-                    else is_eligible(name, shape, dt, inc, exc)
+                    if is_v6
+                    else (
+                        is_eligible_v5(
+                            name,
+                            shape,
+                            dt,
+                            inc,
+                            exc,
+                            rot_in=rc.rot_in,
+                            plain8_include=p8_re,
+                            row_table_include=rt_re,
+                        )
+                        if is_v5
+                        else is_eligible(name, shape, dt, inc, exc)
+                    )
                 ):
                     eligible += 1
                     total_weights += shape[0] * shape[1]
@@ -206,7 +230,18 @@ def plan(rc: RunConfig, log=print) -> dict:
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    bits = list(resolved.bits or default_bits_v4(resolved.target_bpw))
+    if resolved.format_version == "6.0":
+        from .format_v6 import code_spec_v6, select_v6_code_plan
+
+        v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)
+        bits_out = sorted(
+            {
+                code_spec_v6(v6_plan["low_code"]).code_id,
+                code_spec_v6(v6_plan["high_code"]).code_id,
+            }
+        )
+    else:
+        bits_out = list(resolved.bits or default_bits_v4(resolved.target_bpw))
     calibrated = resolved.calib is not None
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
@@ -232,9 +267,14 @@ def plan(rc: RunConfig, log=print) -> dict:
         "hardlink_untouched": resolved.hardlink_untouched,
         "engram_quant": resolved.engram_quant,
         "format_version": resolved.format_version,
+        **(
+            {"v6_profile": resolved.v6_profile}
+            if resolved.format_version == "6.0"
+            else {}
+        ),
         "codebook": resolved.codebook,
         "target_bpw": resolved.target_bpw,
-        "bits": bits,
+        "bits": bits_out,
         "rounding": "gptq" if calibrated else "nearest",
         "post_gptq_col_scale": bool(resolved.post_gptq_col_scale and calibrated),
         "calibrated": calibrated,
@@ -396,6 +436,84 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad_rfs_amp=resolved.qad_rfs_amp,
                     device=resolved.devices[0],
                     workdir=resolved.workdir / "v5_work",
+                    verify=resolved.verify,
+                    include=resolved.include,
+                    exclude=resolved.exclude,
+                    model_dtype=resolved.model_dtype,
+                    log=log,
+                )
+        elif resolved.format_version == "6.0":
+            if exec_mode == "streaming":
+                from .streaming_v6 import quantize_streaming_v6
+
+                report = quantize_streaming_v6(
+                    src=Path(resolved.src),
+                    dst=Path(resolved.dst),
+                    target_bpw=resolved.target_bpw,
+                    profile=resolved.v6_profile,
+                    calib_path=calib_file,
+                    calib_seqs=resolved.calib_seqs,
+                    seq_len=resolved.seq_len,
+                    allow_short_calib=resolved.allow_short_calib,
+                    rot_in=resolved.rot_in,
+                    rot_out=resolved.rot_out,
+                    plain6_include=resolved.plain6_include,
+                    tier6_include=resolved.tier6_include,
+                    plain8_include=resolved.plain8_include,
+                    row_table_quant=resolved.row_table_quant,
+                    row_table_include=resolved.row_table_include,
+                    row_table_bits=resolved.row_table_bits,
+                    damp=resolved.damp,
+                    use_sensitivity=resolved.use_sensitivity,
+                    moe_layout=moe_layout,
+                    expert_min_tokens=resolved.expert_min_tokens,
+                    max_shard_mb=resolved.max_shard_mb,
+                    model_dtype=resolved.model_dtype,
+                    dense_dtype=resolved.dense_dtype,
+                    hardlink_untouched=resolved.hardlink_untouched,
+                    qad=bool(resolved.qad and calib_file is not None),
+                    qad_steps=resolved.qad_steps,
+                    qad_batch=resolved.qad_batch,
+                    qad_val=resolved.qad_val,
+                    qad_lr_p=resolved.qad_lr_p,
+                    qad_lr_cb=resolved.qad_lr_cb,
+                    devices=resolved.devices,
+                    workdir=resolved.workdir / "v6_work",
+                    verify=resolved.verify,
+                    include=resolved.include,
+                    exclude=resolved.exclude,
+                    log=log,
+                )
+            else:
+                from .export_v6 import quantize_and_export_v6
+
+                report = quantize_and_export_v6(
+                    src=Path(resolved.src),
+                    dst=Path(resolved.dst),
+                    target_bpw=resolved.target_bpw,
+                    profile=resolved.v6_profile,
+                    calib_path=calib_file,
+                    calib_seqs=resolved.calib_seqs,
+                    seq_len=resolved.seq_len,
+                    allow_short_calib=resolved.allow_short_calib,
+                    rot_in=resolved.rot_in,
+                    rot_out=resolved.rot_out,
+                    plain6_include=resolved.plain6_include,
+                    tier6_include=resolved.tier6_include,
+                    plain8_include=resolved.plain8_include,
+                    row_table_quant=resolved.row_table_quant,
+                    row_table_include=resolved.row_table_include,
+                    row_table_bits=resolved.row_table_bits,
+                    damp=resolved.damp,
+                    use_sensitivity=resolved.use_sensitivity,
+                    qad=bool(resolved.qad and calib_file is not None),
+                    qad_steps=resolved.qad_steps,
+                    qad_batch=resolved.qad_batch,
+                    qad_lr_p=resolved.qad_lr_p,
+                    qad_lr_cb=resolved.qad_lr_cb,
+                    qad_manifest=resolved.qad_manifest,
+                    device=resolved.devices[0],
+                    workdir=resolved.workdir / "v6_work",
                     verify=resolved.verify,
                     include=resolved.include,
                     exclude=resolved.exclude,

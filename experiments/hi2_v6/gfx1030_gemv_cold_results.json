@@ -1,0 +1,18 @@
+{
+  "shape": [4096, 4096], "split_k": 4, "ring": 40,
+  "benchmarks": [
+    {"codec": "plain8", "bpw": 8.00, "ring_mb": 640.00, "cold_hbm2_us": 55.639, "cold_hbm2_gbps": 301.91, "warm_l3_us": 24.830, "warm_l3_gbps": 676.51, "max_y_err": 1.621992e-05},
+    {"codec": "plain7", "bpw": 7.00, "ring_mb": 560.00, "cold_hbm2_us": 51.418, "cold_hbm2_gbps": 285.90, "warm_l3_us": 24.765, "warm_l3_gbps": 593.59, "max_y_err": 1.133505e-05},
+    {"codec": "plain6", "bpw": 6.00, "ring_mb": 480.00, "cold_hbm2_us": 43.235, "cold_hbm2_gbps": 291.51, "warm_l3_us": 15.512, "warm_l3_gbps": 812.48, "max_y_err": 4.190695e-06},
+    {"codec": "plain5", "bpw": 5.00, "ring_mb": 400.00, "cold_hbm2_us": 39.473, "cold_hbm2_gbps": 266.16, "warm_l3_us": 14.566, "warm_l3_gbps": 721.28, "max_y_err": 3.369213e-06},
+    {"codec": "u24_tri_k2", "bpw": 2.00, "ring_mb": 160.00, "cold_hbm2_us": 25.563, "cold_hbm2_gbps": 164.88, "warm_l3_us": 12.245, "warm_l3_gbps": 344.20, "max_y_err": 1.029394e-06},
+    {"codec": "u24_tri_f1_k3_d3", "bpw": 3.00, "ring_mb": 240.00, "cold_hbm2_us": 40.125, "cold_hbm2_gbps": 157.30, "warm_l3_us": 15.970, "warm_l3_gbps": 395.23, "max_y_err": 9.838845e-07},
+    {"codec": "u24_tri_f2_k4_d2", "bpw": 4.00, "ring_mb": 320.00, "cold_hbm2_us": 37.351, "cold_hbm2_gbps": 225.13, "warm_l3_us": 15.090, "warm_l3_gbps": 557.25, "max_y_err": 1.289205e-06},
+    {"codec": "u24_p3sum_k3", "bpw": 3.00, "ring_mb": 240.00, "cold_hbm2_us": 38.493, "cold_hbm2_gbps": 163.97, "warm_l3_us": 24.754, "warm_l3_gbps": 254.98, "max_y_err": 6.824878e-06},
+    {"codec": "u24_p3sum_f3", "bpw": 5.00, "ring_mb": 400.00, "cold_hbm2_us": 43.674, "cold_hbm2_gbps": 240.56, "warm_l3_us": 24.775, "warm_l3_gbps": 424.06, "max_y_err": 1.357692e-05},
+    {"codec": "u24_p3sum_f4", "bpw": 6.00, "ring_mb": 480.00, "cold_hbm2_us": 46.149, "cold_hbm2_gbps": 273.10, "warm_l3_us": 24.752, "warm_l3_gbps": 509.18, "max_y_err": 9.221361e-06},
+    {"codec": "u24_p4sum_f4_reg", "bpw": 6.00, "ring_mb": 480.00, "cold_hbm2_us": 47.273, "cold_hbm2_gbps": 266.61, "warm_l3_us": 27.171, "warm_l3_gbps": 463.85, "max_y_err": 9.842180e-06},
+    {"codec": "u24_p3sum_f5", "bpw": 7.00, "ring_mb": 560.00, "cold_hbm2_us": 55.543, "cold_hbm2_gbps": 264.67, "warm_l3_us": 24.808, "warm_l3_gbps": 592.57, "max_y_err": 7.883839e-06},
+    {"codec": "u24_p4sum_f5_reg", "bpw": 7.00, "ring_mb": 560.00, "cold_hbm2_us": 55.511, "cold_hbm2_gbps": 264.82, "warm_l3_us": 28.333, "warm_l3_gbps": 518.84, "max_y_err": 1.021738e-05}
+  ]
+}

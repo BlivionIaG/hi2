@@ -1,0 +1,2113 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the hi2 project
+"""Streaming layer-by-layer HI2 v6.0 (``hi2v6``) quantizer for dense & fused MoE models.
+
+Runs in ``O(1 layer)`` GPU VRAM:
+- Closed-loop quantized-prefix ``A8 pertok`` rotated Hessians ``H_q_rot`` (FP64)
+- Clean-teacher cross-covariance ``G_cq_rot`` for asymmetric Block-LDLQ (``GPTAQ``)
+- Shared per-group Hessian reuse + cold-expert layer-average fallback
+- Optional layer-wise ``A8`` ``RFS-Act`` QAD + ``cb3`` 256-stripe LUT tuning
+- Sharded ``hi2v6_*`` + ``int8row``/``packedrow`` export + SHA-256 manifest verification
+"""
+
+# Nested workers are submitted and joined within the same loop iteration, so
+# capturing the current layer's loop variables is intentional.
+# ruff: noqa: B023
+
+from __future__ import annotations
+
+import copy
+import gc
+import hashlib
+import json
+import math
+import os
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, suppress
+from pathlib import Path
+from typing import Any
+
+import regex as re
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from .calib import (
+    DEFAULT_CALIB_SEQS,
+    DEFAULT_SEQ_LEN,
+    is_moe_model,
+    validate_calib_budget,
+)
+from .checkpoint import (
+    DEFAULT_EXCLUDE,
+    open_source,
+    source_map,
+    validate_checkpoint,
+    verify_checkpoint,
+)
+from .conformance_v6 import write_sha256_manifest_v6
+from .encode_v4 import is_moe_w13_name
+from .encode_v6 import (
+    PreparedHessianV6,
+    allocate_v6_codes,
+    cold_expert_threshold_v5,
+    damping_for_name_v5,
+    encode_matrix_v6,
+    prepare_hessian_bundle_v6,
+    resolve_role_rot_v6,
+)
+from .executor import Executor, activate
+from .export_v4 import _copy_auxiliary_files, _load_token_windows
+from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
+from .export_v6 import _set_submodule_attr, is_eligible_v6, resolve_forced_v6_code
+from .format_v5 import (
+    GROUPS_V5,
+    ROW_TABLE_MODES_V5,
+    quantize_row_table_stream_v5,
+)
+from .format_v6 import (
+    CODEBOOKS_V6,
+    FORMAT_VERSION_V60,
+    QUANT_METHOD_V6,
+    SUPPORTED_ROT_IN_V6,
+    SUPPORTED_ROT_OUT_V6,
+    TENSOR_PREFIX_V6,
+    TILE_H_V6,
+    TILE_W_V6,
+    HI2V6Tensor,
+    build_stack_v6,
+    code_spec_v6,
+    tensor_bpw_v6,
+    tensor_nbytes_v6,
+    to_tensors_v6,
+)
+from .hip_ext import get_viterbi_v6
+from .layerwise import find_layers
+from .model_loader import (
+    build_meta_model,
+    load_tokenizer,
+    materialize_module_from_safetensors,
+    read_config_dict,
+    release_module_to_meta,
+    resolve_torch_dtype,
+)
+from .moe import (
+    expert_parts,
+    fused_expert_parts,
+    is_fused_expert_tensor,
+    unfuse_experts,
+)
+from .pinned import PinnedWindow
+from .qad_v6 import QuantizedLinearV6QAD, default_qad_lr_v6
+from .runtime import atomic_json
+from .streaming_v4 import (
+    _DTYPE_BYTES,
+    _DTYPE_FROM_STR,
+    _capture_layer0,
+    _layer_activation_dtype,
+    _layer_index,
+    _materialize_pre_layers,
+    _move_obj,
+    _SourceEntry,
+)
+from .transform import SEED_COL, SEED_ROW, rot_1d
+
+
+def _record_datafree_qt_v6(
+    full_name: str,
+    qt_mat: HI2V6Tensor,
+    *,
+    moe_layout: str,
+    layer_tensors: dict[str, torch.Tensor],
+    df_expert_qts: dict[tuple[str, str], dict[int, list[HI2V6Tensor]]],
+    groups_used: set[str],
+    code_weight_counts: dict[str, int],
+) -> tuple[int, int, float]:
+    """Serialize or queue one data-free ``HI2V6Tensor`` and return ``(bytes, weights, modeled_sum)``."""
+    nb = tensor_nbytes_v6(qt_mat)
+    nw = qt_mat.shape[0] * qt_mat.shape[1]
+    ms = tensor_bpw_v6(qt_mat) * nw
+    u_cids, u_cnts = torch.unique(qt_mat.tile_code_id, return_counts=True)
+    for cid_i, cnt_i in zip(u_cids.tolist(), u_cnts.tolist()):
+        cn = code_spec_v6(int(cid_i)).name
+        code_weight_counts[cn] = code_weight_counts.get(cn, 0) + int(cnt_i) * 256
+    ep_df = expert_parts(full_name)
+    if ep_df is not None and moe_layout == "stacked":
+        pre_df, e_idx_df, pname_df = ep_df
+        grp_df = (
+            "gate_up"
+            if pname_df in ("gate_proj", "up_proj")
+            else (
+                "w13"
+                if pname_df in ("w1", "w3")
+                else ("down" if pname_df == "down_proj" else "w2")
+            )
+        )
+        groups_used.add(grp_df)
+        df_expert_qts.setdefault((pre_df, grp_df), {}).setdefault(e_idx_df, []).append(
+            qt_mat
+        )
+    else:
+        layer_tensors.update(to_tensors_v6(qt_mat, full_name.removesuffix(".weight")))
+    return nb, nw, ms
+
+
+def _slice_v6_row_range(qt: HI2V6Tensor, r0: int, r1: int) -> HI2V6Tensor:
+    """Slice a row-contiguous sub-matrix ``[r0:r1, :]`` from ``qt`` without re-encoding."""
+    if r0 % TILE_H_V6 or r1 % TILE_H_V6:
+        raise ValueError(
+            f"Row slice bounds ({r0}, {r1}) must be multiples of {TILE_H_V6}"
+        )
+    if qt.rot_out > 1 and (r0 % qt.rot_out or (r1 - r0) % qt.rot_out):
+        raise ValueError(
+            f"Row slice bounds ({r0}, {r1}) must align to rot_out={qt.rot_out}"
+        )
+    n_kt = qt.shape[1] // TILE_W_V6
+    t0 = (r0 // TILE_H_V6) * n_kt
+    t1 = (r1 // TILE_H_V6) * n_kt
+    to_l = qt.tile_off.to(torch.int64)
+    w0, w1 = int(to_l[t0]), int(to_l[t1])
+    return HI2V6Tensor(
+        codes=qt.codes[w0:w1].clone(),
+        tile_off=(to_l[t0 : t1 + 1] - w0).to(torch.int32),
+        tile_code_id=qt.tile_code_id[t0:t1].clone(),
+        row_scale=qt.row_scale[r0:r1].clone(),
+        shape=(r1 - r0, qt.shape[1]),
+        rot_in=qt.rot_in,
+        rot_out=qt.rot_out,
+        outer_svh=qt.outer_svh,
+        col_seed=qt.col_seed,
+        row_seed=qt.row_seed,
+        col_off=qt.col_off,
+        row_off=qt.row_off + r0 if qt.rot_out > 1 else qt.row_off,
+        cb3_a=None if qt.cb3_a is None else qt.cb3_a.clone(),
+        cb3_b=None if qt.cb3_b is None else qt.cb3_b.clone(),
+    )
+
+
+def _make_batch_capture_hook_v6(
+    batch_store: dict[str, torch.Tensor],
+    record_ptrs: bool,
+    *,
+    full_key: str,
+    mname: str,
+    ptr_map: dict[tuple[str, int, tuple[int, ...]], str],
+    mod_group: dict[str, str],
+    only_dense: bool = False,
+):
+    """Capture single-batch activations on GPU keyed by group ID without storing across batches."""
+    parent = mname.rsplit(".", 1)[0] if "." in mname else ""
+    ep = expert_parts(full_key)
+    is_expert = ep is not None
+    fixed_gid = (
+        f"moe_gu_{ep[0]}_{ep[1]}"
+        if ep is not None and ep[2] in ("gate_proj", "up_proj", "w1", "w3")
+        else None
+    )
+
+    def hook(_mod, inp):
+        if only_dense and is_expert:
+            return
+        x = inp[0].detach()
+        if x.numel() == 0:
+            return
+        if fixed_gid is not None:
+            gid = fixed_gid
+        elif mname in mod_group:
+            gid = mod_group[mname]
+        elif record_ptrs:
+            pk = (parent, int(x.data_ptr()), tuple(x.shape))
+            gid = ptr_map.setdefault(pk, f"g{len(ptr_map)}_{mname}")
+        else:
+            return
+        mod_group[mname] = gid
+        if gid not in batch_store:
+            batch_store[gid] = x
+
+    return hook
+
+
+def _scan_inventory_v6(
+    src: Path,
+    wmap: dict[str, str],
+    incl: re.Pattern | None,
+    excl: re.Pattern,
+    *,
+    rot_in: int,
+    profile: str,
+    p6_re: re.Pattern | None,
+    t6_re: re.Pattern | None,
+    p8_re: re.Pattern | None,
+    rt_re: re.Pattern | None,
+) -> tuple[list[_SourceEntry], list[_SourceEntry], dict[str, str]]:
+    dense: list[_SourceEntry] = []
+    fused: list[_SourceEntry] = []
+    forced_codes: dict[str, str] = {}
+    by_shard: dict[str, list[str]] = {}
+    for k, sh in wmap.items():
+        by_shard.setdefault(sh, []).append(k)
+    for shard in sorted(by_shard):
+        with open_source(src, shard) as f:
+            for key in sorted(by_shard[shard]):
+                sl = f.get_slice(key)
+                shape = tuple(int(d) for d in sl.get_shape())
+                dt = _DTYPE_FROM_STR.get(str(sl.get_dtype()), torch.int8)
+                li = _layer_index(key)
+                if is_fused_expert_tensor(key, shape, dt, incl, excl):
+                    fused.append(_SourceEntry(key, shard, shape, li, "fused"))
+                elif is_eligible_v6(
+                    key,
+                    shape,
+                    dt,
+                    incl,
+                    excl,
+                    rot_in=rot_in,
+                    plain6_include=p6_re,
+                    tier6_include=t6_re,
+                    plain8_include=p8_re,
+                    row_table_include=rt_re,
+                ):
+                    dense.append(_SourceEntry(key, shard, shape, li, "dense"))
+                    lname = key if key.endswith(".weight") else f"{key}.weight"
+                    forced = resolve_forced_v6_code(
+                        lname,
+                        profile=profile,
+                        plain8_re=p8_re,
+                        tier6_re=t6_re,
+                        plain6_re=p6_re,
+                    )
+                    if forced is not None:
+                        forced_codes[lname] = forced
+    return dense, fused, forced_codes
+
+
+def _run_layer_forward(
+    layer: torch.nn.Module,
+    h_in: torch.Tensor,
+    kw: dict[str, Any],
+) -> torch.Tensor:
+    out = layer(h_in, **kw)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def _export_sharded_checkpoint_v6(
+    *,
+    src: Path,
+    dst: Path,
+    wmap: dict[str, str],
+    replaced_keys: set[str],
+    layer_meta_by_tag: dict[str, dict[str, Any]],
+    layer_of_ckpt: dict[str, int | None],
+    workdir: Path,
+    max_shard_bytes: int,
+    config_payload: dict[str, Any],
+    dense_dtype: str = "preserve",
+    hardlink_untouched: bool = True,
+    row_table_quant: str = "none",
+    row_table_re: re.Pattern | None = None,
+    row_table_bits: int = 4,
+    devices: list[str] | tuple[str, ...] = ("cpu",),
+    norm_overrides: dict[str, torch.Tensor] | None = None,
+) -> tuple[dict[str, str], int, int, int, list[dict[str, Any]] | None]:
+    enc_dir = workdir / "encoded"
+    shards = sorted(set(wmap.values()))
+    keys_by_shard: dict[str, list[str]] = {sh: [] for sh in shards}
+    for k, sh in sorted(wmap.items()):
+        keys_by_shard[sh].append(k)
+
+    attach_shard: dict[str, str] = {}
+    for ck_key, li in sorted(layer_of_ckpt.items()):
+        tag = f"layer_{li:03d}" if li is not None else "non_layer"
+        attach_shard.setdefault(tag, wmap[ck_key])
+
+    for stale in dst.glob(".pending-shard-*.safetensors*"):
+        stale.unlink(missing_ok=True)
+
+    pending_shards: list[tuple[Path, dict[str, int]]] = []
+    emitted_tags: set[str] = set()
+    non_quant_count = 0
+    total_tensor_bytes = 0
+    buf: dict[str, torch.Tensor] = {}
+    buf_bytes = 0
+    mark = f".{TENSOR_PREFIX_V6}"
+
+    def flush_buf() -> None:
+        nonlocal buf_bytes
+        if not buf:
+            return
+        part_path = dst / f".pending-shard-{len(pending_shards):05d}.safetensors"
+        tmp_path = dst / f".pending-shard-{len(pending_shards):05d}.safetensors.tmp"
+        save_file(
+            buf,
+            str(tmp_path),
+            metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+        )
+        os.replace(tmp_path, part_path)
+        sizes = {k: int(v.numel() * v.element_size()) for k, v in buf.items()}
+        pending_shards.append((part_path, sizes))
+        buf.clear()
+        buf_bytes = 0
+
+    def add_group(tensors: dict[str, torch.Tensor]) -> None:
+        nonlocal buf_bytes, total_tensor_bytes
+        if not tensors:
+            return
+        nb = sum(int(t.numel() * t.element_size()) for t in tensors.values())
+        if buf and buf_bytes + nb > max_shard_bytes:
+            flush_buf()
+        for name, tensor in tensors.items():
+            buf[name] = tensor
+        buf_bytes += nb
+        total_tensor_bytes += nb
+        if buf_bytes >= max_shard_bytes:
+            flush_buf()
+
+    def emit_encoded_file(st_file: Path) -> None:
+        with safe_open(st_file, framework="pt", device="cpu") as ef:
+            groups: dict[str, list[str]] = {}
+            for k in sorted(ef.keys()):  # noqa: SIM118
+                base = k.rsplit(mark, 1)[0] if mark in k else k
+                groups.setdefault(base, []).append(k)
+            for base in sorted(groups):
+                grp = {k: ef.get_tensor(k) for k in groups[base]}
+                add_group(grp)
+                grp.clear()
+
+    def is_rt_candidate(k: str, shape: tuple[int, ...], dt_str: str) -> bool:
+        return (
+            row_table_quant != "none"
+            and row_table_re is not None
+            and row_table_re.search(k) is not None
+            and len(shape) == 2
+            and dt_str in ("BF16", "F16", "F32")
+        )
+
+    rt_metrics: list[dict[str, Any]] = []
+    rt_dev = Executor(",".join(devices) if devices else "cpu").primary
+    norm_ovs = norm_overrides or {}
+
+    for sh in shards:
+        sh_keys = keys_by_shard[sh]
+        tags_here = sorted(
+            tag
+            for tag, t_sh in attach_shard.items()
+            if t_sh == sh and tag not in emitted_tags
+        )
+        has_replaced = any(k in replaced_keys for k in sh_keys)
+        has_norm_ov = any(k in norm_ovs for k in sh_keys)
+        if not has_replaced and not tags_here and not has_norm_ov:
+            needs_cast = False
+            rt_keys_here: list[str] = []
+            sizes: dict[str, int] = {}
+            with open_source(src, sh) as f:
+                for k in sh_keys:
+                    sl = f.get_slice(k)
+                    shape = tuple(int(d) for d in sl.get_shape())
+                    dt_str = str(sl.get_dtype())
+                    if is_rt_candidate(k, shape, dt_str):
+                        rt_keys_here.append(k)
+                    elif dense_dtype == "float16" and dt_str == "BF16":
+                        needs_cast = True
+                        break
+                    sz = 1
+                    for dim in shape:
+                        sz *= dim
+                    sz *= _DTYPE_BYTES.get(dt_str, 1)
+                    sizes[k] = sz
+            if not needs_cast and not rt_keys_here:
+                part_path = (
+                    dst / f".pending-shard-{len(pending_shards):05d}.safetensors"
+                )
+                tmp_path = (
+                    dst / f".pending-shard-{len(pending_shards):05d}.safetensors.tmp"
+                )
+                with suppress(FileNotFoundError):
+                    tmp_path.unlink()
+                linked = False
+                src_shard = (src / sh).resolve()
+                if hardlink_untouched:
+                    try:
+                        os.link(src_shard, tmp_path)
+                        linked = True
+                    except OSError:
+                        linked = False
+                if not linked:
+                    shutil.copy2(src_shard, tmp_path)
+                os.replace(tmp_path, part_path)
+                total_tensor_bytes += sum(sizes.values())
+                non_quant_count += len(sh_keys)
+                pending_shards.append((part_path, sizes))
+                continue
+
+        src_shard = (src / sh).resolve()
+        with open_source(src, sh) as f:
+            for k in sh_keys:
+                if k in replaced_keys:
+                    continue
+                sl = f.get_slice(k)
+                shape = tuple(int(d) for d in sl.get_shape())
+                dt_str = str(sl.get_dtype())
+                if is_rt_candidate(k, shape, dt_str):
+                    rt_tensors, m = quantize_row_table_stream_v5(
+                        src_shard,
+                        k,
+                        mode=row_table_quant,
+                        nbits=row_table_bits,
+                        device=rt_dev,
+                    )
+                    rt_metrics.append(m)
+                    add_group(rt_tensors)
+                    continue
+                t = norm_ovs[k] if k in norm_ovs else f.get_tensor(k)
+                if dense_dtype == "float16" and t.dtype == torch.bfloat16:
+                    t = t.to(torch.float16)
+                add_group({k: t})
+                non_quant_count += 1
+
+        for tag in tags_here:
+            emitted_tags.add(tag)
+            st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
+            st_file = st_dir / layer_meta_by_tag[tag]["file"]
+            emit_encoded_file(st_file)
+
+    for tag in sorted(set(layer_meta_by_tag) - emitted_tags):
+        st_dir = Path(layer_meta_by_tag[tag].get("dir", enc_dir))
+        st_file = st_dir / layer_meta_by_tag[tag]["file"]
+        emit_encoded_file(st_file)
+    flush_buf()
+
+    for old in dst.glob("model*.safetensors"):
+        if not old.name.startswith(".pending-shard-"):
+            old.unlink(missing_ok=True)
+
+    total_shards = len(pending_shards)
+    weight_map_out: dict[str, str] = {}
+    dst_bytes = 0
+    if total_shards == 1:
+        part_path, sizes = pending_shards[0]
+        final_name = "model.safetensors"
+        os.replace(part_path, dst / final_name)
+        dst_bytes += (dst / final_name).stat().st_size
+        for k in sizes:
+            weight_map_out[k] = final_name
+        idx_file = dst / "model.safetensors.index.json"
+        if idx_file.exists():
+            idx_file.unlink()
+    else:
+        for idx_i, (part_path, sizes) in enumerate(pending_shards, start=1):
+            final_name = f"model-{idx_i:05d}-of-{total_shards:05d}.safetensors"
+            os.replace(part_path, dst / final_name)
+            dst_bytes += (dst / final_name).stat().st_size
+            for k in sizes:
+                weight_map_out[k] = final_name
+        atomic_json(
+            dst / "model.safetensors.index.json",
+            {
+                "metadata": {"total_size": total_tensor_bytes},
+                "weight_map": weight_map_out,
+            },
+        )
+
+    atomic_json(dst / "config.json", config_payload)
+    _copy_auxiliary_files(src, dst)
+    return (
+        weight_map_out,
+        non_quant_count,
+        dst_bytes,
+        total_shards,
+        rt_metrics or None,
+    )
+
+
+def quantize_streaming_v6(
+    src: Path,
+    dst: Path,
+    *,
+    target_bpw: float = 3.0,
+    profile: str = "fast",
+    calib_path: Path | None = None,
+    calib_ids: torch.Tensor | None = None,
+    calib_seqs: int = DEFAULT_CALIB_SEQS,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    allow_short_calib: bool = False,
+    rot_in: int = 128,
+    rot_out: int = 1,
+    outer_svh: bool = True,
+    plain6_include: str | None = None,
+    tier6_include: str | None = None,
+    plain8_include: str | None = None,
+    row_table_quant: str = "none",
+    row_table_include: str | None = None,
+    row_table_bits: int = 4,
+    damp: float = 0.01,
+    use_sensitivity: bool = True,
+    expert_min_tokens: int = 128,
+    moe_layout: str = "auto",
+    max_shard_mb: int = 4096,
+    dense_dtype: str = "preserve",
+    hardlink_untouched: bool = True,
+    qad: bool = True,
+    qad_steps: int = 64,
+    qad_batch: int = 4,
+    qad_val: int = 8,
+    qad_lr_p: float | None = None,
+    qad_lr_cb: float = 1e-2,
+    devices: list[str] | tuple[str, ...] = ("cpu",),
+    workdir: Path | None = None,
+    verify: bool = True,
+    include: str | None = None,
+    exclude: str | None = None,
+    model_dtype: str = "auto",
+    model_factory=None,
+    log=print,
+) -> dict[str, Any]:
+    """Layer-by-layer closed-loop HI2 v6.0 streaming exporter (``A8 GPTAQ`` + ``RFS-Act``)."""
+    t0 = time.time()
+    src, dst = Path(src), Path(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    if workdir is None:
+        workdir = dst / ".hi2v6_work"
+    workdir = Path(workdir)
+    enc_dir = workdir / "encoded"
+    enc_dir.mkdir(parents=True, exist_ok=True)
+
+    if rot_in not in SUPPORTED_ROT_IN_V6:
+        raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
+    if rot_out not in SUPPORTED_ROT_OUT_V6:
+        raise ValueError(f"rot_out must be in {SUPPORTED_ROT_OUT_V6}, got {rot_out}")
+    if row_table_quant not in ROW_TABLE_MODES_V5:
+        raise ValueError(
+            f"row_table_quant must be in {ROW_TABLE_MODES_V5}, got {row_table_quant!r}"
+        )
+
+    ex = Executor(",".join(devices) if devices else "cpu")
+    dev = ex.primary
+    activate(dev)
+    stager = PinnedWindow()
+
+    src_cfg = read_config_dict(src)
+    is_moe = is_moe_model(src_cfg)
+    wmap = source_map(src)
+    incl = re.compile(include) if include else None
+    excl = re.compile(exclude if exclude is not None else DEFAULT_EXCLUDE)
+    p6_re = re.compile(plain6_include) if plain6_include else None
+    t6_re = re.compile(tier6_include) if tier6_include else None
+    p8_re = re.compile(plain8_include) if plain8_include else None
+    rt_pat = (
+        row_table_include
+        if row_table_include is not None
+        else DEFAULT_ROW_TABLE_INCLUDE
+    )
+    rt_re = re.compile(rt_pat) if row_table_quant != "none" else None
+
+    dense_entries, fused_entries, forced_codes = _scan_inventory_v6(
+        src,
+        wmap,
+        incl,
+        excl,
+        rot_in=rot_in,
+        profile=profile,
+        p6_re=p6_re,
+        t6_re=t6_re,
+        p8_re=p8_re,
+        rt_re=rt_re,
+    )
+    if not dense_entries and not fused_entries:
+        raise ValueError(f"{src}: no eligible weights for HI2 v6.0 streaming")
+
+    if moe_layout == "auto":
+        moe_layout = "stacked" if fused_entries else "per-expert"
+
+    if calib_ids is None and calib_path is not None:
+        validate_calib_budget(
+            calib_seqs * seq_len, is_moe=is_moe, allow_short_calib=allow_short_calib
+        )
+        tok = load_tokenizer(src)
+        calib_ids = _load_token_windows(Path(calib_path), tok, calib_seqs, seq_len)
+
+    calibrated = calib_ids is not None
+    calib_tokens = int(calib_ids.numel()) if calib_ids is not None else 0
+    if calibrated:
+        validate_calib_budget(
+            calib_tokens, is_moe=is_moe, allow_short_calib=allow_short_calib
+        )
+
+    model_type = src_cfg.get("model_type")
+    resolved_dt = resolve_torch_dtype(model_dtype)
+    target_dt = resolved_dt if isinstance(resolved_dt, torch.dtype) else None
+    meta_model = None
+    layers = None
+    layers_prefix = "model.layers"
+    hidden_q: list[torch.Tensor] = []
+    hidden_c: list[torch.Tensor] = []
+    seq_kwargs: list[dict[str, Any]] = []
+    mask_by_type: dict[str, Any] = {}
+    pos_emb_per_seq: list[dict[str, tuple[torch.Tensor, torch.Tensor]]] = []
+    if calibrated:
+        meta_model = (
+            model_factory() if model_factory is not None else build_meta_model(src)
+        )
+        meta_model.eval()
+        layers_prefix, layers = find_layers(meta_model)
+        _materialize_pre_layers(
+            meta_model,
+            layers_prefix,
+            src,
+            wmap,
+            model_type=model_type,
+            target_dtype=target_dt,
+        )
+        assert calib_ids is not None
+        hidden_q, seq_kwargs, mask_by_type, pos_emb_per_seq = _capture_layer0(
+            meta_model, layers, layers_prefix, calib_ids, src_cfg
+        )
+        hidden_c = [h.clone() for h in hidden_q]
+
+    by_layer_dense: dict[int | None, list[_SourceEntry]] = {}
+    by_layer_fused: dict[int | None, list[_SourceEntry]] = {}
+    layer_of_ckpt: dict[str, int | None] = {}
+    for e in dense_entries:
+        by_layer_dense.setdefault(e.layer_idx, []).append(e)
+        layer_of_ckpt[e.ckpt_key] = e.layer_idx
+    for e in fused_entries:
+        by_layer_fused.setdefault(e.layer_idx, []).append(e)
+        layer_of_ckpt[e.ckpt_key] = e.layer_idx
+    job_layers = sorted(
+        set(layer_of_ckpt.values()), key=lambda x: -1 if x is None else x
+    )
+
+    rot_map: dict[str, tuple[int, int]] = {}
+    layer_overrides: dict[str, dict[str, int]] = {}
+    layer_metas: dict[str, dict[str, Any]] = {}
+    norm_overrides: dict[str, torch.Tensor] = {}
+    code_weight_counts: dict[str, int] = {}
+    groups_used: set[str] = set()
+    qad_improved_layers = 0
+    qad_kept_layers = 0
+    qad_layer_logs: dict[str, dict[str, Any]] = {}
+    t_qad_total = 0.0
+    fp = hashlib.sha256(
+        json.dumps(
+            {"target_bpw": target_bpw, "profile": profile, "rot_in": rot_in},
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:12]
+
+    for li in job_layers:
+        tag = f"layer_{li:03d}" if li is not None else "non_layer"
+        if li is None or not calibrated:
+            # Non-layer or data-free layers encode directly from source safetensors on dev
+            df_tensors: dict[str, torch.Tensor] = {}
+            df_expert_qts: dict[tuple[str, str], dict[int, list[HI2V6Tensor]]] = {}
+            q_cnt, q_b, q_w, mod_s = 0, 0, 0, 0.0
+
+            for ent in by_layer_dense.get(li, []):
+                with open_source(src, ent.shard) as f:
+                    w = f.get_tensor(ent.ckpt_key).to(dev, torch.float32)
+                lname = ent.ckpt_key
+                ri, ro = resolve_role_rot_v6(lname, rot_in=rot_in, rot_out=rot_out)
+                rot_map[lname] = (ri, ro)
+                if ri != rot_in or ro != 1:
+                    layer_overrides[lname.removesuffix(".weight")] = {
+                        "rot_in": ri,
+                        "rot_out": ro,
+                    }
+                forced_df = forced_codes.get(lname) or resolve_forced_v6_code(
+                    lname,
+                    profile=profile,
+                    plain8_re=p8_re,
+                    tier6_re=t6_re,
+                    plain6_re=p6_re,
+                )
+                tc = allocate_v6_codes(
+                    rot_1d(w, tile=ri),
+                    None,
+                    target_bpw=target_bpw,
+                    profile=profile,
+                    use_sensitivity=use_sensitivity,
+                    force_code_name=forced_df,
+                )
+                qt = encode_matrix_v6(
+                    w,
+                    None,
+                    tile_codes=tc,
+                    rot_in=ri,
+                    rot_out=ro,
+                    outer_svh=outer_svh,
+                    use_gptaq=False,
+                )
+                nb, nw, ms = _record_datafree_qt_v6(
+                    lname,
+                    qt,
+                    moe_layout=moe_layout,
+                    layer_tensors=df_tensors,
+                    df_expert_qts=df_expert_qts,
+                    groups_used=groups_used,
+                    code_weight_counts=code_weight_counts,
+                )
+                q_cnt += 1
+                q_b += nb
+                q_w += nw
+                mod_s += ms
+
+            for ent in by_layer_fused.get(li, []):
+                fparts = fused_expert_parts(ent.ckpt_key)
+                if fparts is None:
+                    continue
+                pre_f, kind_f = fparts
+                with open_source(src, ent.shard) as f:
+                    w_fused = f.get_tensor(ent.ckpt_key).to(dev, torch.float32)
+                e_cnt = int(w_fused.shape[0])
+                if kind_f in ("gate_up_proj", "w13"):
+                    inter = int(w_fused.shape[1]) // 2
+                    pnames = (
+                        ("gate_proj", "up_proj")
+                        if kind_f == "gate_up_proj"
+                        else ("w1", "w3")
+                    )
+                    slices_f = (
+                        (slice(0, inter), pnames[0]),
+                        (slice(inter, 2 * inter), pnames[1]),
+                    )
+                else:
+                    p_dn = "down_proj" if kind_f == "down_proj" else "w2"
+                    slices_f = ((slice(0, int(w_fused.shape[1])), p_dn),)
+                for e_idx in range(e_cnt):
+                    for sl_rows, p_name in slices_f:
+                        lname = f"{pre_f}.{e_idx}.{p_name}.weight"
+                        ri, ro = resolve_role_rot_v6(
+                            lname, rot_in=rot_in, rot_out=rot_out
+                        )
+                        rot_map[lname] = (ri, ro)
+                        if ri != rot_in or ro != 1:
+                            layer_overrides[lname.removesuffix(".weight")] = {
+                                "rot_in": ri,
+                                "rot_out": ro,
+                            }
+                        w_sub = w_fused[e_idx, sl_rows]
+                        forced_exp = forced_codes.get(lname) or resolve_forced_v6_code(
+                            lname,
+                            profile=profile,
+                            plain8_re=p8_re,
+                            tier6_re=t6_re,
+                            plain6_re=p6_re,
+                        )
+                        tc = allocate_v6_codes(
+                            rot_1d(w_sub, tile=ri),
+                            None,
+                            target_bpw=target_bpw,
+                            profile=profile,
+                            use_sensitivity=use_sensitivity,
+                            force_code_name=forced_exp,
+                        )
+                        qt = encode_matrix_v6(
+                            w_sub,
+                            None,
+                            tile_codes=tc,
+                            rot_in=ri,
+                            rot_out=ro,
+                            outer_svh=outer_svh,
+                            use_gptaq=False,
+                        )
+                        nb, nw, ms = _record_datafree_qt_v6(
+                            lname,
+                            qt,
+                            moe_layout=moe_layout,
+                            layer_tensors=df_tensors,
+                            df_expert_qts=df_expert_qts,
+                            groups_used=groups_used,
+                            code_weight_counts=code_weight_counts,
+                        )
+                        q_cnt += 1
+                        q_b += nb
+                        q_w += nw
+                        mod_s += ms
+
+            for (pre_df, grp_df), by_e_df in sorted(df_expert_qts.items()):
+                experts_ord = [by_e_df[e] for e in sorted(by_e_df)]
+                st_dict = build_stack_v6(experts_ord)
+                for fld, val in st_dict.items():
+                    df_tensors[f"{pre_df}.{grp_df}.{TENSOR_PREFIX_V6}{fld}"] = val
+                if rot_out > 1 and grp_df in ("down", "w2"):
+                    layer_overrides[f"{pre_df}.{grp_df}"] = {
+                        "rot_in": rot_in,
+                        "rot_out": rot_out,
+                    }
+
+            out_st = enc_dir / f"{tag}.safetensors"
+            save_file(
+                df_tensors,
+                str(out_st),
+                metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+            )
+            layer_metas[tag] = {
+                "fp": fp,
+                "dir": str(enc_dir),
+                "file": out_st.name,
+                "quantized_layers": q_cnt,
+                "quant_bytes": q_b,
+                "quant_weights": q_w,
+                "modeled_sum": mod_s,
+            }
+            continue
+
+        assert layers is not None
+        layer = layers[li]
+        materialize_module_from_safetensors(
+            layer,
+            f"{layers_prefix}.{li}",
+            src,
+            wmap,
+            model_type=model_type,
+            target_dtype=target_dt,
+        )
+        unfuse_experts(layer)
+        layer.to(dev)
+        layer.eval()
+
+        linears = {
+            n: m for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear)
+        }
+        t_layer0 = time.time()
+        elig_mods: list[tuple[str, torch.nn.Linear, str]] = []
+        for mname, mod in linears.items():
+            full_key = f"{layers_prefix}.{li}.{mname}.weight"
+            if is_eligible_v6(
+                full_key,
+                mod.weight.shape,
+                mod.weight.dtype,
+                incl,
+                excl,
+                rot_in=rot_in,
+                plain6_include=p6_re,
+                tier6_include=t6_re,
+                plain8_include=p8_re,
+                row_table_include=rt_re,
+            ):
+                elig_mods.append((mname, mod, full_key))
+
+        # Collect closed-loop quantized-prefix Hessians (online FP32 matmul -> FP64 accumulate)
+        # & clean teacher activations/outputs. Only dense modules compute GPTAQ cross-covariance G_cq.
+        h_rot_by_group: dict[str, torch.Tensor] = {}
+        g_rot_by_group: dict[str, torch.Tensor] = {}
+        n_tok_by_group: dict[str, int] = {}
+        group_of_mod: dict[str, str] = {}
+        clean_outs: list[torch.Tensor] = []
+
+        t_calib_sec = 0.0
+        if calibrated and elig_mods:
+            t_c0 = time.time()
+            lt = getattr(layer, "attention_type", None)
+            override_mask = mask_by_type.get(lt) if lt is not None else None
+            ldtype = _layer_activation_dtype(layer, hidden_q[0].dtype)
+
+            for mn, _mod, fn in elig_mods:
+                ep_c = expert_parts(fn)
+                if ep_c is not None:
+                    gid_c = (
+                        f"moe_gu_{ep_c[0]}_{ep_c[1]}"
+                        if ep_c[2] in ("gate_proj", "up_proj", "w1", "w3")
+                        else f"moe_dn_{ep_c[0]}_{ep_c[1]}"
+                    )
+                    group_of_mod[mn] = gid_c
+
+            def _calib_worker(
+                w_dev: torch.device,
+                w_layer: torch.nn.Module,
+                seq_indices: list[int],
+                *,
+                allow_record_ptrs: bool,
+                init_mod_group: dict[str, str],
+            ) -> tuple[
+                dict[str, torch.Tensor],
+                dict[str, torch.Tensor],
+                dict[str, int],
+                dict[int, torch.Tensor],
+                dict[str, str],
+                dict[str, int],
+                dict[str, int],
+                set[str],
+            ]:
+                w_elig = [
+                    (mn, w_layer.get_submodule(mn), fn) for mn, _orig_m, fn in elig_mods
+                ]
+                ptr_to_gid_w: dict[tuple[str, int, tuple[int, ...]], str] = {}
+                mod_group_w = dict(init_mod_group)
+                x_q_w: dict[str, torch.Tensor] = {}
+                x_c_w: dict[str, torch.Tensor] = {}
+                phase_w = ["none"]
+                exp_gids_w: set[str] = set()
+                h_acc_w: dict[str, torch.Tensor] = {}
+                g_acc_w: dict[str, torch.Tensor] = {}
+                n_tok_w: dict[str, int] = {}
+                k_map_w: dict[str, int] = {}
+                ri_map_w: dict[str, int] = {}
+                clean_w: dict[int, torch.Tensor] = {}
+
+                for mn, mod_w, fn in w_elig:
+                    gid_m = mod_group_w.get(mn)
+                    if gid_m is not None:
+                        k_map_w[gid_m] = int(mod_w.weight.shape[1])
+                        ri_map_w[gid_m] = resolve_role_rot_v6(
+                            fn, rot_in=rot_in, rot_out=rot_out
+                        )[0]
+                        if expert_parts(fn) is not None:
+                            exp_gids_w.add(gid_m)
+
+                keep_exp_cpu = (
+                    w_dev.type == "cuda"
+                    and torch.cuda.mem_get_info(w_dev)[0] < 6 * 1024**3
+                )
+
+                def _make_hk(store, rec_ptrs, *, fn, mn, target_ph, only_d):
+                    raw_hk = _make_batch_capture_hook_v6(
+                        store,
+                        rec_ptrs,
+                        full_key=fn,
+                        mname=mn,
+                        ptr_map=ptr_to_gid_w,
+                        mod_group=mod_group_w,
+                        only_dense=only_d,
+                    )
+
+                    def wrapped(mod_, inp_):
+                        if phase_w[0] != target_ph:
+                            return
+                        raw_hk(mod_, inp_)
+
+                    return wrapped
+
+                hooks_qw = [
+                    mod_w.register_forward_pre_hook(
+                        _make_hk(
+                            x_q_w,
+                            allow_record_ptrs,
+                            fn=fn,
+                            mn=mn,
+                            target_ph="q",
+                            only_d=False,
+                        )
+                    )
+                    for mn, mod_w, fn in w_elig
+                ]
+                hooks_cw = [
+                    mod_w.register_forward_pre_hook(
+                        _make_hk(x_c_w, False, fn=fn, mn=mn, target_ph="c", only_d=True)
+                    )
+                    for mn, mod_w, fn in w_elig
+                ]
+                dev_ctx_w = (
+                    torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
+                )
+                try:
+                    with dev_ctx_w, torch.no_grad():
+                        for cur_bi in seq_indices:
+                            x_q_w.clear()
+                            phase_w[0] = "q"
+                            h_in_q = stager.to_device(hidden_q[cur_bi], w_dev, ldtype)
+                            kw_q = _move_obj(seq_kwargs[cur_bi], w_dev)
+                            if override_mask is not None:
+                                kw_q["attention_mask"] = _move_obj(override_mask, w_dev)
+                            if lt is not None and lt in pos_emb_per_seq[cur_bi]:
+                                kw_q["position_embeddings"] = _move_obj(
+                                    pos_emb_per_seq[cur_bi][lt], w_dev
+                                )
+                            _ = _run_layer_forward(w_layer, h_in_q, kw_q)
+                            phase_w[0] = "none"
+                            del h_in_q, kw_q
+
+                            if allow_record_ptrs:
+                                for mn, mod_w, fn in w_elig:
+                                    gid_m = mod_group_w.get(mn)
+                                    if gid_m is not None and gid_m not in k_map_w:
+                                        k_map_w[gid_m] = int(mod_w.weight.shape[1])
+                                        ri_map_w[gid_m] = resolve_role_rot_v6(
+                                            fn, rot_in=rot_in, rot_out=rot_out
+                                        )[0]
+                                        if expert_parts(fn) is not None:
+                                            exp_gids_w.add(gid_m)
+
+                            dense_xq_a8: dict[str, torch.Tensor] = {}
+                            for gid, xq_raw in list(x_q_w.items()):
+                                if gid not in k_map_w:
+                                    for mn, mod_w, fn in w_elig:
+                                        if mod_group_w.get(mn) == gid:
+                                            k_map_w[gid] = int(mod_w.weight.shape[1])
+                                            ri_map_w[gid] = resolve_role_rot_v6(
+                                                fn, rot_in=rot_in, rot_out=rot_out
+                                            )[0]
+                                            if expert_parts(fn) is not None:
+                                                exp_gids_w.add(gid)
+                                k_dim = k_map_w[gid]
+                                ri_g = ri_map_w[gid]
+                                xq_r = rot_1d(
+                                    xq_raw.to(dtype=torch.float32), tile=ri_g
+                                ).reshape(-1, k_dim)
+                                if xq_r.numel() == 0:
+                                    continue
+                                ax = (
+                                    xq_r.abs()
+                                    .amax(dim=-1, keepdim=True)
+                                    .clamp(min=1e-12)
+                                )
+                                dx = ax / 127.0
+                                xq_a8 = torch.round(xq_r / dx).clamp(-127.0, 127.0) * dx
+                                gram_f32 = xq_a8.T @ xq_a8
+                                if gid in exp_gids_w:
+                                    if gid not in h_acc_w:
+                                        acc_dev = (
+                                            torch.device("cpu")
+                                            if keep_exp_cpu
+                                            else w_dev
+                                        )
+                                        h_acc_w[gid] = torch.zeros(
+                                            (k_dim, k_dim),
+                                            dtype=torch.float32,
+                                            device=acc_dev,
+                                        )
+                                    h_acc_w[gid] += (
+                                        gram_f32.cpu() if keep_exp_cpu else gram_f32
+                                    )
+                                else:
+                                    if gid not in h_acc_w:
+                                        h_acc_w[gid] = torch.zeros(
+                                            (k_dim, k_dim),
+                                            dtype=torch.float64,
+                                            device=w_dev,
+                                        )
+                                    h_acc_w[gid] += gram_f32.to(torch.float64)
+                                    dense_xq_a8[gid] = xq_a8
+                                n_tok_w[gid] = n_tok_w.get(gid, 0) + int(xq_r.shape[0])
+                            x_q_w.clear()
+
+                            x_c_w.clear()
+                            phase_w[0] = "c"
+                            h_in_c = stager.to_device(hidden_c[cur_bi], w_dev, ldtype)
+                            kw_c = _move_obj(seq_kwargs[cur_bi], w_dev)
+                            if override_mask is not None:
+                                kw_c["attention_mask"] = _move_obj(override_mask, w_dev)
+                            if lt is not None and lt in pos_emb_per_seq[cur_bi]:
+                                kw_c["position_embeddings"] = _move_obj(
+                                    pos_emb_per_seq[cur_bi][lt], w_dev
+                                )
+                            out_c = _run_layer_forward(w_layer, h_in_c, kw_c)
+                            phase_w[0] = "none"
+                            clean_w[cur_bi] = stager.to_host(out_c.detach())
+                            del h_in_c, kw_c, out_c
+
+                            for gid, xq_a8 in dense_xq_a8.items():
+                                xc_raw = x_c_w.get(gid)
+                                if xc_raw is None:
+                                    continue
+                                k_dim = k_map_w[gid]
+                                ri_g = ri_map_w[gid]
+                                xc_r = rot_1d(
+                                    xc_raw.to(torch.float32), tile=ri_g
+                                ).reshape(-1, k_dim)
+                                if xc_r.shape != xq_a8.shape:
+                                    continue
+                                if gid not in g_acc_w:
+                                    g_acc_w[gid] = torch.zeros(
+                                        (k_dim, k_dim),
+                                        dtype=torch.float64,
+                                        device=w_dev,
+                                    )
+                                g_acc_w[gid] += (xc_r.T @ xq_a8).to(torch.float64)
+                            x_c_w.clear()
+                            dense_xq_a8.clear()
+                        if w_dev.type == "cuda":
+                            torch.cuda.synchronize(w_dev)
+                finally:
+                    for hk in hooks_qw:
+                        hk.remove()
+                    for hk in hooks_cw:
+                        hk.remove()
+
+                h_cpu_out = {
+                    g: t.to(device="cpu", dtype=torch.float64)
+                    for g, t in h_acc_w.items()
+                }
+                g_cpu_out = {
+                    g: t.to(device="cpu", dtype=torch.float64)
+                    for g, t in g_acc_w.items()
+                }
+                return (
+                    h_cpu_out,
+                    g_cpu_out,
+                    n_tok_w,
+                    clean_w,
+                    mod_group_w,
+                    k_map_w,
+                    ri_map_w,
+                    exp_gids_w,
+                )
+
+            def _merge_calib_res(res_t):
+                nonlocal h_rot_by_group, g_rot_by_group
+                h_c, g_c, nt_c, cl_c, *_ = res_t
+                for gid, h_ten in h_c.items():
+                    h_rot_by_group[gid] = (
+                        h_ten
+                        if gid not in h_rot_by_group
+                        else h_rot_by_group[gid] + h_ten
+                    )
+                for gid, g_ten in g_c.items():
+                    g_rot_by_group[gid] = (
+                        g_ten
+                        if gid not in g_rot_by_group
+                        else g_rot_by_group[gid] + g_ten
+                    )
+                for gid, cnt in nt_c.items():
+                    n_tok_by_group[gid] = n_tok_by_group.get(gid, 0) + cnt
+                return cl_c
+
+            calib_devs = list(ex.devices) if ex.devices else [dev]
+            clean_by_idx: dict[int, torch.Tensor] = {}
+            if len(calib_devs) == 1 or len(hidden_q) <= 1:
+                res0 = _calib_worker(
+                    dev,
+                    layer,
+                    list(range(len(hidden_q))),
+                    allow_record_ptrs=True,
+                    init_mod_group=group_of_mod,
+                )
+                clean_by_idx.update(_merge_calib_res(res0))
+                group_of_mod.update(res0[4])
+            else:
+                # Seq 0 on dev establishes deterministic shared dense ptr groups before fanning out 1..N-1.
+                res0 = _calib_worker(
+                    dev,
+                    layer,
+                    [0],
+                    allow_record_ptrs=True,
+                    init_mod_group=group_of_mod,
+                )
+                clean_by_idx.update(_merge_calib_res(res0))
+                group_of_mod.update(res0[4])
+                frozen_group = dict(group_of_mod)
+
+                replicas_c: dict[torch.device, torch.nn.Module] = {dev: layer}
+                for w_dev in calib_devs:
+                    if w_dev != dev:
+                        replicas_c[w_dev] = copy.deepcopy(layer).to(w_dev)
+                rem_idxs = list(range(1, len(hidden_q)))
+                c_chunks = [
+                    rem_idxs[wi :: len(calib_devs)] for wi in range(len(calib_devs))
+                ]
+                try:
+                    with ThreadPoolExecutor(max_workers=len(calib_devs)) as pool:
+                        futs_c = [
+                            pool.submit(
+                                _calib_worker,
+                                w_dev,
+                                replicas_c[w_dev],
+                                chunk,
+                                allow_record_ptrs=False,
+                                init_mod_group=frozen_group,
+                            )
+                            for w_dev, chunk in zip(calib_devs, c_chunks)
+                            if chunk
+                        ]
+                        for fut in futs_c:
+                            clean_by_idx.update(_merge_calib_res(fut.result()))
+                finally:
+                    for w_dev, rep_m in replicas_c.items():
+                        if w_dev != dev:
+                            del rep_m
+                    replicas_c.clear()
+                    if dev.type == "cuda":
+                        for w_dev in calib_devs:
+                            if w_dev.type == "cuda":
+                                with torch.cuda.device(w_dev):
+                                    torch.cuda.empty_cache()
+
+            clean_outs = [clean_by_idx[i] for i in range(len(hidden_q))]
+            hidden_c = clean_outs
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            t_calib_sec = time.time() - t_c0
+
+        # Compute layer-average Hessian per expert projection for cold/0-token fallback
+        moe_avg_h: dict[str, torch.Tensor] = {}
+        moe_avg_w: dict[str, int] = {}
+        seen_avg_gid: set[tuple[str, str]] = set()
+        for mname, _mod, full_key in elig_mods:
+            ep = expert_parts(full_key)
+            gid = group_of_mod.get(mname)
+            if ep is not None and gid is not None and gid in h_rot_by_group:
+                nt = n_tok_by_group.get(gid, 0)
+                if nt > 0 and (ep[2], gid) not in seen_avg_gid:
+                    seen_avg_gid.add((ep[2], gid))
+                    moe_avg_h[ep[2]] = (
+                        h_rot_by_group[gid]
+                        if ep[2] not in moe_avg_h
+                        else moe_avg_h[ep[2]] + h_rot_by_group[gid]
+                    )
+                    moe_avg_w[ep[2]] = moe_avg_w.get(ep[2], 0) + nt
+
+        # Encode every eligible module in layer li (dense on dev; experts stacked & device-parallel)
+        t_enc0 = time.time()
+        if dev.type == "cuda":
+            get_viterbi_v6()
+
+        encoded_by_mod: dict[str, tuple[str, HI2V6Tensor]] = {}
+        dense_mods: list[tuple[str, torch.nn.Linear, str]] = []
+        expert_groups: dict[
+            tuple[str, int], dict[str, tuple[str, torch.nn.Linear, str]]
+        ] = {}
+        for mname, mod, full_key in elig_mods:
+            ri, ro = resolve_role_rot_v6(full_key, rot_in=rot_in, rot_out=rot_out)
+            rot_map[full_key] = (ri, ro)
+            if ri != rot_in or ro != 1:
+                layer_overrides[full_key.removesuffix(".weight")] = {
+                    "rot_in": ri,
+                    "rot_out": ro,
+                }
+            ep = expert_parts(full_key)
+            if ep is None:
+                dense_mods.append((mname, mod, full_key))
+            else:
+                expert_groups.setdefault((ep[0], ep[1]), {})[ep[2]] = (
+                    mname,
+                    mod,
+                    full_key,
+                )
+
+        def _forced_for(full_key: str) -> str | None:
+            return forced_codes.get(full_key) or resolve_forced_v6_code(
+                full_key,
+                profile=profile,
+                plain8_re=p8_re,
+                tier6_re=t6_re,
+                plain6_re=p6_re,
+            )
+
+        # 1) Encode dense modules on primary dev with Hessian bundle caching
+        dense_prep_cache: dict[tuple[str, float, bool], PreparedHessianV6] = {}
+        for mname, mod, full_key in dense_mods:
+            ri, ro = rot_map[full_key]
+            w_f = mod.weight.detach().to(dev, torch.float32)
+            gid = group_of_mod.get(mname)
+            h_cpu = h_rot_by_group.get(gid) if gid is not None else None
+            g_cpu = g_rot_by_group.get(gid) if gid is not None else None
+            eff_damp = damping_for_name_v5(full_key) if damp == 0.01 else float(damp)
+            use_g = g_cpu is not None
+            prep: PreparedHessianV6 | None = None
+            h_diag: torch.Tensor | None = None
+            if h_cpu is not None and gid is not None:
+                ck = (gid, eff_damp, use_g)
+                prep = dense_prep_cache.get(ck)
+                if prep is None:
+                    h_d = h_cpu.to(dev)
+                    g_d = g_cpu.to(dev) if g_cpu is not None else None
+                    prep = prepare_hessian_bundle_v6(
+                        h_d, damp_frac=eff_damp, g_cq_rot=g_d
+                    )
+                    dense_prep_cache[ck] = prep
+                h_diag = prep.h64_f32.diagonal()
+            tc = allocate_v6_codes(
+                rot_1d(w_f, tile=ri),
+                h_diag,
+                target_bpw=target_bpw,
+                profile=profile,
+                use_sensitivity=use_sensitivity,
+                force_code_name=_forced_for(full_key),
+            )
+            qt = encode_matrix_v6(
+                w_f,
+                None,
+                tile_codes=tc,
+                rot_in=ri,
+                rot_out=ro,
+                outer_svh=outer_svh,
+                use_gptaq=use_g,
+                damp_frac=eff_damp,
+                prepared_hess=prep,
+            )
+            encoded_by_mod[mname] = (full_key, qt)
+        del dense_prep_cache
+
+        # 2) Encode MoE experts across available devices (with gate+up stacking & cold/gid caching)
+        if expert_groups:
+            encode_devs = list(ex.devices) if ex.devices else [dev]
+            sorted_ekeys = sorted(expert_groups)
+
+            def _encode_expert_subset(
+                w_dev: torch.device,
+                subset_keys: list[tuple[str, int]],
+                stream_idx: int = 0,
+            ) -> list[tuple[str, str, HI2V6Tensor]]:
+                dev_ctx_w = (
+                    torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
+                )
+                out_list: list[tuple[str, str, HI2V6Tensor]] = []
+                hess_cache_w: dict[tuple[str, float], PreparedHessianV6] = {}
+
+                def _resolve_exp_prep(
+                    mn: str,
+                    fk: str,
+                    pname: str,
+                    k_dim: int,
+                    local_cache: dict[tuple[str, float], PreparedHessianV6],
+                ) -> tuple[PreparedHessianV6 | None, torch.Tensor | None, float]:
+                    nonlocal h_rot_by_group
+                    edamp = damping_for_name_v5(fk) if damp == 0.01 else float(damp)
+                    gid_e = group_of_mod.get(mn)
+                    nt = n_tok_by_group.get(gid_e, 0) if gid_e is not None else 0
+                    is_cold = (
+                        not calibrated
+                        or gid_e is None
+                        or gid_e not in h_rot_by_group
+                        or nt < cold_expert_threshold_v5(k_dim, expert_min_tokens)
+                    )
+                    if not calibrated:
+                        return None, None, edamp
+                    if is_cold:
+                        avg_cpu = moe_avg_h.get(pname)
+                        if avg_cpu is None:
+                            return None, None, edamp
+                        ckey = (f"__avg_{pname}", edamp)
+                        pr = hess_cache_w.get(ckey)
+                        if pr is None:
+                            pr = prepare_hessian_bundle_v6(
+                                avg_cpu.to(w_dev), damp_frac=edamp
+                            )
+                            hess_cache_w[ckey] = pr
+                        return pr, pr.h64_f32.diagonal(), edamp
+                    assert gid_e is not None
+                    ckey = (gid_e, edamp)
+                    pr = local_cache.get(ckey)
+                    if pr is None:
+                        pr = prepare_hessian_bundle_v6(
+                            h_rot_by_group[gid_e].to(w_dev), damp_frac=edamp
+                        )
+                        local_cache[ckey] = pr
+                    return pr, pr.h64_f32.diagonal(), edamp
+
+                with dev_ctx_w:
+                    w_stream = (
+                        (
+                            torch.cuda.Stream(device=w_dev)
+                            if stream_idx > 0
+                            else torch.cuda.default_stream(w_dev)
+                        )
+                        if w_dev.type == "cuda"
+                        else None
+                    )
+                    stream_ctx = (
+                        torch.cuda.stream(w_stream)
+                        if w_stream is not None
+                        else nullcontext()
+                    )
+                    with stream_ctx, torch.no_grad():
+                        for ek in subset_keys:
+                            parts_map = expert_groups[ek]
+                            exp_local_hess: dict[
+                                tuple[str, float], PreparedHessianV6
+                            ] = {}
+                            handled: set[str] = set()
+                            pair = (
+                                ("gate_proj", "up_proj")
+                                if "gate_proj" in parts_map and "up_proj" in parts_map
+                                else (
+                                    ("w1", "w3")
+                                    if "w1" in parts_map and "w3" in parts_map
+                                    else None
+                                )
+                            )
+                            if pair is not None:
+                                p_a, p_b = pair
+                                mn_a, mod_a, fk_a = parts_map[p_a]
+                                mn_b, mod_b, fk_b = parts_map[p_b]
+                                ri_a, ro_a = rot_map[fk_a]
+                                ri_b, ro_b = rot_map[fk_b]
+                                w_a = mod_a.weight.detach().to(w_dev, torch.float32)
+                                w_b = mod_b.weight.detach().to(w_dev, torch.float32)
+                                pr_a, hd_a, ed_a = _resolve_exp_prep(
+                                    mn_a, fk_a, p_a, int(w_a.shape[1]), exp_local_hess
+                                )
+                                pr_b, hd_b, ed_b = _resolve_exp_prep(
+                                    mn_b, fk_b, p_b, int(w_b.shape[1]), exp_local_hess
+                                )
+                                tc_a = allocate_v6_codes(
+                                    rot_1d(w_a, tile=ri_a),
+                                    hd_a,
+                                    target_bpw=target_bpw,
+                                    profile=profile,
+                                    use_sensitivity=use_sensitivity,
+                                    force_code_name=_forced_for(fk_a),
+                                )
+                                tc_b = allocate_v6_codes(
+                                    rot_1d(w_b, tile=ri_b),
+                                    hd_b,
+                                    target_bpw=target_bpw,
+                                    profile=profile,
+                                    use_sensitivity=use_sensitivity,
+                                    force_code_name=_forced_for(fk_b),
+                                )
+                                if (
+                                    ro_a == 1
+                                    and ro_b == 1
+                                    and ri_a == ri_b
+                                    and ed_a == ed_b
+                                    and pr_a is pr_b
+                                    and w_a.shape[1] == w_b.shape[1]
+                                    and bool((tc_a == tc_a[0, 0]).all())
+                                    and bool((tc_b == tc_a[0, 0]).all())
+                                ):
+                                    w_cat = torch.cat([w_a, w_b], dim=0)
+                                    tc_cat = torch.cat([tc_a, tc_b], dim=0)
+                                    qt_cat = encode_matrix_v6(
+                                        w_cat,
+                                        None,
+                                        tile_codes=tc_cat,
+                                        rot_in=ri_a,
+                                        rot_out=1,
+                                        outer_svh=outer_svh,
+                                        use_gptaq=False,
+                                        damp_frac=ed_a,
+                                        prepared_hess=pr_a,
+                                    )
+                                    r_a = int(w_a.shape[0])
+                                    out_list.append(
+                                        (
+                                            mn_a,
+                                            fk_a,
+                                            _slice_v6_row_range(qt_cat, 0, r_a),
+                                        )
+                                    )
+                                    out_list.append(
+                                        (
+                                            mn_b,
+                                            fk_b,
+                                            _slice_v6_row_range(
+                                                qt_cat, r_a, r_a + int(w_b.shape[0])
+                                            ),
+                                        )
+                                    )
+                                    handled.update((p_a, p_b))
+
+                            for pname, (mn_p, mod_p, fk_p) in sorted(parts_map.items()):
+                                if pname in handled:
+                                    continue
+                                ri_p, ro_p = rot_map[fk_p]
+                                w_p = mod_p.weight.detach().to(w_dev, torch.float32)
+                                pr_p, hd_p, ed_p = _resolve_exp_prep(
+                                    mn_p, fk_p, pname, int(w_p.shape[1]), exp_local_hess
+                                )
+                                tc_p = allocate_v6_codes(
+                                    rot_1d(w_p, tile=ri_p),
+                                    hd_p,
+                                    target_bpw=target_bpw,
+                                    profile=profile,
+                                    use_sensitivity=use_sensitivity,
+                                    force_code_name=_forced_for(fk_p),
+                                )
+                                qt_p = encode_matrix_v6(
+                                    w_p,
+                                    None,
+                                    tile_codes=tc_p,
+                                    rot_in=ri_p,
+                                    rot_out=ro_p,
+                                    outer_svh=outer_svh,
+                                    use_gptaq=False,
+                                    damp_frac=ed_p,
+                                    prepared_hess=pr_p,
+                                )
+                                out_list.append((mn_p, fk_p, qt_p))
+                    if w_stream is not None:
+                        w_stream.synchronize()
+                hess_cache_w.clear()
+                return out_list
+
+            n_streams = 2 if (dev.type == "cuda" and len(sorted_ekeys) >= 4) else 1
+            stream_workers = [
+                (w_dev, s_idx) for s_idx in range(n_streams) for w_dev in encode_devs
+            ]
+            if len(stream_workers) == 1:
+                for mn_e, fk_e, qt_e in _encode_expert_subset(
+                    stream_workers[0][0], sorted_ekeys, 0
+                ):
+                    encoded_by_mod[mn_e] = (fk_e, qt_e)
+            else:
+                chunks = [
+                    sorted_ekeys[wi :: len(stream_workers)]
+                    for wi in range(len(stream_workers))
+                ]
+                with ThreadPoolExecutor(max_workers=len(stream_workers)) as pool:
+                    futs = [
+                        pool.submit(_encode_expert_subset, w_dev, sub_k, s_idx)
+                        for (w_dev, s_idx), sub_k in zip(stream_workers, chunks)
+                        if sub_k
+                    ]
+                    for fut in futs:
+                        for mn_e, fk_e, qt_e in fut.result():
+                            encoded_by_mod[mn_e] = (fk_e, qt_e)
+
+        t_enc_sec = time.time() - t_enc0
+        # Drop CPU Hessians before QAD / closed-loop propagation to keep memory flat
+        h_rot_by_group.clear()
+        g_rot_by_group.clear()
+        moe_avg_h.clear()
+
+        wrapped_mods: dict[str, QuantizedLinearV6QAD] = {}
+        need_qad = bool(calibrated and qad and qad_steps > 0 and clean_outs)
+        last_cal_layer = max(
+            (idx for idx in job_layers if idx is not None), default=None
+        )
+        if calibrated and (need_qad or li != last_cal_layer):
+            for mname, _mod, full_key in elig_mods:
+                _fk, qt = encoded_by_mod[mname]
+                qm = QuantizedLinearV6QAD(
+                    qt,
+                    device=dev,
+                    rfs_a=0.06,
+                    tune_cb3=(need_qad and not is_moe_w13_name(full_key)),
+                )
+                _set_submodule_attr(layer, mname, qm)
+                wrapped_mods[mname] = qm
+
+        # Optional per-layer streaming A8 RFS-Act local QAD against clean_outs with held-out val rollback
+        t_qad_sec = 0.0
+        qad_msg = ""
+        if calibrated and qad and qad_steps > 0 and clean_outs and wrapped_mods:
+            t_q0 = time.time()
+            lt = getattr(layer, "attention_type", None)
+            override_mask = mask_by_type.get(lt) if lt is not None else None
+            ldtype = _layer_activation_dtype(layer, hidden_q[0].dtype)
+            n_seqs_q = len(hidden_q)
+            eff_val = (
+                min(int(qad_val), max(1, n_seqs_q // 8))
+                if (int(qad_val) > 0 and n_seqs_q >= 4)
+                else 0
+            )
+            idx_tr = list(range(n_seqs_q - eff_val))
+            idx_val = list(range(n_seqs_q - eff_val, n_seqs_q))
+            eff_batch = min(max(1, int(qad_batch)), max(1, len(idx_tr)))
+
+            for p in layer.parameters():
+                p.requires_grad_(False)
+            p_sc: list[torch.Tensor] = []
+            p_lut: list[torch.Tensor] = []
+            train_params_named: list[tuple[str, torch.Tensor]] = []
+            orig_norm_dtypes: dict[str, torch.dtype] = {}
+            for pn, p in layer.named_parameters():
+                if "scale_mult" in pn or ("norm" in pn and p.ndim == 1):
+                    p.requires_grad_(True)
+                    p_sc.append(p)
+                    train_params_named.append((pn, p))
+                    if "norm" in pn and pn.endswith(".weight"):
+                        orig_norm_dtypes[pn] = p.dtype
+                elif "cb3_a_pos" in pn or "cb3_b_pos" in pn:
+                    p.requires_grad_(True)
+                    p_lut.append(p)
+                    train_params_named.append((pn, p))
+
+            all_qad_params = p_sc + p_lut
+            train_param_names = [pn for pn, _ in train_params_named]
+            snapshot = {pn: p.detach().cpu().clone() for pn, p in train_params_named}
+
+            lr_s = (
+                default_qad_lr_v6(target_bpw) if qad_lr_p is None else float(qad_lr_p)
+            )
+            pgs: list[dict[str, Any]] = []
+            if p_sc:
+                pgs.append({"params": p_sc, "lr": lr_s})
+            if p_lut and qad_lr_cb > 0.0:
+                pgs.append({"params": p_lut, "lr": float(qad_lr_cb)})
+
+            qad_devs = list(ex.devices) if ex.devices else [dev]
+            replicas_q: dict[torch.device, torch.nn.Module] = {dev: layer}
+            rep_param_maps: dict[torch.device, dict[str, torch.Tensor]] = {
+                dev: dict(layer.named_parameters())
+            }
+            for w_dev in qad_devs:
+                if w_dev != dev:
+                    rep_m = copy.deepcopy(layer).to(w_dev)
+                    replicas_q[w_dev] = rep_m
+                    rep_param_maps[w_dev] = dict(rep_m.named_parameters())
+
+            def _eval_qad_mse(idxs: list[int]) -> float:
+                if not idxs:
+                    return 0.0
+
+                def _val_worker(
+                    w_dev: torch.device, w_layer: torch.nn.Module, seqs: list[int]
+                ) -> tuple[float, int]:
+                    acc = 0.0
+                    cnt = 0
+                    dev_ctx_v = (
+                        torch.cuda.device(w_dev)
+                        if w_dev.type == "cuda"
+                        else nullcontext()
+                    )
+                    with dev_ctx_v, torch.no_grad():
+                        for bi in seqs:
+                            h_in = stager.to_device(hidden_q[bi], w_dev, ldtype)
+                            tgt_out = stager.to_device(
+                                clean_outs[bi], w_dev, ldtype
+                            ).float()
+                            kw = _move_obj(seq_kwargs[bi], w_dev)
+                            if override_mask is not None:
+                                kw["attention_mask"] = _move_obj(override_mask, w_dev)
+                            if lt is not None and lt in pos_emb_per_seq[bi]:
+                                kw["position_embeddings"] = _move_obj(
+                                    pos_emb_per_seq[bi][lt], w_dev
+                                )
+                            st_out = _run_layer_forward(w_layer, h_in, kw).float()
+                            acc += float(F.mse_loss(st_out, tgt_out).item())
+                            cnt += 1
+                            del h_in, tgt_out, kw, st_out
+                    return acc, cnt
+
+                if len(qad_devs) == 1 or len(idxs) <= 1:
+                    s_acc, s_cnt = _val_worker(dev, layer, idxs)
+                    return s_acc / max(s_cnt, 1)
+                v_chunks = [idxs[wi :: len(qad_devs)] for wi in range(len(qad_devs))]
+                s_acc, s_cnt = 0.0, 0
+                with ThreadPoolExecutor(max_workers=len(qad_devs)) as pool:
+                    for a_i, c_i in pool.map(
+                        lambda item: _val_worker(item[0], replicas_q[item[0]], item[1]),
+                        [(wd, ch) for wd, ch in zip(qad_devs, v_chunks) if ch],
+                    ):
+                        s_acc += a_i
+                        s_cnt += c_i
+                return s_acc / max(s_cnt, 1)
+
+            def _qad_microbatch_worker(
+                w_dev: torch.device, w_layer: torch.nn.Module, seqs: list[int]
+            ) -> tuple[dict[str, torch.Tensor], float, bool]:
+                grads: dict[str, torch.Tensor] = {}
+                tot_loss = 0.0
+                finite_ok = True
+                dev_ctx_q = (
+                    torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
+                )
+                with dev_ctx_q:
+                    pmap_w = rep_param_maps[w_dev]
+                    for pn in train_param_names:
+                        if pmap_w[pn].grad is not None:
+                            pmap_w[pn].grad = None
+                    for bi in seqs:
+                        h_in = stager.to_device(hidden_q[bi], w_dev, ldtype)
+                        tgt_out = stager.to_device(
+                            clean_outs[bi], w_dev, ldtype
+                        ).float()
+                        kw = _move_obj(seq_kwargs[bi], w_dev)
+                        if override_mask is not None:
+                            kw["attention_mask"] = _move_obj(override_mask, w_dev)
+                        if lt is not None and lt in pos_emb_per_seq[bi]:
+                            kw["position_embeddings"] = _move_obj(
+                                pos_emb_per_seq[bi][lt], w_dev
+                            )
+                        st_out = _run_layer_forward(w_layer, h_in, kw).float()
+                        loss = F.mse_loss(st_out, tgt_out) / float(eff_batch)
+                        loss.backward()
+                        tot_loss += float(loss.item())
+                        del h_in, tgt_out, kw, st_out, loss
+                    for pn in train_param_names:
+                        g_w = pmap_w[pn].grad
+                        if g_w is not None:
+                            if not bool(torch.isfinite(g_w).all()):
+                                finite_ok = False
+                            else:
+                                grads[pn] = (
+                                    g_w.detach()
+                                    if w_dev == dev
+                                    else g_w.detach().to(dev)
+                                )
+                return grads, tot_loss, finite_ok
+
+            accepted = False
+            base_val_mse = 0.0
+            post_val_mse = 0.0
+            skipped_steps = 0
+            try:
+                base_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
+                if all_qad_params and pgs:
+                    opt = torch.optim.AdamW(pgs, eps=1e-12, weight_decay=0.0)
+                    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                        opt, T_max=max(int(qad_steps), 1), eta_min=lr_s * 0.1
+                    )
+                    q_rng = torch.Generator().manual_seed(0x5A17 + int(li))
+                    order: list[int] = []
+                    for _st_i in range(int(qad_steps)):
+                        batch_idxs: list[int] = []
+                        while len(batch_idxs) < eff_batch:
+                            if not order:
+                                perm = torch.randperm(
+                                    len(idx_tr), generator=q_rng
+                                ).tolist()
+                                order = [idx_tr[j] for j in perm]
+                            take = min(eff_batch - len(batch_idxs), len(order))
+                            batch_idxs.extend(order[:take])
+                            order = order[take:]
+
+                        if len(qad_devs) == 1 or len(batch_idxs) == 1:
+                            w_results = [_qad_microbatch_worker(dev, layer, batch_idxs)]
+                        else:
+                            b_chunks = [
+                                batch_idxs[wi :: len(qad_devs)]
+                                for wi in range(len(qad_devs))
+                            ]
+                            with ThreadPoolExecutor(max_workers=len(qad_devs)) as pool:
+                                futs_q = [
+                                    pool.submit(
+                                        _qad_microbatch_worker,
+                                        wd,
+                                        replicas_q[wd],
+                                        ch,
+                                    )
+                                    for wd, ch in zip(qad_devs, b_chunks)
+                                    if ch
+                                ]
+                                w_results = [fut.result() for fut in futs_q]
+
+                        if not all(ok for _, _, ok in w_results):
+                            opt.zero_grad(set_to_none=True)
+                            sched.step()
+                            skipped_steps += 1
+                            continue
+
+                        opt.zero_grad(set_to_none=True)
+                        for pn, p in train_params_named:
+                            g_acc: torch.Tensor | None = None
+                            for g_map, _, _ in w_results:
+                                g_part = g_map.get(pn)
+                                if g_part is not None:
+                                    g_cast = g_part.to(p.dtype)
+                                    g_acc = g_cast if g_acc is None else g_acc + g_cast
+                            p.grad = g_acc
+                        torch.nn.utils.clip_grad_norm_(all_qad_params, 1.0)
+                        opt.step()
+                        for qm in wrapped_mods.values():
+                            qm.clamp_params()
+                        sched.step()
+                        if len(qad_devs) > 1:
+                            with torch.no_grad():
+                                for w_dev in qad_devs:
+                                    if w_dev == dev:
+                                        continue
+                                    pmap_w = rep_param_maps[w_dev]
+                                    for pn, p in train_params_named:
+                                        pmap_w[pn].data.copy_(p.data)
+
+                post_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
+                if idx_val:
+                    accepted = bool(
+                        math.isfinite(post_val_mse) and post_val_mse < base_val_mse
+                    )
+                else:
+                    accepted = True
+            finally:
+                for w_dev, rep_m in replicas_q.items():
+                    if w_dev != dev:
+                        del rep_m
+                replicas_q.clear()
+                rep_param_maps.clear()
+                if dev.type == "cuda":
+                    for w_dev in qad_devs:
+                        if w_dev.type == "cuda":
+                            with torch.cuda.device(w_dev):
+                                torch.cuda.empty_cache()
+
+            if accepted:
+                qad_improved_layers += 1
+                for mname, qm in wrapped_mods.items():
+                    full_key, _ = encoded_by_mod[mname]
+                    encoded_by_mod[mname] = (full_key, qm.to_updated_v6_tensor())
+                layer_norm_ovs: dict[str, torch.Tensor] = {}
+                for pn, p in train_params_named:
+                    if pn in orig_norm_dtypes:
+                        full_norm_key = f"{layers_prefix}.{li}.{pn}"
+                        t_norm = p.detach().to(orig_norm_dtypes[pn]).cpu()
+                        norm_overrides[full_norm_key] = t_norm
+                        layer_norm_ovs[full_norm_key] = t_norm
+                if layer_norm_ovs:
+                    save_file(
+                        layer_norm_ovs,
+                        str(enc_dir / f"{tag}_norms.safetensors"),
+                        metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+                    )
+            else:
+                qad_kept_layers += 1
+                with torch.no_grad():
+                    for pn, p in train_params_named:
+                        p.data.copy_(snapshot[pn].to(device=p.device, dtype=p.dtype))
+
+            for p in all_qad_params:
+                p.requires_grad_(False)
+            t_qad_sec = time.time() - t_q0
+            t_qad_total += t_qad_sec
+            status_q = "accepted" if accepted else "kept"
+            qad_layer_logs[tag] = {
+                "base_val_mse": round(base_val_mse, 8) if idx_val else None,
+                "post_val_mse": round(post_val_mse, 8) if idx_val else None,
+                "accepted": accepted,
+                "skipped_steps": skipped_steps,
+                "elapsed_sec": round(t_qad_sec, 2),
+            }
+            if idx_val:
+                qad_msg = (
+                    f" (val_mse {base_val_mse:.6f}->{post_val_mse:.6f}, {status_q})"
+                )
+
+        # Propagate closed-loop quantized layer outputs into hidden_q for layer li+1 (skip after final layer)
+        t_prop_sec = 0.0
+        if calibrated and li != last_cal_layer:
+            t_p0 = time.time()
+            lt = getattr(layer, "attention_type", None)
+            override_mask = mask_by_type.get(lt) if lt is not None else None
+            ldtype = _layer_activation_dtype(layer, hidden_q[0].dtype)
+            prop_devs = list(ex.devices) if ex.devices else [dev]
+
+            def _prop_worker(
+                w_dev: torch.device, w_layer: torch.nn.Module, seq_indices: list[int]
+            ) -> dict[int, torch.Tensor]:
+                out_map: dict[int, torch.Tensor] = {}
+                dev_ctx_p = (
+                    torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
+                )
+                with dev_ctx_p, torch.no_grad():
+                    for bi in seq_indices:
+                        h_in = stager.to_device(hidden_q[bi], w_dev, ldtype)
+                        kw = _move_obj(seq_kwargs[bi], w_dev)
+                        if override_mask is not None:
+                            kw["attention_mask"] = _move_obj(override_mask, w_dev)
+                        if lt is not None and lt in pos_emb_per_seq[bi]:
+                            kw["position_embeddings"] = _move_obj(
+                                pos_emb_per_seq[bi][lt], w_dev
+                            )
+                        out_map[bi] = stager.to_host(
+                            _run_layer_forward(w_layer, h_in, kw).detach()
+                        )
+                    if w_dev.type == "cuda":
+                        torch.cuda.synchronize(w_dev)
+                return out_map
+
+            if len(prop_devs) == 1 or len(hidden_q) < len(prop_devs):
+                out_by_bi = _prop_worker(dev, layer, list(range(len(hidden_q))))
+            else:
+                replicas_p: dict[torch.device, torch.nn.Module] = {dev: layer}
+                for w_dev in prop_devs:
+                    if w_dev != dev:
+                        replicas_p[w_dev] = copy.deepcopy(layer).to(w_dev)
+                p_idxs = list(range(len(hidden_q)))
+                p_chunks = [
+                    p_idxs[wi :: len(prop_devs)] for wi in range(len(prop_devs))
+                ]
+                out_by_bi = {}
+                try:
+                    with ThreadPoolExecutor(max_workers=len(prop_devs)) as pool:
+                        futs_p = [
+                            pool.submit(_prop_worker, w_dev, replicas_p[w_dev], chunk)
+                            for w_dev, chunk in zip(prop_devs, p_chunks)
+                            if chunk
+                        ]
+                        for fut in futs_p:
+                            out_by_bi.update(fut.result())
+                finally:
+                    for w_dev, rep_m in replicas_p.items():
+                        if w_dev != dev:
+                            del rep_m
+                    replicas_p.clear()
+                    if dev.type == "cuda":
+                        for w_dev in prop_devs:
+                            if w_dev.type == "cuda":
+                                with torch.cuda.device(w_dev):
+                                    torch.cuda.empty_cache()
+
+            hidden_q = [out_by_bi[i] for i in range(len(hidden_q))]
+            t_prop_sec = time.time() - t_p0
+
+        # Serialize encoded layer (stacked MoE if requested)
+        layer_tensors = {}
+        expert_qts: dict[tuple[str, str], dict[int, list[HI2V6Tensor]]] = {}
+        q_cnt, q_b, q_w, mod_s = 0, 0, 0, 0.0
+        for _mn, (full_key, qt) in sorted(encoded_by_mod.items()):
+            q_cnt += 1
+            q_b += tensor_nbytes_v6(qt)
+            nw = qt.shape[0] * qt.shape[1]
+            q_w += nw
+            mod_s += tensor_bpw_v6(qt) * nw
+            u_cids, u_cnts = torch.unique(qt.tile_code_id, return_counts=True)
+            for cid_i, cnt_i in zip(u_cids.tolist(), u_cnts.tolist()):
+                cn = code_spec_v6(int(cid_i)).name
+                code_weight_counts[cn] = (
+                    code_weight_counts.get(cn, 0) + int(cnt_i) * 256
+                )
+            ep = expert_parts(full_key)
+            if ep is not None and moe_layout == "stacked":
+                pre, e_idx, pname = ep
+                grp = (
+                    "gate_up"
+                    if pname in ("gate_proj", "up_proj")
+                    else (
+                        "w13"
+                        if pname in ("w1", "w3")
+                        else ("down" if pname == "down_proj" else "w2")
+                    )
+                )
+                groups_used.add(grp)
+                expert_qts.setdefault((pre, grp), {}).setdefault(e_idx, []).append(qt)
+            else:
+                layer_tensors.update(
+                    to_tensors_v6(qt, full_key.removesuffix(".weight"))
+                )
+
+        for (pre, grp), by_e in sorted(expert_qts.items()):
+            experts_ordered = [by_e[e] for e in sorted(by_e)]
+            st_dict = build_stack_v6(experts_ordered)
+            for fld, val in st_dict.items():
+                layer_tensors[f"{pre}.{grp}.{TENSOR_PREFIX_V6}{fld}"] = val
+            if rot_out > 1 and grp in ("down", "w2"):
+                layer_overrides[f"{pre}.{grp}"] = {"rot_in": rot_in, "rot_out": rot_out}
+
+        out_st = enc_dir / f"{tag}.safetensors"
+        save_file(
+            layer_tensors,
+            str(out_st),
+            metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+        )
+        layer_metas[tag] = {
+            "fp": fp,
+            "dir": str(enc_dir),
+            "file": out_st.name,
+            "quantized_layers": q_cnt,
+            "quant_bytes": q_b,
+            "quant_weights": q_w,
+            "modeled_sum": mod_s,
+        }
+
+        log(
+            f"[hi2v6] {tag}: q={q_cnt} ({q_w / 1e6:.1f}M w, {mod_s / max(q_w, 1):.3f} bpw) "
+            f"calib={t_calib_sec:.1f}s enc={t_enc_sec:.1f}s qad={t_qad_sec:.1f}s{qad_msg} "
+            f"prop={t_prop_sec:.1f}s total={time.time() - t_layer0:.1f}s"
+        )
+        release_module_to_meta(layer)
+        del h_rot_by_group, g_rot_by_group, wrapped_mods, encoded_by_mod, layer_tensors
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        gc.collect()
+
+    q_count = sum(m["quantized_layers"] for m in layer_metas.values())
+    q_bytes = sum(m["quant_bytes"] for m in layer_metas.values())
+    q_weights = sum(m["quant_weights"] for m in layer_metas.values())
+    modeled_sum = sum(m["modeled_sum"] for m in layer_metas.values())
+
+    cfg = read_config_dict(src)
+    qcfg: dict[str, Any] = {
+        "quant_method": QUANT_METHOD_V6,
+        "format_version": FORMAT_VERSION_V60,
+        "mode": "streaming",
+        "codebook": CODEBOOKS_V6[0],
+        "profile": profile,
+        "transform": "fwht_1d",
+        "activation_quant": "pertok_sym_int8",
+        "outer_svh": outer_svh,
+        "rot_in": rot_in,
+        "rot_out": 1,
+        "col_seed": SEED_COL,
+        "row_seed": SEED_ROW,
+        "tile": [TILE_H_V6, TILE_W_V6],
+        "requires": sorted(code_weight_counts),
+        "target_bpw": target_bpw,
+        "rounding": "gptaq_a8" if calibrated else "nearest",
+        "qad": bool(calibrated and qad and qad_steps > 0),
+        "moe_layout": moe_layout,
+    }
+    if moe_layout == "stacked" and groups_used:
+        qcfg["moe_stacks"] = {g: list(GROUPS_V5[g]) for g in sorted(groups_used)}
+    if layer_overrides:
+        qcfg["layer_overrides"] = layer_overrides
+    if row_table_quant != "none":
+        qcfg["row_table_quant"] = row_table_quant
+    if dense_dtype != "preserve":
+        qcfg["dense_dtype"] = dense_dtype
+    cfg["quantization_config"] = qcfg
+
+    replaced_keys = set(layer_of_ckpt)
+    _wmap_out, non_quant_count, dst_bytes, total_shards, rt_summary = (
+        _export_sharded_checkpoint_v6(
+            src=src,
+            dst=dst,
+            wmap=wmap,
+            replaced_keys=replaced_keys,
+            layer_meta_by_tag=layer_metas,
+            layer_of_ckpt=layer_of_ckpt,
+            workdir=workdir,
+            max_shard_bytes=max_shard_mb * 1024 * 1024,
+            config_payload=cfg,
+            dense_dtype=dense_dtype,
+            hardlink_untouched=hardlink_untouched,
+            row_table_quant=row_table_quant,
+            row_table_re=rt_re,
+            row_table_bits=row_table_bits,
+            devices=devices,
+            norm_overrides=norm_overrides,
+        )
+    )
+
+    manifest_path = write_sha256_manifest_v6(dst)
+    src_shards = sorted(set(wmap.values()))
+    src_bytes = sum((src / sh).stat().st_size for sh in src_shards)
+    report: dict[str, Any] = {
+        "source": str(src),
+        "destination": str(dst),
+        "mode": "streaming",
+        "model_dtype": model_dtype,
+        "dense_dtype": dense_dtype,
+        "row_tables": rt_summary,
+        "format_version": FORMAT_VERSION_V60,
+        "quantization_config": qcfg,
+        "quantized_layers": q_count,
+        "non_quantized_tensors": non_quant_count,
+        "total_linear_weights": q_weights,
+        "calib_tokens": calib_tokens,
+        "allow_short_calib": bool(allow_short_calib),
+        "modeled_bpw": modeled_sum / max(q_weights, 1),
+        "actual_quant_bytes": q_bytes,
+        "actual_quant_bpw": (q_bytes * 8.0) / max(q_weights, 1),
+        "frac_by_code": {
+            c: n / max(q_weights, 1) for c, n in sorted(code_weight_counts.items())
+        },
+        "shards": total_shards,
+        "src_safetensors_bytes": src_bytes,
+        "dst_safetensors_bytes": dst_bytes,
+        "sha256_manifest": str(manifest_path.name),
+        "qad": (
+            {
+                "enabled": True,
+                "activation_quant": "a8_pertok_rfs_act",
+                "qad_steps": int(qad_steps),
+                "qad_batch": int(qad_batch),
+                "qad_val": int(qad_val),
+                "qad_seqs": int(len(hidden_q)),
+                "improved_layers": int(qad_improved_layers),
+                "kept_layers": int(qad_kept_layers),
+                "elapsed_sec": round(t_qad_total, 2),
+                "layers": qad_layer_logs,
+            }
+            if (calibrated and qad and qad_steps > 0)
+            else {"enabled": False}
+        ),
+        "export_sec": round(time.time() - t0, 2),
+    }
+    atomic_json(dst / "hi2v6_report.json", report)
+
+    if verify:
+        structural = validate_checkpoint(dst, require_report=True, log=log)
+        numerical = verify_checkpoint(src, dst, max_tensors=min(8, q_count), log=log)
+        report["verification"] = {
+            "structural": structural,
+            "numerical": numerical,
+        }
+        atomic_json(dst / "hi2v6_report.json", report)
+
+    return report
+
+
+__all__ = ["quantize_streaming_v6"]
