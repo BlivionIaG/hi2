@@ -20,9 +20,9 @@ import hashlib
 import json
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
 
 import bench_trellis_sqnr as base
 import numpy as np
@@ -121,9 +121,9 @@ def read_fine_word(wf: np.ndarray, t: int, fine_bits: int) -> np.ndarray:
         w = (wf[:, t >> 2] >> (2 * (t & 3))) & 0x03030303
     else:
         raise ValueError(f"Unsupported fine_bits={fine_bits}")
-    return np.stack(
-        [(w >> (8 * k)) & 0xFF for k in range(4)], axis=-1
-    ).astype(np.float32)
+    return np.stack([(w >> (8 * k)) & 0xFF for k in range(4)], axis=-1).astype(
+        np.float32
+    )
 
 
 def encode_v4_sym_viterbi(
@@ -240,7 +240,11 @@ def encode_v4_sym_viterbi(
     dec_states = (
         base.read_circular_windows(words, n_steps, kS_c, L).numpy().astype(np.uint64)
     )
-    wf = pack_fine_words(fines, fine_bits) if (fine_bits > 0 and fines is not None) else None
+    wf = (
+        pack_fine_words(fines, fine_bits)
+        if (fine_bits > 0 and fines is not None)
+        else None
+    )
 
     out = np.empty((n_tiles, n_steps, 4), dtype=np.float32)
     direct = np.empty_like(out)
@@ -290,7 +294,12 @@ def verify_swar_identities_and_stats() -> None:
 
         # 2. u24_tri63_f1 for delta in {16, 24, 32}
         f1 = int(rng.integers(0, 16))
-        f1_w = (f1 & 1) | (((f1 >> 1) & 1) << 8) | (((f1 >> 2) & 1) << 16) | (((f1 >> 3) & 1) << 24)
+        f1_w = (
+            (f1 & 1)
+            | (((f1 >> 1) & 1) << 8)
+            | (((f1 >> 2) & 1) << 16)
+            | (((f1 >> 3) & 1) << 24)
+        )
         for delta, dmask in [(16, 0x10101010), (24, 0x18181818), (32, 0x20202020)]:
             sh = 5 if delta == 16 else (6 if delta == 32 else None)
             fine_term = (f1_w << sh) if sh is not None else ((f1_w << 5) + (f1_w << 4))
@@ -315,7 +324,12 @@ def verify_swar_identities_and_stats() -> None:
 
         # 4. u24_tri63_f2 (delta=8)
         f2 = int(rng.integers(0, 256))
-        f2_w = (f2 & 3) | (((f2 >> 2) & 3) << 8) | (((f2 >> 4) & 3) << 16) | (((f2 >> 6) & 3) << 24)
+        f2_w = (
+            (f2 & 3)
+            | (((f2 >> 2) & 3) << 8)
+            | (((f2 >> 4) & 3) << 16)
+            | (((f2 >> 6) & 3) << 24)
+        )
         q_f2 = to_i8(((p6 + (f2_w << 4) + 0x80808080) - (n6 + 0x18181818)) ^ 0x80808080)
         for k in range(4):
             pk = (a >> (8 * k + 2)) & 0x3F
@@ -376,12 +390,18 @@ def compute_conformance_digests() -> dict[str, dict[str, object]]:
     out: dict[str, dict[str, object]] = {}
     for name, fn, total_words, ks_c, fb, delta in specs:
         raw = bytes((37 * j + 11) & 0xFF for j in range(total_words * 4))
-        words = np.array(struct.unpack(f"<{total_words}I", raw), dtype=np.uint32)[None, :]
+        words = np.array(struct.unpack(f"<{total_words}I", raw), dtype=np.uint32)[
+            None, :
+        ]
         wc = (64 * ks_c + 31) // 32
         wf = words[:, wc:] if fb > 0 else None
-        states = base.read_circular_windows(
-            torch.from_numpy(words[:, :wc].view(np.int32)), 64, ks_c, 24
-        ).numpy().astype(np.uint64)
+        states = (
+            base.read_circular_windows(
+                torch.from_numpy(words[:, :wc].view(np.int32)), 64, ks_c, 24
+            )
+            .numpy()
+            .astype(np.uint64)
+        )
         vals = []
         sym_center = float((1 << fb) - 1) if fb > 0 else 0.0
         for t in range(64):
@@ -403,7 +423,9 @@ def compute_conformance_digests() -> dict[str, dict[str, object]]:
             "first_8": vals[:8],
             "sha256_16": digest,
         }
-        print(f"vector {name:22s}: bytes={total_words*4:3d} sha256[:16]={digest} first8={vals[:8]}")
+        print(
+            f"vector {name:22s}: bytes={total_words * 4:3d} sha256[:16]={digest} first8={vals[:8]}"
+        )
     return out
 
 
@@ -513,12 +535,54 @@ def main() -> None:
                     best_sqnr = so
                     best_d = d
         pilot_deltas[(cname, bpw)] = best_d
-        print(f"Pilot f=1 delta pick {cname}@{bpw:.1f}: delta={best_d:g} (SQNR={best_sqnr:.3f} dB)")
+        print(
+            f"Pilot f=1 delta pick {cname}@{bpw:.1f}: delta={best_d:g} (SQNR={best_sqnr:.3f} dB)"
+        )
 
-    run_cfg("u24_tri_f1", base._fn_u24_tri, 2.5, 6, 1, pilot_deltas[("u24_tri_f1", 2.5)], 10, 256, 32)
-    run_cfg("u24_tri_f1", base._fn_u24_tri, 3.0, 8, 1, pilot_deltas[("u24_tri_f1", 3.0)], 10, 256, 32)
-    run_cfg("u24_tri63_f1", _fn_u24_tri63, 2.5, 6, 1, pilot_deltas[("u24_tri63_f1", 2.5)], 11, 256, 32)
-    run_cfg("u24_tri63_f1", _fn_u24_tri63, 3.0, 8, 1, pilot_deltas[("u24_tri63_f1", 3.0)], 11, 256, 32)
+    run_cfg(
+        "u24_tri_f1",
+        base._fn_u24_tri,
+        2.5,
+        6,
+        1,
+        pilot_deltas[("u24_tri_f1", 2.5)],
+        10,
+        256,
+        32,
+    )
+    run_cfg(
+        "u24_tri_f1",
+        base._fn_u24_tri,
+        3.0,
+        8,
+        1,
+        pilot_deltas[("u24_tri_f1", 3.0)],
+        10,
+        256,
+        32,
+    )
+    run_cfg(
+        "u24_tri63_f1",
+        _fn_u24_tri63,
+        2.5,
+        6,
+        1,
+        pilot_deltas[("u24_tri63_f1", 2.5)],
+        11,
+        256,
+        32,
+    )
+    run_cfg(
+        "u24_tri63_f1",
+        _fn_u24_tri63,
+        3.0,
+        8,
+        1,
+        pilot_deltas[("u24_tri63_f1", 3.0)],
+        11,
+        256,
+        32,
+    )
 
     # 4. f=2 high-res u24_tri63_f2 (delta=8, [-87, +87], 12 VALU/4w) at 3.5 & 4.0 bpw
     run_cfg("u24_tri63_f2", _fn_u24_tri63, 3.5, 6, 2, 8.0, 12, 256, 32)
@@ -528,9 +592,15 @@ def main() -> None:
     beam_3bpw: list[dict[str, object]] = []
     for cname, fn in [("u24_tri", base._fn_u24_tri), ("u24_tri63", _fn_u24_tri63)]:
         sigma = estimate_std(fn, 0, 0.0, L=24)
-        best_g = next(
-            r.best_gain for r in rows if r.signal == "gaussian" and r.codec == cname and r.bpw == 3.0
-        ) if cname == "u24_tri63" else 1.15
+        best_g = (
+            next(
+                r.best_gain
+                for r in rows
+                if r.signal == "gaussian" and r.codec == cname and r.bpw == 3.0
+            )
+            if cname == "u24_tri63"
+            else 1.15
+        )
         for bw in (64, 256):
             t0 = time.time()
             q8, ok = encode_v4_sym_viterbi(x_g[:8], fn, 12, 0, 0.0, sigma / best_g, bw)
@@ -548,7 +618,9 @@ def main() -> None:
                     "elapsed_s": round(time.time() - t0, 2),
                 }
             )
-            print(f"[beam 3.0bpw] {cname:10s} B={bw:3d} n=8: SQNR={sf:.3f}/{so:.3f} dB ({time.time()-t0:.1f}s)")
+            print(
+                f"[beam 3.0bpw] {cname:10s} B={bw:3d} n=8: SQNR={sf:.3f}/{so:.3f} dB ({time.time() - t0:.1f}s)"
+            )
 
     conformance = compute_conformance_digests()
 

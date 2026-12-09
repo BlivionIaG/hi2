@@ -17,9 +17,9 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import torch
@@ -165,7 +165,9 @@ def pack_msb_stream(branches: torch.Tensor, kS: int) -> torch.Tensor:
     return torch.from_numpy(words.view(np.int32))
 
 
-def read_circular_windows(words_i32: torch.Tensor, n_steps: int, kS: int, L: int) -> torch.Tensor:
+def read_circular_windows(
+    words_i32: torch.Tensor, n_steps: int, kS: int, L: int
+) -> torch.Tensor:
     """Decode ``L``-bit circular MSB-first state windows matching FITQ §6.1."""
     words = words_i32.cpu().numpy().view(np.uint32)
     n_tiles = words.shape[0]
@@ -208,12 +210,7 @@ def _build_exlr8_mul1_table(e4m3: bool) -> torch.Tensor:
     """Build exact 65536-entry EXLR8 mul1 lookup table."""
     s = np.arange(65536, dtype=np.uint64)
     x = (s * EXLR8_MUL1_MUL) & 0xFFFFFFFF
-    sb = (
-        (x & 0xFF)
-        + ((x >> 8) & 0xFF)
-        + ((x >> 16) & 0xFF)
-        + ((x >> 24) & 0xFF)
-    )
+    sb = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)
     if not e4m3:
         return torch.from_numpy((sb.astype(np.int32) - 510).astype(np.float32))
     c_f16 = torch.tensor(
@@ -477,28 +474,80 @@ def build_v4_codecs() -> list[SWARCodec]:
     return [
         # FITQ v1 SyAv & Q2 baselines
         # SyAv decode: 1 v_mul_lo_u32 (4 cycles) + 1 v_and_b32 (1) + 1 v_lshl_add_u32 (*17->1) + 1 add (1) + 1 xor (1) = 8 cycles/4w
-        SWARCodec("fitq_syav", "FITQ v1", 2.0, 32, 8, 0, 0.0, 0.0, 8, True, _fn_fitq_syav),
-        SWARCodec("fitq_syav", "FITQ v1", 2.5, 32, 10, 0, 0.0, 0.0, 8, True, _fn_fitq_syav),
-        SWARCodec("fitq_syav", "FITQ v1", 3.0, 32, 12, 0, 0.0, 0.0, 8, True, _fn_fitq_syav),
+        SWARCodec(
+            "fitq_syav", "FITQ v1", 2.0, 32, 8, 0, 0.0, 0.0, 8, True, _fn_fitq_syav
+        ),
+        SWARCodec(
+            "fitq_syav", "FITQ v1", 2.5, 32, 10, 0, 0.0, 0.0, 8, True, _fn_fitq_syav
+        ),
+        SWARCodec(
+            "fitq_syav", "FITQ v1", 3.0, 32, 12, 0, 0.0, 0.0, 8, True, _fn_fitq_syav
+        ),
         # FITQ Q2 t3p5: 1 v_mul_lo_u32 (4) + shift/and/add (4) + fine shift/mask + scale add (3) = 11 cycles/4w, q in 0..42 (no XOR)
-        SWARCodec("fitq_q2", "FITQ v1", 3.5, 24, 6, 2, 4.0, 21.0, 11, True, _fn_fitq_q2),
+        SWARCodec(
+            "fitq_q2", "FITQ v1", 3.5, 24, 6, 2, 4.0, 21.0, 11, True, _fn_fitq_q2
+        ),
         # RDNA2 u24 SyAv (1x __mul24, needs a_sum): 1 __mul24 (1) + 4 ALU (4) = 5 cycles/4w
-        SWARCodec("u24_syav", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 5, True, _fn_u24_syav),
-        SWARCodec("u24_syav", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 5, True, _fn_u24_syav),
-        SWARCodec("u24_syav", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 5, True, _fn_u24_syav),
+        SWARCodec(
+            "u24_syav", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 5, True, _fn_u24_syav
+        ),
+        SWARCodec(
+            "u24_syav", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 5, True, _fn_u24_syav
+        ),
+        SWARCodec(
+            "u24_syav", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 5, True, _fn_u24_syav
+        ),
         # RDNA2 u24_tri (1x __mul24, exact 0-mean signed int8 [-15,+15], 0 a_sum): 1 __mul24 + shift/and/or/sub/xor (~7 cycles/4w)
-        SWARCodec("u24_tri", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 7, False, _fn_u24_tri),
-        SWARCodec("u24_tri", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 7, False, _fn_u24_tri),
-        SWARCodec("u24_tri", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 7, False, _fn_u24_tri),
+        SWARCodec(
+            "u24_tri", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 7, False, _fn_u24_tri
+        ),
+        SWARCodec(
+            "u24_tri", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 7, False, _fn_u24_tri
+        ),
+        SWARCodec(
+            "u24_tri", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 7, False, _fn_u24_tri
+        ),
         # RDNA2 u24_ih4 (2x __mul24, exact 0-mean signed int8 [-30,+30], 0 a_sum): ~12 cycles/4w
-        SWARCodec("u24_ih4", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 12, False, _fn_u24_ih4),
-        SWARCodec("u24_ih4", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 12, False, _fn_u24_ih4),
-        SWARCodec("u24_ih4", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 12, False, _fn_u24_ih4),
+        SWARCodec(
+            "u24_ih4", "RDNA2 u24", 2.0, 24, 8, 0, 0.0, 0.0, 12, False, _fn_u24_ih4
+        ),
+        SWARCodec(
+            "u24_ih4", "RDNA2 u24", 2.5, 24, 10, 0, 0.0, 0.0, 12, False, _fn_u24_ih4
+        ),
+        SWARCodec(
+            "u24_ih4", "RDNA2 u24", 3.0, 24, 12, 0, 0.0, 0.0, 12, False, _fn_u24_ih4
+        ),
         # Exact L=16 u24_ih4 ablation (256 states at 2.0 bpw!)
-        SWARCodec("u24_ih4_L16", "RDNA2 u24", 2.0, 16, 8, 0, 0.0, 0.0, 12, False, _fn_u24_ih4),
+        SWARCodec(
+            "u24_ih4_L16", "RDNA2 u24", 2.0, 16, 8, 0, 0.0, 0.0, 12, False, _fn_u24_ih4
+        ),
         # RDNA2 u24_q2_zmean split-trellis (1x __mul24, L=24, f=2, q_s in [-21,+21], 0 a_sum): 11 cycles/4w
-        SWARCodec("u24_q2_zmean", "RDNA2 u24", 3.5, 24, 6, 2, 4.0, 21.0, 11, False, _fn_u24_q2_coarse),
-        SWARCodec("u24_q2_zmean", "RDNA2 u24", 4.0, 24, 8, 2, 4.0, 21.0, 11, False, _fn_u24_q2_coarse),
+        SWARCodec(
+            "u24_q2_zmean",
+            "RDNA2 u24",
+            3.5,
+            24,
+            6,
+            2,
+            4.0,
+            21.0,
+            11,
+            False,
+            _fn_u24_q2_coarse,
+        ),
+        SWARCodec(
+            "u24_q2_zmean",
+            "RDNA2 u24",
+            4.0,
+            24,
+            8,
+            2,
+            4.0,
+            21.0,
+            11,
+            False,
+            _fn_u24_q2_coarse,
+        ),
         # RDNA2 u24_ih4_split (2x __mul24, L=24, f=2, delta=4 -> [-42,+42], 0 a_sum): 16 cycles/4w
         SWARCodec(
             "u24_ih4_split",
@@ -737,7 +786,9 @@ def encode_v4_beam_viterbi(
 
     # Backtrack surviving branch symbols and fine codes.
     branches = np.empty((n_tiles, n_steps), dtype=np.int64)
-    fines = np.empty((n_tiles, n_steps, 4), dtype=np.int64) if codec.fine_bits > 0 else None
+    fines = (
+        np.empty((n_tiles, n_steps, 4), dtype=np.int64) if codec.fine_bits > 0 else None
+    )
     cur_slot = np.zeros(n_tiles, dtype=np.int64)
     for t in range(n_steps - 1, -1, -1):
         for i in range(n_tiles):
@@ -749,7 +800,9 @@ def encode_v4_beam_viterbi(
 
     # Pack coarse branches into circular MSB-first bitstream and verify roundtrip decode.
     words = pack_msb_stream(torch.from_numpy(branches), kS_c)
-    decoded_states = read_circular_windows(words, n_steps, kS_c, L).numpy().astype(np.uint64)
+    decoded_states = (
+        read_circular_windows(words, n_steps, kS_c, L).numpy().astype(np.uint64)
+    )
 
     out = np.empty((n_tiles, n_steps, 4), dtype=np.float32)
     for t in range(n_steps):
@@ -774,7 +827,9 @@ def encode_v4_beam_viterbi(
             if codec.fine_symmetric:
                 direct_out[:, t, :] = c_dir + codec.fine_delta * (2.0 * f_t - 3.0)
             else:
-                direct_out[:, t, :] = c_dir + codec.fine_delta * f_t - codec.center_offset
+                direct_out[:, t, :] = (
+                    c_dir + codec.fine_delta * f_t - codec.center_offset
+                )
         else:
             direct_out[:, t, :] = c_dir
         st = w & state_mask
@@ -794,10 +849,14 @@ def eval_hi2_v5_scalar(
     """Evaluate HI2 v5.0 gauss_lm_i8 scalar quantizer (2.0, 2.5, 3.0, 3.5, 4.0 bpw)."""
     sig_power = float((x * x).mean().item())
 
-    def _quant_tile_half(xh: torch.Tensor, levels_i8: torch.Tensor, step_g: float) -> torch.Tensor:
+    def _quant_tile_half(
+        xh: torch.Tensor, levels_i8: torch.Tensor, step_g: float
+    ) -> torch.Tensor:
         lv = levels_i8.to(torch.float32)
         lv_norm = lv / lv.std(unbiased=False)
-        idx = torch.argmin((xh.unsqueeze(-1) / step_g - lv_norm.view(1, 1, -1)) ** 2, dim=-1)
+        idx = torch.argmin(
+            (xh.unsqueeze(-1) / step_g - lv_norm.view(1, 1, -1)) ** 2, dim=-1
+        )
         return lv_norm[idx]
 
     def _encode_all(xh: torch.Tensor, gain: float) -> torch.Tensor:
@@ -933,9 +992,7 @@ def main() -> None:
 
     # 3. FITQ & RDNA2 u24 V=4 codecs
     v4_codecs = build_v4_codecs()
-    codec_stats = {
-        (c.name, c.bpw): c.estimate_mean_std() for c in v4_codecs
-    }
+    codec_stats = {(c.name, c.bpw): c.estimate_mean_std() for c in v4_codecs}
 
     for c in v4_codecs:
         _, sigma_c = codec_stats[(c.name, c.bpw)]
@@ -964,7 +1021,10 @@ def main() -> None:
                 cand_gains = list(GAIN_GRID)
             else:
                 gi = GAIN_GRID.index(gauss_best_g)
-                cand_gains = [GAIN_GRID[k] for k in range(max(0, gi - 1), min(len(GAIN_GRID), gi + 2))]
+                cand_gains = [
+                    GAIN_GRID[k]
+                    for k in range(max(0, gi - 1), min(len(GAIN_GRID), gi + 2))
+                ]
             best_g = cand_gains[0]
             best_mse = float("inf")
             for g in cand_gains:
@@ -1000,7 +1060,7 @@ def main() -> None:
             )
             print(
                 f"[{sig_name:15s}] {c.name:14s} @{c.bpw:.1f}bpw "
-                f"SQNR(fix/opt)={sf:.2f}/{so:.2f} dB (g={best_g:.2f}, B={beam_w}, n={nt}, {time.time()-t0:.1f}s)"
+                f"SQNR(fix/opt)={sf:.2f}/{so:.2f} dB (g={best_g:.2f}, B={beam_w}, n={nt}, {time.time() - t0:.1f}s)"
             )
 
     # 4. Beam width convergence ablation on fitq_syav & u24_ih4 @ 2.0 bpw (gaussian)
@@ -1010,7 +1070,9 @@ def main() -> None:
         _, sigma_c = codec_stats[(c.name, c.bpw)]
         x = signals["gaussian"][:16]
         best_row = next(
-            r for r in rows if r.signal == "gaussian" and r.codec == cname and r.bpw == 2.0
+            r
+            for r in rows
+            if r.signal == "gaussian" and r.codec == cname and r.bpw == 2.0
         )
         for bw in (64, 128, 256):
             q_all, ok = encode_v4_beam_viterbi(x, c, sigma_c / best_row.best_gain, bw)
@@ -1036,9 +1098,14 @@ def main() -> None:
     print(f"\nSaved {len(rows)} benchmark rows -> {RESULTS_JSON}")
 
     print("\n=== SUMMARY (gaussian) ===")
-    print(f"{'bpw':>4} | {'codec':<16} | {'family':<15} | {'SQNR_fix':>8} | {'SQNR_opt':>8} | {'VALU/4w':>7} | {'a_sum':>5}")
+    print(
+        f"{'bpw':>4} | {'codec':<16} | {'family':<15} | {'SQNR_fix':>8} | {'SQNR_opt':>8} | {'VALU/4w':>7} | {'a_sum':>5}"
+    )
     print("-" * 78)
-    for r in sorted([r for r in rows if r.signal == "gaussian"], key=lambda z: (z.bpw, -z.sqnr_tile_opt_db)):
+    for r in sorted(
+        [r for r in rows if r.signal == "gaussian"],
+        key=lambda z: (z.bpw, -z.sqnr_tile_opt_db),
+    ):
         print(
             f"{r.bpw:4.1f} | {r.codec:<16} | {r.family:<15} | {r.sqnr_fixed_gain_db:8.3f} | "
             f"{r.sqnr_tile_opt_db:8.3f} | {r.rdna2_valu_per_4w:7d} | {str(r.needs_asum):>5}"

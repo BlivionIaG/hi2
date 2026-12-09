@@ -41,13 +41,55 @@ DEFAULT_CB3_B = (-21, -11, -5, -1, 1, 5, 11, 21)
 
 # Modes 1..10 specs: std and default gain
 PARTB_MODE_SPECS: dict[int, dict[str, object]] = {
-    1: {"name": "u24_tri_k2", "bpw": 2.0, "default_g": 1.00, "delta": 0, "is_p3": False},
-    3: {"name": "u24_tri_f1_k3", "bpw": 3.0, "default_g": 1.15, "delta": 6, "is_p3": False},
-    4: {"name": "u24_ih4s_k3p5", "bpw": 3.5, "default_g": 1.10, "delta": 4, "is_p3": False},
-    7: {"name": "u24_tri_f1_k3_d3", "bpw": 3.0, "default_g": 1.15, "delta": 3, "is_p3": False},
-    8: {"name": "u24_tri_f1_k2p5_d6", "bpw": 2.5, "default_g": 1.15, "delta": 6, "is_p3": False},
-    9: {"name": "u24_p3sum_k2", "bpw": 2.0, "default_g": 1.05, "delta": 0, "is_p3": True},
-    10: {"name": "u24_p3sum_k3", "bpw": 3.0, "default_g": 1.15, "delta": 20, "is_p3": True},
+    1: {
+        "name": "u24_tri_k2",
+        "bpw": 2.0,
+        "default_g": 1.00,
+        "delta": 0,
+        "is_p3": False,
+    },
+    3: {
+        "name": "u24_tri_f1_k3",
+        "bpw": 3.0,
+        "default_g": 1.15,
+        "delta": 6,
+        "is_p3": False,
+    },
+    4: {
+        "name": "u24_ih4s_k3p5",
+        "bpw": 3.5,
+        "default_g": 1.10,
+        "delta": 4,
+        "is_p3": False,
+    },
+    7: {
+        "name": "u24_tri_f1_k3_d3",
+        "bpw": 3.0,
+        "default_g": 1.15,
+        "delta": 3,
+        "is_p3": False,
+    },
+    8: {
+        "name": "u24_tri_f1_k2p5_d6",
+        "bpw": 2.5,
+        "default_g": 1.15,
+        "delta": 6,
+        "is_p3": False,
+    },
+    9: {
+        "name": "u24_p3sum_k2",
+        "bpw": 2.0,
+        "default_g": 1.05,
+        "delta": 0,
+        "is_p3": True,
+    },
+    10: {
+        "name": "u24_p3sum_k3",
+        "bpw": 3.0,
+        "default_g": 1.15,
+        "delta": 20,
+        "is_p3": True,
+    },
 }
 
 
@@ -65,7 +107,9 @@ def load_hip_lib_partb() -> ctypes.CDLL:
     return lib
 
 
-def build_h_blk(size: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+def build_h_blk(
+    size: int, device: torch.device, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
     h = torch.tensor([[1.0]], dtype=torch.float64)
     steps = int(round(math.log2(size)))
     for _ in range(steps):
@@ -119,7 +163,10 @@ def estimate_partb_mode_stds() -> dict[int, float]:
 
 
 def rot_right_blk(
-    x: torch.Tensor, signs: torch.Tensor, h_blk: torch.Tensor, perm: torch.Tensor | None = None
+    x: torch.Tensor,
+    signs: torch.Tensor,
+    h_blk: torch.Tensor,
+    perm: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply optional permutation + signs + blockwise Hadamard along last dim."""
     xp = x[..., perm] if perm is not None else x
@@ -130,16 +177,24 @@ def rot_right_blk(
 
 
 def unrot_right_blk(
-    x_rot: torch.Tensor, signs: torch.Tensor, h_blk: torch.Tensor, inv_perm: torch.Tensor | None = None
+    x_rot: torch.Tensor,
+    signs: torch.Tensor,
+    h_blk: torch.Tensor,
+    inv_perm: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Invert rot_right_blk on input-axis vectors/matrices."""
     *prefix, K = x_rot.shape
     blk = h_blk.shape[0]
-    xr = torch.matmul(x_rot.reshape(*prefix, K // blk, blk), h_blk).reshape(*prefix, K) * signs
+    xr = (
+        torch.matmul(x_rot.reshape(*prefix, K // blk, blk), h_blk).reshape(*prefix, K)
+        * signs
+    )
     return xr[..., inv_perm] if inv_perm is not None else xr
 
 
-def zigzag_perm_from_norms(col_norms: torch.Tensor, rot_in: int) -> tuple[torch.Tensor, torch.Tensor]:
+def zigzag_perm_from_norms(
+    col_norms: torch.Tensor, rot_in: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     """DuQuant-style zigzag permutation sorting channels across FWHT blocks."""
     K = col_norms.shape[0]
     n_blk = K // rot_in
@@ -149,7 +204,9 @@ def zigzag_perm_from_norms(col_norms: torch.Tensor, rot_in: int) -> tuple[torch.
         q, r = divmod(i, n_blk)
         b = r if (q % 2 == 0) else (n_blk - 1 - r)
         buckets[b].append(idx)
-    perm = torch.tensor([x for b in buckets for x in b], dtype=torch.long, device=col_norms.device)
+    perm = torch.tensor(
+        [x for b in buckets for x in b], dtype=torch.long, device=col_norms.device
+    )
     inv_perm = torch.argsort(perm)
     return perm, inv_perm
 
@@ -193,7 +250,9 @@ class RFSActPertokFn(torch.autograd.Function):
         # Straight-through / RFS gradient wrt x_rot
         grad_x = grad_out * g
         # Gradient wrt clip_ratio through residual clipping shift (approx via q/127)
-        grad_cr = (grad_out * (zc_bf16.to(grad_out.dtype) * (amax / 127.0) * (1.0 - g))).sum()
+        grad_cr = (
+            grad_out * (zc_bf16.to(grad_out.dtype) * (amax / 127.0) * (1.0 - g))
+        ).sum()
         return grad_x, grad_cr.view_as(amax.new_empty(1)).squeeze(), None
 
 
@@ -259,8 +318,12 @@ class QuantizedLinearPartB(nn.Module):
     ) -> None:
         super().__init__()
         self.register_buffer("q_i8", q_i8.contiguous(), persistent=False)
-        self.row_scale = nn.Parameter(row_scale.to(torch.float32).clone(), requires_grad=False)
-        self.scale_mult = nn.Parameter(torch.ones_like(self.row_scale), requires_grad=False)
+        self.row_scale = nn.Parameter(
+            row_scale.to(torch.float32).clone(), requires_grad=False
+        )
+        self.scale_mult = nn.Parameter(
+            torch.ones_like(self.row_scale), requires_grad=False
+        )
         self.register_buffer("d_in", d_in, persistent=False)
         self.d_out = d_out
         self.h_in = h_in
@@ -272,9 +335,13 @@ class QuantizedLinearPartB(nn.Module):
         self.rfs_a = rfs_a
         self.a8_pertok = True
 
-        suh_init = suh.to(torch.float32).clone() if suh is not None else torch.ones_like(d_in)
+        suh_init = (
+            suh.to(torch.float32).clone() if suh is not None else torch.ones_like(d_in)
+        )
         self.suh = nn.Parameter(suh_init, requires_grad=False)
-        self.clip_ratio = nn.Parameter(torch.tensor(1.0, dtype=torch.float32), requires_grad=False)
+        self.clip_ratio = nn.Parameter(
+            torch.tensor(1.0, dtype=torch.float32), requires_grad=False
+        )
 
         if idx6_u8 is not None:
             self.register_buffer("idx6_u8", idx6_u8.contiguous(), persistent=False)
@@ -284,11 +351,15 @@ class QuantizedLinearPartB(nn.Module):
                 self.f1_s_i8 = None
             self.p3_delta = float(p3_delta)
             self.cb3_a_pos = nn.Parameter(
-                torch.tensor(DEFAULT_CB3_A[4:], dtype=torch.float32, device=q_i8.device),
+                torch.tensor(
+                    DEFAULT_CB3_A[4:], dtype=torch.float32, device=q_i8.device
+                ),
                 requires_grad=False,
             )
             self.cb3_b_pos = nn.Parameter(
-                torch.tensor(DEFAULT_CB3_B[4:], dtype=torch.float32, device=q_i8.device),
+                torch.tensor(
+                    DEFAULT_CB3_B[4:], dtype=torch.float32, device=q_i8.device
+                ),
                 requires_grad=False,
             )
         else:
@@ -331,7 +402,10 @@ class QuantizedLinearPartB(nn.Module):
                 w_rot = base.unrot_out_128(w_rot.T, self.d_out, self.h_out).T
             if self.outer_svh:
                 w_rot = w_rot * eff_scale[:, None]
-            w_eff = unrot_right_blk(w_rot, self.d_in, self.h_in, self.inv_perm) * self.suh[None, :]
+            w_eff = (
+                unrot_right_blk(w_rot, self.d_in, self.h_in, self.inv_perm)
+                * self.suh[None, :]
+            )
             self._eval_w_bf16 = w_eff.to(torch.bfloat16)
 
     def clear_eval_cache(self) -> None:
@@ -346,12 +420,25 @@ class QuantizedLinearPartB(nn.Module):
         xf = x.to(torch.float32) * self.suh
         x_rot = rot_right_blk(xf, self.d_in, self.h_in, self.perm)
 
-        if self.idx6_u8 is not None and self.cb3_a_pos is not None and self.cb3_b_pos is not None and self._q_i8_bf16 is None:
+        if (
+            self.idx6_u8 is not None
+            and self.cb3_a_pos is not None
+            and self.cb3_b_pos is not None
+            and self._q_i8_bf16 is None
+        ):
             w_bf16 = LookupTable64U8Fn.apply(
-                self.cb3_a_pos, self.cb3_b_pos, self.idx6_u8, self.f1_s_i8, self.p3_delta
+                self.cb3_a_pos,
+                self.cb3_b_pos,
+                self.idx6_u8,
+                self.f1_s_i8,
+                self.p3_delta,
             )
         else:
-            w_bf16 = self._q_i8_bf16 if self._q_i8_bf16 is not None else self.q_i8.to(torch.bfloat16)
+            w_bf16 = (
+                self._q_i8_bf16
+                if self._q_i8_bf16 is not None
+                else self.q_i8.to(torch.bfloat16)
+            )
 
         if self.a8_pertok:
             if torch.is_grad_enabled():
@@ -385,7 +472,9 @@ class QuantizedLinearPartB(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def apply_magr_l_inf(W_rot: torch.Tensor, H_rot_f32: torch.Tensor, steps: int = 25) -> torch.Tensor:
+def apply_magr_l_inf(
+    W_rot: torch.Tensor, H_rot_f32: torch.Tensor, steps: int = 25
+) -> torch.Tensor:
     """MagR l_inf proximal weight magnitude smoothing in low-curvature Hessian directions."""
     R, K = W_rot.shape
     h_mean = H_rot_f32.diag().mean().clamp(min=1e-6)
@@ -485,18 +574,24 @@ def solve_partb_v6_ldlq(
         W_target = apply_magr_l_inf(W_target, H_q_rot_64.to(torch.float32), steps=25)
 
     # 5-point warm g_scale probe on up to 512 tiles of block 0
-    row_std = torch.ones_like(svh_init) if outer_svh else W_target.std(dim=1).clamp(min=1e-6)
+    row_std = (
+        torch.ones_like(svh_init) if outer_svh else W_target.std(dim=1).clamp(min=1e-6)
+    )
     g_prior = float(PARTB_MODE_SPECS[mode_id]["default_g"])
     cand_g = [g_prior * f for f in (0.85, 0.93, 1.00, 1.07, 1.15)]
     n_probe = min(R // 16, 32)
-    probe_w = (W_target[: n_probe * 16, :16] / row_std[: n_probe * 16, None]).reshape(n_probe, 256)
+    probe_w = (W_target[: n_probe * 16, :16] / row_std[: n_probe * 16, None]).reshape(
+        n_probe, 256
+    )
     best_g = g_prior
     best_mse = float("inf")
     q_buf = torch.empty((n_probe, 256), dtype=torch.int8, device=device)
     stream = torch.cuda.current_stream().cuda_stream
     for g in cand_g:
         tgt = (probe_w * (sigma_c / g)).contiguous()
-        rc = lib.hi2v6_viterbi_encode(mode_id, tgt.data_ptr(), q_buf.data_ptr(), None, n_probe, stream)
+        rc = lib.hi2v6_viterbi_encode(
+            mode_id, tgt.data_ptr(), q_buf.data_ptr(), None, n_probe, stream
+        )
         assert rc == 0
         recon = q_buf.to(torch.float32) * (g / sigma_c)
         mse = float(((probe_w - recon) ** 2).mean().item())
@@ -509,27 +604,56 @@ def solve_partb_v6_ldlq(
     Q_i8 = torch.empty((R, K), dtype=torch.int8, device=device)
     n_row_tiles = R // 16
     tile_q = torch.empty((n_row_tiles, 256), dtype=torch.int8, device=device)
-    idx6_full = torch.empty((R, K), dtype=torch.uint8, device=device) if keep_p3_idx else None
+    idx6_full = (
+        torch.empty((R, K), dtype=torch.uint8, device=device) if keep_p3_idx else None
+    )
     is_f1 = mode_id == 10
-    f1_full = torch.empty((R, K), dtype=torch.int8, device=device) if (keep_p3_idx and is_f1) else None
-    n_words_tile = 24 if mode_id in (3, 7, 10) else (28 if mode_id == 4 else (20 if mode_id == 8 else 16))
-    tile_w = torch.empty((n_row_tiles, n_words_tile), dtype=torch.int32, device=device) if keep_p3_idx else None
-    tile_i6 = torch.empty((n_row_tiles, 256), dtype=torch.uint8, device=device) if keep_p3_idx else None
-    tile_f1 = torch.empty((n_row_tiles, 256), dtype=torch.int8, device=device) if (keep_p3_idx and is_f1) else None
+    f1_full = (
+        torch.empty((R, K), dtype=torch.int8, device=device)
+        if (keep_p3_idx and is_f1)
+        else None
+    )
+    n_words_tile = (
+        24
+        if mode_id in (3, 7, 10)
+        else (28 if mode_id == 4 else (20 if mode_id == 8 else 16))
+    )
+    tile_w = (
+        torch.empty((n_row_tiles, n_words_tile), dtype=torch.int32, device=device)
+        if keep_p3_idx
+        else None
+    )
+    tile_i6 = (
+        torch.empty((n_row_tiles, 256), dtype=torch.uint8, device=device)
+        if keep_p3_idx
+        else None
+    )
+    tile_f1 = (
+        torch.empty((n_row_tiles, 256), dtype=torch.int8, device=device)
+        if (keep_p3_idx and is_f1)
+        else None
+    )
 
     for g0 in range(0, K, 16):
         g1 = g0 + 16
         w_slab = W_work[:, g0:g1]
         tgt = (w_slab / inner_scale[:, None]).reshape(n_row_tiles, 256).contiguous()
         w_ptr = tile_w.data_ptr() if tile_w is not None else None
-        rc = lib.hi2v6_viterbi_encode(mode_id, tgt.data_ptr(), tile_q.data_ptr(), w_ptr, n_row_tiles, stream)
+        rc = lib.hi2v6_viterbi_encode(
+            mode_id, tgt.data_ptr(), tile_q.data_ptr(), w_ptr, n_row_tiles, stream
+        )
         assert rc == 0
         q_slab = tile_q.reshape(R, 16)
         Q_i8[:, g0:g1] = q_slab
         if idx6_full is not None and tile_w is not None and tile_i6 is not None:
             f1_ptr = tile_f1.data_ptr() if tile_f1 is not None else None
             rc2 = lib.hi2v6_decode_p3_idx6(
-                mode_id, tile_w.data_ptr(), tile_i6.data_ptr(), f1_ptr, n_row_tiles, stream
+                mode_id,
+                tile_w.data_ptr(),
+                tile_i6.data_ptr(),
+                f1_ptr,
+                n_row_tiles,
+                stream,
             )
             assert rc2 == 0
             idx6_full[:, g0:g1] = tile_i6.reshape(R, 16)
@@ -553,7 +677,7 @@ def solve_partb_v6_ldlq(
         else:
             A_unrot = q_float
         AH = A_unrot @ H_f32
-        B_tgt = (W_in_rot / svh_init[:, None])
+        B_tgt = W_in_rot / svh_init[:, None]
         num = (AH * B_tgt).sum(dim=1)
         den = (AH * A_unrot).sum(dim=1).clamp(min=1e-12)
         alpha = torch.clamp(num / den, 0.5, 2.0)
@@ -583,7 +707,9 @@ def load_disjoint_qad_seqs(tok, n_seqs: int = 256, seq_len: int = 512) -> torch.
                 obj = json.loads(line)
                 chat_texts.append("\n".join(m["content"] for m in obj["messages"]))
     code_prose_text = Path(CALIB_QAD_TXT).read_text(errors="ignore")
-    code_chunks = [code_prose_text[i : i + 4096] for i in range(0, len(code_prose_text), 4096)]
+    code_chunks = [
+        code_prose_text[i : i + 4096] for i in range(0, len(code_prose_text), 4096)
+    ]
 
     def pack_half(texts: list[str], target_seqs: int) -> torch.Tensor:
         buf: list[int] = []
@@ -593,7 +719,9 @@ def load_disjoint_qad_seqs(tok, n_seqs: int = 256, seq_len: int = 512) -> torch.
             buf.append(eos)
             if len(buf) >= target_seqs * seq_len:
                 break
-        return torch.tensor(buf[: target_seqs * seq_len], dtype=torch.long).reshape(target_seqs, seq_len)
+        return torch.tensor(buf[: target_seqs * seq_len], dtype=torch.long).reshape(
+            target_seqs, seq_len
+        )
 
     half = n_seqs // 2
     a = pack_half(chat_texts, half)
@@ -613,25 +741,135 @@ def load_disjoint_qad_seqs(tok, n_seqs: int = 256, seq_len: int = 512) -> torch.
 def get_partb_flags(arm_name: str) -> dict[str, object]:
     """Decode cumulative ablation flags and codec assignment."""
     if arm_name == "b0_2p0_base_a8":
-        return {"outer_svh": False, "gptaq": False, "sink_smooth": False, "rot_in": 128, "zigzag": False, "magr": False, "p3": False, "qad": False, "plan": "2.0", "eval_a16": True}
+        return {
+            "outer_svh": False,
+            "gptaq": False,
+            "sink_smooth": False,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": False,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": True,
+        }
     if arm_name == "b1_2p0_outer_svh":
-        return {"outer_svh": True, "gptaq": False, "sink_smooth": False, "rot_in": 128, "zigzag": False, "magr": False, "p3": False, "qad": False, "plan": "2.0", "eval_a16": False}
+        return {
+            "outer_svh": True,
+            "gptaq": False,
+            "sink_smooth": False,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": False,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": False,
+        }
     if arm_name == "b2_2p0_gptaq_a8":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": False, "rot_in": 128, "zigzag": False, "magr": False, "p3": False, "qad": False, "plan": "2.0", "eval_a16": False}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": False,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": False,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": False,
+        }
     if arm_name == "b3_2p0_sink_revsmooth":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": False, "qad": False, "plan": "2.0", "eval_a16": False}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": False,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": False,
+        }
     if arm_name == "b4_2p0_rot256_magr":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 256, "zigzag": True, "magr": True, "p3": False, "qad": False, "plan": "2.0", "eval_a16": False}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 256,
+            "zigzag": True,
+            "magr": True,
+            "p3": False,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": False,
+        }
     if arm_name == "b5_2p0_p3sum":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": True, "qad": False, "plan": "2.0", "eval_a16": False}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": True,
+            "qad": False,
+            "plan": "2.0",
+            "eval_a16": False,
+        }
     if arm_name == "b6_2p0_p3sum_qad_a8":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": True, "qad": True, "plan": "2.0", "eval_a16": True}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": True,
+            "qad": True,
+            "plan": "2.0",
+            "eval_a16": True,
+        }
     if arm_name == "b7_2p0_tri_qad_a8":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": False, "qad": True, "plan": "2.0", "eval_a16": True}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": False,
+            "qad": True,
+            "plan": "2.0",
+            "eval_a16": True,
+        }
     if arm_name == "b8_2p44_mixed_partb_qad_a8":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": True, "qad": True, "plan": "mixed_2.5", "eval_a16": True}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": True,
+            "qad": True,
+            "plan": "mixed_2.5",
+            "eval_a16": True,
+        }
     if arm_name == "b9_3p0_p3sum_partb_qad_a8":
-        return {"outer_svh": True, "gptaq": True, "sink_smooth": True, "rot_in": 128, "zigzag": False, "magr": False, "p3": True, "qad": True, "plan": "3.0", "eval_a16": True}
+        return {
+            "outer_svh": True,
+            "gptaq": True,
+            "sink_smooth": True,
+            "rot_in": 128,
+            "zigzag": False,
+            "magr": False,
+            "p3": True,
+            "qad": True,
+            "plan": "3.0",
+            "eval_a16": True,
+        }
     raise ValueError(f"Unknown Part B arm {arm_name}")
 
 
@@ -771,6 +1009,7 @@ def run_partb_arm(
                     e = xf.pow(2).sum(dim=0).to(torch.float64)
                     rms_acc[gk] = e if gk not in rms_acc else (rms_acc[gk] + e)
                     tok_acc[gk] = tok_acc.get(gk, 0) + xf.shape[0]
+
             return _hk
 
         hooks = []
@@ -780,12 +1019,16 @@ def run_partb_arm(
             if gk not in seen_q:
                 seen_q.add(gk)
                 hooks.append(
-                    mod.register_forward_hook(make_cap_hook(gk, x_q_buf, x_rms_acc, tok_count_acc))
+                    mod.register_forward_hook(
+                        make_cap_hook(gk, x_q_buf, x_rms_acc, tok_count_acc)
+                    )
                 )
         with torch.no_grad():
             for b_i in range(n_cal_batches):
                 sl = slice(b_i * bs_cal, (b_i + 1) * bs_cal)
-                _ = base._layer_forward_lfm3(layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask)
+                _ = base._layer_forward_lfm3(
+                    layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask
+                )
         for hk in hooks:
             hk.remove()
 
@@ -797,7 +1040,11 @@ def run_partb_arm(
                 gk = group_map[pname]
                 if gk not in seen_c:
                     seen_c.add(gk)
-                    hooks_c.append(mod.register_forward_hook(make_cap_hook(gk, x_c_buf, None, None)))
+                    hooks_c.append(
+                        mod.register_forward_hook(
+                            make_cap_hook(gk, x_c_buf, None, None)
+                        )
+                    )
             with torch.no_grad():
                 for b_i in range(n_cal_batches):
                     sl = slice(b_i * bs_cal, (b_i + 1) * bs_cal)
@@ -823,19 +1070,39 @@ def run_partb_arm(
                 perm = None
                 inv_perm = None
                 if use_sink_smooth:
-                    w_rms = mod.weight.detach().float().pow(2).mean(dim=0).sqrt().clamp(min=1e-6)
-                    x_rms = (x_rms_acc[gk] / max(tok_count_acc[gk], 1)).sqrt().float().clamp(min=1e-6)
+                    w_rms = (
+                        mod.weight.detach()
+                        .float()
+                        .pow(2)
+                        .mean(dim=0)
+                        .sqrt()
+                        .clamp(min=1e-6)
+                    )
+                    x_rms = (
+                        (x_rms_acc[gk] / max(tok_count_acc[gk], 1))
+                        .sqrt()
+                        .float()
+                        .clamp(min=1e-6)
+                    )
                     suh = ((w_rms / x_rms) ** 0.25).clamp(0.5, 2.0)
                     if use_zigzag:
                         scaled_e = x_rms * suh
                         perm, inv_perm = zigzag_perm_from_norms(scaled_e, rot_in)
 
                 # Compute exact A8-quantized rotated Hessian H_rot_64 & clean cross-cov G_rot_64
-                H_acc = torch.zeros((K_in, K_in), dtype=torch.float64, device=d_i.device)
-                G_acc = torch.zeros((K_in, K_in), dtype=torch.float64, device=d_i.device) if use_gptaq else None
+                H_acc = torch.zeros(
+                    (K_in, K_in), dtype=torch.float64, device=d_i.device
+                )
+                G_acc = (
+                    torch.zeros((K_in, K_in), dtype=torch.float64, device=d_i.device)
+                    if use_gptaq
+                    else None
+                )
                 # Estimate median token norm across first batch for sink clamping
                 x0 = x_q_buf[gk][0].cuda().float()
-                med_norm = float(x0.norm(dim=-1).median().item()) if use_sink_smooth else 1.0
+                med_norm = (
+                    float(x0.norm(dim=-1).median().item()) if use_sink_smooth else 1.0
+                )
                 norm_cap = 4.0 * max(med_norm, 1e-6)
 
                 for bi in range(n_cal_batches):
@@ -856,11 +1123,15 @@ def run_partb_arm(
                     if outer_svh or use_gptaq:
                         ax = xq_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
                         dx = ax / 127.0
-                        xq_a8 = torch.clamp(torch.round(xq_rot / dx), -127.0, 127.0) * dx
+                        xq_a8 = (
+                            torch.clamp(torch.round(xq_rot / dx), -127.0, 127.0) * dx
+                        )
                     else:
                         xq_a8 = xq_rot
 
-                    xa_w = (xq_a8 * w_sqrt if w_sqrt is not None else xq_a8).to(torch.float64)
+                    xa_w = (xq_a8 * w_sqrt if w_sqrt is not None else xq_a8).to(
+                        torch.float64
+                    )
                     H_acc += xa_w.T @ xa_w
 
                     if G_acc is not None:
@@ -868,7 +1139,9 @@ def run_partb_arm(
                         if suh is not None:
                             xc = xc * suh
                         xc_rot = rot_right_blk(xc, d_i, h_in, perm).reshape(-1, K_in)
-                        xc_w = (xc_rot * w_sqrt if w_sqrt is not None else xc_rot).to(torch.float64)
+                        xc_w = (xc_rot * w_sqrt if w_sqrt is not None else xc_rot).to(
+                            torch.float64
+                        )
                         G_acc += xc_w.T @ xa_w
 
                 keep_idx = do_qad and (mid in (9, 10))
@@ -939,20 +1212,29 @@ def run_partb_arm(
     if do_qad:
         th0 = time.time()
         q_checksum_before = sum(
-            int(qm.idx6_u8.sum().item()) if qm.idx6_u8 is not None else int(qm.q_i8.sum().item())
+            int(qm.idx6_u8.sum().item())
+            if qm.idx6_u8 is not None
+            else int(qm.q_i8.sum().item())
             for qm in q_modules
         )
         for qm in q_modules:
             qm.a8_pertok = True
             qm._eval_w_bf16 = None
-            qm._q_i8_bf16 = None if qm.idx6_u8 is not None else qm.q_i8.to(torch.bfloat16)
+            qm._q_i8_bf16 = (
+                None if qm.idx6_u8 is not None else qm.q_i8.to(torch.bfloat16)
+            )
 
         for p in model.parameters():
             p.requires_grad_(False)
         params_scale: list[torch.Tensor] = []
         params_lut: list[torch.Tensor] = []
         for p_name, p in model.named_parameters():
-            if "scale_mult" in p_name or "suh" in p_name or "clip_ratio" in p_name or "norm" in p_name:
+            if (
+                "scale_mult" in p_name
+                or "suh" in p_name
+                or "clip_ratio" in p_name
+                or "norm" in p_name
+            ):
                 p.requires_grad_(True)
                 params_scale.append(p)
             elif "cb3_a_pos" in p_name or "cb3_b_pos" in p_name:
@@ -971,7 +1253,9 @@ def run_partb_arm(
         if params_lut:
             param_groups.append({"params": params_lut, "lr": 3e-2})
         opt = torch.optim.AdamW(param_groups, eps=1e-12, weight_decay=0.0)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps, eta_min=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, T_max=n_steps, eta_min=1e-4
+        )
         all_train_params = params_scale + params_lut
 
         model.eval()
@@ -982,7 +1266,10 @@ def run_partb_arm(
                 t_logp = F.log_softmax(t_logits, dim=-1)
             s_logits = model(inp, use_cache=False).logits[:, :-1, :].float()
             s_logp = F.log_softmax(s_logits, dim=-1)
-            loss = F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean") / s_logits.shape[1]
+            loss = (
+                F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean")
+                / s_logits.shape[1]
+            )
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(all_train_params, 1.0)
@@ -992,10 +1279,14 @@ def run_partb_arm(
                 print(f"[qad-a8] arm={arm_name} step={st:3d} kl={loss.item():.6f}")
 
         q_checksum_after = sum(
-            int(qm.idx6_u8.sum().item()) if qm.idx6_u8 is not None else int(qm.q_i8.sum().item())
+            int(qm.idx6_u8.sum().item())
+            if qm.idx6_u8 is not None
+            else int(qm.q_i8.sum().item())
             for qm in q_modules
         )
-        assert q_checksum_before == q_checksum_after, "QAD modified frozen discrete trellis codes!"
+        assert q_checksum_before == q_checksum_after, (
+            "QAD modified frozen discrete trellis codes!"
+        )
         for p in all_train_params:
             p.requires_grad_(False)
         for qm in q_modules:
@@ -1029,7 +1320,9 @@ def run_partb_arm(
     if flags["eval_a16"]:
         for qm in q_modules:
             qm.prepare_eval_cache(a8=False)
-        res["a16"] = base.evaluate_model(model, wiki_ids, eval_ids, bf16_eval_logits_cpu)
+        res["a16"] = base.evaluate_model(
+            model, wiki_ids, eval_ids, bf16_eval_logits_cpu
+        )
         for qm in q_modules:
             qm.clear_eval_cache()
 
@@ -1082,7 +1375,9 @@ def main() -> None:
         if args.prep_bf16:
             return
     else:
-        bf16_eval_logits = torch.load(logits_path, map_location="cpu", weights_only=True)
+        bf16_eval_logits = torch.load(
+            logits_path, map_location="cpu", weights_only=True
+        )
 
     qad_seqs = load_disjoint_qad_seqs(tok, n_seqs=256, seq_len=512)
     lib = load_hip_lib_partb()
@@ -1090,10 +1385,18 @@ def main() -> None:
     dev = torch.device("cuda:0")
     h128 = build_h_blk(128, dev, torch.float32)
     h256 = build_h_blk(256, dev, torch.float32)
-    d_in_cache = {d: base.rademacher_signs(base.SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)}
-    d_out_cache = {d: base.rademacher_signs(base.SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)}
+    d_in_cache = {
+        d: base.rademacher_signs(base.SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)
+    }
+    d_out_cache = {
+        d: base.rademacher_signs(base.SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)
+    }
 
-    data = json.loads(out_path.read_text()) if out_path.exists() else {"model": "LiquidAI/LFM3-1.7B", "arms": []}
+    data = (
+        json.loads(out_path.read_text())
+        if out_path.exists()
+        else {"model": "LiquidAI/LFM3-1.7B", "arms": []}
+    )
     done = {r["arm"] for r in data["arms"]}
     for arm in args.arms:
         if arm in done:

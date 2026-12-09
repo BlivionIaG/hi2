@@ -270,8 +270,12 @@ def decode_tile_u24(code_name: str, raw_bytes: bytes) -> list[int]:
         for word in words:
             out_p8.extend(max(-127, v) for v in _to_i8_tuple(word))
         return out_p8
-    cb3_a = CB3_A if cb_pct == 100 else tuple(round(v * (cb_pct / 100.0)) for v in CB3_A)
-    cb3_b = CB3_B if cb_pct == 100 else tuple(round(v * (cb_pct / 100.0)) for v in CB3_B)
+    cb3_a = (
+        CB3_A if cb_pct == 100 else tuple(round(v * (cb_pct / 100.0)) for v in CB3_A)
+    )
+    cb3_b = (
+        CB3_B if cb_pct == 100 else tuple(round(v * (cb_pct / 100.0)) for v in CB3_B)
+    )
     wc = (64 * ks_c + 31) // 32
     bc = 64 * ks_c
     wf = words[wc:]

@@ -92,7 +92,10 @@ class LookupTable64FastFn(torch.autograd.Function):
         (idx6_u8,) = ctx.saved_tensors
         idx_flat = idx6_u8.reshape(-1).to(torch.int64)
         gw_flat = grad_w.reshape(-1).to(torch.float32)
-        stripes = torch.arange(idx_flat.numel(), device=grad_w.device, dtype=torch.int64) & 255
+        stripes = (
+            torch.arange(idx_flat.numel(), device=grad_w.device, dtype=torch.int64)
+            & 255
+        )
         g_buf = torch.zeros(256 * 64, dtype=torch.float32, device=grad_w.device)
         g_buf.scatter_add_(0, (stripes << 6) | idx_flat, gw_flat)
         g64 = g_buf.reshape(256, 64).sum(dim=0)
@@ -123,8 +126,12 @@ class QuantizedLinearClean(nn.Module):
     ) -> None:
         super().__init__()
         self.register_buffer("q_i8", q_i8.contiguous(), persistent=False)
-        self.row_scale = nn.Parameter(row_scale.to(torch.float32).clone(), requires_grad=False)
-        self.scale_mult = nn.Parameter(torch.ones_like(self.row_scale), requires_grad=False)
+        self.row_scale = nn.Parameter(
+            row_scale.to(torch.float32).clone(), requires_grad=False
+        )
+        self.scale_mult = nn.Parameter(
+            torch.ones_like(self.row_scale), requires_grad=False
+        )
         self.register_buffer("d_in", d_in, persistent=False)
         self.d_out = d_out
         self.h_in = h_in
@@ -140,14 +147,26 @@ class QuantizedLinearClean(nn.Module):
             else:
                 self.f1_s_i8 = None
             self.p3_delta = float(p3_delta)
-            init_a = torch.tensor(pb.DEFAULT_CB3_A[4:], dtype=torch.float32, device=q_i8.device)
-            init_b = torch.tensor(pb.DEFAULT_CB3_B[4:], dtype=torch.float32, device=q_i8.device)
+            init_a = torch.tensor(
+                pb.DEFAULT_CB3_A[4:], dtype=torch.float32, device=q_i8.device
+            )
+            init_b = torch.tensor(
+                pb.DEFAULT_CB3_B[4:], dtype=torch.float32, device=q_i8.device
+            )
             self.cb3_a_pos = nn.Parameter(init_a.clone(), requires_grad=False)
             self.cb3_b_pos = nn.Parameter(init_b.clone(), requires_grad=False)
-            self.register_buffer("a_lo", (init_a - 4.0).clamp(min=1.0), persistent=False)
-            self.register_buffer("a_hi", (init_a + 4.0).clamp(max=42.0), persistent=False)
-            self.register_buffer("b_lo", (init_b - 4.0).clamp(min=1.0), persistent=False)
-            self.register_buffer("b_hi", (init_b + 4.0).clamp(max=25.0), persistent=False)
+            self.register_buffer(
+                "a_lo", (init_a - 4.0).clamp(min=1.0), persistent=False
+            )
+            self.register_buffer(
+                "a_hi", (init_a + 4.0).clamp(max=42.0), persistent=False
+            )
+            self.register_buffer(
+                "b_lo", (init_b - 4.0).clamp(min=1.0), persistent=False
+            )
+            self.register_buffer(
+                "b_hi", (init_b + 4.0).clamp(max=25.0), persistent=False
+            )
         else:
             self.idx6_u8 = None
             self.f1_s_i8 = None
@@ -168,8 +187,12 @@ class QuantizedLinearClean(nn.Module):
             return
         assert self.a_lo is not None and self.a_hi is not None
         assert self.b_lo is not None and self.b_hi is not None
-        a_pos_i = torch.round(self.cb3_a_pos.clamp(self.a_lo, self.a_hi)).to(torch.int32)
-        b_pos_i = torch.round(self.cb3_b_pos.clamp(self.b_lo, self.b_hi)).to(torch.int32)
+        a_pos_i = torch.round(self.cb3_a_pos.clamp(self.a_lo, self.a_hi)).to(
+            torch.int32
+        )
+        b_pos_i = torch.round(self.cb3_b_pos.clamp(self.b_lo, self.b_hi)).to(
+            torch.int32
+        )
         a_full = torch.cat([-a_pos_i.flip(0), a_pos_i], dim=0)
         b_full = torch.cat([-b_pos_i.flip(0), b_pos_i], dim=0)
         tab64 = (a_full[:, None] + b_full[None, :]).reshape(64)
@@ -205,7 +228,12 @@ class QuantizedLinearClean(nn.Module):
         orig_dtype = x.dtype
         x_rot = pb.rot_right_blk(x.to(torch.float32), self.d_in, self.h_in, None)
 
-        if self.idx6_u8 is not None and self.cb3_a_pos is not None and self.cb3_b_pos is not None and self._q_i8_bf16 is None:
+        if (
+            self.idx6_u8 is not None
+            and self.cb3_a_pos is not None
+            and self.cb3_b_pos is not None
+            and self._q_i8_bf16 is None
+        ):
             assert self.a_lo is not None and self.a_hi is not None
             assert self.b_lo is not None and self.b_hi is not None
             w_bf16 = LookupTable64FastFn.apply(
@@ -220,7 +248,11 @@ class QuantizedLinearClean(nn.Module):
                 self.b_hi,
             )
         else:
-            w_bf16 = self._q_i8_bf16 if self._q_i8_bf16 is not None else self.q_i8.to(torch.bfloat16)
+            w_bf16 = (
+                self._q_i8_bf16
+                if self._q_i8_bf16 is not None
+                else self.q_i8.to(torch.bfloat16)
+            )
 
         if self.a8_pertok:
             if torch.is_grad_enabled():
@@ -357,7 +389,9 @@ def run_clean_arm(
         with torch.no_grad():
             for b_i in range(n_cal_batches):
                 sl = slice(b_i * bs_cal, (b_i + 1) * bs_cal)
-                _ = base._layer_forward_lfm3(layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask)
+                _ = base._layer_forward_lfm3(
+                    layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask
+                )
         for hk in hooks:
             hk.remove()
 
@@ -391,14 +425,20 @@ def run_clean_arm(
                 mid = pb.select_mode_id(plan_tag, use_p3, li, pname)
 
                 if gk not in group_hess_cache:
-                    H_acc = torch.zeros((K_in, K_in), dtype=torch.float64, device=d_i.device)
-                    G_acc = torch.zeros((K_in, K_in), dtype=torch.float64, device=d_i.device)
+                    H_acc = torch.zeros(
+                        (K_in, K_in), dtype=torch.float64, device=d_i.device
+                    )
+                    G_acc = torch.zeros(
+                        (K_in, K_in), dtype=torch.float64, device=d_i.device
+                    )
                     for bi in range(n_cal_batches):
                         xq = x_q_buf[gk][bi].cuda().float()
                         xq_rot = pb.rot_right_blk(xq, d_i, h128, None).reshape(-1, K_in)
                         ax = xq_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
                         dx = ax / 127.0
-                        xq_a8 = torch.clamp(torch.round(xq_rot / dx), -127.0, 127.0) * dx
+                        xq_a8 = (
+                            torch.clamp(torch.round(xq_rot / dx), -127.0, 127.0) * dx
+                        )
                         xa_w = xq_a8.to(torch.float64)
                         H_acc += xa_w.T @ xa_w
 
@@ -470,7 +510,9 @@ def run_clean_arm(
     # Pre-QAD A8 pertok evaluation
     for qm in q_modules:
         qm.prepare_eval_cache(a8=True)
-    ptq_a8_metrics = base.evaluate_model(model, wiki_ids, eval_ids, bf16_eval_logits_cpu)
+    ptq_a8_metrics = base.evaluate_model(
+        model, wiki_ids, eval_ids, bf16_eval_logits_cpu
+    )
     for qm in q_modules:
         qm.clear_eval_cache()
     print(f"[PTQ-A8] arm={arm_name} {json.dumps(ptq_a8_metrics)}")
@@ -478,7 +520,9 @@ def run_clean_arm(
     # Clean A8-in-the-loop RFS-Act Mixed-Domain KL QAD (scale_mult + norm @ 5e-4, cb3 @ 1e-2)
     th0 = time.time()
     q_checksum_before = sum(
-        int(qm.idx6_u8.sum().item()) if qm.idx6_u8 is not None else int(qm.q_i8.sum().item())
+        int(qm.idx6_u8.sum().item())
+        if qm.idx6_u8 is not None
+        else int(qm.q_i8.sum().item())
         for qm in q_modules
     )
     for qm in q_modules:
@@ -522,7 +566,10 @@ def run_clean_arm(
             t_logp = F.log_softmax(t_logits, dim=-1)
         s_logits = model(inp, use_cache=False).logits[:, :-1, :].float()
         s_logp = F.log_softmax(s_logits, dim=-1)
-        loss = F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean") / s_logits.shape[1]
+        loss = (
+            F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean")
+            / s_logits.shape[1]
+        )
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(all_train_params, 1.0)
@@ -530,21 +577,35 @@ def run_clean_arm(
         with torch.no_grad():
             for qm in q_modules:
                 qm.scale_mult.data.clamp_(0.5, 2.0)
-                if qm.cb3_a_pos is not None and qm.a_lo is not None and qm.a_hi is not None:
+                if (
+                    qm.cb3_a_pos is not None
+                    and qm.a_lo is not None
+                    and qm.a_hi is not None
+                ):
                     qm.cb3_a_pos.data.clamp_(qm.a_lo, qm.a_hi)
-                if qm.cb3_b_pos is not None and qm.b_lo is not None and qm.b_hi is not None:
+                if (
+                    qm.cb3_b_pos is not None
+                    and qm.b_lo is not None
+                    and qm.b_hi is not None
+                ):
                     qm.cb3_b_pos.data.clamp_(qm.b_lo, qm.b_hi)
         sched.step()
         win_kl += float(loss.item())
         if (st + 1) % 16 == 0:
-            print(f"[qad-clean] arm={arm_name} steps={st - 15:3d}..{st:3d} mean_kl={win_kl / 16.0:.6f}")
+            print(
+                f"[qad-clean] arm={arm_name} steps={st - 15:3d}..{st:3d} mean_kl={win_kl / 16.0:.6f}"
+            )
             win_kl = 0.0
 
     q_checksum_after = sum(
-        int(qm.idx6_u8.sum().item()) if qm.idx6_u8 is not None else int(qm.q_i8.sum().item())
+        int(qm.idx6_u8.sum().item())
+        if qm.idx6_u8 is not None
+        else int(qm.q_i8.sum().item())
         for qm in q_modules
     )
-    assert q_checksum_before == q_checksum_after, "QAD modified frozen discrete trellis codes!"
+    assert q_checksum_before == q_checksum_after, (
+        "QAD modified frozen discrete trellis codes!"
+    )
     for p in all_train_params:
         p.requires_grad_(False)
     for qm in q_modules:
@@ -613,10 +674,18 @@ def main() -> None:
     mode_stds = pb.estimate_partb_mode_stds()
     dev = torch.device("cuda:0")
     h128 = pb.build_h_blk(128, dev, torch.float32)
-    d_in_cache = {d: base.rademacher_signs(base.SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)}
-    d_out_cache = {d: base.rademacher_signs(base.SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)}
+    d_in_cache = {
+        d: base.rademacher_signs(base.SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)
+    }
+    d_out_cache = {
+        d: base.rademacher_signs(base.SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)
+    }
 
-    data = json.loads(out_path.read_text()) if out_path.exists() else {"model": "LiquidAI/LFM3-1.7B", "arms": []}
+    data = (
+        json.loads(out_path.read_text())
+        if out_path.exists()
+        else {"model": "LiquidAI/LFM3-1.7B", "arms": []}
+    )
     done = {r["arm"] for r in data["arms"]}
     for arm in args.arms:
         if arm in done:

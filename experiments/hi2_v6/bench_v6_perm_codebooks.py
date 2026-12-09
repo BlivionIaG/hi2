@@ -20,10 +20,10 @@ import json
 import math
 import os
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
 
 import bench_trellis_sqnr as base
 import numpy as np
@@ -356,7 +356,11 @@ def verify_swar_and_stats() -> dict[str, dict[str, float]]:
         pa = _v_perm_b32(a_hi, a_lo, hi3)
         pb = _v_perm_b32(b_hi, b_lo, lo3)
         qs = ((pa + pb + 0x45454545) & 0xFFFFFFFF) ^ 0x80808080
-        ref = _fn_u24_p3sum(np.array([x], dtype=np.uint64), p)[0].astype(np.int32).tolist()
+        ref = (
+            _fn_u24_p3sum(np.array([x], dtype=np.uint64), p)[0]
+            .astype(np.int32)
+            .tolist()
+        )
         assert _to_i8_list(qs) == ref
 
         # 2. u24_p3sum_wide via v_perm_b32 (offset 67 = 45 + 22 -> bias 128 - 67 = 61)
@@ -364,7 +368,9 @@ def verify_swar_and_stats() -> dict[str, dict[str, float]]:
         pbw = _v_perm_b32(bw_hi, bw_lo, lo3)
         qsw = ((paw + pbw + 0x3D3D3D3D) & 0xFFFFFFFF) ^ 0x80808080
         refw = (
-            _fn_u24_p3sum_wide(np.array([x], dtype=np.uint64), p)[0].astype(np.int32).tolist()
+            _fn_u24_p3sum_wide(np.array([x], dtype=np.uint64), p)[0]
+            .astype(np.int32)
+            .tolist()
         )
         assert _to_i8_list(qsw) == refw
 
@@ -375,7 +381,11 @@ def verify_swar_and_stats() -> dict[str, dict[str, float]]:
         hi_p = _v_perm_b32(lm3, lm2, idx3)
         sel = ((idx4 >> 1) & 0x04040404) | 0x03020100
         q_lm = _v_perm_b32(hi_p, lo_p, sel) ^ 0x80808080
-        ref_lm = _fn_u24_p4_lm(np.array([x], dtype=np.uint64), p)[0].astype(np.int32).tolist()
+        ref_lm = (
+            _fn_u24_p4_lm(np.array([x], dtype=np.uint64), p)[0]
+            .astype(np.int32)
+            .tolist()
+        )
         assert _to_i8_list(q_lm) == ref_lm
 
         # 4. u24_p4sum via 6x v_perm_b32 + SWAR add (offset 80 = 54 + 26 -> bias 128 - 80 = 48)
@@ -393,7 +403,11 @@ def verify_swar_and_stats() -> dict[str, dict[str, float]]:
             ((lo4 >> 1) & 0x04040404) | 0x03020100,
         )
         q_p4s = ((a_out + b_out + 0x30303030) & 0xFFFFFFFF) ^ 0x80808080
-        ref_p4s = _fn_u24_p4sum(np.array([x], dtype=np.uint64), p)[0].astype(np.int32).tolist()
+        ref_p4s = (
+            _fn_u24_p4sum(np.array([x], dtype=np.uint64), p)[0]
+            .astype(np.int32)
+            .tolist()
+        )
         assert _to_i8_list(q_p4s) == ref_p4s
 
     # Verify zero byte-lane overflow across fine bits f=1,2,3
@@ -406,7 +420,9 @@ def verify_swar_and_stats() -> dict[str, dict[str, float]]:
         ]:
             sym = (1 << fb) - 1
             for d in d_list:
-                assert m_abs + int(d) * sym <= 127, f"{cname} overflows 127 at f={fb}, d={d}"
+                assert m_abs + int(d) * sym <= 127, (
+                    f"{cname} overflows 127 at f={fb}, d={d}"
+                )
 
     stats: dict[str, dict[str, float]] = {}
     states = rng.integers(0, 1 << 24, size=100_000, dtype=np.uint64)
@@ -456,7 +472,9 @@ def pack_fine_words(fines: np.ndarray, fine_bits: int) -> np.ndarray:
         for t in range(64):
             ft = fines[:, t, :].astype(np.uint32)
             byte_word = ft[:, 0] | (ft[:, 1] << 8) | (ft[:, 2] << 16) | (ft[:, 3] << 24)
-            wf[:, t // steps_per_word] |= byte_word << (fine_bits * (t % steps_per_word))
+            wf[:, t // steps_per_word] |= byte_word << (
+                fine_bits * (t % steps_per_word)
+            )
         return wf
     if fine_bits == 3:
         # 24 words total: 8 words per fine bit-plane for clean 1-cycle byte-lane extraction
@@ -483,7 +501,9 @@ def read_fine_word(wf: np.ndarray, t: int, fine_bits: int) -> np.ndarray:
         w = b0 | (b1 << 1) | (b2 << 2)
     else:
         raise ValueError(f"Unsupported fine_bits={fine_bits}")
-    return np.stack([(w >> (8 * k)) & 0xFF for k in range(4)], axis=-1).astype(np.float32)
+    return np.stack([(w >> (8 * k)) & 0xFF for k in range(4)], axis=-1).astype(
+        np.float32
+    )
 
 
 def estimate_std(
@@ -575,7 +595,9 @@ def encode_viterbi(
     hist_parent = np.empty((n_steps, n_tiles, beam_width), dtype=np.int16)
     hist_branch = np.empty((n_steps, n_tiles, beam_width), dtype=np.int16)
     hist_fine = (
-        np.empty((n_steps, n_tiles, beam_width, 4), dtype=np.uint8) if fine_bits > 0 else None
+        np.empty((n_steps, n_tiles, beam_width, 4), dtype=np.uint8)
+        if fine_bits > 0
+        else None
     )
 
     for t in range(n_steps):
@@ -586,7 +608,9 @@ def encode_viterbi(
         step_err, f_opt = _step_score_and_fine(
             fine_bits, fine_delta, coarse_vals, x_steps[:, t : t + 1, :], raw_scale
         )
-        cand_costs = beam_costs[:, :, None] + step_err.reshape(n_tiles, cur_B, n_branches)
+        cand_costs = beam_costs[:, :, None] + step_err.reshape(
+            n_tiles, cur_B, n_branches
+        )
 
         if m_bits > 0 and t >= n_steps - n_close:
             req_mask = 0
@@ -609,8 +633,12 @@ def encode_viterbi(
         hist_parent[t, :, :keep] = parents
         hist_branch[t, :, :keep] = branches_sel
         if hist_fine is not None and f_opt is not None:
-            flat_pick = parents.astype(np.int64) * n_branches + branches_sel.astype(np.int64)
-            hist_fine[t, :, :keep] = np.take_along_axis(f_opt, flat_pick[:, :, None], axis=1)
+            flat_pick = parents.astype(np.int64) * n_branches + branches_sel.astype(
+                np.int64
+            )
+            hist_fine[t, :, :keep] = np.take_along_axis(
+                f_opt, flat_pick[:, :, None], axis=1
+            )
 
     assert np.array_equal(beam_states[:, 0], s0)
 
@@ -626,8 +654,14 @@ def encode_viterbi(
             cur_slot[i] = hist_parent[t, i, sl]
 
     words = base.pack_msb_stream(torch.from_numpy(branches), kS_c)
-    dec_states = base.read_circular_windows(words, n_steps, kS_c, L).numpy().astype(np.uint64)
-    wf = pack_fine_words(fines, fine_bits) if (fine_bits > 0 and fines is not None) else None
+    dec_states = (
+        base.read_circular_windows(words, n_steps, kS_c, L).numpy().astype(np.uint64)
+    )
+    wf = (
+        pack_fine_words(fines, fine_bits)
+        if (fine_bits > 0 and fines is not None)
+        else None
+    )
 
     out = np.empty((n_tiles, n_steps, 4), dtype=np.float32)
     direct = np.empty_like(out)
@@ -691,7 +725,9 @@ def _run_job(task: tuple[str, int, int, int]) -> list[dict[str, object]]:
         for d in d_cands:
             sig = estimate_std(fn, fine_bits, d, L=24)
             for g in (1.0, 1.15):
-                qp, _ = encode_viterbi(x_g[:4], fn, kS_c, fine_bits, d, sig / g, 64, L=24)
+                qp, _ = encode_viterbi(
+                    x_g[:4], fn, kS_c, fine_bits, d, sig / g, 64, L=24
+                )
                 _, so, _, _ = base._compute_sqnr_metrics(x_g[:4], qp, sig, g)
                 if so > best_so:
                     best_so = so
@@ -716,7 +752,9 @@ def _run_job(task: tuple[str, int, int, int]) -> list[dict[str, object]]:
         best_g = cand_gains[0]
         best_mse = float("inf")
         for g in cand_gains:
-            qp, _ = encode_viterbi(pilot, fn, kS_c, fine_bits, best_delta, sigma / g, pilot_bw)
+            qp, _ = encode_viterbi(
+                pilot, fn, kS_c, fine_bits, best_delta, sigma / g, pilot_bw
+            )
             mse = float(((pilot - qp * (g / sigma)) ** 2).mean().item())
             if mse < best_mse:
                 best_mse = mse
@@ -771,10 +809,16 @@ def build_target_bitrate_summary(
         if cur is None or float(r["sqnr_tile_opt_db"]) > float(cur["sqnr_tile_opt_db"]):
             best_native[key] = r
 
-    def mix_mse(r1: dict[str, object], r2: dict[str, object], alpha: float) -> tuple[float, float, float]:
+    def mix_mse(
+        r1: dict[str, object], r2: dict[str, object], alpha: float
+    ) -> tuple[float, float, float]:
         # alpha * r1 + (1 - alpha) * r2 in unit MSE; signal power == 1 (normalized tiles)
-        mse_f = alpha * float(r1["mse_fixed_gain"]) + (1.0 - alpha) * float(r2["mse_fixed_gain"])
-        mse_o = alpha * float(r1["mse_tile_opt"]) + (1.0 - alpha) * float(r2["mse_tile_opt"])
+        mse_f = alpha * float(r1["mse_fixed_gain"]) + (1.0 - alpha) * float(
+            r2["mse_fixed_gain"]
+        )
+        mse_o = alpha * float(r1["mse_tile_opt"]) + (1.0 - alpha) * float(
+            r2["mse_tile_opt"]
+        )
         sf = 10.0 * math.log10(1.0 / max(mse_f, 1e-12))
         so = 10.0 * math.log10(1.0 / max(mse_o, 1e-12))
         valu = alpha * float(r1["rdna2_valu_per_4w"]) + (1.0 - alpha) * float(
@@ -782,7 +826,10 @@ def build_target_bitrate_summary(
         )
         return round(sf, 3), round(so, 3), round(valu, 1)
 
-    summary: dict[str, list[dict[str, object]]] = {"gaussian": [], "fwht_student_t5": []}
+    summary: dict[str, list[dict[str, object]]] = {
+        "gaussian": [],
+        "fwht_student_t5": [],
+    }
     for sig in ("gaussian", "fwht_student_t5"):
         for tgt in targets:
             for cname in CODEC_META:
@@ -892,7 +939,11 @@ def main() -> None:
             bpw = (kS_c + 4 * fb) / 4.0
             if lo_b <= bpw <= hi_b:
                 # Skip kS_c=10 on heavy perm4sum_xmix/p4sum to keep runtime tight if f=1 covers 2.5
-                if kS_c == 10 and cname in ("u24_p4sum", "u24_p4sum_xmix", "u24_p3sum_wide_xmix"):
+                if kS_c == 10 and cname in (
+                    "u24_p4sum",
+                    "u24_p4sum_xmix",
+                    "u24_p3sum_wide_xmix",
+                ):
                     continue
                 jobs.append((cname, kS_c, fb, bw))
 
@@ -919,7 +970,9 @@ def main() -> None:
         "elapsed_total_s": round(time.time() - t_all, 2),
     }
     RESULTS_JSON.write_text(json.dumps(payload, indent=2) + "\n")
-    print(f"\nSaved {len(rows)} rows in {payload['elapsed_total_s']}s -> {RESULTS_JSON}")
+    print(
+        f"\nSaved {len(rows)} rows in {payload['elapsed_total_s']}s -> {RESULTS_JSON}"
+    )
 
 
 if __name__ == "__main__":

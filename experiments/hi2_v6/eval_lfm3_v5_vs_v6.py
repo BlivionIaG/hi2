@@ -107,7 +107,9 @@ def load_hip_lib() -> ctypes.CDLL:
     return lib
 
 
-def build_h128(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+def build_h128(
+    device: torch.device, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
     h = torch.tensor([[1.0]], dtype=torch.float64)
     for _ in range(7):
         h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
@@ -122,21 +124,27 @@ def rademacher_signs(seed: int, n: int, device: torch.device) -> torch.Tensor:
     return torch.from_numpy(arr).to(device=device)
 
 
-def rot_right_128(x: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+def rot_right_128(
+    x: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor
+) -> torch.Tensor:
     """Compute (x * signs) @ H128 blockwise along last dim."""
     *prefix, K = x.shape
     xs = (x * signs).reshape(*prefix, K // 128, 128)
     return torch.matmul(xs, h128).reshape(*prefix, K)
 
 
-def rot_left_128(w: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+def rot_left_128(
+    w: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor
+) -> torch.Tensor:
     """Compute H128 @ (signs[:, None] * w) blockwise along dim=0."""
     R, K = w.shape
     ws = (signs[:, None] * w).reshape(R // 128, 128, K)
     return torch.matmul(h128, ws).reshape(R, K)
 
 
-def unrot_out_128(y: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+def unrot_out_128(
+    y: torch.Tensor, signs: torch.Tensor, h128: torch.Tensor
+) -> torch.Tensor:
     """Invert rot_left_128 on output activations y: (y @ H128) * signs."""
     *prefix, R = y.shape
     yr = torch.matmul(y.reshape(*prefix, R // 128, 128), h128).reshape(*prefix, R)
@@ -214,8 +222,12 @@ class QuantizedLinearV6(nn.Module):
     ) -> None:
         super().__init__()
         self.register_buffer("q_i8", q_i8_rot.contiguous(), persistent=False)
-        self.row_scale = nn.Parameter(row_scale.to(torch.float32).clone(), requires_grad=False)
-        self.scale_mult = nn.Parameter(torch.ones_like(self.row_scale), requires_grad=False)
+        self.row_scale = nn.Parameter(
+            row_scale.to(torch.float32).clone(), requires_grad=False
+        )
+        self.scale_mult = nn.Parameter(
+            torch.ones_like(self.row_scale), requires_grad=False
+        )
         self.register_buffer("d_in", d_in, persistent=False)
         self.d_out = d_out
         self.h128 = h128
@@ -255,7 +267,11 @@ class QuantizedLinearV6(nn.Module):
         if self.qheal_suh is not None:
             xf = xf * self.qheal_suh
         x_rot = rot_right_128(xf, self.d_in, self.h128)
-        w_bf16 = self._q_i8_bf16 if self._q_i8_bf16 is not None else self.q_i8.to(torch.bfloat16)
+        w_bf16 = (
+            self._q_i8_bf16
+            if self._q_i8_bf16 is not None
+            else self.q_i8.to(torch.bfloat16)
+        )
         eff_scale = self.row_scale * self.scale_mult
         if self.a8_pertok:
             amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
@@ -291,8 +307,7 @@ def prepare_hessian_inv(H_fp64: torch.Tensor, damp_frac: float = 0.01) -> torch.
             Hd = H + (damp * mult) * torch.eye(K, dtype=torch.float64, device=H.device)
             L = torch.linalg.cholesky(Hd)
             H_inv = torch.cholesky_inverse(L)
-            U = torch.linalg.cholesky(H_inv, upper=True)
-            return U
+            return torch.linalg.cholesky(H_inv, upper=True)
         except RuntimeError:
             continue
     return torch.eye(K, dtype=torch.float64, device=H.device)
@@ -328,7 +343,9 @@ def solve_v5_gptq(
         sample = W_rot[: min(R, 256)] / row_std[: min(R, 256), None]
         for g in (0.95, 1.05, 1.15, 1.25):
             sc = g / lstd
-            idx = torch.argmin((sample.unsqueeze(-1) - (lv * sc).view(1, 1, -1)) ** 2, dim=-1)
+            idx = torch.argmin(
+                (sample.unsqueeze(-1) - (lv * sc).view(1, 1, -1)) ** 2, dim=-1
+            )
             mse = float(((sample - lv[idx] * sc) ** 2).mean().item())
             if mse < best_err:
                 best_err = mse
@@ -360,8 +377,16 @@ def solve_v5_gptq(
         bsz = i1 - i0
         W_blk = W_work[:, i0:i1].contiguous()
         U_blk = U[i0:i1, i0:i1].contiguous()
-        q_cur = q_blk[:, :bsz] if bsz == block_sz else torch.empty((R, bsz), dtype=torch.int8, device=W_hf.device)
-        e_cur = e_blk[:, :bsz] if bsz == block_sz else torch.empty((R, bsz), dtype=torch.float32, device=W_hf.device)
+        q_cur = (
+            q_blk[:, :bsz]
+            if bsz == block_sz
+            else torch.empty((R, bsz), dtype=torch.int8, device=W_hf.device)
+        )
+        e_cur = (
+            e_blk[:, :bsz]
+            if bsz == block_sz
+            else torch.empty((R, bsz), dtype=torch.float32, device=W_hf.device)
+        )
         rc = lib.hi2v5_gptq_block(
             W_blk.data_ptr(),
             U_blk.data_ptr(),
@@ -419,17 +444,18 @@ def solve_v6_ldlq(
     g_prior = float(MODE_SPECS[mode_id]["default_g"])
     cand_g = [g_prior * f for f in (0.85, 0.93, 1.00, 1.07, 1.15)]
     n_probe = min(R // 16, 32)
-    probe_w = (
-        W_rot[: n_probe * 16, :16]
-        / row_std[: n_probe * 16, None]
-    ).reshape(n_probe, 256)
+    probe_w = (W_rot[: n_probe * 16, :16] / row_std[: n_probe * 16, None]).reshape(
+        n_probe, 256
+    )
     best_g = g_prior
     best_mse = float("inf")
     q_buf = torch.empty((n_probe, 256), dtype=torch.int8, device=W_hf.device)
     stream = torch.cuda.current_stream().cuda_stream
     for g in cand_g:
         tgt = (probe_w * (sigma_c / g)).contiguous()
-        rc = lib.hi2v6_viterbi_encode(mode_id, tgt.data_ptr(), q_buf.data_ptr(), None, n_probe, stream)
+        rc = lib.hi2v6_viterbi_encode(
+            mode_id, tgt.data_ptr(), q_buf.data_ptr(), None, n_probe, stream
+        )
         assert rc == 0
         recon = q_buf.to(torch.float32) * (g / sigma_c)
         mse = float(((probe_w - recon) ** 2).mean().item())
@@ -566,7 +592,9 @@ def evaluate_model(
                 t_p = t_logp.exp()
                 kl = (t_p * (t_logp - q_logp)).sum(dim=-1)
                 kl_sum += float(kl.sum().item())
-                top1_hits += int((q_logits.argmax(dim=-1) == t_logits.argmax(dim=-1)).sum().item())
+                top1_hits += int(
+                    (q_logits.argmax(dim=-1) == t_logits.argmax(dim=-1)).sum().item()
+                )
                 eval_toks += int(kl.numel())
                 del q_logits, t_logits, t_logp, q_logp, t_p, kl
             del inp, q_full
@@ -574,7 +602,9 @@ def evaluate_model(
     return {
         "wikitext2_ppl": round(ppl, 4),
         "heldout_kl": round(kl_sum / eval_toks, 6) if eval_toks else 0.0,
-        "heldout_top1_pct": round(100.0 * top1_hits / eval_toks, 2) if eval_toks else 100.0,
+        "heldout_top1_pct": round(100.0 * top1_hits / eval_toks, 2)
+        if eval_toks
+        else 100.0,
     }
 
 
@@ -594,7 +624,9 @@ def _layer_forward_lfm3(
     )
 
 
-def get_arm_plan(arm_name: str, layer_idx: int, proj_name: str) -> tuple[str, float | int]:
+def get_arm_plan(
+    arm_name: str, layer_idx: int, proj_name: str
+) -> tuple[str, float | int]:
     """Return ('v5', bpw) or ('v6', mode_id) for a given arm, layer, and projection."""
     if arm_name.startswith("v5_"):
         return ("v5", float(arm_name.split("_")[1].replace("bpw", "")))
@@ -626,10 +658,18 @@ def get_arm_plan(arm_name: str, layer_idx: int, proj_name: str) -> tuple[str, fl
     raise ValueError(f"Unknown arm {arm_name}")
 
 
-def build_position_ctx(model: nn.Module, seq_len: int, bs: int) -> tuple[torch.Tensor, dict[str, tuple[torch.Tensor, torch.Tensor]], dict[str, torch.Tensor | None]]:
+def build_position_ctx(
+    model: nn.Module, seq_len: int, bs: int
+) -> tuple[
+    torch.Tensor,
+    dict[str, tuple[torch.Tensor, torch.Tensor]],
+    dict[str, torch.Tensor | None],
+]:
     """Precompute position_ids, rotary embeddings, and causal masks for Lfm3 layers."""
     pos_ids = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(bs, -1)
-    dummy = torch.empty((bs, seq_len, model.config.hidden_size), dtype=torch.bfloat16, device="cuda")
+    dummy = torch.empty(
+        (bs, seq_len, model.config.hidden_size), dtype=torch.bfloat16, device="cuda"
+    )
     pos_embs = {}
     for lt in ("full_attention", "sliding_attention"):
         pos_embs[lt] = model.model.rotary_emb(dummy, pos_ids, lt)
@@ -641,8 +681,12 @@ def build_position_ctx(model: nn.Module, seq_len: int, bs: int) -> tuple[torch.T
     full_bool = j_idx <= i_idx
     slide_bool = (j_idx <= i_idx) & ((i_idx - j_idx) < model.config.sliding_window)
     neg_inf = torch.finfo(torch.bfloat16).min
-    full_mask = torch.where(full_bool, 0.0, neg_inf).to(torch.bfloat16)[None, None, :, :]
-    slide_mask = torch.where(slide_bool, 0.0, neg_inf).to(torch.bfloat16)[None, None, :, :]
+    full_mask = torch.where(full_bool, 0.0, neg_inf).to(torch.bfloat16)[
+        None, None, :, :
+    ]
+    slide_mask = torch.where(slide_bool, 0.0, neg_inf).to(torch.bfloat16)[
+        None, None, :, :
+    ]
     masks = {"full_attention": full_mask, "sliding_attention": slide_mask, "conv": None}
     return pos_ids, pos_embs, masks
 
@@ -760,7 +804,9 @@ def quantize_and_eval_arm(
         with torch.no_grad():
             for b_i in range(n_cal_batches):
                 sl = slice(b_i * bs_cal, (b_i + 1) * bs_cal)
-                _ = _layer_forward_lfm3(layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask)
+                _ = _layer_forward_lfm3(
+                    layer, cal_hs_quant[sl].cuda(), pos_ids, pos_emb, mask
+                )
 
         for hk in hooks:
             hk.remove()
@@ -784,6 +830,7 @@ def quantize_and_eval_arm(
         with torch.no_grad():
             # Check if we can batch (w1+w3) or (q+k+v) for v6 same mode
             done_names: set[str] = set()
+
             # Helper to replace a linear with QuantizedLinearV6
             def install_wrapper(
                 parent: nn.Module,
@@ -815,12 +862,40 @@ def quantize_and_eval_arm(
                     [layer.feed_forward.w1.weight, layer.feed_forward.w3.weight], dim=0
                 )
                 q_cat, rs_cat = solve_v6_ldlq(
-                    lib, mid, mode_stds[mid], W_cat, U_h, Hr, h128, d_i, None, 1, use_post_sv
+                    lib,
+                    mid,
+                    mode_stds[mid],
+                    W_cat,
+                    U_h,
+                    Hr,
+                    h128,
+                    d_i,
+                    None,
+                    1,
+                    use_post_sv,
                 )
                 R1 = layer.feed_forward.w1.weight.shape[0]
                 bpw_v = float(MODE_SPECS[mid]["bpw"])
-                install_wrapper(layer.feed_forward, "w1", q_cat[:R1], rs_cat[:R1], d_i, None, 1, bpw_v)
-                install_wrapper(layer.feed_forward, "w3", q_cat[R1:], rs_cat[R1:], d_i, None, 1, bpw_v)
+                install_wrapper(
+                    layer.feed_forward,
+                    "w1",
+                    q_cat[:R1],
+                    rs_cat[:R1],
+                    d_i,
+                    None,
+                    1,
+                    bpw_v,
+                )
+                install_wrapper(
+                    layer.feed_forward,
+                    "w3",
+                    q_cat[R1:],
+                    rs_cat[R1:],
+                    d_i,
+                    None,
+                    1,
+                    bpw_v,
+                )
                 done_names.update(("w1", "w3"))
 
             for pname, mod, parent, attr in lin_targets:
@@ -841,8 +916,12 @@ def quantize_and_eval_arm(
                 )
                 d_o = d_out_cache[R_out] if rot_out_v == 128 else None
                 if kind == "v5":
-                    q_i8, rscale = solve_v5_gptq(lib, mod.weight, U_h, float(param), h128, d_i)
-                    install_wrapper(parent, attr, q_i8, rscale, d_i, None, 1, float(param))
+                    q_i8, rscale = solve_v5_gptq(
+                        lib, mod.weight, U_h, float(param), h128, d_i
+                    )
+                    install_wrapper(
+                        parent, attr, q_i8, rscale, d_i, None, 1, float(param)
+                    )
                 else:
                     mid = int(param)
                     q_i8, rscale = solve_v6_ldlq(
@@ -859,7 +938,9 @@ def quantize_and_eval_arm(
                         use_post_sv,
                     )
                     bpw_v = 8.0 if mid == 8 else float(MODE_SPECS[mid]["bpw"])
-                    install_wrapper(parent, attr, q_i8, rscale, d_i, d_o, rot_out_v, bpw_v)
+                    install_wrapper(
+                        parent, attr, q_i8, rscale, d_i, d_o, rot_out_v, bpw_v
+                    )
 
         t_quant_only += time.time() - tq0
 
@@ -929,12 +1010,12 @@ def quantize_and_eval_arm(
             opt.step()
             sched.step()
             if st in (0, 32, 64, 96, 127):
-                print(
-                    f"[qheal] arm={arm_name} step={st:3d} kl={loss.item():.6f}"
-                )
+                print(f"[qheal] arm={arm_name} step={st:3d} kl={loss.item():.6f}")
 
         q_checksum_after = sum(int(qm.q_i8.sum().item()) for qm in q_modules)
-        assert q_checksum_before == q_checksum_after, "qheal modified frozen discrete q_i8!"
+        assert q_checksum_before == q_checksum_after, (
+            "qheal modified frozen discrete q_i8!"
+        )
         for p in params:
             p.requires_grad_(False)
         for qm in q_modules:
@@ -964,7 +1045,9 @@ def quantize_and_eval_arm(
     if arm_name in ("v6_2.0bpw_qheal", "v6_3.0bpw", "v6_mixed_2.5bpw_qheal"):
         for qm in q_modules:
             qm.prepare_eval_cache(a8=True)
-        res["a8_pertok"] = evaluate_model(model, wiki_ids, eval_ids, bf16_eval_logits_cpu)
+        res["a8_pertok"] = evaluate_model(
+            model, wiki_ids, eval_ids, bf16_eval_logits_cpu
+        )
         for qm in q_modules:
             qm.clear_eval_cache()
 
@@ -1054,14 +1137,20 @@ def main() -> None:
         if args.prep_bf16:
             return
     else:
-        bf16_eval_logits = torch.load(logits_path, map_location="cpu", weights_only=True)
+        bf16_eval_logits = torch.load(
+            logits_path, map_location="cpu", weights_only=True
+        )
 
     lib = load_hip_lib()
     mode_stds = estimate_mode_stds()
     dev = torch.device("cuda:0")
     h128 = build_h128(dev, torch.float32)
-    d_in_cache = {d: rademacher_signs(SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)}
-    d_out_cache = {d: rademacher_signs(SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)}
+    d_in_cache = {
+        d: rademacher_signs(SEED_COL, d, dev) for d in (512, 2048, 6144, 7680)
+    }
+    d_out_cache = {
+        d: rademacher_signs(SEED_ROW, d, dev) for d in (512, 2048, 6144, 7680)
+    }
 
     done_arms = {r["arm"] for r in data["arms"]}
     for arm in args.arms:
