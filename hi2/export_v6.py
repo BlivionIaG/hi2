@@ -82,7 +82,6 @@ from .qad_v6 import (
 )
 from .transform import SEED_COL, SEED_ROW, rot_1d
 
-
 _HARD_EXCLUDE_V6 = re.compile(
     r"(norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"
     r"|\.in_proj_[ab](\.weight)?$|hyper_connection|\.ple\.(key_proj|value_proj|conv1d)"

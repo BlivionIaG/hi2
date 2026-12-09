@@ -10,6 +10,10 @@ Runs in ``O(1 layer)`` GPU VRAM:
 - Sharded ``hi2v6_*`` + ``int8row``/``packedrow`` export + SHA-256 manifest verification
 """
 
+# Nested workers are submitted and joined within the same loop iteration, so
+# capturing the current layer's loop variables is intentional.
+# ruff: noqa: B023
+
 from __future__ import annotations
 
 import copy
@@ -59,7 +63,6 @@ from .executor import Executor, activate
 from .export_v4 import _copy_auxiliary_files, _load_token_windows
 from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
 from .export_v6 import _set_submodule_attr, is_eligible_v6, resolve_forced_v6_code
-from .hip_ext import get_viterbi_v6
 from .format_v5 import (
     GROUPS_V5,
     ROW_TABLE_MODES_V5,
@@ -81,6 +84,7 @@ from .format_v6 import (
     tensor_nbytes_v6,
     to_tensors_v6,
 )
+from .hip_ext import get_viterbi_v6
 from .layerwise import find_layers
 from .model_loader import (
     build_meta_model,
@@ -154,7 +158,9 @@ def _record_datafree_qt_v6(
 def _slice_v6_row_range(qt: HI2V6Tensor, r0: int, r1: int) -> HI2V6Tensor:
     """Slice a row-contiguous sub-matrix ``[r0:r1, :]`` from ``qt`` without re-encoding."""
     if r0 % TILE_H_V6 or r1 % TILE_H_V6:
-        raise ValueError(f"Row slice bounds ({r0}, {r1}) must be multiples of {TILE_H_V6}")
+        raise ValueError(
+            f"Row slice bounds ({r0}, {r1}) must be multiples of {TILE_H_V6}"
+        )
     if qt.rot_out > 1 and (r0 % qt.rot_out or (r1 - r0) % qt.rot_out):
         raise ValueError(
             f"Row slice bounds ({r0}, {r1}) must align to rot_out={qt.rot_out}"
@@ -898,7 +904,7 @@ def quantize_streaming_v6(
             override_mask = mask_by_type.get(lt) if lt is not None else None
             ldtype = _layer_activation_dtype(layer, hidden_q[0].dtype)
 
-            for mn, mod_, fn in elig_mods:
+            for mn, _mod, fn in elig_mods:
                 ep_c = expert_parts(fn)
                 if ep_c is not None:
                     gid_c = (
@@ -976,7 +982,14 @@ def quantize_streaming_v6(
 
                 hooks_qw = [
                     mod_w.register_forward_pre_hook(
-                        _make_hk(x_q_w, allow_record_ptrs, fn=fn, mn=mn, target_ph="q", only_d=False)
+                        _make_hk(
+                            x_q_w,
+                            allow_record_ptrs,
+                            fn=fn,
+                            mn=mn,
+                            target_ph="q",
+                            only_d=False,
+                        )
                     )
                     for mn, mod_w, fn in w_elig
                 ]
@@ -1035,14 +1048,20 @@ def quantize_streaming_v6(
                                 ).reshape(-1, k_dim)
                                 if xq_r.numel() == 0:
                                     continue
-                                ax = xq_r.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+                                ax = (
+                                    xq_r.abs()
+                                    .amax(dim=-1, keepdim=True)
+                                    .clamp(min=1e-12)
+                                )
                                 dx = ax / 127.0
                                 xq_a8 = torch.round(xq_r / dx).clamp(-127.0, 127.0) * dx
                                 gram_f32 = xq_a8.T @ xq_a8
                                 if gid in exp_gids_w:
                                     if gid not in h_acc_w:
                                         acc_dev = (
-                                            torch.device("cpu") if keep_exp_cpu else w_dev
+                                            torch.device("cpu")
+                                            if keep_exp_cpu
+                                            else w_dev
                                         )
                                         h_acc_w[gid] = torch.zeros(
                                             (k_dim, k_dim),
@@ -1092,7 +1111,9 @@ def quantize_streaming_v6(
                                     continue
                                 if gid not in g_acc_w:
                                     g_acc_w[gid] = torch.zeros(
-                                        (k_dim, k_dim), dtype=torch.float64, device=w_dev
+                                        (k_dim, k_dim),
+                                        dtype=torch.float64,
+                                        device=w_dev,
                                     )
                                 g_acc_w[gid] += (xc_r.T @ xq_a8).to(torch.float64)
                             x_c_w.clear()
@@ -1125,6 +1146,7 @@ def quantize_streaming_v6(
                 )
 
             def _merge_calib_res(res_t):
+                nonlocal h_rot_by_group, g_rot_by_group
                 h_c, g_c, nt_c, cl_c, *_ = res_t
                 for gid, h_ten in h_c.items():
                     h_rot_by_group[gid] = (
@@ -1172,7 +1194,9 @@ def quantize_streaming_v6(
                     if w_dev != dev:
                         replicas_c[w_dev] = copy.deepcopy(layer).to(w_dev)
                 rem_idxs = list(range(1, len(hidden_q)))
-                c_chunks = [rem_idxs[wi :: len(calib_devs)] for wi in range(len(calib_devs))]
+                c_chunks = [
+                    rem_idxs[wi :: len(calib_devs)] for wi in range(len(calib_devs))
+                ]
                 try:
                     with ThreadPoolExecutor(max_workers=len(calib_devs)) as pool:
                         futs_c = [
@@ -1312,7 +1336,9 @@ def quantize_streaming_v6(
             sorted_ekeys = sorted(expert_groups)
 
             def _encode_expert_subset(
-                w_dev: torch.device, subset_keys: list[tuple[str, int]], stream_idx: int = 0
+                w_dev: torch.device,
+                subset_keys: list[tuple[str, int]],
+                stream_idx: int = 0,
             ) -> list[tuple[str, str, HI2V6Tensor]]:
                 dev_ctx_w = (
                     torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
@@ -1327,9 +1353,8 @@ def quantize_streaming_v6(
                     k_dim: int,
                     local_cache: dict[tuple[str, float], PreparedHessianV6],
                 ) -> tuple[PreparedHessianV6 | None, torch.Tensor | None, float]:
-                    edamp = (
-                        damping_for_name_v5(fk) if damp == 0.01 else float(damp)
-                    )
+                    nonlocal h_rot_by_group
+                    edamp = damping_for_name_v5(fk) if damp == 0.01 else float(damp)
                     gid_e = group_of_mod.get(mn)
                     nt = n_tok_by_group.get(gid_e, 0) if gid_e is not None else 0
                     is_cold = (
@@ -1380,12 +1405,18 @@ def quantize_streaming_v6(
                     with stream_ctx, torch.no_grad():
                         for ek in subset_keys:
                             parts_map = expert_groups[ek]
-                            exp_local_hess: dict[tuple[str, float], PreparedHessianV6] = {}
+                            exp_local_hess: dict[
+                                tuple[str, float], PreparedHessianV6
+                            ] = {}
                             handled: set[str] = set()
                             pair = (
                                 ("gate_proj", "up_proj")
                                 if "gate_proj" in parts_map and "up_proj" in parts_map
-                                else (("w1", "w3") if "w1" in parts_map and "w3" in parts_map else None)
+                                else (
+                                    ("w1", "w3")
+                                    if "w1" in parts_map and "w3" in parts_map
+                                    else None
+                                )
                             )
                             if pair is not None:
                                 p_a, p_b = pair
@@ -1442,7 +1473,11 @@ def quantize_streaming_v6(
                                     )
                                     r_a = int(w_a.shape[0])
                                     out_list.append(
-                                        (mn_a, fk_a, _slice_v6_row_range(qt_cat, 0, r_a))
+                                        (
+                                            mn_a,
+                                            fk_a,
+                                            _slice_v6_row_range(qt_cat, 0, r_a),
+                                        )
                                     )
                                     out_list.append(
                                         (
@@ -1488,13 +1523,9 @@ def quantize_streaming_v6(
                 hess_cache_w.clear()
                 return out_list
 
-            n_streams = (
-                2 if (dev.type == "cuda" and len(sorted_ekeys) >= 4) else 1
-            )
+            n_streams = 2 if (dev.type == "cuda" and len(sorted_ekeys) >= 4) else 1
             stream_workers = [
-                (w_dev, s_idx)
-                for s_idx in range(n_streams)
-                for w_dev in encode_devs
+                (w_dev, s_idx) for s_idx in range(n_streams) for w_dev in encode_devs
             ]
             if len(stream_workers) == 1:
                 for mn_e, fk_e, qt_e in _encode_expert_subset(
@@ -1707,7 +1738,9 @@ def quantize_streaming_v6(
                         batch_idxs: list[int] = []
                         while len(batch_idxs) < eff_batch:
                             if not order:
-                                perm = torch.randperm(len(idx_tr), generator=q_rng).tolist()
+                                perm = torch.randperm(
+                                    len(idx_tr), generator=q_rng
+                                ).tolist()
                                 order = [idx_tr[j] for j in perm]
                             take = min(eff_batch - len(batch_idxs), len(order))
                             batch_idxs.extend(order[:take])
@@ -1818,7 +1851,9 @@ def quantize_streaming_v6(
                 "elapsed_sec": round(t_qad_sec, 2),
             }
             if idx_val:
-                qad_msg = f" (val_mse {base_val_mse:.6f}->{post_val_mse:.6f}, {status_q})"
+                qad_msg = (
+                    f" (val_mse {base_val_mse:.6f}->{post_val_mse:.6f}, {status_q})"
+                )
 
         # Propagate closed-loop quantized layer outputs into hidden_q for layer li+1 (skip after final layer)
         t_prop_sec = 0.0
@@ -1861,7 +1896,9 @@ def quantize_streaming_v6(
                     if w_dev != dev:
                         replicas_p[w_dev] = copy.deepcopy(layer).to(w_dev)
                 p_idxs = list(range(len(hidden_q)))
-                p_chunks = [p_idxs[wi :: len(prop_devs)] for wi in range(len(prop_devs))]
+                p_chunks = [
+                    p_idxs[wi :: len(prop_devs)] for wi in range(len(prop_devs))
+                ]
                 out_by_bi = {}
                 try:
                     with ThreadPoolExecutor(max_workers=len(prop_devs)) as pool:
@@ -1899,7 +1936,9 @@ def quantize_streaming_v6(
             u_cids, u_cnts = torch.unique(qt.tile_code_id, return_counts=True)
             for cid_i, cnt_i in zip(u_cids.tolist(), u_cnts.tolist()):
                 cn = code_spec_v6(int(cid_i)).name
-                code_weight_counts[cn] = code_weight_counts.get(cn, 0) + int(cnt_i) * 256
+                code_weight_counts[cn] = (
+                    code_weight_counts.get(cn, 0) + int(cnt_i) * 256
+                )
             ep = expert_parts(full_key)
             if ep is not None and moe_layout == "stacked":
                 pre, e_idx, pname = ep

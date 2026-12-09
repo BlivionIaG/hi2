@@ -244,7 +244,9 @@ def test_is_eligible_v6_hard_excludes_indexer_and_gdn_ab():
     from hi2.export_v6 import is_eligible_v6
 
     default_ex = re.compile(DEFAULT_EXCLUDE)
-    t6 = re.compile(r"\.(self_attn|linear_attn)\..*\.weight$|\.(shared_expert)\..*\.weight$")
+    t6 = re.compile(
+        r"\.(self_attn|linear_attn)\..*\.weight$|\.(shared_expert)\..*\.weight$"
+    )
     p6 = re.compile(r"\.self_attn\.indexer\.")
     p8 = re.compile(r"(^|\.)lm_head\.weight$")
 
@@ -380,8 +382,13 @@ def test_streaming_v6_qad_validation_rollback_and_report(tmp_path):
     code_keys = sorted(k for k in idx_n if k.endswith(".hi2v6_codes"))
     assert code_keys == sorted(k for k in idx_q if k.endswith(".hi2v6_codes"))
     for k in code_keys:
-        with safe_open(dst_noqad / idx_n[k], "pt") as fn, safe_open(dst_qad / idx_q[k], "pt") as fq:
-            assert torch.equal(fn.get_tensor(k), fq.get_tensor(k)), f"codes mutated for {k}"
+        with (
+            safe_open(dst_noqad / idx_n[k], "pt") as fn,
+            safe_open(dst_qad / idx_q[k], "pt") as fq,
+        ):
+            assert torch.equal(fn.get_tensor(k), fq.get_tensor(k)), (
+                f"codes mutated for {k}"
+            )
 
     val = validate_checkpoint(dst_qad, require_report=True)
     assert val["ok"] is True

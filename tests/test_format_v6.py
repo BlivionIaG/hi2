@@ -231,7 +231,9 @@ def test_encode_matrix_v6_calibrated_and_nearest_modes(code_name):
 
     t_cal = encode_matrix_v6(w, h, code_name=code_name, rot_in=128)
     prep = prepare_hessian_bundle_v6(h, damp_frac=0.01)
-    t_prep = encode_matrix_v6(w, None, code_name=code_name, rot_in=128, prepared_hess=prep)
+    t_prep = encode_matrix_v6(
+        w, None, code_name=code_name, rot_in=128, prepared_hess=prep
+    )
     assert torch.equal(t_cal.codes, t_prep.codes)
     assert torch.allclose(t_cal.row_scale, t_prep.row_scale, atol=1e-6)
     t_near = encode_matrix_v6(w, None, code_name=code_name, rot_in=128)
@@ -247,7 +249,9 @@ def test_slice_v6_row_range_stacked_parity():
     x = torch.randn(48, 128)
     h = x.double().T @ x.double()
     prep = prepare_hessian_bundle_v6(h, damp_frac=0.01)
-    qt_full = encode_matrix_v6(w, None, code_name="u24_tri_f2_k4_d2", rot_in=128, prepared_hess=prep)
+    qt_full = encode_matrix_v6(
+        w, None, code_name="u24_tri_f2_k4_d2", rot_in=128, prepared_hess=prep
+    )
     qt_top = _slice_v6_row_range(qt_full, 0, 32)
     qt_bot = _slice_v6_row_range(qt_full, 32, 64)
     assert torch.equal(
