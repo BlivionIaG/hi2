@@ -5,7 +5,7 @@
 ``quantize`` runs HI2 v4.1 quantization by default (1D FWHT-128, Gaussian LM codebooks,
 GPTQ when calibrated, and layer-wise QAD by default when calibration text is given;
 ``--no-qad`` for PTQ only). ``--format-version 5.0`` selects the current HI2 v5.0
-format.
+format; ``--format-version 6.0`` selects HI2 v6.0.
 """
 
 import argparse
@@ -469,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
         prog="hi2",
         formatter_class=_HelpFormatter,
-        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v5.0 or legacy v4.1, then verify or evaluate.",
+        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v5.0, v6.0 or legacy v4.1, then verify or evaluate.",
         epilog=(
             "Start here:\n"
             "  hi2 calib calib.txt corpus.jsonl --holdout heldout.txt\n"
@@ -520,7 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = command(
         "quantize",
-        "HF checkpoint -> HI2 checkpoint (v4.1 default; --format-version 5.0 selects v5-A8)",
+        "HF checkpoint -> HI2 checkpoint (v4.1 default; --format-version 5.0 selects v5-A8, 6.0 selects v6 u24-trellis)",
     )
     _add_quantize_args(q, is_alias=False)
     q.epilog = (

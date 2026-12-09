@@ -12,9 +12,10 @@ initialization. **KLD** is Kullback–Leibler divergence between reference and
 quantized token distributions. **bpw** means bits per weight.
 
 **Format versions.** HI2 v5.0 (`--format-version 5.0`, `hi2v5_*`) is the current
-spec; the CLI default is legacy HI2 v4.1 (`hi2v4_*`). The v4.1 pipeline below is
-the default path. v5.0 flags are in `hi2 quantize --help` and
-[format-spec-v5.md](format-spec-v5.md).
+spec; HI2 v6.0 (`--format-version 6.0`, `hi2v6_*`) is ready; the CLI default is
+legacy HI2 v4.1 (`hi2v4_*`). The v4.1 pipeline below is the default path. v5.0
+and v6.0 flags are in `hi2 quantize --help`,
+[format-spec-v5.md](format-spec-v5.md) and [format-spec-v6.md](format-spec-v6.md).
 
 ## The simplest run
 

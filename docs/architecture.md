@@ -1,9 +1,10 @@
-# How hi2 works (HI2 v5.0 and v4.1 architecture)
+# How hi2 works (HI2 v5.0, v6.0 and v4.1 architecture)
 
 `hi2` converts an eligible Hugging Face checkpoint (`K % 128 == 0` on target linear
 layers) into a compact HI2 checkpoint (`quant_method: "hi2"`). The default CLI path
 emits **HI2 v4.1** (`hi2v4_*`); `--format-version 5.0` emits the current **HI2 v5.0**
-(`hi2v5_*`) format. The v4.1 stages below also describe the shared pipeline:
+(`hi2v5_*`) format, and `--format-version 6.0` emits **HI2 v6.0** (`hi2v6_*`).
+The v4.1 stages below also describe the shared pipeline:
 
 1. **Collect & Transform** (`transform.py`, `hessian.py`, `encode_v4.py`): apply
    `1D FWHT-128` (`SEED_COL = 0x12345678`) to every 128-wide column tile and, when
@@ -73,7 +74,8 @@ flowchart TD
 
 ## Boundaries & generations
 
-- **Contract:** `hi2` writes `hi2v5_*` (current spec, `--format-version 5.0`) or `hi2v4_*` (legacy, the CLI default) checkpoints (`quant_method: "hi2"`); [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) loads and runs both on `gfx1030` via A8 `sdot4` / A16 `v_dot2` kernels ([format-spec-v5.md](format-spec-v5.md), [format-spec-v4.md](format-spec-v4.md)).
+- **Contract:** `hi2` writes `hi2v5_*` (current spec, `--format-version 5.0`), `hi2v6_*` (`--format-version 6.0`), or `hi2v4_*` (legacy, the CLI default) checkpoints (`quant_method: "hi2"`); [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) loads and runs them on `gfx1030` ([format-spec-v5.md](format-spec-v5.md), [format-spec-v6.md](format-spec-v6.md), [format-spec-v4.md](format-spec-v4.md)).
 - **Tool-only training:** Calibration, GPTQ, and QAD live strictly inside `hi2`; the inference runtime contains no training logic.
 - **Dense verification:** `eval` and `quality` dequantize weights into PyTorch modules to check dense numerical fidelity; native runtime verification runs separately inside the inference engine.
-- **Current (`v5.0`):** [format-spec-v5.md](format-spec-v5.md) specifies `v5-A8` integer-native `sdot4`/`v_dot2`, `plain8`, row tables and wider rotations. Implemented in `hi2` and in `vllm-rdna` (`#265`, `#268`). `HI2 v6.0` (`u24_trellis`, `#270`) is the next format.
+- **Current (`v5.0`):** [format-spec-v5.md](format-spec-v5.md) specifies `v5-A8` integer-native `sdot4`/`v_dot2`, `plain8`, row tables and wider rotations. Implemented in `hi2` and in `vllm-rdna` (`#265`, `#268`).
+- **Ready (`v6.0`):** [format-spec-v6.md](format-spec-v6.md) specifies 16×16 `u24_trellis` tiles, `plain6`/`plain7`/`plain8` and `int8row` row tables. Implemented in `hi2` (`--format-version 6.0`) and `vllm-rdna` (`#270`).

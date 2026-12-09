@@ -2,13 +2,13 @@
 
 `hi2` converts a local Hugging Face model into an HI2 checkpoint for AMD
 RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v5.0 is the current spec**;
-v4.1 is legacy; v6.0 is ready for the next checkpoint generation.
+v4.1 is legacy; v6.0 is ready.
 
 | Format | Status | Quantizer | Native runtime |
 | --- | --- | --- | --- |
 | **HI2 v5.0** (`hi2v5_*`) | current | `hi2 quantize SRC DST --format-version 5.0` | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) `--quantization hi2` (`#265`, `#268`) |
 | HI2 v4.1 (`hi2v4_*`) | legacy | `hi2 quantize SRC DST` (default) or `--format-version 4.1` | `vllm-rdna` (`#240`, `#242`) |
-| HI2 v6.0 (`hi2v6_*`) | ready | not yet in this release | `vllm-rdna` `format_version="6.0"` (`#270`) |
+| HI2 v6.0 (`hi2v6_*`) | ready | `hi2 quantize SRC DST --format-version 6.0` | `vllm-rdna` `format_version="6.0"` (`#270`) |
 
 - **v5.0 (`v5-A8`):** symmetric per-token INT8 activations on `v_dot4c_i32_i8`
   (`sdot4`; RDNA3 `WMMA-INT8`), `v_dot2` A16 fallback, `R_GROUP = 64`
@@ -18,10 +18,11 @@ v4.1 is legacy; v6.0 is ready for the next checkpoint generation.
 - **v4.1 (legacy):** `1D FWHT-128`, single `fp16` `row_scale`, `gauss_lm`
   codebooks (`cb2`/`cb3`/`cb4`), `2+1` INT3 and mixed `2/3/4`-bit allocation.
 - **v6.0 (ready):** 16×16 tiles with `u24_trellis` 33-codec vector
-  quantization (1.5–7.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`,
-  `outer_svh`, FWHT-{128,256,512} and A8 per-token activations. The native
-  runtime and a published Qwen4-35B-A3B checkpoint exist; the `hi2` quantizer
-  does not emit v6.0 yet.
+  quantization (1.5–8.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`,
+  `outer_svh`, FWHT-{128,256,512} and A8 per-token activations. Quantizer
+  profiles: `--v6-profile fast|quality`; optional `--plain6-include`,
+  `--tier6-include`, `--qad-manifest`. Verified on
+  `Qwen4-35B-A3B-HI2-v6-4bpw`.
 
 Measurements and specs describe specific models and runtime configurations,
 not every backend. An allocation target is not a model-quality guarantee.
@@ -79,7 +80,7 @@ hi2 eval MODEL OUT --text heldout.txt
 | Run task benchmarks against a server | [bench/README.md](bench/README.md) |
 | Read the current v5.0 spec | [format-spec-v5.md](docs/format-spec-v5.md) |
 | Read the legacy v4.1 spec | [format-spec-v4.md](docs/format-spec-v4.md) |
-| Read the v6.0 format | [hi2_v6_utils.py](https://github.com/opengfx1030/vllm-rdna/blob/rdna_extras/vllm/model_executor/layers/quantization/utils/hi2_v6_utils.py), [`#270`](https://github.com/opengfx1030/vllm-rdna/pull/270) |
+| Read the v6.0 spec | [format-spec-v6.md](docs/format-spec-v6.md), runtime [`#270`](https://github.com/opengfx1030/vllm-rdna/pull/270) |
 | Understand the pipeline | [architecture.md](docs/architecture.md) |
 | See measured quality and speed | [results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [moe.md](docs/moe.md) |
@@ -97,9 +98,9 @@ The full document index is [docs/README.md](docs/README.md).
   [`Qwen4-35B-A3B-HI2-4bpw`](https://huggingface.co/BlivionIaG/Qwen4-35B-A3B-HI2-4bpw).
 - **v4.1:** legacy, still the `hi2 quantize` default. Verified on
   [`Inkling-2-Mini-HI2-3.5bpw`](https://huggingface.co/BlivionIaG/Inkling-2-Mini-HI2-3.5bpw).
-- **v6.0:** format and native runtime ready (`vllm-rdna` `#270`); checkpoint
+- **v6.0:** quantizer (`--format-version 6.0`) and native runtime
+  (`vllm-rdna` `#270`) ready; checkpoint
   [`Qwen4-35B-A3B-HI2-v6-4bpw`](https://huggingface.co/BlivionIaG/Qwen4-35B-A3B-HI2-v6-4bpw).
-  Quantizer support is the next step.
 
 ## Development tests
 

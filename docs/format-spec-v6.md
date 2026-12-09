@@ -543,6 +543,8 @@ flowchart LR
 
 ---
 
+The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `#270`; the sub-3.0 bpw LFM3 gates below remain the research track.
+
 ## 7. Promotion Gates (`HI2 v6.0` Research -> Production)
 
 | Gate | Requirement | Pass Criteria | Current Status |
