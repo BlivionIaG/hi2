@@ -519,3 +519,42 @@ def test_cli_quantize_and_verify_spec_v61(tmp_path):
     assert vproc.returncode == 0, vproc.stderr
     vres = json.loads(vproc.stdout)
     assert vres["format_version"] == "6.1"
+
+
+def test_v61_streaming_stacked_moe_down_protect_mixed_cb3(tmp_path):
+    """Regression: protected stacked down_proj mixing 3.75/4.75 bpw must not raise on cb3_a."""
+    src = _make_qwen4_like_checkpoint(tmp_path / "moe_cb3_src", experts=4, layers=1)
+    dst = tmp_path / "moe_cb3_dst"
+
+    def make_model():
+        m = _build_meta_qwen4_model(experts=4, layers=1)
+        for mod in m.modules():
+            if isinstance(mod, torch.nn.LayerNorm):
+                mod.bias = None
+        return m
+
+    calib_ids = torch.randint(0, 128, (4, 32), dtype=torch.int64)
+    rep = quantize_streaming_v6(
+        src,
+        dst,
+        format_version="6.1",
+        blk_k=128,
+        target_bpw=3.25,
+        moe_down_bpw=3.75,
+        expert_protect_frac=0.5,
+        expert_protect_bpw=3.75,
+        profile="quality",
+        calib_ids=calib_ids,
+        seq_len=32,
+        allow_short_calib=True,
+        qad=True,
+        qad_steps=2,
+        qad_batch=2,
+        qad_val=2,
+        devices=("cpu",),
+        workdir=tmp_path / "wk_cb3",
+        model_factory=make_model,
+    )
+    assert rep["format_version"] == "6.1"
+    val = validate_checkpoint(dst, require_report=True)
+    assert val["format_version"] == "6.1"

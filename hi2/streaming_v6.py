@@ -1647,7 +1647,14 @@ def quantize_streaming_v6(
                     qt,
                     device=dev,
                     rfs_a=0.06,
-                    tune_cb3=(need_qad and not is_moe_w13_name(full_key)),
+                    tune_cb3=(
+                        need_qad
+                        and not is_moe_w13_name(full_key)
+                        and not (
+                            moe_layout == "stacked"
+                            and expert_parts(full_key) is not None
+                        )
+                    ),
                 )
                 _set_submodule_attr(layer, mname, qm)
                 wrapped_mods[mname] = qm
