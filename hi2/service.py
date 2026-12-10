@@ -419,6 +419,8 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
 
 
 def inspect_model(path: Path) -> dict:
+    from safetensors import safe_open
+
     from .checkpoint import open_source, weight_map
 
     path = Path(path).resolve()
@@ -450,7 +452,11 @@ def inspect_model(path: Path) -> dict:
         if not shard.is_file() and not lazy_repo:
             raise ValueError(f"missing checkpoint shard: {name}")
         sh_tensor_bytes = 0
-        with open_source(path, name) as stream:
+        with (
+            safe_open(shard, framework="pt")
+            if shard.is_file()
+            else open_source(path, name)
+        ) as stream:
             present = set(stream.keys())
             missing = {k for k, v in mapping.items() if v == name} - present
             if missing:
