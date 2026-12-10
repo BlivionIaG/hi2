@@ -1100,7 +1100,9 @@ def quantize_streaming_v6(
                                             device=acc_dev,
                                         )
                                     h_acc_w[gid] += (
-                                        gram_f32.cpu() if keep_exp_cpu else gram_f32
+                                        stager.to_host(gram_f32)
+                                        if keep_exp_cpu
+                                        else gram_f32
                                     )
                                 else:
                                     if gid not in h_acc_w:
@@ -1157,14 +1159,15 @@ def quantize_streaming_v6(
                     for hk in hooks_cw:
                         hk.remove()
 
-                h_cpu_out = {
-                    g: t.to(device="cpu", dtype=torch.float64)
-                    for g, t in h_acc_w.items()
-                }
-                g_cpu_out = {
-                    g: t.to(device="cpu", dtype=torch.float64)
-                    for g, t in g_acc_w.items()
-                }
+                with dev_ctx_w:
+                    h_cpu_out = {
+                        g: stager.to_host(t).to(torch.float64)
+                        for g, t in h_acc_w.items()
+                    }
+                    g_cpu_out = {
+                        g: stager.to_host(t).to(torch.float64)
+                        for g, t in g_acc_w.items()
+                    }
                 return (
                     h_cpu_out,
                     g_cpu_out,
@@ -1334,8 +1337,8 @@ def quantize_streaming_v6(
                 ck = (gid, eff_damp, use_g)
                 prep = dense_prep_cache.get(ck)
                 if prep is None:
-                    h_d = h_cpu.to(dev)
-                    g_d = g_cpu.to(dev) if g_cpu is not None else None
+                    h_d = stager.to_device(h_cpu, dev)
+                    g_d = stager.to_device(g_cpu, dev) if g_cpu is not None else None
                     prep = prepare_hessian_bundle_v6(
                         h_d, damp_frac=eff_damp, g_cq_rot=g_d
                     )
@@ -1447,7 +1450,7 @@ def quantize_streaming_v6(
                         pr = hess_cache_w.get(ckey)
                         if pr is None:
                             pr = prepare_hessian_bundle_v6(
-                                avg_cpu.to(w_dev), damp_frac=edamp
+                                stager.to_device(avg_cpu, w_dev), damp_frac=edamp
                             )
                             hess_cache_w[ckey] = pr
                         return pr, pr.h64_f32.diagonal(), edamp
@@ -1456,7 +1459,8 @@ def quantize_streaming_v6(
                     pr = local_cache.get(ckey)
                     if pr is None:
                         pr = prepare_hessian_bundle_v6(
-                            h_rot_by_group[gid_e].to(w_dev), damp_frac=edamp
+                            stager.to_device(h_rot_by_group[gid_e], w_dev),
+                            damp_frac=edamp,
                         )
                         local_cache[ckey] = pr
                     return pr, pr.h64_f32.diagonal(), edamp
