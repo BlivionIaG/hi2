@@ -757,10 +757,8 @@ def _install_batched_calib_experts_v6(
     restores: list[tuple[str, torch.nn.Module]] = []
 
     for sub_name, exp_mod in candidates:
-        if len(exp_mod) == 0:
-            continue
         mlps = [m for m in exp_mod if isinstance(m, ExpertMLP)]
-        if len(mlps) != len(exp_mod):
+        if not mlps:
             continue
         g0, u0, d0 = mlps[0].gate_proj, mlps[0].up_proj, mlps[0].down_proj
         if not (

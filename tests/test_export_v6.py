@@ -583,9 +583,10 @@ def test_batched_quantized_experts_v6_parity_fwd_and_bwd(outer_svh: bool):
             self.down_proj = nn.Parameter(
                 torch.randn(num_e, h_dim, inter_dim, dtype=torch.float32) * 0.05
             )
-            self.act_fn = F.silu
+            self.act_fn = nn.SiLU()
 
     experts = UnfusedExperts(_Container())
+    assert len(experts) == num_e + 1
     for e_i in range(num_e):
         mlp = experts[e_i]
         assert isinstance(mlp, ExpertMLP)
@@ -671,11 +672,16 @@ def test_batched_quantized_experts_v6_parity_fwd_and_bwd(outer_svh: bool):
 
 
 def test_batched_calib_experts_v6_hessian_parity():
+    import copy
+
     import torch.nn as nn
     import torch.nn.functional as F
 
     from hi2.moe import ExpertMLP, UnfusedExperts
-    from hi2.streaming_v6 import _BatchedCalibExpertsV6
+    from hi2.streaming_v6 import (
+        _BatchedCalibExpertsV6,
+        _install_batched_calib_experts_v6,
+    )
     from hi2.transform import rot_1d
 
     torch.manual_seed(6102)
@@ -690,9 +696,14 @@ def test_batched_calib_experts_v6_hessian_parity():
             self.down_proj = nn.Parameter(
                 torch.randn(num_e, h_dim, inter_dim, dtype=torch.float32) * 0.05
             )
-            self.act_fn = F.silu
+            self.act_fn = nn.SiLU()
 
     experts = UnfusedExperts(_Container())
+    assert len(experts) == num_e + 1
+    holder = nn.Module()
+    holder.experts = copy.deepcopy(experts)
+    blist, _bpre, _brest = _install_batched_calib_experts_v6(holder)
+    assert len(blist) == 1
     batched = _BatchedCalibExpertsV6(
         experts,
         ep_prefix="layers.0.mlp.experts",

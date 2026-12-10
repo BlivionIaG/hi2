@@ -623,10 +623,10 @@ def can_batch_v6_experts(experts: nn.Module) -> bool:
     """Return True if ``UnfusedExperts`` can be stacked into ``BatchedQuantizedExpertsV6``."""
     if not isinstance(experts, UnfusedExperts) or len(experts) == 0:
         return False
-    mlps = list(experts)
-    first = mlps[0]
-    if not isinstance(first, ExpertMLP):
+    mlps = [m for m in experts if isinstance(m, ExpertMLP)]
+    if not mlps:
         return False
+    first = mlps[0]
     g0, u0, d0 = first.gate_proj, first.up_proj, first.down_proj
     if not (
         isinstance(g0, QuantizedLinearV6QAD)
