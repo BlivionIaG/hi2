@@ -633,7 +633,10 @@ def encode_matrix_v6(
                 ).clamp(min=1e-12) / qmax
             else:
                 blk_raw[row_mask] = w_target_blk[row_mask].std(dim=2).clamp(min=1e-6)
-        base_r = blk_raw.mean(dim=1).clamp(min=1e-12)
+        if outer_svh and rot_out > 1:
+            base_r = torch.ones_like(svh_init)
+        else:
+            base_r = blk_raw.mean(dim=1).clamp(min=1e-12)
         rel_blk_f16 = (blk_raw / base_r[:, None]).clamp(1e-4, 65504.0).to(torch.float16)
         rel_blk_f32 = rel_blk_f16.to(torch.float32)
         w_norm_blk = (w_target_blk / rel_blk_f32[:, :, None]).reshape(r, k)
@@ -642,9 +645,9 @@ def encode_matrix_v6(
 
     # Determine per-row inner_scale using 5-pt g_scale probe for u24 or clip ratio for plain6/7/8.
     row_std = (
-        w_norm_blk.std(dim=1).clamp(min=1e-6)
-        if (blk_k is not None or not outer_svh)
-        else torch.ones_like(svh_init)
+        torch.ones_like(svh_init)
+        if outer_svh and (blk_k is None or rot_out > 1)
+        else w_norm_blk.std(dim=1).clamp(min=1e-6)
     )
     inner_scale = torch.empty(r, dtype=torch.float32, device=dev)
     codec_mult = torch.empty(r, dtype=torch.float32, device=dev)
@@ -654,10 +657,19 @@ def encode_matrix_v6(
         rt_idx = torch.nonzero(rt_cids == cid, as_tuple=False).reshape(-1)
         row_mask = row_cids == cid
         if spec.fam in (5, 6, 7):
-            qmax = 31.0 if spec.fam == 5 else (63.0 if spec.fam == 7 else 127.0)
-            clip = 0.98 if spec.fam == 5 else (0.99 if spec.fam == 7 else 1.00)
-            amax_r = (w_norm_blk[row_mask].abs().amax(dim=1) * clip).clamp(min=1e-12)
-            sc_r = amax_r / qmax
+            if blk_k is not None:
+                sc_r = (
+                    torch.ones(int(row_mask.sum()), dtype=torch.float32, device=dev)
+                    if (outer_svh and rot_out > 1)
+                    else base_r[row_mask]
+                )
+            else:
+                qmax = 31.0 if spec.fam == 5 else (63.0 if spec.fam == 7 else 127.0)
+                clip = 0.98 if spec.fam == 5 else (0.99 if spec.fam == 7 else 1.00)
+                amax_r = (w_norm_blk[row_mask].abs().amax(dim=1) * clip).clamp(
+                    min=1e-12
+                )
+                sc_r = amax_r / qmax
             inner_scale[row_mask] = sc_r
             codec_mult[row_mask] = sc_r
         else:
@@ -788,17 +800,32 @@ def encode_matrix_v6(
     )
     q_f = q_i8_full.to(torch.float32) * scale_mat
     if outer_svh:
-        a_unrot = (
-            unrot_rows_1d(q_f.T, row_seed=row_seed, row_off=row_off, tile=rot_out).T
-            if rot_out > 1
-            else q_f
-        )
-        b_tgt = w_in_rot / svh_init[:, None]
-        ah = (a_unrot @ h_f32) if h_f32 is not None else a_unrot
-        num = (ah * b_tgt).sum(dim=1)
-        den = (ah * a_unrot).sum(dim=1).clamp(min=1e-12)
-        alpha = torch.clamp(num / den, 0.5, 2.0)
-        eff_row_scale = svh_init * inner_scale * alpha
+        if rot_out > 1:
+            q_blk = (
+                q_i8_full.to(torch.float32)
+                * torch.repeat_interleave(rel_blk_f32, blk_k, dim=1)
+                if rel_blk_f32 is not None and blk_k is not None
+                else q_i8_full.to(torch.float32)
+            )
+            ref_scale = codec_mult.mean().clamp(min=1e-12)
+            a_unrot = (
+                unrot_rows_1d(q_blk, row_seed=row_seed, row_off=row_off, tile=rot_out)
+                * ref_scale
+            )
+            b_tgt = w_in_rot / svh_init[:, None]
+            ah = (a_unrot @ h_f32) if h_f32 is not None else a_unrot
+            num = (ah * b_tgt).sum(dim=1)
+            den = (ah * a_unrot).sum(dim=1).clamp(min=1e-12)
+            alpha = torch.clamp(num / den, 0.5, 2.0)
+            eff_row_scale = svh_init * ref_scale * alpha
+        else:
+            a_unrot = q_f
+            b_tgt = w_in_rot / svh_init[:, None]
+            ah = (a_unrot @ h_f32) if h_f32 is not None else a_unrot
+            num = (ah * b_tgt).sum(dim=1)
+            den = (ah * a_unrot).sum(dim=1).clamp(min=1e-12)
+            alpha = torch.clamp(num / den, 0.5, 2.0)
+            eff_row_scale = svh_init * inner_scale * alpha
     else:
         a_mat = q_f
         ah = (a_mat @ h_f32) if h_f32 is not None else a_mat

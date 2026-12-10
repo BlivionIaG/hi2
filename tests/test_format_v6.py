@@ -329,3 +329,26 @@ def test_encode_matrix_v61_blk128_roundtrip_and_linear_parity(code_name, rot_out
     err_v61 = float((dequantize_v6(qt) - w_raw).pow(2).mean().item())
     err_v60 = float((dequantize_v6(qt_v60) - w_raw).pow(2).mean().item())
     assert err_v61 < err_v60
+
+
+def test_v61_blk128_rotout128_outer_svh_reconstruction() -> None:
+    """Regression: rot_out=128 + outer_svh + blk_k=128 must match dequantize_v6 scaling."""
+    g = torch.Generator(device="cpu").manual_seed(77)
+    r, k = 128, 256
+    w = torch.randn((r, k), generator=g, dtype=torch.float32) * 0.05
+    row_mult = torch.exp(torch.linspace(-1.5, 1.5, r)).unsqueeze(1)
+    w = w * row_mult
+    w[:, 128:] *= 12.0
+    h = torch.eye(k, dtype=torch.float32)
+    qt = encode_matrix_v6(
+        w,
+        h,
+        code_name="u24_tri_f1_k3",
+        rot_in=128,
+        rot_out=128,
+        outer_svh=True,
+        blk_k=128,
+    )
+    w_rec = dequantize_v6(qt)
+    rel_l2 = float(((w_rec - w).pow(2).sum() / w.pow(2).sum()).sqrt().item())
+    assert rel_l2 < 0.25, f"rot_out=128 blk_k=128 rel_l2={rel_l2:.4f} too large"
