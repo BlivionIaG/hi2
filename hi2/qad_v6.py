@@ -215,10 +215,19 @@ class QuantizedLinearV6QAD(nn.Module):
         self.col_off = int(t.col_off)
         self.row_off = int(t.row_off)
         self.rfs_a = float(rfs_a)
+        self.blk_k = int(t.blk_k)
 
         dev = torch.device(device)
         q_i8 = unpack_i8_stored_v6(_on_v6(t, dev), strict=True)
         self.register_buffer("q_i8", q_i8, persistent=False)
+        if t.blk_scale is not None:
+            self.register_buffer(
+                "blk_scale",
+                t.blk_scale.to(device=dev, dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self.blk_scale = None
         self.row_scale = nn.Parameter(
             t.row_scale.to(device=dev, dtype=torch.float32).clone(),
             requires_grad=False,
@@ -336,13 +345,13 @@ class QuantizedLinearV6QAD(nn.Module):
             row_off=base.row_off,
             cb3_a=cb_a,
             cb3_b=cb_b,
+            blk_scale=base.blk_scale,
+            blk_k=base.blk_k,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
-        work_dtype = (
-            x.dtype if x.dtype in (torch.float16, torch.bfloat16) else torch.float32
-        )
+        work_dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
         x_rot = rot_activation(
             x.to(torch.float32),
             col_seed=self.col_seed,
@@ -370,6 +379,13 @@ class QuantizedLinearV6QAD(nn.Module):
             )
         else:
             w_q = self.q_i8.to(work_dtype)
+        if self.blk_scale is not None:
+            r_w, k_w = w_q.shape
+            n_bk = int(self.blk_scale.shape[1])
+            bk = k_w // n_bk
+            w_q = (
+                w_q.reshape(r_w, n_bk, bk) * self.blk_scale.to(work_dtype)[:, :, None]
+            ).reshape(r_w, k_w)
 
         if torch.is_grad_enabled():
             x_q = RFSActPertokV6Fn.apply(x_rot, self.rfs_a)

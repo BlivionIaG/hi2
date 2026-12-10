@@ -532,12 +532,19 @@ def encode_matrix_v6(
     row_seed: int = SEED_ROW,
     col_off: int = 0,
     row_off: int = 0,
+    blk_k: int | None = None,
     prepared_hess: PreparedHessianV6 | None = None,
 ) -> HI2V6Tensor:
     """Encode ``w_hf[R, K]`` into ``HI2V6Tensor`` via ``outer_svh + GPTAQ + Block-LDLQ + Viterbi``."""
     r, k = w_hf.shape
     if r <= 0 or r % TILE_H_V6 or k <= 0 or k % TILE_W_V6 or k % rot_in:
         raise ValueError(f"Unsupported shape {(r, k)} for rot_in={rot_in}")
+    if blk_k is not None:
+        blk_k = int(blk_k)
+        if blk_k <= 0 or blk_k % rot_in != 0 or k % blk_k != 0:
+            raise ValueError(
+                f"blk_k={blk_k} must be a positive multiple of rot_in={rot_in} dividing K={k}"
+            )
     dev = w_hf.device
     n_rt = r // TILE_H_V6
     n_kt = k // TILE_W_V6
@@ -608,14 +615,40 @@ def encode_matrix_v6(
                 corr = corr * (0.25 * w_norm / c_norm)
             w_target = w_rot_base + 0.5 * corr
 
+    unique_cids = sorted({int(x) for x in rt_cids.tolist()})
+    rel_blk_f16: torch.Tensor | None = None
+    rel_blk_f32: torch.Tensor | None = None
+    if blk_k is not None:
+        n_bk = k // blk_k
+        w_target_blk = w_target.reshape(r, n_bk, blk_k)
+        blk_raw = torch.empty((r, n_bk), dtype=torch.float32, device=dev)
+        for cid in unique_cids:
+            spec = code_spec_v6(cid)
+            row_mask = row_cids == cid
+            if spec.fam in (5, 6, 7):
+                qmax = 31.0 if spec.fam == 5 else (63.0 if spec.fam == 7 else 127.0)
+                clip = 0.98 if spec.fam == 5 else (0.99 if spec.fam == 7 else 1.00)
+                blk_raw[row_mask] = (
+                    w_target_blk[row_mask].abs().amax(dim=2) * clip
+                ).clamp(min=1e-12) / qmax
+            else:
+                blk_raw[row_mask] = w_target_blk[row_mask].std(dim=2).clamp(min=1e-6)
+        base_r = blk_raw.mean(dim=1).clamp(min=1e-12)
+        rel_blk_f16 = (blk_raw / base_r[:, None]).clamp(1e-4, 65504.0).to(torch.float16)
+        rel_blk_f32 = rel_blk_f16.to(torch.float32)
+        w_norm_blk = (w_target_blk / rel_blk_f32[:, :, None]).reshape(r, k)
+    else:
+        w_norm_blk = w_target
+
     # Determine per-row inner_scale using 5-pt g_scale probe for u24 or clip ratio for plain6/7/8.
     row_std = (
-        torch.ones_like(svh_init) if outer_svh else w_target.std(dim=1).clamp(min=1e-6)
+        w_norm_blk.std(dim=1).clamp(min=1e-6)
+        if (blk_k is not None or not outer_svh)
+        else torch.ones_like(svh_init)
     )
     inner_scale = torch.empty(r, dtype=torch.float32, device=dev)
     codec_mult = torch.empty(r, dtype=torch.float32, device=dev)
 
-    unique_cids = sorted({int(x) for x in rt_cids.tolist()})
     for cid in unique_cids:
         spec = code_spec_v6(cid)
         rt_idx = torch.nonzero(rt_cids == cid, as_tuple=False).reshape(-1)
@@ -623,7 +656,7 @@ def encode_matrix_v6(
         if spec.fam in (5, 6, 7):
             qmax = 31.0 if spec.fam == 5 else (63.0 if spec.fam == 7 else 127.0)
             clip = 0.98 if spec.fam == 5 else (0.99 if spec.fam == 7 else 1.00)
-            amax_r = (w_target[row_mask].abs().amax(dim=1) * clip).clamp(min=1e-12)
+            amax_r = (w_norm_blk[row_mask].abs().amax(dim=1) * clip).clamp(min=1e-12)
             sc_r = amax_r / qmax
             inner_scale[row_mask] = sc_r
             codec_mult[row_mask] = sc_r
@@ -636,7 +669,7 @@ def encode_matrix_v6(
                     for rt in rt_idx[:n_probe]
                 ]
             )
-            probe_w = (w_target[probe_rows, :16] / row_std[probe_rows, None]).reshape(
+            probe_w = (w_norm_blk[probe_rows, :16] / row_std[probe_rows, None]).reshape(
                 n_probe, 256
             )
             best_g = spec.default_g
@@ -666,16 +699,21 @@ def encode_matrix_v6(
             g1 = g0 + TILE_W_V6
             w_slab = w_work[:, g0:g1]
             u_gg = u_hinv[g0:g1, g0:g1] if u_hinv is not None else None
+            slab_scale = (
+                inner_scale * rel_blk_f32[:, g0 // blk_k]
+                if rel_blk_f32 is not None and blk_k is not None
+                else inner_scale
+            )
             if spec.fam in (5, 6, 7):
-                q_slab, words_c = _encode_plain_slab(spec, w_slab, u_gg, inner_scale)
+                q_slab, words_c = _encode_plain_slab(spec, w_slab, u_gg, slab_scale)
             else:
-                tgt = (w_slab / inner_scale[:, None]).reshape(n_rt, 256)
+                tgt = (w_slab / slab_scale[:, None]).reshape(n_rt, 256)
                 q_tiles, words_c = encode_u24_tiles_v6(spec, tgt)
                 q_slab = q_tiles.reshape(r, TILE_W_V6)
             words_kt[kt] = words_c
             q_i8_full[:, g0:g1] = q_slab
             if u_hinv is not None and g1 < k:
-                w_hat = q_slab.to(torch.float32) * inner_scale[:, None]
+                w_hat = q_slab.to(torch.float32) * slab_scale[:, None]
                 e_g_block = (w_slab - w_hat).to(torch.float64)
                 p_g = (
                     p_blocks[kt]
@@ -705,13 +743,18 @@ def encode_matrix_v6(
                 else None
             )
             u_gg = u_hinv[g0:g1, g0:g1] if u_hinv is not None else None
+            slab_scale = (
+                inner_scale * rel_blk_f32[:, g0 // blk_k]
+                if rel_blk_f32 is not None and blk_k is not None
+                else inner_scale
+            )
 
             for cid in unique_cids:
                 spec = code_spec_v6(cid)
                 rt_idx = torch.nonzero(rt_cids == cid, as_tuple=False).reshape(-1)
                 row_mask = row_cids == cid
                 w_sub = w_slab[row_mask]
-                sc_sub = inner_scale[row_mask]
+                sc_sub = slab_scale[row_mask]
                 if spec.fam in (5, 6, 7):
                     qs, words_c = _encode_plain_slab(spec, w_sub, u_gg, sc_sub)
                 else:
@@ -738,7 +781,12 @@ def encode_matrix_v6(
                 w_work[:, g1:] -= (e_g_block @ p_g).to(torch.float32)
 
     # Closed-form post_ldlq_sv on full Hessian H_q_rot (or identity weights if h_f32 is None)
-    q_f = q_i8_full.to(torch.float32) * codec_mult[:, None]
+    scale_mat = (
+        inner_scale[:, None] * torch.repeat_interleave(rel_blk_f32, blk_k, dim=1)
+        if rel_blk_f32 is not None and blk_k is not None
+        else inner_scale[:, None]
+    )
+    q_f = q_i8_full.to(torch.float32) * scale_mat
     if outer_svh:
         a_unrot = (
             unrot_rows_1d(q_f.T, row_seed=row_seed, row_off=row_off, tile=rot_out).T
@@ -750,9 +798,9 @@ def encode_matrix_v6(
         num = (ah * b_tgt).sum(dim=1)
         den = (ah * a_unrot).sum(dim=1).clamp(min=1e-12)
         alpha = torch.clamp(num / den, 0.5, 2.0)
-        eff_row_scale = svh_init * codec_mult * alpha
+        eff_row_scale = svh_init * inner_scale * alpha
     else:
-        a_mat = q_i8_full.to(torch.float32) * inner_scale[:, None]
+        a_mat = q_f
         ah = (a_mat @ h_f32) if h_f32 is not None else a_mat
         num = (ah * w_rot_base).sum(dim=1)
         den = (ah * a_mat).sum(dim=1).clamp(min=1e-12)
@@ -785,6 +833,8 @@ def encode_matrix_v6(
         row_seed=row_seed,
         col_off=col_off,
         row_off=row_off,
+        blk_scale=None if rel_blk_f16 is None else rel_blk_f16.cpu(),
+        blk_k=0 if blk_k is None else int(blk_k),
     )
 
 

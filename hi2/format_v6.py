@@ -36,7 +36,8 @@ from .transform import (
 )
 
 FORMAT_VERSION_V60 = "6.0"
-SUPPORTED_V6_VERSIONS = (FORMAT_VERSION_V60,)
+FORMAT_VERSION_V61 = "6.1"
+SUPPORTED_V6_VERSIONS = (FORMAT_VERSION_V60, FORMAT_VERSION_V61)
 QUANT_METHOD_V6 = "hi2"
 TENSOR_PREFIX_V6 = "hi2v6_"
 STACK_MARK_V6 = "part_off"
@@ -696,7 +697,7 @@ def decode_tiles_v6(
 
 @dataclass
 class HI2V6Tensor:
-    """Flat per-tensor container for HI2 v6.0 (16x16 tiles, outer row_scale)."""
+    """Flat per-tensor container for HI2 v6.0 / v6.1 (16x16 tiles, outer row_scale + optional blk_scale)."""
 
     codes: torch.Tensor  # int32 [total_words]
     tile_off: torch.Tensor  # int32 [n_tiles + 1]
@@ -712,6 +713,8 @@ class HI2V6Tensor:
     row_off: int = 0
     cb3_a: torch.Tensor | None = None  # optional int8[8]
     cb3_b: torch.Tensor | None = None  # optional int8[8]
+    blk_scale: torch.Tensor | None = None  # optional float16[R, K // blk_k] (v6.1)
+    blk_k: int = 0  # block size along K for blk_scale (0 when None)
 
 
 def _validate_rot_params_v6(
@@ -728,6 +731,39 @@ def _validate_rot_params_v6(
     if rot_out > 1 and r % rot_out:
         raise ValueError(f"R={r} must be a positive multiple of rot_out={rot_out}")
     return rot_in, rot_out
+
+
+def _validate_blk_scale_v6(
+    blk_scale: torch.Tensor | None,
+    r: int,
+    k: int,
+    rot_in: int,
+    blk_k: int = 0,
+    label: str = "blk_scale",
+) -> tuple[torch.Tensor | None, int]:
+    if blk_scale is None:
+        if blk_k != 0:
+            raise ValueError(f"{label}: blk_k={blk_k} set without blk_scale tensor")
+        return None, 0
+    if blk_scale.dtype != torch.float16:
+        raise ValueError(f"{label}: expected float16, got {blk_scale.dtype}")
+    if blk_scale.ndim != 2 or blk_scale.shape[0] != r or blk_scale.shape[1] <= 0:
+        raise ValueError(
+            f"{label}: invalid shape {tuple(blk_scale.shape)} for R={r}, K={k}"
+        )
+    n_bk = int(blk_scale.shape[1])
+    if k % n_bk != 0:
+        raise ValueError(f"{label}: K={k} not divisible by n_blocks={n_bk}")
+    inferred_bk = k // n_bk
+    if blk_k > 0 and blk_k != inferred_bk:
+        raise ValueError(f"{label}: blk_k={blk_k} != K // n_blocks ({inferred_bk})")
+    if inferred_bk <= 0 or inferred_bk % rot_in != 0:
+        raise ValueError(
+            f"{label}: block size blk_k={inferred_bk} must be a positive multiple of rot_in={rot_in}"
+        )
+    if not bool(torch.isfinite(blk_scale).all()) or bool((blk_scale <= 0).any()):
+        raise ValueError(f"{label}: must be finite and strictly positive")
+    return blk_scale, inferred_bk
 
 
 def _normalize_cb3_override(cb: torch.Tensor | None, label: str) -> torch.Tensor | None:
@@ -760,6 +796,12 @@ def unpack_i8_stored_v6(t: HI2V6Tensor, *, strict: bool = True) -> torch.Tensor:
 def dequantize_v6(t: HI2V6Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Reconstruct ``W[R, K]`` from ``HI2V6Tensor`` matching ``docs/format-spec-v6.md``."""
     w = unpack_i8_stored_v6(t, strict=True).float()
+    if t.blk_scale is not None:
+        r, k = t.shape
+        n_bk = int(t.blk_scale.shape[1])
+        bk = k // n_bk
+        bs = t.blk_scale.to(w.device, dtype=torch.float32)
+        w = (w.reshape(r, n_bk, bk) * bs[:, :, None]).reshape(r, k)
     rs = t.row_scale.to(w.device, dtype=torch.float32).unsqueeze(-1)
     if t.outer_svh:
         if t.rot_out > 1:
@@ -775,7 +817,7 @@ def dequantize_v6(t: HI2V6Tensor, dtype: torch.dtype = torch.float32) -> torch.T
 
 def _on_v6(t: HI2V6Tensor, device: torch.device | str) -> HI2V6Tensor:
     dev = torch.device(device)
-    if t.codes.device == dev:
+    if t.codes.device == dev and (t.blk_scale is None or t.blk_scale.device == dev):
         return t
     return HI2V6Tensor(
         codes=t.codes.to(dev),
@@ -792,6 +834,8 @@ def _on_v6(t: HI2V6Tensor, device: torch.device | str) -> HI2V6Tensor:
         row_off=t.row_off,
         cb3_a=None if t.cb3_a is None else t.cb3_a.to(dev),
         cb3_b=None if t.cb3_b is None else t.cb3_b.to(dev),
+        blk_scale=None if t.blk_scale is None else t.blk_scale.to(dev),
+        blk_k=t.blk_k,
     )
 
 
@@ -805,12 +849,38 @@ def reference_linear_v6(
     xd = x.double()
     x_rot = rot_activation(xd, col_seed=t.col_seed, col_off=t.col_off, tile=t.rot_in)
     q_w = unpack_i8_stored_v6(t, strict=True)  # int8[R, K]
-    if mode == "a8_pertok":
-        q_x, delta_x = quantize_activation_pertok_i8(x_rot)
-        acc_i32 = q_x.reshape(-1, t.shape[1]).to(torch.int64) @ q_w.to(torch.int64).T
-        y_rot = acc_i32.reshape(*x.shape[:-1], t.shape[0]).double() * delta_x
+    r, k = t.shape
+    if t.blk_scale is None:
+        if mode == "a8_pertok":
+            q_x, delta_x = quantize_activation_pertok_i8(x_rot)
+            acc_i32 = q_x.reshape(-1, k).to(torch.int64) @ q_w.to(torch.int64).T
+            y_rot = acc_i32.reshape(*x.shape[:-1], r).double() * delta_x
+        else:
+            y_rot = x_rot.to(torch.float16).double() @ q_w.to(torch.float16).double().T
     else:
-        y_rot = x_rot.to(torch.float16).double() @ q_w.to(torch.float16).double().T
+        n_bk = int(t.blk_scale.shape[1])
+        bk = k // n_bk
+        bs = t.blk_scale.double()  # [R, n_bk]
+        if mode == "a8_pertok":
+            q_x, delta_x = quantize_activation_pertok_i8(x_rot)
+            qx_b = q_x.reshape(-1, n_bk, bk).to(torch.int64)
+            qw_b = q_w.reshape(r, n_bk, bk).to(torch.int64)
+            y_acc = torch.zeros(
+                (qx_b.shape[0], r), dtype=torch.float64, device=x.device
+            )
+            for b in range(n_bk):
+                acc_b = qx_b[:, b, :] @ qw_b[:, b, :].T
+                y_acc += acc_b.double() * bs[:, b][None, :]
+            y_rot = y_acc.reshape(*x.shape[:-1], r) * delta_x
+        else:
+            xr_b = x_rot.to(torch.float16).double().reshape(-1, n_bk, bk)
+            qw_b = q_w.to(torch.float16).double().reshape(r, n_bk, bk)
+            y_acc = torch.zeros(
+                (xr_b.shape[0], r), dtype=torch.float64, device=x.device
+            )
+            for b in range(n_bk):
+                y_acc += (xr_b[:, b, :] @ qw_b[:, b, :].T) * bs[:, b][None, :]
+            y_rot = y_acc.reshape(*x.shape[:-1], r)
 
     rs = t.row_scale.double()
     if t.outer_svh:
@@ -832,6 +902,8 @@ def to_tensors_v6(t: HI2V6Tensor, base: str) -> dict[str, torch.Tensor]:
         out[f"{base}.{TENSOR_PREFIX_V6}cb3_a"] = t.cb3_a.to(torch.int8)
     if t.cb3_b is not None:
         out[f"{base}.{TENSOR_PREFIX_V6}cb3_b"] = t.cb3_b.to(torch.int8)
+    if t.blk_scale is not None:
+        out[f"{base}.{TENSOR_PREFIX_V6}blk_scale"] = t.blk_scale.to(torch.float16)
     return out
 
 
@@ -874,6 +946,13 @@ def from_tensors_v6(
     cb3_b = _normalize_cb3_override(
         d.get(f"{base}.{TENSOR_PREFIX_V6}cb3_b"), f"{base}.hi2v6_cb3_b"
     )
+    blk_scale, blk_k = _validate_blk_scale_v6(
+        d.get(f"{base}.{TENSOR_PREFIX_V6}blk_scale"),
+        r,
+        k,
+        rot_in,
+        label=f"{base}.hi2v6_blk_scale",
+    )
     return HI2V6Tensor(
         codes=g["codes"],
         tile_off=g["tile_off"],
@@ -889,17 +968,21 @@ def from_tensors_v6(
         row_off=row_off,
         cb3_a=cb3_a,
         cb3_b=cb3_b,
+        blk_scale=blk_scale,
+        blk_k=blk_k,
     )
 
 
 def build_stack_v6(experts: list[list[HI2V6Tensor]]) -> dict[str, torch.Tensor]:
-    """Stack ``experts[e][p]`` into concatenated ``v6.0`` tensors with ``part_off``."""
+    """Stack ``experts[e][p]`` into concatenated ``v6.0/v6.1`` tensors with ``part_off``."""
     if not experts or not experts[0]:
         raise ValueError("empty v6 stack group")
     nparts = len(experts[0])
     first = experts[0][0]
     k = first.shape[1]
     has_cb3 = first.cb3_a is not None
+    has_blk = first.blk_scale is not None
+    blk_k = first.blk_k
     for e, parts in enumerate(experts):
         if len(parts) != nparts:
             raise ValueError(f"expert {e} has {len(parts)} parts, expected {nparts}")
@@ -918,6 +1001,10 @@ def build_stack_v6(experts: list[list[HI2V6Tensor]]) -> dict[str, torch.Tensor]:
                 raise ValueError(f"expert {e}: inconsistent v6 transform metadata")
             if (p.cb3_a is not None) != has_cb3 or (p.cb3_b is not None) != has_cb3:
                 raise ValueError("cb3_a/cb3_b present for some stacked slices only")
+            if (p.blk_scale is not None) != has_blk or p.blk_k != blk_k:
+                raise ValueError(
+                    "blk_scale present or blk_k differs for some stacked slices only"
+                )
 
     pieces = [p for parts in experts for p in parts]
     bases, total = [], 0
@@ -941,6 +1028,11 @@ def build_stack_v6(experts: list[list[HI2V6Tensor]]) -> dict[str, torch.Tensor]:
     if has_cb3:
         out["cb3_a"] = torch.stack([p.cb3_a.to(torch.int8).cpu() for p in pieces])  # type: ignore[union-attr]
         out["cb3_b"] = torch.stack([p.cb3_b.to(torch.int8).cpu() for p in pieces])  # type: ignore[union-attr]
+    if has_blk:
+        out["blk_scale"] = torch.cat(
+            [p.blk_scale.to(torch.float16).cpu() for p in pieces],
+            dim=0,  # type: ignore[union-attr]
+        )
     return out
 
 
@@ -974,6 +1066,12 @@ def split_stack_v6(
     k = n_kt * TILE_W_V6
     to_l = d["tile_off"].to(torch.int64)
     has_cb3 = "cb3_a" in d and "cb3_b" in d
+    has_blk = "blk_scale" in d
+    blk_k = 0
+    if has_blk:
+        _, blk_k = _validate_blk_scale_v6(
+            d["blk_scale"], r_tot, k, rot_in, label="stacked.hi2v6_blk_scale"
+        )
 
     out: list[list[HI2V6Tensor]] = []
     idx = 0
@@ -988,6 +1086,7 @@ def split_stack_v6(
             w0, w1 = int(to_l[t0]), int(to_l[t1])
             cb_a = d["cb3_a"][idx].clone() if has_cb3 else None
             cb_b = d["cb3_b"][idx].clone() if has_cb3 else None
+            bs_slice = d["blk_scale"][r0:r1].clone() if has_blk else None
             idx += 1
             parts.append(
                 HI2V6Tensor(
@@ -1005,6 +1104,8 @@ def split_stack_v6(
                     row_off=row_off,
                     cb3_a=cb_a,
                     cb3_b=cb_b,
+                    blk_scale=bs_slice,
+                    blk_k=blk_k,
                 )
             )
         out.append(parts)
@@ -1017,6 +1118,8 @@ def tensor_nbytes_v6(t: HI2V6Tensor) -> int:
         total += t.cb3_a.numel() * t.cb3_a.element_size()
     if t.cb3_b is not None:
         total += t.cb3_b.numel() * t.cb3_b.element_size()
+    if t.blk_scale is not None:
+        total += t.blk_scale.numel() * t.blk_scale.element_size()
     return int(total)
 
 
@@ -1026,7 +1129,7 @@ def tensor_bpw_v6(t: HI2V6Tensor) -> float:
 
 def _read_v6_fields(f, base: str, keys: set[str]) -> dict[str, torch.Tensor]:
     out = {fld: f.get_tensor(f"{base}.{TENSOR_PREFIX_V6}{fld}") for fld in FIELDS_V6}
-    for opt in (STACK_MARK_V6, "cb3_a", "cb3_b"):
+    for opt in (STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"):
         k = f"{base}.{TENSOR_PREFIX_V6}{opt}"
         if k in keys:
             out[opt] = f.get_tensor(k)
@@ -1236,6 +1339,7 @@ __all__ = [
     "DEFAULT_CB4_B",
     "FIELDS_V6",
     "FORMAT_VERSION_V60",
+    "FORMAT_VERSION_V61",
     "HIP_MODE_TO_CODE_NAME",
     "HI2V5RowTable",
     "HI2V6Checkpoint",

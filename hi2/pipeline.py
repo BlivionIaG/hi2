@@ -83,6 +83,10 @@ class RunConfig:
     row_table_include: str | None = None
     row_table_bits: int = 4
     qad_manifest: bool = False
+    blk_k: int | None = None
+    moe_down_bpw: float | None = None
+    expert_protect_frac: float = 0.0
+    expert_protect_bpw: float | None = None
 
 
 def calib_paths(value: Path | list[Path] | tuple[Path, ...] | str) -> list[Path]:
@@ -104,7 +108,7 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
     is_v5 = rc.format_version == "5.0"
-    is_v6 = rc.format_version == "6.0"
+    is_v6 = rc.format_version in ("6.0", "6.1")
     is_v56 = is_v5 or is_v6
     p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
     t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
@@ -230,7 +234,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    if resolved.format_version == "6.0":
+    if resolved.format_version in ("6.0", "6.1"):
         from .format_v6 import code_spec_v6, select_v6_code_plan
 
         v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)
@@ -269,7 +273,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         "format_version": resolved.format_version,
         **(
             {"v6_profile": resolved.v6_profile}
-            if resolved.format_version == "6.0"
+            if resolved.format_version in ("6.0", "6.1")
             else {}
         ),
         "codebook": resolved.codebook,
@@ -442,13 +446,18 @@ def run(rc: RunConfig, log=print) -> dict:
                     model_dtype=resolved.model_dtype,
                     log=log,
                 )
-        elif resolved.format_version == "6.0":
+        elif resolved.format_version in ("6.0", "6.1"):
             if exec_mode == "streaming":
                 from .streaming_v6 import quantize_streaming_v6
 
                 report = quantize_streaming_v6(
                     src=Path(resolved.src),
                     dst=Path(resolved.dst),
+                    format_version=resolved.format_version,
+                    blk_k=resolved.blk_k,
+                    moe_down_bpw=resolved.moe_down_bpw,
+                    expert_protect_frac=resolved.expert_protect_frac,
+                    expert_protect_bpw=resolved.expert_protect_bpw,
                     target_bpw=resolved.target_bpw,
                     profile=resolved.v6_profile,
                     calib_path=calib_file,
@@ -490,6 +499,8 @@ def run(rc: RunConfig, log=print) -> dict:
                 report = quantize_and_export_v6(
                     src=Path(resolved.src),
                     dst=Path(resolved.dst),
+                    format_version=resolved.format_version,
+                    blk_k=resolved.blk_k,
                     target_bpw=resolved.target_bpw,
                     profile=resolved.v6_profile,
                     calib_path=calib_file,

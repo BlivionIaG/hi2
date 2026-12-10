@@ -26,7 +26,9 @@ from .format_v6 import (
     DEFAULT_CB3_B,
     FORMAT_VERSION_V60,
     SUPPORTED_ROT_IN_V6,
+    SUPPORTED_V6_VERSIONS,
     HI2V6Tensor,
+    build_stack_v6,
     code_spec_v6,
     decode_tile_v6,
     decode_tiles_v6,
@@ -35,6 +37,7 @@ from .format_v6 import (
     pack_plain7_tiles_v6,
     pack_plain8_tiles_v6,
     reference_linear_v6,
+    split_stack_v6,
     unpack_plain6_tiles_v6,
     unpack_plain7_tiles_v6,
     unpack_plain8_tiles_v6,
@@ -46,6 +49,7 @@ PLANT_FAULT_MODES_V6 = (
     "payload_bit",
     "fine_word",
     "scale_byte",
+    "blk_scale_byte",
     "header_rot_in",
     "header_rot_out",
     "tile_code_id",
@@ -95,7 +99,9 @@ CONFORMANCE_VECTORS_V6: dict[str, tuple[int, list[int], str]] = {
 }
 
 
-def write_sha256_manifest_v6(ckpt_dir: Path) -> Path:
+def write_sha256_manifest_v6(
+    ckpt_dir: Path, *, format_version: str = FORMAT_VERSION_V60
+) -> Path:
     """Write ``tensor_sha256_manifest.json`` for every v6 tensor and metadata file."""
     from safetensors import safe_open
 
@@ -130,7 +136,7 @@ def write_sha256_manifest_v6(ckpt_dir: Path) -> Path:
 
     payload = {
         "manifest_version": 1,
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": format_version,
         "tensor_count": len(tensors_meta),
         "files": aux_digests,
         "tensors": tensors_meta,
@@ -281,6 +287,94 @@ def _verify_golden_vectors_v6(*, plant_fault: str | None = None) -> dict:
         if (y_a8 - y_true).abs().max().item() > 0.5:
             raise ValueError(f"v6 a8_pertok parity check failed for rot_in={rot_in}")
 
+    # Verify v6.1 blk_scale (blk_k == rot_in) dequantize, a16/a8_pertok parity, stacking, & fault control.
+    bs_objs: list[HI2V6Tensor] = []
+    for rot_in in SUPPORTED_ROT_IN_V6:
+        r, k = 128, max(512, rot_in)
+        n_bk = k // rot_in
+        w = xorshift32_float((r, k), seed=0x961 + rot_in)
+        blk_amp = (
+            torch.linspace(0.5, 2.0, n_bk, dtype=torch.float32)
+            .repeat(r, 1)
+            .to(torch.float16)
+        )
+        w = (w.reshape(r, n_bk, rot_in) * blk_amp.float()[:, :, None]).reshape(r, k)
+        rot_out = 128 if rot_in == 128 else 1
+        svh = w.std(dim=1).clamp_min(1e-6)
+        w_n = rot_1d(w / svh[:, None], col_seed=SEED_COL, tile=rot_in)
+        if rot_out > 1:
+            w_n = rot_rows_1d(w_n, row_seed=SEED_ROW, tile=rot_out)
+        q_i8 = (
+            (
+                w_n.reshape(r, n_bk, rot_in)
+                / (
+                    w_n.reshape(r, n_bk, rot_in).abs().amax(dim=2, keepdim=True) / 31.0
+                ).clamp_min(1e-12)
+            )
+            .round()
+            .clamp(-31, 31)
+            .reshape(r, k)
+            .to(torch.int8)
+        )
+        blk_raw = (w_n.reshape(r, n_bk, rot_in).abs().amax(dim=2) / 31.0).clamp_min(
+            1e-12
+        )
+        base_r = blk_raw.mean(dim=1).clamp_min(1e-12)
+        bs_f16 = (blk_raw / base_r[:, None]).clamp(1e-4, 65504.0).to(torch.float16)
+        rs = svh * base_r
+        n_rt, n_kt = r // 16, k // 16
+        tiles = (
+            q_i8.reshape(n_rt, 16, n_kt, 16)
+            .permute(0, 2, 1, 3)
+            .reshape(n_rt * n_kt, 256)
+        )
+        packed = pack_plain6_tiles_v6(tiles).reshape(-1)
+        t_off = torch.arange(0, (n_rt * n_kt + 1) * 48, 48, dtype=torch.int32)
+        t_cid = torch.full(
+            (n_rt * n_kt,), CODES_V6["plain6"].code_id, dtype=torch.uint8
+        )
+        qt_b = HI2V6Tensor(
+            codes=packed,
+            tile_off=t_off,
+            tile_code_id=t_cid,
+            row_scale=rs,
+            shape=(r, k),
+            rot_in=rot_in,
+            rot_out=rot_out,
+            outer_svh=True,
+            blk_scale=bs_f16,
+            blk_k=rot_in,
+        )
+        if rot_in == 128:
+            bs_objs.append(qt_b)
+        if plant_fault == "blk_scale_byte" and rot_in == 128:
+            bs_u16 = qt_b.blk_scale.view(torch.int16).clone()  # type: ignore[union-attr]
+            bs_u16[0, 0] ^= 0x4000
+            qt_b.blk_scale = bs_u16.view(torch.float16)
+
+        x = xorshift32_float((4, k), seed=0xA61 + rot_in)
+        w_rec = dequantize_v6(qt_b, dtype=torch.float64)
+        mse = float((w_rec - w.double()).pow(2).mean().item())
+        if not torch.isfinite(w_rec).all() or mse > 5e-3:
+            raise ValueError(
+                f"v6.1 blk_scale dequantize error too high for rot_in={rot_in}: mse={mse}"
+            )
+        y_true = x.double() @ w_rec.T
+        y_a16 = reference_linear_v6(x, qt_b, mode="a16")
+        y_a8 = reference_linear_v6(x, qt_b, mode="a8_pertok")
+        if (y_a16 - y_true).abs().max().item() > 5e-2:
+            raise ValueError(f"v6.1 a16 parity check failed for rot_in={rot_in}")
+        if (y_a8 - y_true).abs().max().item() > 0.5:
+            raise ValueError(f"v6.1 a8_pertok parity check failed for rot_in={rot_in}")
+    if bs_objs:
+        st_b = build_stack_v6([bs_objs, bs_objs])
+        sp_b = split_stack_v6(st_b, len(bs_objs), rot_in=128, rot_out=128)
+        if not torch.equal(
+            dequantize_v6(sp_b[0][0], dtype=torch.float32),
+            dequantize_v6(bs_objs[0], dtype=torch.float32),
+        ):
+            raise ValueError("v6.1 blk_scale stack/split roundtrip mismatch")
+
     # Verify CB3 table sensitivity / fault control.
     p3_raw = bytes((37 * j + 11) & 0xFF for j in range(64))
     p3_ref = decode_tile_v6(
@@ -303,8 +397,13 @@ def run_spec_conformance_v6(
     *,
     checkpoint: Path | None = None,
     plant_fault: str | None = None,
+    format_version: str = FORMAT_VERSION_V60,
 ) -> dict:
-    """Run ``HI2 v6.0`` conformance vectors and optional checkpoint / fault checks."""
+    """Run ``HI2 v6.0 / v6.1`` conformance vectors and optional checkpoint / fault checks."""
+    if format_version not in SUPPORTED_V6_VERSIONS:
+        raise ValueError(
+            f"--format-version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
+        )
     if plant_fault is not None and plant_fault not in PLANT_FAULT_MODES_V6:
         raise ValueError(
             f"--plant-fault must be in {PLANT_FAULT_MODES_V6}, got {plant_fault!r}"
@@ -312,7 +411,7 @@ def run_spec_conformance_v6(
     digests = _verify_golden_vectors_v6(plant_fault=plant_fault)
     result: dict[str, object] = {
         "schema_version": 1,
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": format_version,
         "vectors_verified": len(digests),
         "vector_digests": digests,
     }
@@ -320,9 +419,10 @@ def run_spec_conformance_v6(
         from .export_v6 import validate_v6_checkpoint
 
         ckpt = Path(checkpoint)
-        result["checkpoint_validation"] = validate_v6_checkpoint(
-            ckpt, require_report=False, verify_manifest=True
-        )
+        val = validate_v6_checkpoint(ckpt, require_report=False, verify_manifest=True)
+        result["checkpoint_validation"] = val
+        if isinstance(val, dict) and val.get("format_version"):
+            result["format_version"] = val["format_version"]
         if (ckpt / MANIFEST_FILENAME).is_file():
             result["manifest"] = verify_sha256_manifest(ckpt)
     return result

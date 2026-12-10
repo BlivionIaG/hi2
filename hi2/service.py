@@ -26,7 +26,7 @@ _ALLOWED_ROT_IN_V5 = {128, 256, 512}
 _ALLOWED_ROT_OUT_V5 = {1, 128}
 _ALLOWED_ROW_TABLE_MODES_V5 = {"none", "int8row", "packedrow"}
 SUPPORTED_V4_VERSIONS = ("4.0", "4.1")
-SUPPORTED_FORMAT_VERSIONS = ("4.0", "4.1", "5.0", "6.0")
+SUPPORTED_FORMAT_VERSIONS = ("4.0", "4.1", "5.0", "6.0", "6.1")
 
 
 def config_dict(rc) -> dict:
@@ -80,7 +80,7 @@ def config_from_dict(document: dict, overrides: dict | None = None):
         fmt_ver = str(values.get("format_version") or "4.1")
         allowed_bits = (
             _ALLOWED_V6_BITS
-            if fmt_ver == "6.0"
+            if fmt_ver in ("6.0", "6.1")
             else (_ALLOWED_V5_BITS if fmt_ver == "5.0" else _ALLOWED_V4_BITS)
         )
         if (
@@ -186,18 +186,34 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             f"unsupported HI2 format_version {rc.format_version!r}; "
             f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
         )
-    if rc.format_version == "6.0":
+    if rc.format_version in ("6.0", "6.1"):
         if rc.codebook in ("gauss_lm", "gauss_lm_i8"):
             rc.codebook = "u24_trellis"
         if rc.codebook != "u24_trellis":
-            raise ValueError("v6.0 codebook must be 'u24_trellis'")
+            raise ValueError(f"v{rc.format_version} codebook must be 'u24_trellis'")
         if rc.v6_profile not in _ALLOWED_V6_PROFILES:
             raise ValueError(
                 f"v6_profile must be in {_ALLOWED_V6_PROFILES}, got {rc.v6_profile!r}"
             )
         if float(rc.target_bpw) < 1.5 or float(rc.target_bpw) > 8.0:
             raise ValueError(
-                f"v6.0 target_bpw must lie in [1.5, 8.0], got {rc.target_bpw}"
+                f"v{rc.format_version} target_bpw must lie in [1.5, 8.0], got {rc.target_bpw}"
+            )
+        if rc.moe_down_bpw is not None and (
+            float(rc.moe_down_bpw) < 1.5 or float(rc.moe_down_bpw) > 8.0
+        ):
+            raise ValueError(
+                f"moe_down_bpw must lie in [1.5, 8.0], got {rc.moe_down_bpw}"
+            )
+        if float(rc.expert_protect_frac) < 0.0 or float(rc.expert_protect_frac) > 1.0:
+            raise ValueError(
+                f"expert_protect_frac must lie in [0.0, 1.0], got {rc.expert_protect_frac}"
+            )
+        if rc.expert_protect_bpw is not None and (
+            float(rc.expert_protect_bpw) < 1.5 or float(rc.expert_protect_bpw) > 8.0
+        ):
+            raise ValueError(
+                f"expert_protect_bpw must lie in [1.5, 8.0], got {rc.expert_protect_bpw}"
             )
         allowed_bits = _ALLOWED_V6_BITS
         if isinstance(rc.rot_in, bool) or rc.rot_in not in _ALLOWED_ROT_IN_V5:
@@ -242,9 +258,13 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             rc.plain6_include is not None
             or rc.tier6_include is not None
             or rc.qad_manifest
+            or rc.blk_k is not None
+            or rc.moe_down_bpw is not None
+            or rc.expert_protect_frac != 0.0
+            or rc.expert_protect_bpw is not None
         ):
             raise ValueError(
-                "plain6_include / tier6_include / qad_manifest require --format-version 6.0"
+                "plain6_include / tier6_include / qad_manifest / v6.1 options require --format-version 6.0 or 6.1"
             )
     else:
         if rc.codebook not in ("gauss_lm", "uniform_sym"):
@@ -252,7 +272,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
         allowed_bits = _ALLOWED_V4_BITS
         if rc.rot_in != 128 or rc.rot_out != 1:
             raise ValueError(
-                "rot_in != 128 and rot_out != 1 require --format-version 5.0 or 6.0"
+                "rot_in != 128 and rot_out != 1 require --format-version 5.0, 6.0, or 6.1"
             )
         if (
             rc.plain8_include is not None
@@ -260,9 +280,13 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             or rc.tier6_include is not None
             or rc.row_table_quant != "none"
             or rc.qad_manifest
+            or rc.blk_k is not None
+            or rc.moe_down_bpw is not None
+            or rc.expert_protect_frac != 0.0
+            or rc.expert_protect_bpw is not None
         ):
             raise ValueError(
-                "plain6/plain8/row tables require --format-version 5.0 or 6.0"
+                "plain6/plain8/row tables/v6.1 options require --format-version 5.0, 6.0, or 6.1"
             )
     _positive("target_bpw", rc.target_bpw)
     if rc.bits is not None:
@@ -395,9 +419,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
 
 
 def inspect_model(path: Path) -> dict:
-    from safetensors import safe_open
-
-    from .checkpoint import weight_map
+    from .checkpoint import open_source, weight_map
 
     path = Path(path).resolve()
     config = json.loads((path / "config.json").read_text())
@@ -422,11 +444,13 @@ def inspect_model(path: Path) -> dict:
         "U8": 1,
         "BOOL": 1,
     }
+    lazy_repo = bool(os.environ.get("HI2_LAZY_HF_REPO"))
     for name in sorted(set(mapping.values())):
         shard = (path / name).resolve()
-        if not shard.is_file():
+        if not shard.is_file() and not lazy_repo:
             raise ValueError(f"missing checkpoint shard: {name}")
-        with safe_open(shard, framework="pt") as stream:
+        sh_tensor_bytes = 0
+        with open_source(path, name) as stream:
             present = set(stream.keys())
             missing = {k for k, v in mapping.items() if v == name} - present
             if missing:
@@ -441,6 +465,7 @@ def inspect_model(path: Path) -> dict:
                 parameters += elements
                 size_bytes = elements * dtype_bytes.get(tensor.get_dtype(), 1)
                 tensor_bytes += size_bytes
+                sh_tensor_bytes += size_bytes
                 largest_tensor_bytes = max(largest_tensor_bytes, size_bytes)
                 if len(shape) == 2 and key.endswith(".weight"):
                     largest_hessian_bytes = max(
@@ -450,7 +475,7 @@ def inspect_model(path: Path) -> dict:
                     largest_hessian_bytes = max(
                         largest_hessian_bytes, shape[2] ** 2 * 4
                     )
-        size += shard.stat().st_size
+        size += shard.stat().st_size if shard.is_file() else sh_tensor_bytes
     from .inkling_source import stock_view
 
     view = stock_view(path)

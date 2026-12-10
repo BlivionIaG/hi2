@@ -43,6 +43,7 @@ from .calib import (
 )
 from .checkpoint import (
     DEFAULT_EXCLUDE,
+    ensure_shard_local,
     open_source,
     source_map,
     validate_checkpoint,
@@ -71,9 +72,11 @@ from .format_v5 import (
 from .format_v6 import (
     CODEBOOKS_V6,
     FORMAT_VERSION_V60,
+    FORMAT_VERSION_V61,
     QUANT_METHOD_V6,
     SUPPORTED_ROT_IN_V6,
     SUPPORTED_ROT_OUT_V6,
+    SUPPORTED_V6_VERSIONS,
     TENSOR_PREFIX_V6,
     TILE_H_V6,
     TILE_W_V6,
@@ -185,6 +188,8 @@ def _slice_v6_row_range(qt: HI2V6Tensor, r0: int, r1: int) -> HI2V6Tensor:
         row_off=qt.row_off + r0 if qt.rot_out > 1 else qt.row_off,
         cb3_a=None if qt.cb3_a is None else qt.cb3_a.clone(),
         cb3_b=None if qt.cb3_b is None else qt.cb3_b.clone(),
+        blk_scale=None if qt.blk_scale is None else qt.blk_scale[r0:r1].clone(),
+        blk_k=qt.blk_k,
     )
 
 
@@ -311,6 +316,7 @@ def _export_sharded_checkpoint_v6(
     row_table_bits: int = 4,
     devices: list[str] | tuple[str, ...] = ("cpu",),
     norm_overrides: dict[str, torch.Tensor] | None = None,
+    format_version: str = FORMAT_VERSION_V60,
 ) -> tuple[dict[str, str], int, int, int, list[dict[str, Any]] | None]:
     enc_dir = workdir / "encoded"
     shards = sorted(set(wmap.values()))
@@ -343,7 +349,7 @@ def _export_sharded_checkpoint_v6(
         save_file(
             buf,
             str(tmp_path),
-            metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+            metadata={"format": "pt", "hi2_version": format_version},
         )
         os.replace(tmp_path, part_path)
         sizes = {k: int(v.numel() * v.element_size()) for k, v in buf.items()}
@@ -427,7 +433,7 @@ def _export_sharded_checkpoint_v6(
                 with suppress(FileNotFoundError):
                     tmp_path.unlink()
                 linked = False
-                src_shard = (src / sh).resolve()
+                src_shard = ensure_shard_local(src, sh)
                 if hardlink_untouched:
                     try:
                         os.link(src_shard, tmp_path)
@@ -442,8 +448,8 @@ def _export_sharded_checkpoint_v6(
                 pending_shards.append((part_path, sizes))
                 continue
 
-        src_shard = (src / sh).resolve()
         with open_source(src, sh) as f:
+            src_shard: Path | None = None
             for k in sh_keys:
                 if k in replaced_keys:
                     continue
@@ -451,6 +457,8 @@ def _export_sharded_checkpoint_v6(
                 shape = tuple(int(d) for d in sl.get_shape())
                 dt_str = str(sl.get_dtype())
                 if is_rt_candidate(k, shape, dt_str):
+                    if src_shard is None:
+                        src_shard = ensure_shard_local(src, sh)
                     rt_tensors, m = quantize_row_table_stream_v5(
                         src_shard,
                         k,
@@ -526,6 +534,11 @@ def quantize_streaming_v6(
     src: Path,
     dst: Path,
     *,
+    format_version: str = FORMAT_VERSION_V60,
+    blk_k: int | None = None,
+    moe_down_bpw: float | None = None,
+    expert_protect_frac: float = 0.0,
+    expert_protect_bpw: float | None = None,
     target_bpw: float = 3.0,
     profile: str = "fast",
     calib_path: Path | None = None,
@@ -574,8 +587,24 @@ def quantize_streaming_v6(
     enc_dir = workdir / "encoded"
     enc_dir.mkdir(parents=True, exist_ok=True)
 
+    if str(format_version) not in SUPPORTED_V6_VERSIONS:
+        raise ValueError(
+            f"format_version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
+        )
+    fmt_ver = str(format_version)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
+    eff_blk_k = (
+        (int(blk_k) if blk_k is not None else int(rot_in))
+        if fmt_ver == FORMAT_VERSION_V61
+        else None
+    )
+
+    def _blk_k_for_rot(ri: int) -> int | None:
+        if eff_blk_k is None:
+            return None
+        return ri if eff_blk_k == rot_in else eff_blk_k
+
     if rot_out not in SUPPORTED_ROT_OUT_V6:
         raise ValueError(f"rot_out must be in {SUPPORTED_ROT_OUT_V6}, got {rot_out}")
     if row_table_quant not in ROW_TABLE_MODES_V5:
@@ -738,6 +767,7 @@ def quantize_streaming_v6(
                     rot_out=ro,
                     outer_svh=outer_svh,
                     use_gptaq=False,
+                    blk_k=_blk_k_for_rot(ri),
                 )
                 nb, nw, ms = _record_datafree_qt_v6(
                     lname,
@@ -811,6 +841,7 @@ def quantize_streaming_v6(
                             rot_out=ro,
                             outer_svh=outer_svh,
                             use_gptaq=False,
+                            blk_k=_blk_k_for_rot(ri),
                         )
                         nb, nw, ms = _record_datafree_qt_v6(
                             lname,
@@ -841,7 +872,7 @@ def quantize_streaming_v6(
             save_file(
                 df_tensors,
                 str(out_st),
-                metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+                metadata={"format": "pt", "hi2_version": fmt_ver},
             )
             layer_metas[tag] = {
                 "fp": fp,
@@ -1325,6 +1356,7 @@ def quantize_streaming_v6(
                 outer_svh=outer_svh,
                 use_gptaq=use_g,
                 damp_frac=eff_damp,
+                blk_k=_blk_k_for_rot(ri),
                 prepared_hess=prep,
             )
             encoded_by_mod[mname] = (full_key, qt)
@@ -1334,6 +1366,46 @@ def quantize_streaming_v6(
         if expert_groups:
             encode_devs = list(ex.devices) if ex.devices else [dev]
             sorted_ekeys = sorted(expert_groups)
+            protected_ekeys: set[tuple[str, int]] = set()
+            if expert_protect_frac > 0.0:
+                scores_e: list[tuple[float, tuple[str, int]]] = []
+                for ek_s in sorted_ekeys:
+                    pmap_s = expert_groups[ek_s]
+                    sc_e = 0.0
+                    for _pname_s, (mn_s, mod_s, _fk_s) in pmap_s.items():
+                        gid_s = group_of_mod.get(mn_s)
+                        nt_s = n_tok_by_group.get(gid_s, 0) if gid_s is not None else 0
+                        h_s = h_rot_by_group.get(gid_s) if gid_s is not None else None
+                        if calibrated and h_s is not None and nt_s > 0:
+                            sc_e += float(h_s.diagonal().sum().item())
+                        else:
+                            sc_e += float(
+                                mod_s.weight.detach().float().pow(2).sum().item()
+                            )
+                    scores_e.append((sc_e, ek_s))
+                n_prot = max(
+                    1,
+                    min(len(scores_e), int(round(expert_protect_frac * len(scores_e)))),
+                )
+                scores_e.sort(key=lambda item: item[0], reverse=True)
+                protected_ekeys = {ek_s for _, ek_s in scores_e[:n_prot]}
+
+            def _expert_bpw_for(ek_e: tuple[str, int], pname_e: str) -> float:
+                is_dn = pname_e in ("down_proj", "w2")
+                base = (
+                    float(moe_down_bpw)
+                    if (is_dn and moe_down_bpw is not None)
+                    else float(target_bpw)
+                )
+                if ek_e not in protected_ekeys:
+                    return base
+                if is_dn:
+                    return min(8.0, base + 1.0)
+                return (
+                    float(expert_protect_bpw)
+                    if expert_protect_bpw is not None
+                    else min(8.0, float(target_bpw) + 0.5)
+                )
 
             def _encode_expert_subset(
                 w_dev: torch.device,
@@ -1432,10 +1504,12 @@ def quantize_streaming_v6(
                                 pr_b, hd_b, ed_b = _resolve_exp_prep(
                                     mn_b, fk_b, p_b, int(w_b.shape[1]), exp_local_hess
                                 )
+                                bpw_a = _expert_bpw_for(ek, p_a)
+                                bpw_b = _expert_bpw_for(ek, p_b)
                                 tc_a = allocate_v6_codes(
                                     rot_1d(w_a, tile=ri_a),
                                     hd_a,
-                                    target_bpw=target_bpw,
+                                    target_bpw=bpw_a,
                                     profile=profile,
                                     use_sensitivity=use_sensitivity,
                                     force_code_name=_forced_for(fk_a),
@@ -1443,7 +1517,7 @@ def quantize_streaming_v6(
                                 tc_b = allocate_v6_codes(
                                     rot_1d(w_b, tile=ri_b),
                                     hd_b,
-                                    target_bpw=target_bpw,
+                                    target_bpw=bpw_b,
                                     profile=profile,
                                     use_sensitivity=use_sensitivity,
                                     force_code_name=_forced_for(fk_b),
@@ -1469,6 +1543,7 @@ def quantize_streaming_v6(
                                         outer_svh=outer_svh,
                                         use_gptaq=False,
                                         damp_frac=ed_a,
+                                        blk_k=_blk_k_for_rot(ri_a),
                                         prepared_hess=pr_a,
                                     )
                                     r_a = int(w_a.shape[0])
@@ -1501,7 +1576,7 @@ def quantize_streaming_v6(
                                 tc_p = allocate_v6_codes(
                                     rot_1d(w_p, tile=ri_p),
                                     hd_p,
-                                    target_bpw=target_bpw,
+                                    target_bpw=_expert_bpw_for(ek, pname),
                                     profile=profile,
                                     use_sensitivity=use_sensitivity,
                                     force_code_name=_forced_for(fk_p),
@@ -1515,6 +1590,7 @@ def quantize_streaming_v6(
                                     outer_svh=outer_svh,
                                     use_gptaq=False,
                                     damp_frac=ed_p,
+                                    blk_k=_blk_k_for_rot(ri_p),
                                     prepared_hess=pr_p,
                                 )
                                 out_list.append((mn_p, fk_p, qt_p))
@@ -1830,7 +1906,7 @@ def quantize_streaming_v6(
                     save_file(
                         layer_norm_ovs,
                         str(enc_dir / f"{tag}_norms.safetensors"),
-                        metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+                        metadata={"format": "pt", "hi2_version": fmt_ver},
                     )
             else:
                 qad_kept_layers += 1
@@ -1844,8 +1920,16 @@ def quantize_streaming_v6(
             t_qad_total += t_qad_sec
             status_q = "accepted" if accepted else "kept"
             qad_layer_logs[tag] = {
-                "base_val_mse": round(base_val_mse, 8) if idx_val else None,
-                "post_val_mse": round(post_val_mse, 8) if idx_val else None,
+                "base_val_mse": (
+                    round(base_val_mse, 8)
+                    if (idx_val and math.isfinite(base_val_mse))
+                    else None
+                ),
+                "post_val_mse": (
+                    round(post_val_mse, 8)
+                    if (idx_val and math.isfinite(post_val_mse))
+                    else None
+                ),
                 "accepted": accepted,
                 "skipped_steps": skipped_steps,
                 "elapsed_sec": round(t_qad_sec, 2),
@@ -1970,7 +2054,7 @@ def quantize_streaming_v6(
         save_file(
             layer_tensors,
             str(out_st),
-            metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+            metadata={"format": "pt", "hi2_version": fmt_ver},
         )
         layer_metas[tag] = {
             "fp": fp,
@@ -2001,7 +2085,7 @@ def quantize_streaming_v6(
     cfg = read_config_dict(src)
     qcfg: dict[str, Any] = {
         "quant_method": QUANT_METHOD_V6,
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": fmt_ver,
         "mode": "streaming",
         "codebook": CODEBOOKS_V6[0],
         "profile": profile,
@@ -2019,6 +2103,14 @@ def quantize_streaming_v6(
         "qad": bool(calibrated and qad and qad_steps > 0),
         "moe_layout": moe_layout,
     }
+    if eff_blk_k is not None:
+        qcfg["blk_k"] = eff_blk_k
+    if moe_down_bpw is not None:
+        qcfg["moe_down_bpw"] = float(moe_down_bpw)
+    if expert_protect_frac > 0.0:
+        qcfg["expert_protect_frac"] = float(expert_protect_frac)
+    if expert_protect_bpw is not None:
+        qcfg["expert_protect_bpw"] = float(expert_protect_bpw)
     if moe_layout == "stacked" and groups_used:
         qcfg["moe_stacks"] = {g: list(GROUPS_V5[g]) for g in sorted(groups_used)}
     if layer_overrides:
@@ -2048,12 +2140,20 @@ def quantize_streaming_v6(
             row_table_bits=row_table_bits,
             devices=devices,
             norm_overrides=norm_overrides,
+            format_version=fmt_ver,
         )
     )
 
-    manifest_path = write_sha256_manifest_v6(dst)
+    manifest_path = write_sha256_manifest_v6(dst, format_version=fmt_ver)
     src_shards = sorted(set(wmap.values()))
-    src_bytes = sum((src / sh).stat().st_size for sh in src_shards)
+    if all((src / sh).is_file() for sh in src_shards):
+        src_bytes = sum((src / sh).stat().st_size for sh in src_shards)
+    else:
+        idx_p = src / "model.safetensors.index.json"
+        idx_meta = (
+            json.loads(idx_p.read_text()).get("metadata", {}) if idx_p.is_file() else {}
+        )
+        src_bytes = int(idx_meta.get("total_size", 0))
     report: dict[str, Any] = {
         "source": str(src),
         "destination": str(dst),
@@ -2061,7 +2161,7 @@ def quantize_streaming_v6(
         "model_dtype": model_dtype,
         "dense_dtype": dense_dtype,
         "row_tables": rt_summary,
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": fmt_ver,
         "quantization_config": qcfg,
         "quantized_layers": q_count,
         "non_quantized_tensors": non_quant_count,

@@ -417,3 +417,105 @@ def test_streaming_v6_qad_validation_rollback_and_report(tmp_path, monkeypatch):
 
     val = validate_checkpoint(dst_qad, require_report=True)
     assert val["ok"] is True
+
+
+def test_v61_streaming_blk128_qad_and_expert_protect(tmp_path):
+    from safetensors import safe_open
+
+    from hi2.checkpoint import source_map
+    from hi2.format_v6 import code_spec_v6
+
+    src = _make_qwen4_like_checkpoint(tmp_path / "moe_v61_src", experts=4, layers=1)
+    dst = tmp_path / "moe_v61_dst"
+
+    def make_model():
+        m = _build_meta_qwen4_model(experts=4, layers=1)
+        for mod in m.modules():
+            if isinstance(mod, torch.nn.LayerNorm):
+                mod.bias = None
+        return m
+
+    calib_ids = torch.randint(0, 128, (4, 32), dtype=torch.int64)
+    rep = quantize_streaming_v6(
+        src,
+        dst,
+        format_version="6.1",
+        blk_k=128,
+        target_bpw=2.0,
+        moe_down_bpw=3.0,
+        expert_protect_frac=0.25,
+        expert_protect_bpw=4.0,
+        profile="quality",
+        calib_ids=calib_ids,
+        seq_len=32,
+        allow_short_calib=True,
+        qad=True,
+        qad_steps=2,
+        qad_batch=2,
+        qad_val=2,
+        devices=("cpu",),
+        workdir=tmp_path / "wk_v61",
+        model_factory=make_model,
+    )
+    assert rep["format_version"] == "6.1"
+    assert rep["quantization_config"]["blk_k"] == 128
+    assert rep["quantization_config"]["moe_down_bpw"] == 3.0
+    assert rep["quantization_config"]["expert_protect_frac"] == 0.25
+
+    val = validate_checkpoint(dst, require_report=True)
+    assert val["format_version"] == "6.1"
+    ver = verify_checkpoint(src, dst, max_tensors=8)
+    assert ver["checked"] >= 1
+
+    # Confirm blk_scale emitted & promoted expert received 4.0 bpw codes while bulk got 2.0/3.0
+    wmap = source_map(dst)
+    assert any(k.endswith(".hi2v6_blk_scale") for k in wmap)
+    gu_cids_key = next(k for k in wmap if k.endswith(".gate_up.hi2v6_tile_code_id"))
+    with safe_open(dst / wmap[gu_cids_key], "pt") as f:
+        cids = f.get_tensor(gu_cids_key).unique().tolist()
+    bpws = {code_spec_v6(int(c)).bpw for c in cids}
+    assert 2.0 in bpws and 4.0 in bpws
+
+    size_proc = _run_cli("size", str(dst), "--json")
+    assert size_proc.returncode == 0, size_proc.stderr
+    assert json.loads(size_proc.stdout)["status"] == "ok"
+
+
+def test_cli_quantize_and_verify_spec_v61(tmp_path):
+    src = _make_tiny_qwen2(tmp_path / "src_cli_61")
+    calib = _write_calib_txt(tmp_path / "calib61.txt", n_lines=12)
+    dst = tmp_path / "dst_cli_61"
+    proc = _run_cli(
+        "quantize",
+        str(src),
+        str(dst),
+        "--format-version",
+        "6.1",
+        "--target-bpw",
+        "3.0",
+        "--v6-profile",
+        "quality",
+        "--devices",
+        "cpu",
+        "--calib",
+        str(calib),
+        "--calib-seqs",
+        "2",
+        "--seq-len",
+        "32",
+        "--allow-short-calib",
+        "--qad-steps",
+        "2",
+        "--qad-batch",
+        "1",
+        "--qad-val",
+        "1",
+        "--json",
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert res["format_version"] == "6.1"
+    vproc = _run_cli("verify-spec", "--checkpoint", str(dst), "--json")
+    assert vproc.returncode == 0, vproc.stderr
+    vres = json.loads(vproc.stdout)
+    assert vres["format_version"] == "6.1"

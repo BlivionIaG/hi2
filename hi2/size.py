@@ -29,6 +29,7 @@ FIELD_GROUP = {
     "row_i8": "codes",
     "row_codes": "codes",
     "row_scale": "row constants",
+    "blk_scale": "row constants",
     "cb2": "row constants",
     "cb3": "row constants",
     "cb4": "row constants",

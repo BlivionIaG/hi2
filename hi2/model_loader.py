@@ -480,6 +480,8 @@ def materialize_module_from_safetensors(
     """
     from safetensors import safe_open
 
+    from .checkpoint import ensure_shard_local
+
     src = Path(src)
     local_handles: dict[str, Any] = {} if open_handles is None else open_handles
     mmap_res = [re.compile(pat) for pat in mmap_patterns]
@@ -489,7 +491,8 @@ def materialize_module_from_safetensors(
     def get_handle(shard: str):
         h = local_handles.get(shard)
         if h is None:
-            h = safe_open(src / shard, framework="pt", device="cpu")
+            shard_path = ensure_shard_local(src, shard)
+            h = safe_open(shard_path, framework="pt", device="cpu")
             local_handles[shard] = h
         return h
 
