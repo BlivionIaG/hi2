@@ -1220,6 +1220,8 @@ def quantize_streaming_v6(
                 group_of_mod.update(res0[4])
                 frozen_group = dict(group_of_mod)
 
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
                 replicas_c: dict[torch.device, torch.nn.Module] = {dev: layer}
                 for w_dev in calib_devs:
                     if w_dev != dev:
@@ -1696,6 +1698,8 @@ def quantize_streaming_v6(
                 pgs.append({"params": p_lut, "lr": float(qad_lr_cb)})
 
             qad_devs = list(ex.devices) if ex.devices else [dev]
+            if dev.type == "cuda" and len(qad_devs) > 1:
+                torch.cuda.synchronize(dev)
             replicas_q: dict[torch.device, torch.nn.Module] = {dev: layer}
             rep_param_maps: dict[torch.device, dict[str, torch.Tensor]] = {
                 dev: dict(layer.named_parameters())
@@ -1975,6 +1979,8 @@ def quantize_streaming_v6(
             if len(prop_devs) == 1 or len(hidden_q) < len(prop_devs):
                 out_by_bi = _prop_worker(dev, layer, list(range(len(hidden_q))))
             else:
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
                 replicas_p: dict[torch.device, torch.nn.Module] = {dev: layer}
                 for w_dev in prop_devs:
                     if w_dev != dev:
