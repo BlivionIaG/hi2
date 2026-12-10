@@ -54,6 +54,7 @@ from .format_v6 import (
     CODEBOOKS_V6,
     CODES_V6,
     FORMAT_VERSION_V60,
+    FORMAT_VERSION_V61,
     QUANT_METHOD_V6,
     STACK_MARK_V6,
     SUPPORTED_ROT_IN_V6,
@@ -64,6 +65,7 @@ from .format_v6 import (
     TILE_W_V6,
     HI2V6Checkpoint,
     HI2V6Tensor,
+    _validate_blk_scale_v6,
     code_spec_v6,
     dequantize_v6,
     from_tensors_v6,
@@ -178,7 +180,7 @@ def _validate_v6_container(
     base: str,
 ) -> tuple[int, int, float, bool, set[str]]:
     req = {"codes", "tile_off", "tile_code_id", "row_scale"}
-    opt = {STACK_MARK_V6, "cb3_a", "cb3_b"}
+    opt = {STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"}
     if not req.issubset(d) or set(d) - req - opt:
         raise ValueError(
             f"{label}: missing or unsupported hi2v6 fields {sorted(set(d))}"
@@ -192,6 +194,7 @@ def _validate_v6_container(
         "part_off": torch.int32,
         "cb3_a": torch.int8,
         "cb3_b": torch.int8,
+        "blk_scale": torch.float16,
     }
     for fld, tensor in d.items():
         if tensor.dtype != dtypes[fld]:
@@ -211,6 +214,16 @@ def _validate_v6_container(
         code_spec_v6(int(cid)).name for cid in set(d["tile_code_id"].tolist())
     }
     has_cb = "cb3_a" in d or "cb3_b" in d
+    if "blk_scale" in d:
+        n_rt_tot = r // TILE_H_V6
+        n_kt_tot = d["tile_code_id"].numel() // max(n_rt_tot, 1)
+        _validate_blk_scale_v6(
+            d["blk_scale"],
+            r,
+            n_kt_tot * TILE_W_V6,
+            rot_in,
+            label=f"{label}.hi2v6_blk_scale",
+        )
 
     if nparts is not None:
         po = d[STACK_MARK_V6].to(torch.int64)
@@ -646,6 +659,8 @@ def quantize_and_export_v6(
     src: Path,
     dst: Path,
     *,
+    format_version: str = FORMAT_VERSION_V60,
+    blk_k: int | None = None,
     target_bpw: float = 3.0,
     profile: str = "fast",
     calib_path: Path | None = None,
@@ -683,8 +698,18 @@ def quantize_and_export_v6(
     t0 = time.time()
     src, dst = Path(src), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
+    if str(format_version) not in SUPPORTED_V6_VERSIONS:
+        raise ValueError(
+            f"format_version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
+        )
+    fmt_ver = str(format_version)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
+    eff_blk_k = (
+        (int(blk_k) if blk_k is not None else int(rot_in))
+        if fmt_ver == FORMAT_VERSION_V61
+        else None
+    )
     if rot_out not in SUPPORTED_ROT_OUT_V6:
         raise ValueError(f"rot_out must be in {SUPPORTED_ROT_OUT_V6}, got {rot_out}")
     if row_table_quant not in ROW_TABLE_MODES_V5:
@@ -816,6 +841,11 @@ def quantize_and_export_v6(
             outer_svh=outer_svh,
             use_gptaq=False,
             damp_frac=eff_damp,
+            blk_k=(
+                ri
+                if fmt_ver == FORMAT_VERSION_V61 and eff_blk_k == rot_in
+                else eff_blk_k
+            ),
         )
         quant_by_ckpt[wname] = qt
         r, k = qt.shape
@@ -927,7 +957,7 @@ def quantize_and_export_v6(
     save_file(
         out_tensors,
         str(st_tmp),
-        metadata={"format": "pt", "hi2_version": FORMAT_VERSION_V60},
+        metadata={"format": "pt", "hi2_version": fmt_ver},
     )
     st_tmp.replace(st_dst)
     del out_tensors
@@ -937,7 +967,7 @@ def quantize_and_export_v6(
     requires_codes = sorted(code_weight_counts)
     qcfg: dict[str, Any] = {
         "quant_method": QUANT_METHOD_V6,
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": fmt_ver,
         "codebook": CODEBOOKS_V6[0],
         "profile": profile,
         "transform": "fwht_1d",
@@ -953,6 +983,8 @@ def quantize_and_export_v6(
         "rounding": "ldlq" if calibrated else "nearest",
         "qad": bool(qad_res.get("ran", False)),
     }
+    if eff_blk_k is not None:
+        qcfg["blk_k"] = eff_blk_k
     if layer_overrides:
         qcfg["layer_overrides"] = layer_overrides
     if row_table_metrics:
@@ -968,12 +1000,12 @@ def quantize_and_export_v6(
     modeled_sum = sum(
         tensor_bpw_v6(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_by_ckpt.values()
     )
-    manifest_path = write_sha256_manifest_v6(dst)
+    manifest_path = write_sha256_manifest_v6(dst, format_version=fmt_ver)
 
     report: dict[str, Any] = {
         "source": str(src),
         "destination": str(dst),
-        "format_version": FORMAT_VERSION_V60,
+        "format_version": fmt_ver,
         "quantization_config": qcfg,
         "quantized_layers": len(quant_by_ckpt),
         "row_tables": row_table_metrics,

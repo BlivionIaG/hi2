@@ -558,3 +558,17 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 | **Gate 1B (`gfx1030` Runtime Microbench)** | Standalone fused `SPLIT_K` decode (`M <= 24`), `BM=32 BN=128` medium prefill, and `u24 -> int8` scratchpad + `v5` `gemm_w8a8_i8_rdna2` | `0` VGPR/SGPR spills in decode/prefill kernels, `>= 1.25x` L0 EP4 prefill vs `FITQ` (`< 2760 us` at `M=2048`), exact crossover `M_dequant` measured | Pending vLLM kernel PR |
 | **Gate 2 (MoE Export + QAD)** | Scale `hi2v6` HIP exporter on multi-hundred-B MoE (`2.4–3.0 bpw`) + mixed-domain KL `qheal` manifest | `0` multi-GPU determinism diffs, mixed-domain `qheal` improves both PPL and held-out KL | Pending Gate 1B |
 | **Gate 3 (Live Serving)** | `opengfx1030/vllm-rdna` `pr_receipt.sh` (`4x`/`8x` `V620`, `STALL=1`, `EXACT=1`, `64k/128k` context) | `token-exact` + `concurrency` + `stall` PASS, prefill >= `HI2 v5.0` (`~4600–5600` tok/s) at `2.5–3.5 bpw` | Pending Gate 1B & 2 |
+
+---
+
+## 8. `HI2 v6.1` (`format_version: "6.1"`): Per-`(row, blk_k=128)` Block Scales & Mixed Expert Protection
+
+`HI2 v6.1` is an additive, backward-compatible extension of `v6.0` (keeping `hi2v6_*` tensor prefixes and all 33 `v6.0` tile codecs):
+
+1. **Optional `hi2v6_blk_scale` (`float16[R, K // blk_k]`, `+0.125 bpw` at `blk_k = 128`):**
+   - Normalized relative per-block multipliers (`mean_k(blk_scale[r, :]) ≈ 1.0`, strictly positive finite) applied inside the `K`-loop before `outer_svh` / `row_scale` / `unrot_output`.
+   - `blk_k` MUST be a positive multiple of `rot_in` dividing `K` (`blk_k = rot_in = 128` by default in `6.1`), preserving exact `FWHT-128` homogeneity per block while bounding outlier dynamic range inside wide projection matrices (`K = 2560..4096+`).
+   - Stacked MoE containers concatenate `blk_scale` along dim 0 matching `row_scale` and `part_off`.
+   - Conformance negative control: `hi2 verify-spec --format-version 6.1 --plant-fault blk_scale_byte`.
+2. **Per-Role & Per-Expert Mixed Recipe (`--moe-down-bpw`, `--expert-protect-frac`, `--expert-protect-bpw`):**
+   - Allows higher bitrates on MoE `down_proj` (`w2`) than `gate_up_proj` (`w13`) and promotes the top sensitive/active experts per layer (ranked by calibration `H_rot` trace energy, or weight Frobenius energy when data-free) to higher bpw inside existing stacked `hi2v6` containers with zero wire-format change.

@@ -273,3 +273,82 @@ def test_allocate_v6_codes_mixed_tile_plan():
     assert tile_ids.shape == (4, 8)
     assert tile_ids.dtype == torch.uint8
     assert set(tile_ids.unique().tolist()).issubset(set(range(33)))
+
+
+@pytest.mark.parametrize("code_name", ["u24_tri_f1_k3_d3", "plain6", "plain8"])
+@pytest.mark.parametrize("rot_out", [1, 128])
+def test_encode_matrix_v61_blk128_roundtrip_and_linear_parity(code_name, rot_out):
+    torch.manual_seed(610 + hash(code_name) % 100 + rot_out)
+    r, k = 128, 256
+    # Construct weights with strong per-128-K block scale contrast (4x across blocks)
+    w_raw = torch.randn(r, k) * 0.04
+    w_raw[:, 128:] *= 4.0
+    x = torch.randn(16, k)
+    h = x.double().T @ x.double()
+
+    qt = encode_matrix_v6(
+        w_raw,
+        h,
+        code_name=code_name,
+        rot_in=128,
+        rot_out=rot_out,
+        blk_k=128,
+    )
+    assert qt.blk_k == 128
+    assert qt.blk_scale is not None
+    assert qt.blk_scale.dtype == torch.float16
+    assert qt.blk_scale.shape == (r, 2)
+    assert (qt.blk_scale[:, 1] > qt.blk_scale[:, 0]).all()
+
+    raw = to_tensors_v6(qt, "blk.w")
+    assert "blk.w.hi2v6_blk_scale" in raw
+    rt = from_tensors_v6(raw, "blk.w", rot_in=128, rot_out=rot_out, outer_svh=True)
+    assert rt.blk_k == 128
+    assert torch.equal(dequantize_v6(qt), dequantize_v6(rt))
+
+    stacked = build_stack_v6([[qt], [qt]])
+    assert "blk_scale" in stacked
+    split = split_stack_v6(stacked, 1, rot_in=128, rot_out=rot_out, outer_svh=True)
+    assert split[0][0].blk_k == 128
+    assert torch.equal(dequantize_v6(qt), dequantize_v6(split[1][0]))
+
+    qt_top = _slice_v6_row_range(qt, 0, r)
+    assert qt_top.blk_k == 128 and qt_top.blk_scale is not None
+
+    w_rec = dequantize_v6(qt, dtype=torch.float64)
+    y_true = x.double() @ w_rec.T
+    y_a16 = reference_linear_v6(x, qt, mode="a16")
+    y_a8 = reference_linear_v6(x, qt, mode="a8_pertok")
+    assert (y_a16 - y_true).abs().max().item() < 5e-2
+    assert (y_a8 - y_true).abs().max().item() < 0.8
+
+    # Verify blk128 strictly beats blk_k=None on dynamic-range-skewed inputs
+    qt_v60 = encode_matrix_v6(
+        w_raw, h, code_name=code_name, rot_in=128, rot_out=rot_out, blk_k=None
+    )
+    err_v61 = float((dequantize_v6(qt) - w_raw).pow(2).mean().item())
+    err_v60 = float((dequantize_v6(qt_v60) - w_raw).pow(2).mean().item())
+    assert err_v61 < err_v60
+
+
+def test_v61_blk128_rotout128_outer_svh_reconstruction() -> None:
+    """Regression: rot_out=128 + outer_svh + blk_k=128 must match dequantize_v6 scaling."""
+    g = torch.Generator(device="cpu").manual_seed(77)
+    r, k = 128, 256
+    w = torch.randn((r, k), generator=g, dtype=torch.float32) * 0.05
+    row_mult = torch.exp(torch.linspace(-1.5, 1.5, r)).unsqueeze(1)
+    w = w * row_mult
+    w[:, 128:] *= 12.0
+    h = torch.eye(k, dtype=torch.float32)
+    qt = encode_matrix_v6(
+        w,
+        h,
+        code_name="u24_tri_f1_k3",
+        rot_in=128,
+        rot_out=128,
+        outer_svh=True,
+        blk_k=128,
+    )
+    w_rec = dequantize_v6(qt)
+    rel_l2 = float(((w_rec - w).pow(2).sum() / w.pow(2).sum()).sqrt().item())
+    assert rel_l2 < 0.25, f"rot_out=128 blk_k=128 rel_l2={rel_l2:.4f} too large"

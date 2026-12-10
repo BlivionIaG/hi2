@@ -77,10 +77,14 @@ def model_fingerprint(src: Path) -> str:
     h = hashlib.sha256(MODEL_IDENTITY.encode())
     buffer = bytearray(2**20)
     view = memoryview(buffer)
+    lazy_repo = os.environ.get("HI2_LAZY_HF_REPO")
+    lazy_rev = os.environ.get("HI2_LAZY_HF_REV", "main")
     for name in sorted(names):
         content = hashlib.sha256()
         if name == index.name and index_bytes is not None:
             content.update(index_bytes)
+        elif not (src / name).is_file() and lazy_repo:
+            content.update(f"{lazy_repo}@{lazy_rev}:{name}".encode())
         else:
             with (src / name).open("rb", buffering=0) as fh:
                 while n := fh.readinto(buffer):

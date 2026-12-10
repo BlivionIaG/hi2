@@ -104,9 +104,9 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--format-version",
-        choices=("4.0", "4.1", "5.0", "6.0"),
+        choices=("4.0", "4.1", "5.0", "6.0", "6.1"),
         default="4.1",
-        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8; 6.0 = v6 u24-trellis + plain6/plain8 + A8)",
+        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8; 6.0 = v6 u24-trellis; 6.1 = v6 + blk128 block scales)",
     )
     common.add_argument(
         "--mode",
@@ -209,7 +209,31 @@ def _add_quantize_args(
     common.add_argument(
         "--qad-manifest",
         action="store_true",
-        help="v6.0 emit qheal manifest alongside checkpoint when in-memory QAD runs",
+        help="v6.0/v6.1 emit qheal manifest alongside checkpoint when in-memory QAD runs",
+    )
+    common.add_argument(
+        "--blk-k",
+        type=int,
+        default=None,
+        help="v6.1 per-block scale group size along K (default: rot_in when --format-version 6.1)",
+    )
+    common.add_argument(
+        "--moe-down-bpw",
+        type=float,
+        default=None,
+        help="v6.0/v6.1 optional target bpw override for MoE down_proj / w2",
+    )
+    common.add_argument(
+        "--expert-protect-frac",
+        type=float,
+        default=0.0,
+        help="v6.0/v6.1 fraction of top sensitive experts per layer to promote to higher bpw",
+    )
+    common.add_argument(
+        "--expert-protect-bpw",
+        type=float,
+        default=None,
+        help="v6.0/v6.1 target bpw for promoted experts gate/up_proj (default: min(8.0, target_bpw + 0.5))",
     )
     common.add_argument(
         "--row-table-quant",
@@ -693,11 +717,11 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("path", type=Path)
     vspec = command(
         "verify-spec",
-        "run normative HI2 v5.0 / v6.0 conformance vectors and optional checkpoint / --plant-fault check",
+        "run normative HI2 v5.0 / v6.0 / v6.1 conformance vectors and optional checkpoint / --plant-fault check",
     )
     vspec.add_argument(
         "--format-version",
-        choices=("5.0", "6.0"),
+        choices=("5.0", "6.0", "6.1"),
         default=None,
         help="spec conformance version (defaults to checkpoint's format_version or 5.0)",
     )
@@ -705,13 +729,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=Path,
         default=None,
-        help="optional HI2 v5.0 or v6.0 checkpoint directory to validate against wire spec + SHA-256 manifest",
+        help="optional HI2 v5.0 / v6.0 / v6.1 checkpoint directory to validate against wire spec + SHA-256 manifest",
     )
     vspec.add_argument(
         "--plant-fault",
         choices=(
             "payload_bit",
             "scale_byte",
+            "blk_scale_byte",
             "header_rot_in",
             "header_rot_out",
             "block_nbits",
@@ -822,21 +847,27 @@ def dispatch_command(a) -> dict:
             cfg_p = Path(a.checkpoint) / "config.json"
             if cfg_p.is_file():
                 qc = _json.loads(cfg_p.read_text()).get("quantization_config", {})
-                if isinstance(qc, dict) and qc.get("format_version") in ("5.0", "6.0"):
+                if isinstance(qc, dict) and qc.get("format_version") in (
+                    "5.0",
+                    "6.0",
+                    "6.1",
+                ):
                     spec_ver = str(qc["format_version"])
         if spec_ver is None and a.plant_fault in {
             "fine_word",
             "tile_code_id",
             "cb3_byte",
             "plain6_bit",
+            "blk_scale_byte",
         }:
-            spec_ver = "6.0"
-        if spec_ver == "6.0":
+            spec_ver = "6.1" if a.plant_fault == "blk_scale_byte" else "6.0"
+        if spec_ver in ("6.0", "6.1"):
             from .conformance_v6 import run_spec_conformance_v6
 
             return run_spec_conformance_v6(
                 checkpoint=a.checkpoint,
                 plant_fault=a.plant_fault,
+                format_version=spec_ver,
             )
         from .conformance_v5 import run_spec_conformance_v5
 
@@ -1095,6 +1126,10 @@ def dispatch_command(a) -> dict:
             row_table_include=a.row_table_include,
             row_table_bits=a.row_table_bits,
             qad_manifest=a.qad_manifest,
+            blk_k=a.blk_k,
+            moe_down_bpw=a.moe_down_bpw,
+            expert_protect_frac=a.expert_protect_frac,
+            expert_protect_bpw=a.expert_protect_bpw,
         )
         out = plan_run(rc, log=progress) if a.dry_run else execute_run(rc, log=progress)
     elif a.cmd == "verify":

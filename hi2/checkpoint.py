@@ -9,6 +9,9 @@ import json
 import math
 import os
 import shutil
+import struct
+import threading
+import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -112,6 +115,165 @@ def source_map(d: Path) -> dict[str, str]:
     return weight_map(d) if view is None else view.weight_map()
 
 
+_LAZY_SHARD_LOCK = threading.Lock()
+_LAZY_HEADER_CACHE: dict[tuple[str, str], dict[str, dict]] = {}
+
+
+def _lazy_hf_repo(src: Path, shard: str) -> str | None:
+    if (Path(src) / shard).is_file():
+        return None
+    return os.environ.get("HI2_LAZY_HF_REPO") or None
+
+
+def _lazy_cache_dir() -> Path:
+    return Path(os.environ.get("HI2_LAZY_CACHE_DIR", "/tmp/hi2_shard_cache"))
+
+
+def _evict_lazy_cache_lru(cache_dir: Path, keep_shard: str | None = None) -> None:
+    max_gb = float(os.environ.get("HI2_LAZY_MAX_GB", "140"))
+    target_bytes = int(max_gb * 0.90 * (1024**3))
+    if not cache_dir.exists():
+        return
+    entries = []
+    total = 0
+    for p in cache_dir.rglob("*.safetensors"):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if keep_shard is not None and p.name == Path(keep_shard).name:
+            continue
+        st = p.stat()
+        total += st.st_size
+        entries.append((st.st_mtime, st.st_size, p))
+    entries.sort(key=lambda item: item[0])
+    for _mt, sz, p in entries:
+        if total <= target_bytes:
+            break
+        try:
+            p.unlink()
+            total -= sz
+        except OSError:
+            pass
+
+
+def ensure_shard_local(d: Path, shard: str) -> Path:
+    """Resolve a shard path locally, downloading lazily from ``$HI2_LAZY_HF_REPO`` if enabled."""
+    local = Path(d) / shard
+    if local.is_file():
+        return local
+    repo = _lazy_hf_repo(Path(d), shard)
+    if repo is None:
+        return local
+    cache_dir = _lazy_cache_dir()
+    rev = os.environ.get("HI2_LAZY_HF_REV", "main")
+    with _LAZY_SHARD_LOCK:
+        cached = cache_dir / shard
+        if cached.is_file():
+            os.utime(cached, None)
+            return cached
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _evict_lazy_cache_lru(cache_dir, keep_shard=shard)
+        from huggingface_hub import hf_hub_download
+
+        hf_hub_download(
+            repo_id=repo,
+            revision=rev,
+            filename=shard,
+            local_dir=str(cache_dir),
+        )
+        if cached.is_file():
+            os.utime(cached, None)
+        return cached
+
+
+def _fetch_safetensors_header(repo: str, rev: str, shard: str) -> dict[str, dict]:
+    ckey = (f"{repo}@{rev}", shard)
+    if ckey in _LAZY_HEADER_CACHE:
+        return _LAZY_HEADER_CACHE[ckey]
+    cache_dir = _lazy_cache_dir()
+    hdr_path = cache_dir / "_headers" / f"{shard}.json"
+    if hdr_path.is_file():
+        hdr = json.loads(hdr_path.read_text())
+        _LAZY_HEADER_CACHE[ckey] = hdr
+        return hdr
+    from huggingface_hub import hf_hub_url
+
+    try:
+        from huggingface_hub.utils import build_hf_headers
+    except ImportError:
+        from huggingface_hub import build_hf_headers
+
+    url = hf_hub_url(repo_id=repo, filename=shard, revision=rev)
+    headers = build_hf_headers()
+    req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-131071"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        chunk = resp.read()
+    hdr_len = struct.unpack("<Q", chunk[:8])[0]
+    need = 8 + hdr_len
+    if need > len(chunk):
+        req2 = urllib.request.Request(
+            url, headers={**headers, "Range": f"bytes={len(chunk)}-{need - 1}"}
+        )
+        with urllib.request.urlopen(req2, timeout=60) as resp2:
+            chunk = chunk + resp2.read()
+    hdr = json.loads(chunk[8:need].decode("utf-8"))
+    hdr.pop("__metadata__", None)
+    hdr_path.parent.mkdir(parents=True, exist_ok=True)
+    hdr_path.write_text(json.dumps(hdr))
+    _LAZY_HEADER_CACHE[ckey] = hdr
+    return hdr
+
+
+class _LazySafetensorsSlice:
+    def __init__(self, meta: dict, load_real_fn, key: str):
+        self._meta = meta
+        self._load_real = load_real_fn
+        self._key = key
+
+    def get_shape(self) -> list[int]:
+        return [int(x) for x in self._meta["shape"]]
+
+    def get_dtype(self) -> str:
+        return str(self._meta["dtype"])
+
+    def __getitem__(self, item):
+        return self._load_real().get_slice(self._key)[item]
+
+
+class _LazySafetensorsFile:
+    """Safetensors adapter backed by HTTP Range header reads and LRU shard downloads."""
+
+    def __init__(self, src: Path, shard: str, repo: str):
+        self._src = src
+        self._shard = shard
+        self._repo = repo
+        self._rev = os.environ.get("HI2_LAZY_HF_REV", "main")
+        self._header = _fetch_safetensors_header(self._repo, self._rev, shard)
+        self._real = None
+
+    def _open_real(self):
+        if self._real is None:
+            from safetensors import safe_open
+
+            local = ensure_shard_local(self._src, self._shard)
+            self._real = safe_open(local, framework="pt", device="cpu")
+        return self._real
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._real = None
+
+    def keys(self):
+        return list(self._header.keys())
+
+    def get_slice(self, key: str):
+        return _LazySafetensorsSlice(self._header[key], self._open_real, key)
+
+    def get_tensor(self, key: str):
+        return self._open_real().get_tensor(key)
+
+
 def open_source(d: Path, shard: str):
     """Open a shard of :func:`source_map`."""
     from safetensors import safe_open
@@ -121,7 +283,17 @@ def open_source(d: Path, shard: str):
     view = stock_view(d)
     if view is not None and shard == view.shard:
         return view
-    return safe_open(Path(d) / shard, "pt")
+    local = Path(d) / shard
+    if local.is_file():
+        return safe_open(local, "pt")
+    repo = _lazy_hf_repo(Path(d), shard)
+    if repo is not None:
+        cached = _lazy_cache_dir() / shard
+        if cached.is_file():
+            os.utime(cached, None)
+            return safe_open(cached, "pt")
+        return _LazySafetensorsFile(Path(d), shard, repo)
+    return safe_open(local, "pt")
 
 
 _LAYER_KEY = re.compile(r"^(?:.*\.)?layers\.(\d+)\.(.*)$")
@@ -271,7 +443,7 @@ def validate_checkpoint(
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
     fmt_ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
-    if fmt_ver == "6.0":
+    if fmt_ver in ("6.0", "6.1"):
         from .export_v6 import validate_v6_checkpoint
 
         result = validate_v6_checkpoint(
@@ -331,7 +503,7 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
     if not isinstance(qc, dict) or qc.get("quant_method") not in QUANT_METHOD_V4_NAMES:
         raise ValueError(f"{dst}/config.json: unsupported HI2 quantization_config")
     ver = str(qc.get("format_version") or qc.get("version") or "")
-    if ver == "6.0":
+    if ver in ("6.0", "6.1"):
         from .export_v6 import verify_v6_sampled
 
         return verify_v6_sampled(src, dst, max_tensors=max_tensors, log=log)
@@ -442,7 +614,7 @@ def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
     ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
-    if ver == "6.0":
+    if ver in ("6.0", "6.1"):
         from .export_v6 import load_dequantized_v6
 
         return load_dequantized_v6(dst)

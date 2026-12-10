@@ -41,6 +41,9 @@ def _cli(*args, no_torch=False):
 def test_conformance_v6_33_vectors_pass():
     res = run_spec_conformance_v6()
     assert res["format_version"] == "6.0"
+    res61 = run_spec_conformance_v6(format_version="6.1")
+    assert res61["format_version"] == "6.1"
+    assert res61["vectors_verified"] == 33
     assert res["vectors_verified"] == 33
     assert len(res["vector_digests"]) == 33
     assert "plain6" in res["vector_digests"]
@@ -56,7 +59,7 @@ def test_conformance_v6_plant_fault_fails_loudly(fault):
         run_spec_conformance_v6(plant_fault=fault)
 
     proc = _cli(
-        "verify-spec", "--format-version", "6.0", "--plant-fault", fault, "--json"
+        "verify-spec", "--format-version", "6.1", "--plant-fault", fault, "--json"
     )
     assert proc.returncode != 0
     payload = json.loads(proc.stdout)
