@@ -195,7 +195,12 @@ def _fetch_safetensors_header(repo: str, rev: str, shard: str) -> dict[str, dict
         hdr = json.loads(hdr_path.read_text())
         _LAZY_HEADER_CACHE[ckey] = hdr
         return hdr
-    from huggingface_hub import build_hf_headers, hf_hub_url
+    from huggingface_hub import hf_hub_url
+
+    try:
+        from huggingface_hub.utils import build_hf_headers
+    except ImportError:
+        from huggingface_hub import build_hf_headers
 
     url = hf_hub_url(repo_id=repo, filename=shard, revision=rev)
     headers = build_hf_headers()
