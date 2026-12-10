@@ -24,7 +24,7 @@ import math
 import os
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any
@@ -1159,15 +1159,13 @@ def quantize_streaming_v6(
                     for hk in hooks_cw:
                         hk.remove()
 
+                h_cpu_out: dict[str, torch.Tensor] = {}
+                g_cpu_out: dict[str, torch.Tensor] = {}
                 with dev_ctx_w:
-                    h_cpu_out = {
-                        g: stager.to_host(t).to(torch.float64)
-                        for g, t in h_acc_w.items()
-                    }
-                    g_cpu_out = {
-                        g: stager.to_host(t).to(torch.float64)
-                        for g, t in g_acc_w.items()
-                    }
+                    for g in list(h_acc_w.keys()):
+                        h_cpu_out[g] = stager.to_host(h_acc_w.pop(g))
+                    for g in list(g_acc_w.keys()):
+                        g_cpu_out[g] = stager.to_host(g_acc_w.pop(g))
                 return (
                     h_cpu_out,
                     g_cpu_out,
@@ -1182,18 +1180,18 @@ def quantize_streaming_v6(
             def _merge_calib_res(res_t):
                 nonlocal h_rot_by_group, g_rot_by_group
                 h_c, g_c, nt_c, cl_c, *_ = res_t
-                for gid, h_ten in h_c.items():
-                    h_rot_by_group[gid] = (
-                        h_ten
-                        if gid not in h_rot_by_group
-                        else h_rot_by_group[gid] + h_ten
-                    )
-                for gid, g_ten in g_c.items():
-                    g_rot_by_group[gid] = (
-                        g_ten
-                        if gid not in g_rot_by_group
-                        else g_rot_by_group[gid] + g_ten
-                    )
+                for gid in list(h_c.keys()):
+                    h_ten = h_c.pop(gid).to(torch.float64)
+                    if gid not in h_rot_by_group:
+                        h_rot_by_group[gid] = h_ten
+                    else:
+                        h_rot_by_group[gid].add_(h_ten)
+                for gid in list(g_c.keys()):
+                    g_ten = g_c.pop(gid).to(torch.float64)
+                    if gid not in g_rot_by_group:
+                        g_rot_by_group[gid] = g_ten
+                    else:
+                        g_rot_by_group[gid].add_(g_ten)
                 for gid, cnt in nt_c.items():
                     n_tok_by_group[gid] = n_tok_by_group.get(gid, 0) + cnt
                 return cl_c
@@ -1247,7 +1245,7 @@ def quantize_streaming_v6(
                             for w_dev, chunk in zip(calib_devs, c_chunks)
                             if chunk
                         ]
-                        for fut in futs_c:
+                        for fut in as_completed(futs_c):
                             clean_by_idx.update(_merge_calib_res(fut.result()))
                 finally:
                     for w_dev, rep_m in replicas_c.items():
