@@ -128,6 +128,16 @@ from .streaming_v4 import (
 from .transform import SEED_COL, SEED_ROW, rot_1d
 
 
+def _malloc_trim() -> None:
+    """Ask glibc to unmap free non-main arena sub-heaps after merging layer Hessians."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _record_datafree_qt_v6(
     full_name: str,
     qt_mat: HI2V6Tensor,
@@ -2425,7 +2435,10 @@ def quantize_streaming_v6(
                             if chunk
                         ]
                         for fut in as_completed(futs_c):
-                            clean_by_idx.update(_merge_calib_res(fut.result()))
+                            res_w = fut.result()
+                            clean_by_idx.update(_merge_calib_res(res_w))
+                            del res_w
+                            _malloc_trim()
                 finally:
                     for w_dev, rep_m in replicas_c.items():
                         if w_dev != dev:
@@ -2811,6 +2824,8 @@ def quantize_streaming_v6(
         h_rot_by_group.clear()
         g_rot_by_group.clear()
         moe_avg_h.clear()
+        gc.collect()
+        _malloc_trim()
 
         wrapped_mods: dict[str, QuantizedLinearV6QAD] = {}
         batched_experts: list[BatchedQuantizedExpertsV6] = []
@@ -2956,6 +2971,8 @@ def quantize_streaming_v6(
                 w_dev: [None] for w_dev in replicas_q
             }
 
+            qad_pool: ThreadPoolExecutor | None = None
+
             def _eval_qad_mse(idxs: list[int]) -> float:
                 if not idxs:
                     return 0.0
@@ -2999,13 +3016,24 @@ def quantize_streaming_v6(
                     return s_acc / max(s_cnt, 1)
                 v_chunks = [idxs[wi :: len(qad_devs)] for wi in range(len(qad_devs))]
                 s_acc, s_cnt = 0.0, 0
-                with ThreadPoolExecutor(max_workers=len(qad_devs)) as pool:
-                    for a_i, c_i in pool.map(
+                v_items = [(wd, ch) for wd, ch in zip(qad_devs, v_chunks) if ch]
+                if qad_pool is not None:
+                    for a_i, c_i in qad_pool.map(
                         lambda item: _val_worker(item[0], replicas_q[item[0]], item[1]),
-                        [(wd, ch) for wd, ch in zip(qad_devs, v_chunks) if ch],
+                        v_items,
                     ):
                         s_acc += a_i
                         s_cnt += c_i
+                else:
+                    with ThreadPoolExecutor(max_workers=len(qad_devs)) as pool:
+                        for a_i, c_i in pool.map(
+                            lambda item: _val_worker(
+                                item[0], replicas_q[item[0]], item[1]
+                            ),
+                            v_items,
+                        ):
+                            s_acc += a_i
+                            s_cnt += c_i
                 return s_acc / max(s_cnt, 1)
 
             def _qad_microbatch_worker(
@@ -3062,47 +3090,50 @@ def quantize_streaming_v6(
             post_val_mse = 0.0
             skipped_steps = 0
             try:
-                with ExitStack() as qad_stack:
-                    for w_dev, rep_m in replicas_q.items():
-                        qad_stack.enter_context(
-                            _v6_layer_fastpaths(
-                                rep_m, seq_ref_by_dev[w_dev], cache_attn=True
+                with ExitStack() as outer_qad_stack:
+                    if len(qad_devs) > 1:
+                        qad_pool = outer_qad_stack.enter_context(
+                            ThreadPoolExecutor(max_workers=len(qad_devs))
+                        )
+                    with ExitStack() as qad_stack:
+                        for w_dev, rep_m in replicas_q.items():
+                            qad_stack.enter_context(
+                                _v6_layer_fastpaths(
+                                    rep_m, seq_ref_by_dev[w_dev], cache_attn=True
+                                )
                             )
-                        )
-                    base_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
-                    if all_qad_params and pgs:
-                        opt = torch.optim.AdamW(pgs, eps=1e-12, weight_decay=0.0)
-                        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-                            opt, T_max=max(int(qad_steps), 1), eta_min=lr_s * 0.1
-                        )
-                        q_rng = torch.Generator().manual_seed(0x5A17 + int(li))
-                        order: list[int] = []
-                        for _st_i in range(int(qad_steps)):
-                            batch_idxs: list[int] = []
-                            while len(batch_idxs) < eff_batch:
-                                if not order:
-                                    perm = torch.randperm(
-                                        len(idx_tr), generator=q_rng
-                                    ).tolist()
-                                    order = [idx_tr[j] for j in perm]
-                                take = min(eff_batch - len(batch_idxs), len(order))
-                                batch_idxs.extend(order[:take])
-                                order = order[take:]
+                        base_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
+                        if all_qad_params and pgs:
+                            opt = torch.optim.AdamW(pgs, eps=1e-12, weight_decay=0.0)
+                            sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                                opt, T_max=max(int(qad_steps), 1), eta_min=lr_s * 0.1
+                            )
+                            q_rng = torch.Generator().manual_seed(0x5A17 + int(li))
+                            order: list[int] = []
+                            for _st_i in range(int(qad_steps)):
+                                batch_idxs: list[int] = []
+                                while len(batch_idxs) < eff_batch:
+                                    if not order:
+                                        perm = torch.randperm(
+                                            len(idx_tr), generator=q_rng
+                                        ).tolist()
+                                        order = [idx_tr[j] for j in perm]
+                                    take = min(eff_batch - len(batch_idxs), len(order))
+                                    batch_idxs.extend(order[:take])
+                                    order = order[take:]
 
-                            if len(qad_devs) == 1 or len(batch_idxs) == 1:
-                                w_results = [
-                                    _qad_microbatch_worker(dev, layer, batch_idxs)
-                                ]
-                            else:
-                                b_chunks = [
-                                    batch_idxs[wi :: len(qad_devs)]
-                                    for wi in range(len(qad_devs))
-                                ]
-                                with ThreadPoolExecutor(
-                                    max_workers=len(qad_devs)
-                                ) as pool:
+                                if len(qad_devs) == 1 or len(batch_idxs) == 1:
+                                    w_results = [
+                                        _qad_microbatch_worker(dev, layer, batch_idxs)
+                                    ]
+                                else:
+                                    b_chunks = [
+                                        batch_idxs[wi :: len(qad_devs)]
+                                        for wi in range(len(qad_devs))
+                                    ]
+                                    assert qad_pool is not None
                                     futs_q = [
-                                        pool.submit(
+                                        qad_pool.submit(
                                             _qad_microbatch_worker,
                                             wd,
                                             replicas_q[wd],
@@ -3113,154 +3144,165 @@ def quantize_streaming_v6(
                                     ]
                                     w_results = [fut.result() for fut in futs_q]
 
-                            if not all(ok for _, _, ok in w_results):
-                                opt.zero_grad(set_to_none=True)
-                                sched.step()
-                                skipped_steps += 1
-                                continue
-
-                            opt.zero_grad(set_to_none=True)
-                            for pn, p in train_params_named:
-                                g_acc: torch.Tensor | None = None
-                                for g_map, _, _ in w_results:
-                                    g_part = g_map.get(pn)
-                                    if g_part is not None:
-                                        g_cast = g_part.to(p.dtype)
-                                        g_acc = (
-                                            g_cast if g_acc is None else g_acc + g_cast
-                                        )
-                                p.grad = g_acc
-                            torch.nn.utils.clip_grad_norm_(all_qad_params, 1.0)
-                            opt.step()
-                            for qm in wrapped_mods.values():
-                                qm.clamp_params()
-                            for be in batched_experts:
-                                be.clamp_params()
-                            sched.step()
-                            if len(qad_devs) > 1:
-                                with torch.no_grad():
-                                    for w_dev in qad_devs:
-                                        if w_dev == dev:
-                                            continue
-                                        pmap_w = rep_param_maps[w_dev]
-                                        for pn, p in train_params_named:
-                                            pmap_w[pn].data.copy_(p.data)
-
-                    post_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
-                    if idx_val:
-                        accepted = bool(
-                            math.isfinite(post_val_mse) and post_val_mse < base_val_mse
-                        )
-                    else:
-                        accepted = True
-
-                if accepted:
-                    qad_improved_layers += 1
-                    for be in batched_experts:
-                        be.sync_to_wrapped()
-                    for mname, qm in wrapped_mods.items():
-                        full_key, _ = encoded_by_mod[mname]
-                        encoded_by_mod[mname] = (full_key, qm.to_updated_v6_tensor())
-                    layer_norm_ovs: dict[str, torch.Tensor] = {}
-                    for pn, p in train_params_named:
-                        if pn in orig_norm_dtypes:
-                            full_norm_key = f"{layers_prefix}.{li}.{pn}"
-                            t_norm = p.detach().to(orig_norm_dtypes[pn]).cpu()
-                            norm_overrides[full_norm_key] = t_norm
-                            layer_norm_ovs[full_norm_key] = t_norm
-                    if layer_norm_ovs:
-                        _atomic_save_safetensors(
-                            layer_norm_ovs,
-                            enc_dir / f"{tag}_norms.safetensors",
-                            metadata={"format": "pt", "hi2_version": fmt_ver},
-                        )
-                else:
-                    qad_kept_layers += 1
-                    with torch.no_grad():
-                        for pn, p in train_params_named:
-                            p.data.copy_(
-                                snapshot[pn].to(device=p.device, dtype=p.dtype)
-                            )
-                        if li != last_cal_layer and len(qad_devs) > 1:
-                            for w_dev in qad_devs:
-                                if w_dev == dev:
+                                if not all(ok for _, _, ok in w_results):
+                                    opt.zero_grad(set_to_none=True)
+                                    sched.step()
+                                    skipped_steps += 1
                                     continue
-                                pmap_w = rep_param_maps[w_dev]
+
+                                opt.zero_grad(set_to_none=True)
                                 for pn, p in train_params_named:
-                                    pmap_w[pn].data.copy_(p.data)
+                                    g_acc: torch.Tensor | None = None
+                                    for g_map, _, _ in w_results:
+                                        g_part = g_map.get(pn)
+                                        if g_part is not None:
+                                            g_cast = g_part.to(p.dtype)
+                                            g_acc = (
+                                                g_cast
+                                                if g_acc is None
+                                                else g_acc + g_cast
+                                            )
+                                    p.grad = g_acc
+                                torch.nn.utils.clip_grad_norm_(all_qad_params, 1.0)
+                                opt.step()
+                                for qm in wrapped_mods.values():
+                                    qm.clamp_params()
+                                for be in batched_experts:
+                                    be.clamp_params()
+                                sched.step()
+                                if len(qad_devs) > 1:
+                                    with torch.no_grad():
+                                        for w_dev in qad_devs:
+                                            if w_dev == dev:
+                                                continue
+                                            pmap_w = rep_param_maps[w_dev]
+                                            for pn, p in train_params_named:
+                                                pmap_w[pn].data.copy_(p.data)
 
-                for p in all_qad_params:
-                    p.requires_grad_(False)
-                t_qad_sec = time.time() - t_q0
-                t_qad_total += t_qad_sec
-                status_q = "accepted" if accepted else "kept"
-                qad_layer_logs[tag] = {
-                    "base_val_mse": (
-                        round(base_val_mse, 8)
-                        if (idx_val and math.isfinite(base_val_mse))
-                        else None
-                    ),
-                    "post_val_mse": (
-                        round(post_val_mse, 8)
-                        if (idx_val and math.isfinite(post_val_mse))
-                        else None
-                    ),
-                    "accepted": accepted,
-                    "skipped_steps": skipped_steps,
-                    "elapsed_sec": round(t_qad_sec, 2),
-                }
-                if idx_val:
-                    qad_msg = (
-                        f" (val_mse {base_val_mse:.6f}->{post_val_mse:.6f}, {status_q})"
-                    )
+                        post_val_mse = _eval_qad_mse(idx_val) if idx_val else 0.0
+                        if idx_val:
+                            accepted = bool(
+                                math.isfinite(post_val_mse)
+                                and post_val_mse < base_val_mse
+                            )
+                        else:
+                            accepted = True
 
-                # Reuse replicas_q directly for closed-loop prop without a second 7-GPU deepcopy
-                if li != last_cal_layer:
-                    t_p0 = time.time()
-
-                    def _prop_worker_q(
-                        w_dev: torch.device, w_layer: torch.nn.Module, seqs: list[int]
-                    ) -> dict[int, torch.Tensor]:
-                        out_map: dict[int, torch.Tensor] = {}
-                        dev_ctx_p = (
-                            torch.cuda.device(w_dev)
-                            if w_dev.type == "cuda"
-                            else nullcontext()
-                        )
-                        with dev_ctx_p, torch.no_grad(), _v6_layer_fastpaths(w_layer):
-                            for bi in seqs:
-                                h_in = stager.to_device(hidden_q[bi], w_dev, ldtype)
-                                kw = _move_obj(seq_kwargs[bi], w_dev)
-                                if override_mask is not None:
-                                    kw["attention_mask"] = _move_obj(
-                                        override_mask, w_dev
-                                    )
-                                if lt is not None and lt in pos_emb_per_seq[bi]:
-                                    kw["position_embeddings"] = _move_obj(
-                                        pos_emb_per_seq[bi][lt], w_dev
-                                    )
-                                out_map[bi] = stager.to_host(
-                                    _run_layer_forward(w_layer, h_in, kw).detach()
-                                )
-                            if w_dev.type == "cuda":
-                                torch.cuda.synchronize(w_dev)
-                        return out_map
-
-                    if len(qad_devs) == 1 or len(hidden_q) < len(qad_devs):
-                        out_by_bi = _prop_worker_q(
-                            dev, layer, list(range(len(hidden_q)))
-                        )
+                    if accepted:
+                        qad_improved_layers += 1
+                        for be in batched_experts:
+                            be.sync_to_wrapped()
+                        for mname, qm in wrapped_mods.items():
+                            full_key, _ = encoded_by_mod[mname]
+                            encoded_by_mod[mname] = (
+                                full_key,
+                                qm.to_updated_v6_tensor(),
+                            )
+                        layer_norm_ovs: dict[str, torch.Tensor] = {}
+                        for pn, p in train_params_named:
+                            if pn in orig_norm_dtypes:
+                                full_norm_key = f"{layers_prefix}.{li}.{pn}"
+                                t_norm = p.detach().to(orig_norm_dtypes[pn]).cpu()
+                                norm_overrides[full_norm_key] = t_norm
+                                layer_norm_ovs[full_norm_key] = t_norm
+                        if layer_norm_ovs:
+                            _atomic_save_safetensors(
+                                layer_norm_ovs,
+                                enc_dir / f"{tag}_norms.safetensors",
+                                metadata={"format": "pt", "hi2_version": fmt_ver},
+                            )
                     else:
-                        if dev.type == "cuda":
-                            torch.cuda.synchronize(dev)
-                        p_idxs = list(range(len(hidden_q)))
-                        p_chunks = [
-                            p_idxs[wi :: len(qad_devs)] for wi in range(len(qad_devs))
-                        ]
-                        out_by_bi = {}
-                        with ThreadPoolExecutor(max_workers=len(qad_devs)) as pool:
+                        qad_kept_layers += 1
+                        with torch.no_grad():
+                            for pn, p in train_params_named:
+                                p.data.copy_(
+                                    snapshot[pn].to(device=p.device, dtype=p.dtype)
+                                )
+                            if li != last_cal_layer and len(qad_devs) > 1:
+                                for w_dev in qad_devs:
+                                    if w_dev == dev:
+                                        continue
+                                    pmap_w = rep_param_maps[w_dev]
+                                    for pn, p in train_params_named:
+                                        pmap_w[pn].data.copy_(p.data)
+
+                    for p in all_qad_params:
+                        p.requires_grad_(False)
+                    t_qad_sec = time.time() - t_q0
+                    t_qad_total += t_qad_sec
+                    status_q = "accepted" if accepted else "kept"
+                    qad_layer_logs[tag] = {
+                        "base_val_mse": (
+                            round(base_val_mse, 8)
+                            if (idx_val and math.isfinite(base_val_mse))
+                            else None
+                        ),
+                        "post_val_mse": (
+                            round(post_val_mse, 8)
+                            if (idx_val and math.isfinite(post_val_mse))
+                            else None
+                        ),
+                        "accepted": accepted,
+                        "skipped_steps": skipped_steps,
+                        "elapsed_sec": round(t_qad_sec, 2),
+                    }
+                    if idx_val:
+                        qad_msg = f" (val_mse {base_val_mse:.6f}->{post_val_mse:.6f}, {status_q})"
+
+                    # Reuse replicas_q directly for closed-loop prop without a second 7-GPU deepcopy
+                    if li != last_cal_layer:
+                        t_p0 = time.time()
+
+                        def _prop_worker_q(
+                            w_dev: torch.device,
+                            w_layer: torch.nn.Module,
+                            seqs: list[int],
+                        ) -> dict[int, torch.Tensor]:
+                            out_map: dict[int, torch.Tensor] = {}
+                            dev_ctx_p = (
+                                torch.cuda.device(w_dev)
+                                if w_dev.type == "cuda"
+                                else nullcontext()
+                            )
+                            with (
+                                dev_ctx_p,
+                                torch.no_grad(),
+                                _v6_layer_fastpaths(w_layer),
+                            ):
+                                for bi in seqs:
+                                    h_in = stager.to_device(hidden_q[bi], w_dev, ldtype)
+                                    kw = _move_obj(seq_kwargs[bi], w_dev)
+                                    if override_mask is not None:
+                                        kw["attention_mask"] = _move_obj(
+                                            override_mask, w_dev
+                                        )
+                                    if lt is not None and lt in pos_emb_per_seq[bi]:
+                                        kw["position_embeddings"] = _move_obj(
+                                            pos_emb_per_seq[bi][lt], w_dev
+                                        )
+                                    out_map[bi] = stager.to_host(
+                                        _run_layer_forward(w_layer, h_in, kw).detach()
+                                    )
+                                if w_dev.type == "cuda":
+                                    torch.cuda.synchronize(w_dev)
+                            return out_map
+
+                        if len(qad_devs) == 1 or len(hidden_q) < len(qad_devs):
+                            out_by_bi = _prop_worker_q(
+                                dev, layer, list(range(len(hidden_q)))
+                            )
+                        else:
+                            if dev.type == "cuda":
+                                torch.cuda.synchronize(dev)
+                            p_idxs = list(range(len(hidden_q)))
+                            p_chunks = [
+                                p_idxs[wi :: len(qad_devs)]
+                                for wi in range(len(qad_devs))
+                            ]
+                            out_by_bi = {}
+                            assert qad_pool is not None
                             futs_p = [
-                                pool.submit(
+                                qad_pool.submit(
                                     _prop_worker_q, w_dev, replicas_q[w_dev], chunk
                                 )
                                 for w_dev, chunk in zip(qad_devs, p_chunks)
@@ -3268,10 +3310,11 @@ def quantize_streaming_v6(
                             ]
                             for fut in futs_p:
                                 out_by_bi.update(fut.result())
-                    hidden_q = [out_by_bi[i] for i in range(len(hidden_q))]
-                    t_prop_sec = time.time() - t_p0
-                    prop_done = True
+                        hidden_q = [out_by_bi[i] for i in range(len(hidden_q))]
+                        t_prop_sec = time.time() - t_p0
+                        prop_done = True
             finally:
+                qad_pool = None
                 for w_dev, rep_m in replicas_q.items():
                     if w_dev != dev:
                         del rep_m
@@ -3379,6 +3422,7 @@ def quantize_streaming_v6(
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         gc.collect()
+        _malloc_trim()
         if calibrated:
             atomic_torch_save(
                 {
