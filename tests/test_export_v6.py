@@ -586,6 +586,7 @@ def test_batched_quantized_experts_v6_parity_fwd_and_bwd(outer_svh: bool):
             self.act_fn = nn.SiLU()
 
     experts = UnfusedExperts(_Container())
+    # ModuleList children hold `num_e` ExpertMLP instances plus the shared `act_fn`.
     assert len(experts) == num_e + 1
     for e_i in range(num_e):
         mlp = experts[e_i]
@@ -595,7 +596,7 @@ def test_batched_quantized_experts_v6_parity_fwd_and_bwd(outer_svh: bool):
             qt = encode_matrix_v6(
                 w_m,
                 None,
-                code_name="plain8",
+                code_name="u24_tri_f1_k3_d3",
                 rot_in=128,
                 rot_out=ro,
                 outer_svh=outer_svh,
@@ -699,6 +700,7 @@ def test_batched_calib_experts_v6_hessian_parity():
             self.act_fn = nn.SiLU()
 
     experts = UnfusedExperts(_Container())
+    # ModuleList children hold `num_e` ExpertMLP instances plus the shared `act_fn`.
     assert len(experts) == num_e + 1
     holder = nn.Module()
     holder.experts = copy.deepcopy(experts)
@@ -932,3 +934,176 @@ def test_v61_streaming_resume_pre_pr_and_state(tmp_path, monkeypatch):
     assert mat_calls == []
     assert rep_post["quantized_layers"] == rep_fresh["quantized_layers"]
     assert validate_checkpoint(dst_post, require_report=True)["ok"] is True
+
+
+def test_batched_quantized_experts_v6_deepcopy_and_mixed_plain8_freeze():
+    import copy
+
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from hi2.encode_v6 import encode_matrix_v6
+    from hi2.moe import ExpertMLP, UnfusedExperts
+    from hi2.qad_v6 import BatchedQuantizedExpertsV6, QuantizedLinearV6QAD
+
+    torch.manual_seed(6103)
+    num_e, h_dim, inter_dim = 2, 128, 128
+
+    class _Container(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(
+                torch.randn(num_e, 2 * inter_dim, h_dim, dtype=torch.float32) * 0.05
+            )
+            self.down_proj = nn.Parameter(
+                torch.randn(num_e, h_dim, inter_dim, dtype=torch.float32) * 0.05
+            )
+            self.act_fn = nn.SiLU()
+
+    experts = UnfusedExperts(_Container())
+    for e_i in range(num_e):
+        mlp = experts[e_i]
+        assert isinstance(mlp, ExpertMLP)
+        for attr, ro in (("gate_proj", 1), ("up_proj", 1), ("down_proj", 128)):
+            w_m = getattr(mlp, attr).weight.detach().clone()
+            # Expert 0 has plain8 gate_proj & down_proj while up_proj and expert 1 stay trellis.
+            cname = (
+                "plain8"
+                if (e_i == 0 and attr in ("gate_proj", "down_proj"))
+                else "u24_tri_f1_k3_d3"
+            )
+            qt = encode_matrix_v6(
+                w_m,
+                None,
+                code_name=cname,
+                rot_in=128,
+                rot_out=ro,
+                outer_svh=True,
+                blk_k=128,
+            )
+            setattr(
+                mlp,
+                attr,
+                QuantizedLinearV6QAD(
+                    qt, device="cpu", tune_cb3=False, work_dtype=torch.float32
+                ),
+            )
+
+    batched = BatchedQuantizedExpertsV6(experts, work_dtype=torch.float32)
+    assert len(batched._child_projs) == num_e
+    replica = copy.deepcopy(batched)
+    assert replica._child_projs == []
+
+    x = torch.randn(8, h_dim, dtype=torch.float32)
+    probs = F.softmax(torch.randn(8, num_e), dim=-1)
+    top_w, top_i = torch.topk(probs, k=2, dim=-1)
+
+    with torch.no_grad():
+        assert torch.allclose(
+            batched(x, top_i, top_w), replica(x, top_i, top_w), atol=1e-5, rtol=1e-5
+        )
+
+    batched.scale_mult_gu.requires_grad_(True)
+    batched.scale_mult_dn.requires_grad_(True)
+    opt = torch.optim.AdamW(
+        [batched.scale_mult_gu, batched.scale_mult_dn], lr=5e-2, weight_decay=0.1
+    )
+    opt.zero_grad(set_to_none=True)
+    loss = batched(x, top_i, top_w).pow(2).sum()
+    loss.backward()
+
+    assert batched.scale_mult_gu.grad is not None
+    assert batched.scale_mult_dn.grad is not None
+    # Frozen plain8 projections receive exact zero gradients, while trellis projections train.
+    assert float(batched.scale_mult_gu.grad[0, :inter_dim].abs().max().item()) == 0.0
+    assert float(batched.scale_mult_gu.grad[0, inter_dim:].abs().max().item()) > 0.0
+    assert float(batched.scale_mult_dn.grad[0].abs().max().item()) == 0.0
+    assert float(batched.scale_mult_dn.grad[1].abs().max().item()) > 0.0
+
+    opt.step()
+    batched.clamp_params()
+    batched.sync_to_wrapped()
+
+    assert torch.all(batched.scale_mult_gu[0, :inter_dim] == 1.0)
+    assert torch.all(batched.scale_mult_dn[0] == 1.0)
+    assert not torch.all(batched.scale_mult_gu[0, inter_dim:] == 1.0)
+    assert not torch.all(batched.scale_mult_dn[1] == 1.0)
+
+    e0 = experts[0]
+    e1 = experts[1]
+    assert isinstance(e0, ExpertMLP) and isinstance(e1, ExpertMLP)
+    assert torch.all(e0.gate_proj.scale_mult == 1.0)
+    assert torch.all(e0.down_proj.scale_mult == 1.0)
+    assert not torch.all(e0.up_proj.scale_mult == 1.0)
+    assert not torch.all(e1.down_proj.scale_mult == 1.0)
+
+
+def test_v61_streaming_resume_fingerprint_weights_only_and_stale_norms(
+    tmp_path, monkeypatch
+):
+    from safetensors.torch import save_file as sf_save
+
+    from hi2 import streaming_v6
+
+    src = _make_tiny_qwen2(tmp_path / "src_fp")
+    calib_ids = torch.randint(0, 128, (4, 32), dtype=torch.int64)
+    wk = tmp_path / "wk_fp"
+    dst1 = tmp_path / "dst1"
+    quantize_streaming_v6(
+        src,
+        dst1,
+        format_version="6.1",
+        blk_k=128,
+        target_bpw=3.0,
+        calib_ids=calib_ids,
+        seq_len=32,
+        allow_short_calib=True,
+        damp=0.01,
+        qad=True,
+        qad_steps=2,
+        qad_batch=2,
+        qad_val=1,
+        devices=("cpu",),
+        workdir=wk,
+    )
+    state_p = wk / "encoded" / "resume_state.pt"
+    assert state_p.is_file()
+    loaded = torch.load(state_p, map_location="cpu", weights_only=True)
+    assert isinstance(loaded, dict) and "fp" in loaded
+
+    # Plant an obsolete norm sidecar and change damp + disable QAD: fingerprint must
+    # invalidate, layer_000 must re-encode, and the stale sidecar must be removed.
+    stale_norm = wk / "encoded" / "layer_000_norms.safetensors"
+    sf_save({"stale.norm": torch.ones(4)}, str(stale_norm))
+    assert stale_norm.is_file()
+
+    orig_enc = streaming_v6.encode_matrix_v6
+    enc_calls = 0
+
+    def _spy_enc(*args, **kwargs):
+        nonlocal enc_calls
+        enc_calls += 1
+        return orig_enc(*args, **kwargs)
+
+    monkeypatch.setattr(streaming_v6, "encode_matrix_v6", _spy_enc)
+    dst2 = tmp_path / "dst2"
+    quantize_streaming_v6(
+        src,
+        dst2,
+        format_version="6.1",
+        blk_k=128,
+        target_bpw=3.0,
+        calib_ids=calib_ids,
+        seq_len=32,
+        allow_short_calib=True,
+        damp=0.02,
+        qad=False,
+        qad_steps=0,
+        devices=("cpu",),
+        workdir=wk,
+        resume=True,
+    )
+    monkeypatch.undo()
+    assert enc_calls > 0
+    assert not stale_norm.exists()
+    assert validate_checkpoint(dst2, require_report=True)["ok"] is True

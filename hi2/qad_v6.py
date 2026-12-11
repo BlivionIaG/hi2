@@ -13,8 +13,10 @@ Key contracts validated on ``LiquidAI/LFM3-1.7B``:
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -719,24 +721,45 @@ class BatchedQuantizedExpertsV6(nn.Module):
             tuple[QuantizedLinearV6QAD, QuantizedLinearV6QAD, QuantizedLinearV6QAD]
         ] = []
         plain8_id = code_spec_v6("plain8").code_id
+        plain8_mask_gu = torch.zeros(
+            (self.num_experts, 2 * self.inter_dim), dtype=torch.bool, device=dev
+        )
+        plain8_mask_dn = torch.zeros(
+            (self.num_experts, self.h_dim), dtype=torch.bool, device=dev
+        )
         all_p8_gu = True
         all_p8_dn = True
-        for mlp in mlps:
+        child_p8_flags: list[tuple[bool, bool, bool]] = []
+        for e_i, mlp in enumerate(mlps):
             g, u, d = mlp.gate_proj, mlp.up_proj, mlp.down_proj
             assert isinstance(g, QuantizedLinearV6QAD)
             assert isinstance(u, QuantizedLinearV6QAD)
             assert isinstance(d, QuantizedLinearV6QAD)
             child_projs.append((g, u, d))
-            if not (
-                bool((g._base_tensor.tile_code_id == plain8_id).all())
-                and bool((u._base_tensor.tile_code_id == plain8_id).all())
-            ):
+            g_p8 = bool((g._base_tensor.tile_code_id == plain8_id).all())
+            u_p8 = bool((u._base_tensor.tile_code_id == plain8_id).all())
+            d_p8 = bool((d._base_tensor.tile_code_id == plain8_id).all())
+            child_p8_flags.append((g_p8, u_p8, d_p8))
+            if g_p8:
+                plain8_mask_gu[e_i, : self.inter_dim] = True
+            else:
                 all_p8_gu = False
-            if not bool((d._base_tensor.tile_code_id == plain8_id).all()):
+            if u_p8:
+                plain8_mask_gu[e_i, self.inter_dim :] = True
+            else:
+                all_p8_gu = False
+            if d_p8:
+                plain8_mask_dn[e_i] = True
+            else:
                 all_p8_dn = False
         self._child_projs = child_projs
+        self._child_plain8_flags = child_p8_flags
         self.all_plain8_gu = all_p8_gu
         self.all_plain8_dn = all_p8_dn
+        self.has_plain8_gu = bool(plain8_mask_gu.any())
+        self.has_plain8_dn = bool(plain8_mask_dn.any())
+        self.register_buffer("plain8_mask_gu", plain8_mask_gu, persistent=False)
+        self.register_buffer("plain8_mask_dn", plain8_mask_dn, persistent=False)
 
         self.register_buffer(
             "rs_gu",
@@ -801,29 +824,54 @@ class BatchedQuantizedExpertsV6(nn.Module):
             d._free_weight_buffers()
         self.register_buffer("w_dn", w_dn, persistent=False)
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> BatchedQuantizedExpertsV6:
+        """Clone batched buffers/parameters for a replica without copying child bitstreams."""
+        saved_children = self._child_projs
+        self._child_projs = []
+        try:
+            dup = object.__new__(type(self))
+            memo[id(self)] = dup
+            for k, v in self.__dict__.items():
+                if k == "_child_projs":
+                    dup.__dict__[k] = []
+                else:
+                    dup.__dict__[k] = copy.deepcopy(v, memo)
+            return dup
+        finally:
+            self._child_projs = saved_children
+
     @torch.no_grad()
     def clamp_params(self) -> None:
         self.scale_mult_gu.data.clamp_(0.5, 2.0)
         self.scale_mult_dn.data.clamp_(0.5, 2.0)
+        if self.has_plain8_gu:
+            self.scale_mult_gu.data.masked_fill_(self.plain8_mask_gu, 1.0)
+        if self.has_plain8_dn:
+            self.scale_mult_dn.data.masked_fill_(self.plain8_mask_dn, 1.0)
 
     @torch.no_grad()
     def sync_to_wrapped(self) -> None:
         gu = self.scale_mult_gu.detach()
         dn = self.scale_mult_dn.detach()
-        for e_i, (g, u, d) in enumerate(self._child_projs):
-            g.scale_mult.data.copy_(
-                gu[e_i, : self.inter_dim].to(
-                    device=g.scale_mult.device, dtype=g.scale_mult.dtype
+        for e_i, ((g, u, d), (g_p8, u_p8, d_p8)) in enumerate(
+            zip(self._child_projs, self._child_plain8_flags)
+        ):
+            if not g_p8:
+                g.scale_mult.data.copy_(
+                    gu[e_i, : self.inter_dim].to(
+                        device=g.scale_mult.device, dtype=g.scale_mult.dtype
+                    )
                 )
-            )
-            u.scale_mult.data.copy_(
-                gu[e_i, self.inter_dim :].to(
-                    device=u.scale_mult.device, dtype=u.scale_mult.dtype
+            if not u_p8:
+                u.scale_mult.data.copy_(
+                    gu[e_i, self.inter_dim :].to(
+                        device=u.scale_mult.device, dtype=u.scale_mult.dtype
+                    )
                 )
-            )
-            d.scale_mult.data.copy_(
-                dn[e_i].to(device=d.scale_mult.device, dtype=d.scale_mult.dtype)
-            )
+            if not d_p8:
+                d.scale_mult.data.copy_(
+                    dn[e_i].to(device=d.scale_mult.device, dtype=d.scale_mult.dtype)
+                )
 
     def forward(
         self,
@@ -910,7 +958,12 @@ class BatchedQuantizedExpertsV6(nn.Module):
             gu_valid = gu_pad[dst_c, dst_m]
             if dx_all is not None:
                 gu_valid = gu_valid * dx_all[src_toks]
-            eff_gu = (self.rs_gu[e_ids] * self.scale_mult_gu[e_ids])[dst_c]
+            sm_gu = (
+                torch.where(self.plain8_mask_gu[e_ids], 1.0, self.scale_mult_gu[e_ids])
+                if self.has_plain8_gu
+                else self.scale_mult_gu[e_ids]
+            )
+            eff_gu = (self.rs_gu[e_ids] * sm_gu)[dst_c]
             gu_valid = (gu_valid * eff_gu).to(orig_dtype)
 
             gate = gu_valid[:, : self.inter_dim]
@@ -937,7 +990,12 @@ class BatchedQuantizedExpertsV6(nn.Module):
             y_rot = y_pad[dst_c, dst_m]
             if dh is not None:
                 y_rot = y_rot * dh
-            eff_dn = (self.rs_dn[e_ids] * self.scale_mult_dn[e_ids])[dst_c]
+            sm_dn = (
+                torch.where(self.plain8_mask_dn[e_ids], 1.0, self.scale_mult_dn[e_ids])
+                if self.has_plain8_dn
+                else self.scale_mult_dn[e_ids]
+            )
+            eff_dn = (self.rs_dn[e_ids] * sm_dn)[dst_c]
             if self.dn_outer_svh:
                 if self.dn_rot_out > 1:
                     y_rot = unrot_output(

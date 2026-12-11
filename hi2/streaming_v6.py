@@ -1647,9 +1647,22 @@ def quantize_streaming_v6(
     qad_layer_logs: dict[str, dict[str, Any]] = {}
     t_qad_total = 0.0
     last_cal_layer = max((idx for idx in job_layers if idx is not None), default=None)
+    calib_digest: str | None = None
+    if calib_ids is not None:
+        c_cpu = calib_ids.detach().cpu().contiguous()
+        calib_digest = hashlib.sha256(bytes(c_cpu.untyped_storage())).hexdigest()
+    elif calib_path is not None:
+        cp_res = Path(calib_path).resolve()
+        try:
+            st_cp = cp_res.stat()
+            calib_digest = f"{cp_res}:{st_cp.st_size}:{st_cp.st_mtime_ns}"
+        except OSError:
+            calib_digest = str(cp_res)
+
     fp = hashlib.sha256(
         json.dumps(
             {
+                "src": str(src.resolve()),
                 "format_version": fmt_ver,
                 "target_bpw": target_bpw,
                 "profile": profile,
@@ -1661,8 +1674,28 @@ def quantize_streaming_v6(
                 "expert_protect_frac": expert_protect_frac,
                 "expert_protect_bpw": expert_protect_bpw,
                 "moe_layout": moe_layout,
+                "damp": float(damp),
+                "plain6_include": plain6_include,
+                "tier6_include": tier6_include,
+                "plain8_include": plain8_include,
+                "row_table_quant": row_table_quant,
+                "row_table_include": row_table_include,
+                "row_table_bits": int(row_table_bits),
+                "include": include,
+                "exclude": exclude,
+                "expert_min_tokens": int(expert_min_tokens),
+                "model_dtype": model_dtype,
+                "dense_dtype": dense_dtype,
                 "qad": bool(calibrated and qad and qad_steps > 0),
+                "qad_steps": int(qad_steps),
+                "qad_batch": int(qad_batch),
+                "qad_val": int(qad_val),
+                "qad_lr_p": qad_lr_p,
+                "qad_lr_cb": float(qad_lr_cb),
                 "calib_tokens": calib_tokens,
+                "calib_seqs": int(calib_seqs),
+                "seq_len": int(seq_len),
+                "calib_digest": calib_digest,
             },
             sort_keys=True,
         ).encode()
@@ -1672,7 +1705,7 @@ def quantize_streaming_v6(
     saved_state: dict[str, Any] | None = None
     if resume and calibrated and state_path.is_file():
         try:
-            loaded_st = torch.load(state_path, map_location="cpu", weights_only=False)
+            loaded_st = torch.load(state_path, map_location="cpu", weights_only=True)
             if isinstance(loaded_st, dict) and loaded_st.get("fp") == fp:
                 saved_state = loaded_st
                 log(
@@ -1994,6 +2027,7 @@ def quantize_streaming_v6(
                         "rot_out": rot_out,
                     }
 
+            (enc_dir / f"{tag}_norms.safetensors").unlink(missing_ok=True)
             out_st = enc_dir / f"{tag}.safetensors"
             _atomic_save_safetensors(
                 df_tensors,
@@ -2858,6 +2892,7 @@ def quantize_streaming_v6(
         # Optional per-layer streaming A8 RFS-Act local QAD against clean_outs with held-out val rollback
         t_qad_sec = 0.0
         qad_msg = ""
+        saved_layer_norms = False
         prop_done = False
         t_prop_sec = 0.0
         if calibrated and qad and qad_steps > 0 and clean_outs and wrapped_mods:
@@ -3211,6 +3246,7 @@ def quantize_streaming_v6(
                                 enc_dir / f"{tag}_norms.safetensors",
                                 metadata={"format": "pt", "hi2_version": fmt_ver},
                             )
+                            saved_layer_norms = True
                     else:
                         qad_kept_layers += 1
                         with torch.no_grad():
@@ -3385,6 +3421,9 @@ def quantize_streaming_v6(
             if rot_out > 1 and grp in ("down", "w2"):
                 layer_overrides[f"{pre}.{grp}"] = {"rot_in": rot_in, "rot_out": rot_out}
 
+        norm_sidecar = enc_dir / f"{tag}_norms.safetensors"
+        if not saved_layer_norms:
+            norm_sidecar.unlink(missing_ok=True)
         out_st = enc_dir / f"{tag}.safetensors"
         _atomic_save_safetensors(
             layer_tensors,
