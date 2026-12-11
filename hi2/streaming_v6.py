@@ -539,28 +539,42 @@ class _BatchedCalibExpertsV6(torch.nn.Module):
         self._h_dn: torch.Tensor | None = None
         self._n_tok = [0] * self.num_experts
 
+    @torch.no_grad()
+    def restore_to_experts(self, orig_experts: UnfusedExperts) -> None:
+        mlps = [m for m in orig_experts if isinstance(m, ExpertMLP)]
+        for e_i, mlp in enumerate(mlps):
+            mlp.gate_proj.weight = torch.nn.Parameter(
+                self.w_gu[e_i, : self.inter_dim], requires_grad=False
+            )
+            mlp.up_proj.weight = torch.nn.Parameter(
+                self.w_gu[e_i, self.inter_dim :], requires_grad=False
+            )
+            mlp.down_proj.weight = torch.nn.Parameter(
+                self.w_dn[e_i], requires_grad=False
+            )
+
     def _ensure_hess_buffers(self, dev: torch.device) -> None:
         if self._h_gu is not None and self._h_dn is not None:
             return
-        acc_dev = dev
+        gu_dev = dev
+        dn_dev = dev
         if dev.type == "cuda":
-            need_bytes = (
-                self.num_experts
-                * (self.h_dim * self.h_dim + self.inter_dim * self.inter_dim)
-                * 4
-            )
+            gu_bytes = self.num_experts * self.h_dim * self.h_dim * 4
+            dn_bytes = self.num_experts * self.inter_dim * self.inter_dim * 4
             free_bytes = torch.cuda.mem_get_info(dev)[0]
-            if free_bytes < need_bytes + 6 * 1024**3:
-                acc_dev = torch.device("cpu")
+            if free_bytes < gu_bytes + dn_bytes + 2 * 1024**3:
+                gu_dev = torch.device("cpu")
+                if free_bytes < dn_bytes + 2 * 1024**3:
+                    dn_dev = torch.device("cpu")
         self._h_gu = torch.zeros(
             (self.num_experts, self.h_dim, self.h_dim),
             dtype=torch.float32,
-            device=acc_dev,
+            device=gu_dev,
         )
         self._h_dn = torch.zeros(
             (self.num_experts, self.inter_dim, self.inter_dim),
             dtype=torch.float32,
-            device=acc_dev,
+            device=dn_dev,
         )
 
     @torch.no_grad()
@@ -581,16 +595,12 @@ class _BatchedCalibExpertsV6(torch.nn.Module):
                 continue
             gid_gu = f"moe_gu_{self.ep_prefix}_{e_i}"
             gid_dn = f"moe_dn_{self.ep_prefix}_{e_i}"
-            hg = self._h_gu[e_i]
-            hd = self._h_dn[e_i]
-            if keep_exp_cpu and hg.device.type != "cpu":
-                hg = hg.detach().cpu()
-            else:
-                hg = hg.detach().clone()
-            if keep_exp_cpu and hd.device.type != "cpu":
-                hd = hd.detach().cpu()
-            else:
-                hd = hd.detach().clone()
+            hg = self._h_gu[e_i].detach()
+            hd = self._h_dn[e_i].detach()
+            if hg.device.type != "cpu" and (keep_exp_cpu or gid_gu not in h_acc_w):
+                hg = hg.cpu()
+            if hd.device.type != "cpu" and (keep_exp_cpu or gid_dn not in h_acc_w):
+                hd = hd.cpu()
             h_acc_w[gid_gu] = (
                 hg
                 if gid_gu not in h_acc_w
@@ -609,8 +619,12 @@ class _BatchedCalibExpertsV6(torch.nn.Module):
             ri_map_w[gid_dn] = self.dn_rot_in
             exp_gids_w.add(gid_gu)
             exp_gids_w.add(gid_dn)
+        dev_h = self._h_gu.device
         self._h_gu = None
         self._h_dn = None
+        if dev_h.type == "cuda":
+            with torch.cuda.device(dev_h):
+                torch.cuda.empty_cache()
 
     def forward(
         self,
@@ -743,7 +757,7 @@ def _install_batched_calib_experts_v6(
 ) -> tuple[
     list[_BatchedCalibExpertsV6],
     set[str],
-    list[tuple[str, torch.nn.Module]],
+    list[tuple[str, UnfusedExperts, _BatchedCalibExpertsV6]],
 ]:
     """Replace eligible ``UnfusedExperts`` submodules on ``w_layer`` with ``_BatchedCalibExpertsV6``."""
     elig_by_mn = {mn: fk for mn, _m, fk in elig_mods} if elig_mods is not None else None
@@ -754,7 +768,7 @@ def _install_batched_calib_experts_v6(
     ]
     batched_list: list[_BatchedCalibExpertsV6] = []
     batched_prefixes: set[str] = set()
-    restores: list[tuple[str, torch.nn.Module]] = []
+    restores: list[tuple[str, UnfusedExperts, _BatchedCalibExpertsV6]] = []
 
     for sub_name, exp_mod in candidates:
         mlps = [m for m in exp_mod if isinstance(m, ExpertMLP)]
@@ -831,12 +845,6 @@ def _install_batched_calib_experts_v6(
             gu_ri = next(iter(gu_ris))
             dn_ri = next(iter(dn_ris))
 
-        w_dev = g0.weight.device
-        if not drop_child_weights and w_dev.type == "cuda":
-            need_w = len(mlps) * (3 * inter_d * h_d) * g0.weight.element_size()
-            if torch.cuda.mem_get_info(w_dev)[0] < need_w + 6 * 1024**3:
-                continue
-
         be = _BatchedCalibExpertsV6(
             exp_mod,
             ep_prefix=ep_prefix,
@@ -844,7 +852,7 @@ def _install_batched_calib_experts_v6(
             dn_rot_in=dn_ri,
             drop_child_weights=drop_child_weights,
         )
-        restores.append((sub_name, exp_mod))
+        restores.append((sub_name, exp_mod, be))
         _set_submodule_attr(w_layer, sub_name, be)
         batched_list.append(be)
         batched_prefixes.add(f"{sub_name}." if sub_name else "")
@@ -896,7 +904,7 @@ def _run_multi_dev_forward_v6(
     ) -> dict[int, torch.Tensor]:
         out_map: dict[int, torch.Tensor] = {}
         dev_ctx_w = torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
-        restores: list[tuple[str, torch.nn.Module]] = []
+        restores: list[tuple[str, UnfusedExperts, _BatchedCalibExpertsV6]] = []
         with dev_ctx_w:
             try:
                 if batch_calib_rot_in is not None:
@@ -905,7 +913,7 @@ def _run_multi_dev_forward_v6(
                         rot_in=batch_calib_rot_in,
                         rot_out=batch_calib_rot_out,
                         elig_mods=None,
-                        drop_child_weights=(w_dev != dev),
+                        drop_child_weights=True,
                     )
                 with torch.no_grad(), _v6_layer_fastpaths(w_layer, cache_attn=False):
                     for bi in seq_indices:
@@ -924,7 +932,9 @@ def _run_multi_dev_forward_v6(
                 if w_dev.type == "cuda":
                     torch.cuda.synchronize(w_dev)
             finally:
-                for sub_name, orig_exp in restores:
+                for sub_name, orig_exp, be in restores:
+                    if w_dev == dev:
+                        be.restore_to_experts(orig_exp)
                     _set_submodule_attr(w_layer, sub_name, orig_exp)
         return out_map
 
@@ -2120,7 +2130,9 @@ def quantize_streaming_v6(
 
                 batched_calib: list[_BatchedCalibExpertsV6] = []
                 batched_prefixes: set[str] = set()
-                batched_restores: list[tuple[str, torch.nn.Module]] = []
+                batched_restores: list[
+                    tuple[str, UnfusedExperts, _BatchedCalibExpertsV6]
+                ] = []
                 dev_ctx_w = (
                     torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()
                 )
@@ -2137,7 +2149,7 @@ def quantize_streaming_v6(
                             rot_in=rot_in,
                             rot_out=rot_out,
                             elig_mods=elig_mods,
-                            drop_child_weights=(w_dev != dev),
+                            drop_child_weights=True,
                         )
                         hook_elig = [
                             (mn, mod_w, fn)
@@ -2321,7 +2333,9 @@ def quantize_streaming_v6(
                         hk.remove()
                     for hk in hooks_cw:
                         hk.remove()
-                    for sub_name, orig_exp in batched_restores:
+                    for sub_name, orig_exp, be in batched_restores:
+                        if w_dev == dev:
+                            be.restore_to_experts(orig_exp)
                         _set_submodule_attr(w_layer, sub_name, orig_exp)
 
                 h_cpu_out: dict[str, torch.Tensor] = {}
