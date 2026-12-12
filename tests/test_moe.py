@@ -391,8 +391,8 @@ def test_olmoe_end_to_end_layout_and_export(olmoe, tmp_path):
     for k in expert_src:
         base = k.removesuffix(".weight")
         assert k not in wmap
-        for f in ("codes", "code_off", "row_scale", "row_nbits"):
-            assert f"{base}.hi2v4_{f}" in wmap
+        for f in ("codes", "tile_off", "tile_code_id", "row_scale", "blk_scale"):
+            assert f"{base}.hi2v6_{f}" in wmap
     for li in range(2):
         assert f"model.layers.{li}.mlp.gate.weight" in wmap  # router stays dense
         assert f"model.layers.{li}.post_attention_layernorm.weight" in wmap
@@ -416,74 +416,6 @@ def test_olmoe_end_to_end_layout_and_export(olmoe, tmp_path):
         lg = m(ids[:1]).logits
     assert torch.isfinite(lg).all()
     assert ((lg - ref) ** 2).mean() < (ref**2).mean()
-
-
-def test_olmoe_restack_roundtrip_is_bit_identical(olmoe, tmp_path):
-    """``hi2 restack`` converts between per-expert and stacked HI2 v4.1 without re-encoding."""
-    import hashlib
-
-    from safetensors import safe_open
-
-    from hi2.checkpoint import (
-        export_dense,
-        load_dequantized,
-        verify_checkpoint,
-        weight_map,
-    )
-    from hi2.format_v4 import HI2V4Checkpoint
-    from hi2.pipeline import RunConfig, run
-    from hi2.stack import restack
-
-    d, _, _, _ = olmoe
-    pe = tmp_path / "pe"
-    run(
-        RunConfig(
-            src=d,
-            dst=pe,
-            workdir=tmp_path / "w-pe",
-            target_bpw=3.5,
-            qad=False,
-            use_sensitivity=False,
-            verify=False,
-        ),
-        log=lambda *_: None,
-    )
-    st = tmp_path / "st"
-    restack(pe, st, "stacked", log=lambda *_: None)
-    wst = weight_map(st)
-    stacks = [k for k in wst if k.endswith(".hi2v4_part_off")]
-    assert len(stacks) == 2 * 2  # gate_up and down per layer
-    assert not any(".experts.0." in k for k in wst)
-    for li in range(2):
-        pre = f"model.layers.{li}.mlp.experts"
-        with safe_open(st / wst[f"{pre}.gate_up.hi2v4_codes"], "pt") as f:
-            assert f.get_tensor(f"{pre}.gate_up.hi2v4_part_off").tolist() == list(
-                range(0, 2 * 128 * 8 + 1, 128)
-            )
-    a, b = HI2V4Checkpoint(pe), HI2V4Checkpoint(st)
-    assert set(a.logical()) == set(b.logical())
-    for base in a.logical():
-        ta, tb = a.get(base), b.get(base)
-        for fld in ("codes", "code_off", "row_scale", "row_nbits"):
-            x, y = getattr(ta, fld), getattr(tb, fld)
-            assert x.dtype == y.dtype and torch.equal(x, y), (base, fld)
-    da, db = load_dequantized(pe), load_dequantized(st)
-    assert da.keys() == db.keys() and all(torch.equal(da[k], db[k]) for k in da)
-    assert verify_checkpoint(d, st, max_tensors=200, log=lambda *_: None)["checked"] > 0
-
-    def export_hash(q):
-        out = tmp_path / f"{q.name}.dense"
-        export_dense(d, q, out)
-        return hashlib.sha256((out / "model.safetensors").read_bytes()).hexdigest()
-
-    assert export_hash(pe) == export_hash(st)
-    pe2 = tmp_path / "pe2"
-    restack(st, pe2, "per-expert", log=lambda *_: None)
-    wpe, wpe2 = weight_map(pe), weight_map(pe2)
-    assert wpe.keys() == wpe2.keys()
-    for k in wpe:
-        with safe_open(pe / wpe[k], "pt") as f, safe_open(pe2 / wpe2[k], "pt") as g:
-            assert torch.equal(f.get_tensor(k), g.get_tensor(k)), k
 
 
 class ClampedFusedExperts(nn.Module):

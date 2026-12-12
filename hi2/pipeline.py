@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""HI2 v4.1+ quantization orchestrator: config, dry-run planning, and run lifecycle."""
+"""HI2 quantization orchestrator (v6.1 default, v5.0 supported): config, planning, and run lifecycle."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,22 +8,22 @@ from pathlib import Path
 import regex as re
 
 from .calib import DEFAULT_CALIB_SEQS, DEFAULT_SEQ_LEN, min_calib_tokens
-from .checkpoint import DEFAULT_EXCLUDE, is_eligible, open_source, source_map
-from .export_v4 import default_bits_v4, quantize_and_export_v4
-from .format_v4 import FORMAT_VERSION_V41
+from .checkpoint import DEFAULT_EXCLUDE, open_source, source_map
+from .format_v6 import FORMAT_VERSION_V61
 from .moe import fused_expert_logical_names, is_fused_expert_tensor
 from .runtime import SCHEMA_VERSION, RunSession, atomic_file
+from .streaming_common import default_bits_v5
 
 
 @dataclass
 class RunConfig:
-    """Typed, recipe-serializable configuration for HI2 v4.1+ quantization."""
+    """Typed, recipe-serializable configuration for HI2 v5.0 / v6.1 quantization."""
 
     src: Path
     dst: Path
     workdir: Path | None = None
     cache_dir: Path | None = None
-    format_version: str = FORMAT_VERSION_V41
+    format_version: str = FORMAT_VERSION_V61
     mode: str = "auto"
     model_dtype: str = "auto"
     dense_dtype: str = "preserve"
@@ -33,7 +33,7 @@ class RunConfig:
     expert_min_tokens: int = 128
     max_shard_mb: int = 4096
     target_bpw: float = 3.5
-    codebook: str = "gauss_lm"
+    codebook: str = "u24_trellis"
     bits: tuple[int, ...] | None = None
     smooth: float = 0.0
     damp: float = 0.01
@@ -107,19 +107,17 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
-    is_v5 = rc.format_version == "5.0"
-    is_v6 = rc.format_version in ("6.0", "6.1")
-    is_v56 = is_v5 or is_v6
+    is_v6 = rc.format_version == "6.1"
     p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
     t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
-    p8_re = re.compile(rc.plain8_include) if (is_v56 and rc.plain8_include) else None
+    p8_re = re.compile(rc.plain8_include) if rc.plain8_include else None
     rt_re = (
         re.compile(
             rc.row_table_include
             if rc.row_table_include is not None
             else DEFAULT_ROW_TABLE_INCLUDE
         )
-        if (is_v56 and rc.row_table_quant != "none")
+        if rc.row_table_quant != "none"
         else None
     )
     eligible = 0
@@ -152,19 +150,15 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
                         row_table_include=rt_re,
                     )
                     if is_v6
-                    else (
-                        is_eligible_v5(
-                            name,
-                            shape,
-                            dt,
-                            inc,
-                            exc,
-                            rot_in=rc.rot_in,
-                            plain8_include=p8_re,
-                            row_table_include=rt_re,
-                        )
-                        if is_v5
-                        else is_eligible(name, shape, dt, inc, exc)
+                    else is_eligible_v5(
+                        name,
+                        shape,
+                        dt,
+                        inc,
+                        exc,
+                        rot_in=rc.rot_in,
+                        plain8_include=p8_re,
+                        row_table_include=rt_re,
                     )
                 ):
                     eligible += 1
@@ -230,11 +224,11 @@ def _materialize_calib(calib: Path | list[Path] | None, workdir: Path) -> Path |
 
 
 def plan(rc: RunConfig, log=print) -> dict:
-    """Resolve and validate the HI2 v4.1 quantization plan without mutating disk."""
+    """Resolve and validate the HI2 quantization plan without mutating disk."""
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    if resolved.format_version in ("6.0", "6.1"):
+    if resolved.format_version == "6.1":
         from .format_v6 import code_spec_v6, select_v6_code_plan
 
         v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)
@@ -245,7 +239,7 @@ def plan(rc: RunConfig, log=print) -> dict:
             }
         )
     else:
-        bits_out = list(resolved.bits or default_bits_v4(resolved.target_bpw))
+        bits_out = list(resolved.bits or default_bits_v5(resolved.target_bpw))
     calibrated = resolved.calib is not None
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
@@ -273,7 +267,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         "format_version": resolved.format_version,
         **(
             {"v6_profile": resolved.v6_profile}
-            if resolved.format_version in ("6.0", "6.1")
+            if resolved.format_version == "6.1"
             else {}
         ),
         "codebook": resolved.codebook,
@@ -306,9 +300,8 @@ def plan(rc: RunConfig, log=print) -> dict:
 
 
 def run(rc: RunConfig, log=print) -> dict:
-    """Execute HI2 v4.1 quantization + optional QAD under run-ownership locks."""
+    """Execute HI2 v5.0 / v6.1 quantization + optional QAD under run-ownership locks."""
     from .service import output_paths, resolve_config, run_identity
-    from .streaming_v4 import quantize_streaming_v4
 
     resolved = resolve_config(rc, log=log)
     exec_mode, moe_layout = resolve_execution_mode(
@@ -336,25 +329,13 @@ def run(rc: RunConfig, log=print) -> dict:
             f"preflight: {resolved._input_facts.get('eligible_tensors', 0)} source tensors"
         )
         calib_file = _materialize_calib(resolved.calib, resolved.workdir)
-        bits = resolved.bits or default_bits_v4(resolved.target_bpw)
-        has_tok = any(
-            (Path(resolved.src) / name).exists()
-            for name in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model")
-        )
-        prompts = (
-            ()
-            if (not has_tok and calib_file is None and resolved.eval_path is None)
-            else None
-        )
-        kwargs = {}
-        if prompts is not None:
-            kwargs["prompts"] = prompts
+        bits = resolved.bits or default_bits_v5(resolved.target_bpw)
         log(
             f"quantize v{resolved.format_version} ({exec_mode}, dtype={resolved.model_dtype}, moe={moe_layout}): "
             f"target_bpw={resolved.target_bpw} codebook={resolved.codebook}"
         )
-        log(f"allocate: bits={bits} calibrated={calib_file is not None}")
         if resolved.format_version == "5.0":
+            log(f"allocate: bits={bits} calibrated={calib_file is not None}")
             if exec_mode == "streaming":
                 from .streaming_v5 import quantize_streaming_v5
 
@@ -446,7 +427,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     model_dtype=resolved.model_dtype,
                     log=log,
                 )
-        elif resolved.format_version in ("6.0", "6.1"):
+        else:
             if exec_mode == "streaming":
                 from .streaming_v6 import quantize_streaming_v6
 
@@ -531,90 +512,6 @@ def run(rc: RunConfig, log=print) -> dict:
                     model_dtype=resolved.model_dtype,
                     log=log,
                 )
-        elif exec_mode == "streaming":
-            report = quantize_streaming_v4(
-                src=Path(resolved.src),
-                dst=Path(resolved.dst),
-                target_bpw=resolved.target_bpw,
-                calib_path=calib_file,
-                calib_seqs=resolved.calib_seqs,
-                seq_len=resolved.seq_len,
-                allow_short_calib=resolved.allow_short_calib,
-                codebook=resolved.codebook,
-                bits=bits,
-                smooth=resolved.smooth,
-                damp=resolved.damp,
-                act_order=resolved.act_order,
-                refine_passes=resolved.refine_passes,
-                post_gptq_col_scale=resolved.post_gptq_col_scale,
-                moe_layout=moe_layout,
-                expert_min_tokens=resolved.expert_min_tokens,
-                max_shard_mb=resolved.max_shard_mb,
-                model_dtype=resolved.model_dtype,
-                dense_dtype=resolved.dense_dtype,
-                hardlink_untouched=resolved.hardlink_untouched,
-                engram_quant=resolved.engram_quant,
-                qad=bool(resolved.qad and calib_file is not None),
-                qad_mode=resolved.qad_mode,
-                qad_steps=resolved.qad_steps,
-                qad_batch=resolved.qad_batch,
-                qad_val=resolved.qad_val,
-                qad_lr_w=resolved.qad_lr_w,
-                qad_lr_p=resolved.qad_lr_p,
-                qad_layers=resolved.qad_layers,
-                qad_cleanup_encoded=resolved.qad_cleanup_encoded,
-                devices=resolved.devices,
-                workdir=resolved.workdir / "v4_work",
-                verify=resolved.verify,
-                include=resolved.include,
-                exclude=resolved.exclude,
-                log=log,
-            )
-        else:
-            report = quantize_and_export_v4(
-                src=Path(resolved.src),
-                dst=Path(resolved.dst),
-                target_bpw=resolved.target_bpw,
-                calib_path=calib_file,
-                calib_seqs=resolved.calib_seqs,
-                seq_len=resolved.seq_len,
-                allow_short_calib=resolved.allow_short_calib,
-                codebook=resolved.codebook,
-                bits=bits,
-                smooth=resolved.smooth,
-                damp=resolved.damp,
-                act_order=resolved.act_order,
-                refine_passes=resolved.refine_passes,
-                post_gptq_col_scale=resolved.post_gptq_col_scale,
-                use_sensitivity=resolved.use_sensitivity,
-                qad=bool(resolved.qad and calib_file is not None),
-                qad_steps=resolved.qad_steps,
-                qad_batch=resolved.qad_batch,
-                qad_val=resolved.qad_val,
-                qad_lr_w=resolved.qad_lr_w,
-                qad_lr_p=resolved.qad_lr_p,
-                qad_train_norms=resolved.qad_train_norms,
-                qad_kl_layers=resolved.qad_kl_layers,
-                qad_surrogate=resolved.qad_surrogate,
-                qad_rfs_amp=resolved.qad_rfs_amp,
-                qad_rfs_norm=resolved.qad_rfs_norm,
-                final_kl=resolved.final_kl,
-                final_batch=resolved.final_batch,
-                final_lr_p=resolved.final_lr_p,
-                final_lr_cb=resolved.final_lr_cb,
-                final_lr_cs=resolved.final_lr_cs,
-                final_lr_norm=resolved.final_lr_norm,
-                warmup=resolved.warmup,
-                device=resolved.devices[0],
-                workdir=resolved.workdir / "v4_work",
-                eval_path=resolved.eval_path,
-                eval_seqs=resolved.eval_seqs,
-                verify=resolved.verify,
-                include=resolved.include,
-                exclude=resolved.exclude,
-                model_dtype=resolved.model_dtype,
-                **kwargs,
-            )
         log(
             f"encode: {report['quantized_layers']} layers, "
             f"{report['actual_quant_bpw']:.3f} actual bpw"

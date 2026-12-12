@@ -352,7 +352,7 @@ class WorkspacePolicy:
                 and entry != path
                 and entry.is_symlink()
                 and _beneath(current, self.model_roots)
-                and not entry.name.startswith((".", "hi2_", "hi2v4_"))
+                and not entry.name.startswith((".", "hi2_", "hi2v5_", "hi2v6_"))
                 and entry.name not in {"config.json", "model.safetensors.index.json"}
                 and entry.suffix.lower() not in _PICKLE_SUFFIXES | {".safetensors"}
             ):

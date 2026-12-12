@@ -326,8 +326,7 @@ def _assert_committed_quantization(store, job_id, recipe, final):
     assert final["result"]["quantized_layers"] == 1
     assert final["result"]["actual_quant_bpw"] > 0
     validation = validate_checkpoint(output, log=lambda _: None)
-    assert validation["checked"] == validation["expected"] == 1
-    assert validation["coverage"] == 1
+    assert validation["status"] == "ok" and validation["tensors"] == 1
     assert not final["ownership"]["worker"]
     assert _sql(store, "SELECT * FROM leases WHERE job_id = ?", (job_id,)) == []
 
@@ -468,7 +467,7 @@ def test_orphaned_commit_reconciles_only_after_worker_exit(
         # dead lease holder using exactly the same commit evidence as reconnect.
         validation = _terminal(reconnected, successor)
         assert validation["state"] == "succeeded"
-        assert validation["result"]["checked"] == 1
+        assert validation["result"]["tensors"] == 1
         assert _row(store, job_id)["state"] == "succeeded"
     final = _terminal(reconnected, job_id)
     # The missing parent cannot supply a waitpid returncode; do not invent zero.
@@ -487,7 +486,7 @@ def test_precommit_cancellation_preserves_resumable_quantization(
     assert running["state"] == "running"
     assert {"phase": "encode", "status": "completed"} in running["phases"]
     assert (output / "model.safetensors").is_file()
-    assert (output / "hi2v4_report.json").is_file()
+    assert (output / "hi2v6_report.json").is_file()
     assert (store.root / job_id / "run-binding.json").is_file()
     assert not (output / "hi2_run.json").exists()
     store.cancel(job_id)
@@ -546,7 +545,7 @@ def test_precommit_orphan_cannot_adopt_later_same_recipe_foreground_success(
     assert later["state"] == published["state"] == "succeeded"
     assert later["run_id"] == original["run_id"]
     assert result["quantized_layers"] == 1 and result["actual_quant_bpw"] > 0
-    assert validate_checkpoint(output, log=lambda _: None)["coverage"] == 1
+    assert validate_checkpoint(output, log=lambda _: None)["tensors"] == 1
     reconnected = JobStore(store.root)
     if via_leases:
         successor = reconnected.submit(
@@ -554,7 +553,7 @@ def test_precommit_orphan_cannot_adopt_later_same_recipe_foreground_success(
         )["job_id"]
         validation = _terminal(reconnected, successor)
         assert validation["state"] == "succeeded"
-        assert validation["result"]["checked"] == 1
+        assert validation["result"]["tensors"] == 1
         assert _row(store, job_id)["state"] == "interrupted"
     final = _terminal(reconnected, job_id)
     assert final["state"] == "interrupted" and final["result"] is None
@@ -814,8 +813,7 @@ def test_quantization_survives_submitter_exit_and_closed_stdio(
     from hi2.checkpoint import validate_checkpoint
 
     validation = validate_checkpoint(output, log=lambda _: None)
-    assert validation["checked"] == validation["expected"] == 1
-    assert validation["coverage"] == 1
+    assert validation["status"] == "ok" and validation["tensors"] == 1
     assert not result["ownership"]["worker"]
     assert _sql(store, "SELECT * FROM leases WHERE job_id = ?", (job_id,)) == []
     assert store.submit("quantize", recipe, "detached")["job_id"] == job_id
@@ -1259,7 +1257,7 @@ def test_validation_exception_is_durable_failure_not_success(store, tmp_path):
     artifact = tmp_path / "invalid"
     artifact.mkdir()
     (artifact / "config.json").write_text("{}")
-    (artifact / "hi2v4_report.json").write_text(json.dumps({"quantized_layers": 1}))
+    (artifact / "hi2v6_report.json").write_text(json.dumps({"quantized_layers": 1}))
     job_id = store.submit("validate", {"path": str(artifact)}, "invalid")["job_id"]
     final = _terminal(store, job_id)
     assert final["state"] == "failed" and final["returncode"] == 1
@@ -1387,7 +1385,8 @@ def test_orphaned_quality_rejection_preserves_measurements(
     if via_leases:
         validation = _terminal(reconnected, successor)
         assert validation["state"] == "succeeded"
-        assert validation["result"]["coverage"] == 1
+        assert validation["result"]["status"] == "ok"
+        assert validation["result"]["tensors"] == 1
         assert _row(store, job_id)["state"] == expected_state
     final = _terminal(reconnected, job_id)
     assert final["state"] == expected_state
@@ -1412,8 +1411,8 @@ def test_validate_and_portable_return_actual_structural_results(
     validation = _terminal(store, validate)
     assert validation["state"] == "succeeded", validation
     assert validation["result"]["mode"] == "full_structural"
-    assert validation["result"]["coverage"] == 1
-    assert validation["result"]["checked"] > 0
+    assert validation["result"]["status"] == "ok"
+    assert validation["result"]["tensors"] > 0
     destination = tmp_path / "portable"
     portable = store.submit(
         "portable",
@@ -1425,7 +1424,8 @@ def test_validate_and_portable_return_actual_structural_results(
     result = final["result"]
     assert result["exported"] == str(destination)
     assert result["quantized_weights"] == "byte_identical"
-    assert result["validation"]["coverage"] == 1
+    assert result["validation"]["status"] == "ok"
+    assert result["validation"]["tensors"] > 0
     assert (destination / "tokenizer.json").is_file()
     from hi2.runtime import file_digest
 

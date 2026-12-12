@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""Consumer-visible CPU planning, artifact ownership and recovery contracts (HI2 v4.1)."""
+"""Consumer-visible CPU planning, artifact ownership and recovery contracts (HI2 v5.0 / v6.1)."""
 
 import dataclasses
 import json
@@ -65,10 +65,10 @@ def configuration(source, tmp_path, **kwargs):
 def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
     rc = configuration(source, tmp_path)
     result = plan(rc, log=lambda _: None)
-    assert result["format_version"] == "4.1"
+    assert result["format_version"] == "6.1"
     assert result["rounding"] == "nearest"
     assert result["target_bpw"] == 3.5
-    assert result["bits"] == [3, 4]
+    assert result["bits"] == [11]
     assert result["phases"] == ["preflight", "ptq", "export", "verify"]
     assert result["outputs"] == [str(rc.dst)]
     assert not rc.workdir.exists() and not rc.dst.exists()
@@ -83,6 +83,9 @@ def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
         {"bits": (2, 5)},
         {"codebook": "unknown"},
         {"format_version": "3.2"},
+        {"format_version": "4.0"},
+        {"format_version": "4.1"},
+        {"format_version": "6.0"},
     ],
 )
 def test_invalid_plan_rejected_before_work(source, tmp_path, changes):
@@ -108,7 +111,7 @@ def test_unchanged_resume_preserves_complete_report_and_rejects_changed_recipe(
 ):
     rc = configuration(source, tmp_path)
     first = run(rc, log=lambda _: None)
-    report = json.loads((rc.dst / "hi2v4_report.json").read_text())
+    report = json.loads((rc.dst / "hi2v6_report.json").read_text())
     assert report["quantized_layers"] == 7
     assert first["quantized_layers"] == 7
     manifest = read_run(rc.workdir)
@@ -116,7 +119,7 @@ def test_unchanged_resume_preserves_complete_report_and_rejects_changed_recipe(
     assert (rc.dst / "hi2_run.json").is_file()
     with pytest.raises(ValueError, match="incompatible resume"):
         run(dataclasses.replace(rc, target_bpw=3.0), log=lambda _: None)
-    assert json.loads((rc.dst / "hi2v4_report.json").read_text()) == report
+    assert json.loads((rc.dst / "hi2v6_report.json").read_text()) == report
 
 
 def test_same_size_source_change_rejects_resume(source, tmp_path):

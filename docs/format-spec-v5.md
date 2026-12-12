@@ -2,16 +2,16 @@
 
 > **Status (`format_version: "5.0"`, `hi2v5_*` schema): Quantizer, Wire Container, Conformance Verifier (`hi2 verify-spec`), SHA-256 Manifest, and native serving (`vllm-rdna` `#265`/`#268`) IMPLEMENTED.**
 >
-> **`hi2 quantize` still defaults to legacy `HI2 v4.1`** ([`format-spec-v4.md`](./format-spec-v4.md), `quant_method: "hi2"`, tensor prefix `hi2v4_*`); select v5.0 with `--format-version 5.0`. Existing `HI2 v4.1` checkpoints also execute in `A8 pertok` (`v_dot4c_i32_i8` / `sdot4`) mode at serving time via load-time wire repack and `int8` codebook quantization without re-quantizing weights.
+> **`hi2 quantize` defaults to `HI2 v6.1`** ([`format-spec-v6.md`](./format-spec-v6.md), `hi2v6_*`); select HI2 v5.0 (`hi2v5_*`) with `--format-version 5.0` for the fast scalar-A8 track. Legacy `HI2 v4.x` (`hi2v4_*`) has been removed from quantization.
 
 | Property | Scope |
 |---|---|
 | **Status** | **Implemented in `hi2` (`--format-version 5.0`) and `vllm-rdna` (`--quantization hi2`)** |
-| **CLI default** | [`HI2 v4.1`](./format-spec-v4.md) (`hi2v4_*`, `quant_method: "hi2"`) — legacy; pass `--format-version 5.0` for the current format |
+| **CLI default** | **`HI2 v6.1`** ([`format-spec-v6.md`](./format-spec-v6.md), `hi2v6_*`); pass `--format-version 5.0` for HI2 v5.0 (`hi2v5_*`) |
 | Primary target | AMD RDNA2 (`gfx1030` `v_dot4c_i32_i8` + `v_dot2_f32_f16` fallback) and RDNA3 (`gfx1100` `WMMA-INT8` / `v_dot4_i32_iu8`). |
-| Compatibility | Major format bump (`"format_version": "5.0"`, `hi2v5_*` tensors). Not backwards-compatible on disk with `hi2v4_*` (replaces `2+1` INT3, LSB INT2/INT4, per-row `row_nbits`/`code_off`, and `fp16`-only codebooks with integer-native block layouts). Existing `v4.1` checkpoints can run `A8 pertok` via load-time repack without re-quantizing weights. |
+| Compatibility | Format `"format_version": "5.0"` (`hi2v5_*` tensors), replacing legacy `hi2v4_*` (`2+1` INT3, LSB INT2/INT4, per-row `row_nbits`/`code_off`, and `fp16`-only codebooks) with integer-native block layouts. |
 | Scope | Linear weight matrices (`K % rot_in == 0`, `rot_in ∈ {128, 256, 512}`, partitioned into `R_GROUP = 64` blocks at `2/3/4/8` bits, plus optional shared `rot_out = 128` on `w2`/`o_proj`) AND optional unrotated row lookup tables (`int8row` / `packedrow` for embeddings & PLE/engram tables). Activation handling defines both default **A8 (`pertok_sym_int8`)** and exact **A16 (`fp16`)** fallback paths. KV cache is out of scope. |
-| Dropped / Next | **`v5-W4A4` (`sdot8`) is DROPPED** (regressed decode and quality). **`HI2 v6.0`**: 16×16 tiles, `u24_trellis` 33-codec vector quantization (1.5–8.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`; native `vllm-rdna` runtime (`#270`) and `Qwen4-35B-A3B-HI2-v6-4bpw` published; `hi2` quantizer implemented (`--format-version 6.0`; `#112`, `#108`). |
+| Dropped / Next | **`v5-W4A4` (`sdot8`) is DROPPED** (regressed decode and quality). **`HI2 v6.1` (now CLI default)**: 16×16 tiles, `u24_trellis` 33-codec vector quantization (1.5–8.0 bpw), `blk_k=128` block scales, `plain6`/`plain7`/`plain8`, per-row `row_scale`, MoE sensitivity controls, and lazy HF streaming (`vllm-rdna` `#270` supports `6.0` runtime; `6.1` pending). |
 
 ---
 

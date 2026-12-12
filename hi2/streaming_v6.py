@@ -50,7 +50,6 @@ from .checkpoint import (
     verify_checkpoint,
 )
 from .conformance_v6 import write_sha256_manifest_v6
-from .encode_v4 import is_moe_w13_name
 from .encode_v6 import (
     PreparedHessianV6,
     allocate_v6_codes,
@@ -61,7 +60,6 @@ from .encode_v6 import (
     resolve_role_rot_v6,
 )
 from .executor import Executor, activate
-from .export_v4 import _copy_auxiliary_files, _load_token_windows
 from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
 from .export_v6 import _set_submodule_attr, is_eligible_v6, resolve_forced_v6_code
 from .format_v5 import (
@@ -105,6 +103,7 @@ from .moe import (
     expert_parts,
     fused_expert_parts,
     is_fused_expert_tensor,
+    is_moe_w13_name,
     unfuse_experts,
 )
 from .pinned import PinnedWindow
@@ -115,12 +114,14 @@ from .qad_v6 import (
     default_qad_lr_v6,
 )
 from .runtime import atomic_json, atomic_torch_save
-from .streaming_v4 import (
+from .streaming_common import (
     _DTYPE_BYTES,
     _DTYPE_FROM_STR,
     _capture_layer0,
+    _copy_auxiliary_files,
     _layer_activation_dtype,
     _layer_index,
+    _load_token_windows,
     _materialize_pre_layers,
     _move_obj,
     _SourceEntry,
@@ -1461,7 +1462,7 @@ def quantize_streaming_v6(
     src: Path,
     dst: Path,
     *,
-    format_version: str = FORMAT_VERSION_V60,
+    format_version: str = FORMAT_VERSION_V61,
     blk_k: int | None = None,
     moe_down_bpw: float | None = None,
     expert_protect_frac: float = 0.0,
