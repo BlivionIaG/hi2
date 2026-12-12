@@ -20,7 +20,6 @@ COMMANDS = (
     "verify",
     "eval",
     "export-dense",
-    "restack",
     "size",
     "calib",
     "cache",
@@ -492,7 +491,7 @@ def test_cpu_quantize_logs_are_separate_and_size_keeps_human_table(cli_model, tm
     proc = _cli(*_ptq_args(cli_model, dst), "--json")
     result = _result(proc)
     assert result["actual_quant_bpw"] > 0
-    assert (dst / "hi2v4_report.json").is_file()
+    assert (dst / "hi2v6_report.json").is_file()
     assert {"kind": "checkpoint", "path": str(dst)} in result["artifacts"]
     size = _result(_cli("size", dst, "--json"))
     assert size["tensor_bytes"] > 0
@@ -503,8 +502,10 @@ def test_cpu_quantize_logs_are_separate_and_size_keeps_human_table(cli_model, tm
     assert verified["checked"] > 0
 
 
-def test_quantize_v4_alias_plans_same_schema_dry_run(cli_model, tmp_path):
-    q1 = _result(
+def test_cli_defaults_to_v61_supports_v5_and_rejects_removed_versions(
+    cli_model, tmp_path
+):
+    q61 = _result(
         _cli(
             "quantize",
             cli_model,
@@ -515,20 +516,32 @@ def test_quantize_v4_alias_plans_same_schema_dry_run(cli_model, tmp_path):
             "--json",
         )
     )
-    q2 = _result(
+    assert q61["format_version"] == "6.1"
+    assert q61["config"]["codebook"] == "u24_trellis"
+
+    q50 = _result(
         _cli(
-            "quantize-v4",
+            "quantize",
             cli_model,
             tmp_path / "b",
+            "--format-version",
+            "5.0",
             "--devices",
             "cpu",
             "--dry-run",
             "--json",
         )
     )
-    assert q1["format_version"] == q2["format_version"] == "4.1"
-    assert q1["layers"] == q2["layers"]
-    assert q1["config"]["codebook"] == q2["config"]["codebook"] == "gauss_lm"
+    assert q50["format_version"] == "5.0"
+    assert q50["config"]["codebook"] == "gauss_lm_i8"
+
+    for bad_args in (
+        ("quantize-v4", cli_model, tmp_path / "c", "--help"),
+        ("restack", tmp_path / "a", tmp_path / "d"),
+        ("quantize", cli_model, tmp_path / "e", "--format-version", "4.1", "--dry-run"),
+        ("quantize", cli_model, tmp_path / "f", "--format-version", "6.0", "--dry-run"),
+    ):
+        assert _cli(*bad_args, no_torch=True).returncode != 0
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -563,15 +576,15 @@ def test_calibrated_cli_runs_qad_by_default_and_honors_no_qad(
         )
     )
     manifest = json.loads((work / "run.json").read_text())
-    report = json.loads((output / "hi2v4_report.json").read_text())
+    report = json.loads((output / "hi2v6_report.json").read_text())
     assert manifest["state"] == "succeeded"
-    assert res["format_version"] == "4.1"
+    assert res["format_version"] == "6.1"
     if disabled:
         assert report["quantization_config"]["qad"] is False
-        assert "qad" not in report
+        assert report["qad_summary"]["ran"] is False
     else:
         assert report["quantization_config"]["qad"] is True
-        assert report["qad"]["enabled"] is True
+        assert report["qad_summary"]["ran"] is True
 
 
 def test_cli_quantize_help_and_calib_floor_refuses_32k_and_marks_quick_not_recommended(

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""Checkpoint I/O, eligibility, verification, dense export, and portable bundles (HI2 v4.1)."""
+"""Checkpoint I/O, eligibility, verification, dense export, and portable bundles (HI2 v5.0 / v6.1)."""
 
 from __future__ import annotations
 
 import ast
 import json
-import math
 import os
 import shutil
 import struct
@@ -18,17 +17,7 @@ from pathlib import Path
 import regex as re
 import torch
 
-from .format_v4 import (
-    FORMAT_VERSION_V41,
-    QUANT_METHOD_V4_NAMES,
-    SUPPORTED_V4_VERSIONS,
-    TENSOR_PREFIX_V4,
-    HI2V4Checkpoint,
-    dequantize_v4,
-    from_tensors_v4,
-    split_stack_v4,
-    tensor_bpw_v4,
-)
+from .format_v6 import FORMAT_VERSION_V61
 from .paths import check_output_paths
 from .runtime import file_digest
 
@@ -43,7 +32,7 @@ DEFAULT_EXCLUDE = (
 )
 # Structural non-decoder towers that ``plain8_include`` must never pull in.
 _HARD_EXCLUDE_V5 = re.compile(r"(^|\.)(mtp|visual|vit|vision_tower|dfly_layers)\.")
-SPEC_VERSION = FORMAT_VERSION_V41
+SPEC_VERSION = FORMAT_VERSION_V61
 
 
 def _json_object(pairs):
@@ -374,61 +363,6 @@ def table_stats_path(workdir: Path, name: str) -> Path:
     return workdir / "stats" / (name.replace("/", "_") + ".pt")
 
 
-def _finite(label: str, tensor: torch.Tensor) -> None:
-    if (
-        tensor.dtype.is_floating_point or tensor.dtype.is_complex
-    ) and not torch.isfinite(tensor).all():
-        raise ValueError(f"{label}: nonfinite tensor values")
-
-
-def _logical_weight_names(ck: HI2V4Checkpoint) -> set[str]:
-    from safetensors import safe_open
-
-    names = {f"{b}.weight" for b in ck.single}
-    for s in ck.stacked:
-        parts = ck.parts(s)
-        with safe_open(ck.dir / ck.shard(s), "pt") as f:
-            n = f.get_slice(f"{s}.{TENSOR_PREFIX_V4}part_off").get_shape()[0]
-        pre = s.rpartition(".")[0]
-        for e in range((n - 1) // len(parts)):
-            for p in parts:
-                names.add(f"{pre}.{e}.{p}.weight")
-    return names
-
-
-def _validate_report_tensors(
-    dst: Path,
-    report_path: Path,
-    rep: dict,
-    ck: HI2V4Checkpoint,
-    logical: set[str],
-    sample: Sequence[str] | None = None,
-) -> None:
-    tensors_rep = rep.get("tensors")
-    if not isinstance(tensors_rep, dict) or set(tensors_rep) != logical:
-        raise ValueError(f"{report_path}: tensor coverage mismatch")
-    for name in logical if sample is None else sample:
-        entry = tensors_rep[name]
-        if not isinstance(entry, dict):
-            raise ValueError(f"{report_path}: {name} invalid report entry")
-        t = ck.get(name.removesuffix(".weight"))
-        if entry.get("shape") != list(t.shape):
-            raise ValueError(
-                f"{report_path}: {name} report shape {entry.get('shape')} != {list(t.shape)}"
-            )
-        bpw = entry.get("bpw")
-        want_bpw = tensor_bpw_v4(t)
-        if (
-            isinstance(bpw, bool)
-            or not isinstance(bpw, (int, float))
-            or not math.isfinite(bpw)
-            or abs(float(bpw) - want_bpw) > 1e-3
-        ):
-            raise ValueError(
-                f"{report_path}: {name} report bpw {bpw!r} != {want_bpw:.4f}"
-            )
-
-
 def validate_checkpoint(
     dst: Path,
     *,
@@ -436,13 +370,15 @@ def validate_checkpoint(
     require_report: bool = True,
     log=print,
 ) -> dict:
-    """Full CPU structural validation of an HI2 v4.x or v5.0 checkpoint."""
-    from .export_v4 import validate_v4_checkpoint
-
+    """Full CPU structural validation of an HI2 v5.0 or v6.0/v6.1 checkpoint."""
     dst = Path(dst)
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
-    fmt_ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
+    if not isinstance(qc, dict) or qc.get("quant_method") != "hi2":
+        raise ValueError(
+            f"{dst}/config.json: unsupported quant_method in HI2 quantization_config"
+        )
+    fmt_ver = str(qc.get("format_version") or "")
     if fmt_ver in ("6.0", "6.1"):
         from .export_v6 import validate_v6_checkpoint
 
@@ -465,43 +401,21 @@ def validate_checkpoint(
         )
         result["portable_manifest_checked"] = _validate_portable_manifest(dst)
         return result
-
-    report_path = _local_path(dst, "hi2v4_report.json")
-    has_report = report_path.exists()
-    if require_report and not has_report:
-        raise ValueError(f"{dst}: missing hi2v4_report.json")
-
-    result = validate_v4_checkpoint(dst, log=log)
-    ck = HI2V4Checkpoint(dst)
-    logical = _logical_weight_names(ck)
-    if has_report:
-        rep = _read_json(report_path)
-        if "tensors" in rep:
-            _validate_report_tensors(dst, report_path, rep, ck, logical)
-        elif not rep.get("quantized_layers"):
-            raise ValueError(f"{report_path}: empty or invalid hi2v4 report")
-
-    if expected_tensors is not None:
-        expected = set(expected_tensors)
-        if not expected or expected != logical:
-            raise ValueError(
-                f"{dst}: expected tensor coverage mismatch; missing={sorted(expected - logical)}, unexpected={sorted(logical - expected)}"
-            )
-    result["report_checked"] = has_report
-    result["portable_manifest_checked"] = _validate_portable_manifest(dst)
-    return result
+    raise ValueError(f"{dst}/config.json: unsupported HI2 format_version {fmt_ver!r}")
 
 
 def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> dict:
-    """Sampled numerical verification against ``src`` using HI2 v4.x or v5.0 dequantization."""
+    """Sampled numerical verification against ``src`` using HI2 v5.0 or v6.0/v6.1 dequantization."""
     if max_tensors <= 0:
         raise ValueError(
             "max_tensors must be positive; zero-coverage verification is not valid"
         )
     src, dst = Path(src), Path(dst)
     qc = _read_json(_local_path(dst, "config.json")).get("quantization_config", {})
-    if not isinstance(qc, dict) or qc.get("quant_method") not in QUANT_METHOD_V4_NAMES:
-        raise ValueError(f"{dst}/config.json: unsupported HI2 quantization_config")
+    if not isinstance(qc, dict) or qc.get("quant_method") != "hi2":
+        raise ValueError(
+            f"{dst}/config.json: unsupported quant_method in HI2 quantization_config"
+        )
     ver = str(qc.get("format_version") or qc.get("version") or "")
     if ver in ("6.0", "6.1"):
         from .export_v6 import verify_v6_sampled
@@ -511,106 +425,11 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
         from .export_v5 import verify_v5_sampled
 
         return verify_v5_sampled(src, dst, max_tensors=max_tensors, log=log)
-    if ver not in SUPPORTED_V4_VERSIONS:
-        raise ValueError(f"{dst}/config.json: unsupported HI2 v4 version {ver!r}")
-
-    ck = HI2V4Checkpoint(dst)
-    logical = sorted(_logical_weight_names(ck))
-    if not logical:
-        raise ValueError(f"{dst}: zero HI2 v4 tensors found")
-    report_path = _local_path(dst, "hi2v4_report.json")
-    sampled = logical[:max_tensors]
-    if report_path.exists():
-        rep = _read_json(report_path)
-        if "tensors" in rep:
-            _validate_report_tensors(
-                dst, report_path, rep, ck, set(logical), sample=sampled
-            )
-    from .moe import read_fused_expert_slice
-
-    wsrc = source_map(src)
-    unresolved = []
-    fused_cache: dict[str, torch.Tensor] = {}
-    missing = set(logical) - set(wsrc)
-    for name in sorted(missing):
-        # Verify missing logical keys exist as slices of fused 3-D expert tensors.
-        t_slice = read_fused_expert_slice(src, wsrc, name) if name in sampled else None
-        if name in sampled:
-            if t_slice is None:
-                unresolved.append(name)
-            else:
-                fused_cache[name] = t_slice
-        else:
-            from .model_loader import candidate_checkpoint_keys
-            from .moe import expert_parts
-
-            p = expert_parts(name)
-            if p is None:
-                unresolved.append(name)
-                continue
-            pre, _e, proj = p
-            kind = (
-                "gate_up_proj"
-                if proj in ("gate_proj", "up_proj", "w1", "w3")
-                else "down_proj"
-                if proj in ("down_proj", "w2")
-                else None
-            )
-            if kind is None or not any(
-                c in wsrc
-                for base in (f"{pre}.{kind}", f"{pre}.{kind}.weight")
-                for c in candidate_checkpoint_keys(base)
-            ):
-                unresolved.append(name)
-    if unresolved:
-        raise ValueError(f"{src}: missing expected source tensors {unresolved}")
-
-    worst, checked = 0.0, 0
-    for name in sampled:
-        t = ck.get(name.removesuffix(".weight"))
-        if name in wsrc:
-            with open_source(src, wsrc[name]) as f:
-                w = f.get_tensor(name).double()
-        else:
-            w = fused_cache[name].double()
-        if tuple(w.shape) != t.shape:
-            raise ValueError(
-                f"{name}: source shape {tuple(w.shape)} != checkpoint {t.shape}"
-            )
-        _finite(f"{src}:{name}", w)
-        decoded = dequantize_v4(t).double()
-        _finite(f"{dst}:{name}: dequantized", decoded)
-        loss = ((decoded - w) ** 2).sum().item()
-        energy = (w**2).sum().item()
-        if energy == 0 and loss != 0:
-            raise ValueError(f"{name}: nonzero reconstruction of a zero-energy source")
-        rel = loss / energy if energy else 0.0
-        if not math.isfinite(rel):
-            raise ValueError(f"{name}: nonfinite numerical diagnostic")
-        worst = max(worst, rel)
-        checked += 1
-        log(f"verify {name}: weight energy loss {rel:.4f} bpw {tensor_bpw_v4(t):.3f}")
-
-    expected = len(logical)
-    log(
-        f"verify sampled_numerical: {checked}/{expected} tensors; native runtime not run"
-    )
-    return {
-        "mode": "sampled_numerical",
-        "status": "ok",
-        "checked": checked,
-        "expected": expected,
-        "coverage": checked / expected,
-        "worst_unweighted_energy_loss": worst,
-        "structural": {"mode": "full_structural", "status": "not_run"},
-        "native_runtime": "not_run",
-    }
+    raise ValueError(f"{dst}/config.json: unsupported HI2 format_version {ver!r}")
 
 
 def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
-    """Dense fp32 state dict of an HI2 v4.x/v5.0/v6.0 checkpoint."""
-    from safetensors import safe_open
-
+    """Dense fp32 state dict of an HI2 v5.0 or v6.0/v6.1 checkpoint."""
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
     ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
@@ -622,52 +441,7 @@ def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
         from .export_v5 import load_dequantized_v5
 
         return load_dequantized_v5(dst)
-
-    ck = HI2V4Checkpoint(dst)
-    mark = f".{TENSOR_PREFIX_V4}"
-    out: dict[str, torch.Tensor] = {}
-    for shard in sorted(set(ck.wmap.values())):
-        with safe_open(Path(dst) / shard, "pt") as f:
-            keys = set(f.keys())
-            for name in keys:
-                if mark not in name:
-                    out[name] = f.get_tensor(name)
-            for b in ck.single:
-                if ck.shard(b) != shard:
-                    continue
-                prefix = f"{b}{mark}"
-                raw = {k: f.get_tensor(k) for k in keys if k.startswith(prefix)}
-                t = from_tensors_v4(
-                    raw,
-                    b,
-                    codebook=ck.codebook,
-                    col_seed=ck.col_seed,
-                    col_off=ck.col_off,
-                )
-                out[f"{b}.weight"] = dequantize_v4(t).float()
-            for s in ck.stacked:
-                if ck.shard(s) != shard:
-                    continue
-                prefix = f"{s}{mark}"
-                raw_stack = {
-                    k[len(prefix) :]: f.get_tensor(k)
-                    for k in keys
-                    if k.startswith(prefix)
-                }
-                parts = ck.parts(s)
-                pre = s.rpartition(".")[0]
-                for e, ts in enumerate(
-                    split_stack_v4(
-                        raw_stack,
-                        len(parts),
-                        codebook=ck.codebook,
-                        col_seed=ck.col_seed,
-                        col_off=ck.col_off,
-                    )
-                ):
-                    for pname, t in zip(parts, ts):
-                        out[f"{pre}.{e}.{pname}.weight"] = dequantize_v4(t).float()
-    return out
+    raise ValueError(f"{dst}/config.json: unsupported HI2 format_version {ver!r}")
 
 
 def export_dense(src: Path, dst: Path, out: Path) -> None:
@@ -730,13 +504,22 @@ def _portable_files(src: Path, assets_from: Path | None, shards: set[str]):
         roots.append(assets_from.resolve())
     files: dict[str, Path] = {}
     rewritten: dict[str, dict] = {}
+    cfg_doc = _read_json(_local_path(src, "config.json"))
+    qc_doc = cfg_doc.get("quantization_config", {}) if isinstance(cfg_doc, dict) else {}
+    fmt_ver = (
+        str(qc_doc.get("format_version") or "") if isinstance(qc_doc, dict) else ""
+    )
+    report_name = (
+        "hi2v6_report.json" if fmt_ver in ("6.0", "6.1") else "hi2v5_report.json"
+    )
     reserved = {
         "config.json",
-        "hi2v4_report.json",
+        report_name,
         "model.safetensors.index.json",
         *shards,
         *_EVIDENCE_FILES,
     }
+    collision_reserved = reserved | {"hi2v5_report.json", "hi2v6_report.json"}
 
     def add(name: str, source: Path, *, asset=False):
         rel = Path(name)
@@ -746,7 +529,7 @@ def _portable_files(src: Path, assets_from: Path | None, shards: set[str]):
         if name == _PORTABLE_MANIFEST or (
             asset
             and (
-                name in reserved
+                name in collision_reserved
                 or rel.suffix in {".safetensors", ".bin", ".pt", ".pth", ".gguf"}
             )
         ):

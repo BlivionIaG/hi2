@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 import torch
 
-from .encode_v4 import is_moe_w13_name
 from .encode_v5 import (
     cold_expert_threshold_v5,
     damping_for_name_v5,
@@ -41,6 +40,7 @@ from .format_v6 import (
     select_v6_code_plan,
 )
 from .hip_ext import get_viterbi_v6
+from .moe import is_moe_w13_name
 from .transform import SEED_COL, SEED_ROW, rot_1d, rot_rows_1d, unrot_rows_1d
 
 _K0_CACHE: dict[torch.device, torch.Tensor] = {}

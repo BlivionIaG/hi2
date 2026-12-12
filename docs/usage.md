@@ -11,11 +11,10 @@ quantization-aware distillation, which trains the quantized model after PTQ
 initialization. **KLD** is Kullback–Leibler divergence between reference and
 quantized token distributions. **bpw** means bits per weight.
 
-**Format versions.** HI2 v5.0 (`--format-version 5.0`, `hi2v5_*`) is the current
-spec; HI2 v6.0 (`--format-version 6.0`, `hi2v6_*`) is ready; the CLI default is
-legacy HI2 v4.1 (`hi2v4_*`). The v4.1 pipeline below is the default path. v5.0
-and v6.0 flags are in `hi2 quantize --help`,
-[format-spec-v5.md](format-spec-v5.md) and [format-spec-v6.md](format-spec-v6.md).
+**Format versions.** **HI2 v6.1** (`--format-version 6.1`, `hi2v6_*`) is the CLI
+default; **HI2 v5.0** (`--format-version 5.0`, `hi2v5_*`) selects the faster scalar-A8
+track (legacy v4.x has been removed). See `hi2 quantize --help`,
+[format-spec-v6.md](format-spec-v6.md), and [format-spec-v5.md](format-spec-v5.md).
 
 ## The simplest run
 
@@ -23,17 +22,16 @@ and v6.0 flags are in `hi2 quantize --help`,
 hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5
 ```
 
-The command runs the HI2 v4.1 pipeline (`quant_method: "hi2"`, tensor prefix `hi2v4_*`):
+The command runs the HI2 v6.1 pipeline (`quant_method: "hi2"`, tensor prefix `hi2v6_*`):
 
-1. `1D FWHT-128` transform and activation Hessian collection over `--calib` tokens.
-2. Row-wise mixed-bit allocation (`bits=(3, 4)` at `>= 3.2 bpw`, else `(2, 3, 4)`)
-   + Gaussian Lloyd–Max (`gauss_lm`) GPTQ encoding + post-GPTQ refinement passes.
-3. Layer-wise v4.1 QAD (training fp32 latents, per-tensor codebooks `cb{2,3,4}`, and `col_scale`).
+1. `1D FWHT-128` transform and A8 activation Hessian collection over `--calib` tokens.
+2. Row/tile code-plan allocation + `u24_trellis` Block-LDLQ encoding with `blk_k=128` block scales.
+3. Layer-wise A8 `RFS-Act` QAD (training per-row `scale_mult`, optional `cb3` LUTs, and 1-D norms).
 
-Defaults: `--target-bpw 3.5`, `--codebook gauss_lm`, `--devices auto` (every visible
+Defaults: `--format-version 6.1`, `--target-bpw 3.5`, `--codebook u24_trellis`
+(`gauss_lm_i8` for `--format-version 5.0`), `--devices auto` (every visible
 GPU, else CPU), `--workdir OUT.work`, `--calib-seqs 128`, `--seq-len 2048`
-(`262,144` tokens), `--act-order`, `--refine-passes 2`, `--sensitivity`, `--qad`,
-`--qad-steps 200`, and `--verify`. Calibrated runs refuse `<= 32k` tokens (hard
+(`262,144` tokens), `--qad`, `--qad-steps 200`, and `--verify`. Calibrated runs refuse `<= 32k` tokens (hard
 floor: `65,536` dense, `131,072` MoE; `--allow-short-calib` is strictly for
 quick smoke tests and is **NOT recommended** for production checkpoints). Quick/fast
 shortcuts (`--no-qad` PTQ-only, data-free nearest PTQ without `--calib`, and
@@ -45,15 +43,13 @@ plan before execution.
 
 | Command | What it does |
 | --- | --- |
-| `quantize SRC DST` | Convert a Hugging Face checkpoint (`K % 128 == 0`) to a shipped **HI2 v4.1** (`hi2v4_*`, `quant_method: "hi2"`) checkpoint using `1D FWHT-128`, `gauss_lm` codebooks, `2+1` INT3 + `(3, 4)` allocation (`>= 3.2 bpw`), GPTQ, and optional QAD. |
-| `quantize-v4 SRC DST` | Compatible alias for `quantize` (also accepts `--device` as an alias for `--devices`). |
+| `quantize SRC DST` | Convert a Hugging Face checkpoint (`K % 128 == 0`) to **HI2 v6.1** (`hi2v6_*`, default) or **HI2 v5.0** (`--format-version 5.0`, `hi2v5_*`). |
 | `verify SRC DST` | Sample numerical weight comparisons; report checked/expected coverage. Not complete structural or native-runtime qualification. |
 | `validate DST` | Scan all indexed shards, logical tensors, representation fields and report coverage. |
 | `eval SRC DST --text T --skip-tokens N` | Measure dense-model PPL, KLD, top-1 agreement and EAR on the selected corpus. EAR is distribution overlap, not measured decode throughput; `lossless` means only KLD < 0.01 on those tokens. |
 | `quality SRC DST --text T --max-kld K --max-ppl-ratio R` | Measure the final artifact, persist `hi2_quality.json`, and reject unmet acceptance thresholds. |
 | `export-dense SRC DST OUT` | Write a plain fp16 Hugging Face model, not GGUF. llama.cpp needs a separate supported conversion. |
 | `export-portable DST OUT --assets-from MODEL` | Copy HI2 weights without re-encoding and materialize trusted tokenizer/config assets with checksums. |
-| `restack CKPT OUT --layout stacked\|per-expert` | Convert the expert layout of an MoE checkpoint without re-encoding. |
 | `calib OUT SRC[:WEIGHT] ... [--tokens N] [--holdout PATH]` | Build a mixed-domain calibration text. See "Calibration text". |
 | `size DST [--src SRC] [--by kind\|layer\|tensor] [--top N] [--json]` | Show where the bytes of a checkpoint go. See "Checking the size". |
 | `cache list\|size\|prune` | Manage the persistent cache. |
@@ -151,10 +147,8 @@ is not a guarantee of final checkpoint quality; always verify independently with
 * `--target-bpw B` (default `3.5`): solves a global bit allocation over eligible rows
   so the modeled bit rate averages `B` bpw across all quantized linears. Use `hi2 size`
   to inspect the actual serialized checkpoint byte breakdown.
-* `--bits ...`: allowed bit widths from `{2, 3, 4}`. When omitted, HI2 v4.1 defaults
-  to `3 4` for `--target-bpw >= 3.2`, and `2 3 4` for lower bit budgets (`< 3.2 bpw`).
-* `--codebook gauss_lm|uniform_sym` (default `gauss_lm`): Gaussian Lloyd–Max codebook
-  tables (`cb2`/`cb3`/`cb4`) or zero-LUT symmetric uniform scalar centroids.
+* `--bits ...`: allowed bit widths from `{2, 3, 4, 6, 8}` (`{2, 3, 4, 8}` for `5.0`, defaulting to `(3, 4)` when `--target-bpw >= 3.2`, else `(2, 3, 4)`).
+* `--codebook u24_trellis|gauss_lm_i8` (defaults to `u24_trellis` for `v6.1`, `gauss_lm_i8` for `v5.0`).
 
 ## Rounding, transforms, and QAD
 
@@ -188,9 +182,8 @@ checkpoint. QAD can improve or worsen that result. Details are in [qad.md](qad.m
 
 ## Mixture-of-experts models
 
-Expert matrices are normalized during export into individual 2-D `hi2v4_*` linear
-containers (`per-expert`), or packed into `.hi2v4_*` stack containers via `hi2 restack`
-when a downstream loader requests stacked tensors. Details: [moe.md](moe.md).
+Expert matrices export as stacked `hi2v6_*` / `hi2v5_*` containers (`stacked`, default
+when fused 3-D experts are present) or individual 2-D `per-expert` tensors (`--moe-layout per-expert`). Details: [moe.md](moe.md).
 
 ## Cache and work directory
 

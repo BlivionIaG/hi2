@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""``hi2 size``: where the bytes of an HI2 v4.x checkpoint go."""
+"""``hi2 size``: where the bytes of an HI2 v5.0 / v6.x checkpoint go."""
 
 import re
 from collections import defaultdict
@@ -49,7 +49,7 @@ FIELD_GROUP = {
 }
 GROUPS = ("codes", "row constants", "smoothing vector", "row index")
 
-_HI2 = re.compile(r"^(?P<base>.+)\.hi2v(?P<ver>[456])_(?P<field>[a-z0-9_]+)$")
+_HI2 = re.compile(r"^(?P<base>.+)\.hi2v(?P<ver>[56])_(?P<field>[a-z0-9_]+)$")
 _LAYER = re.compile(r"\.layers\.(\d+)\.")
 
 
@@ -134,16 +134,6 @@ def _precision_weights_v6(cid_path: Path, cid_name: str) -> dict[int, int]:
         nb = int(round(code_spec_v6(int(cid)).bpw))
         counts[nb] = counts.get(nb, 0) + int((cids == cid).sum()) * 256
     return counts
-
-
-def _v4_k(code_off_at: tuple[Path, str], nbits_at: tuple[Path, str]) -> int:
-    from safetensors import safe_open
-
-    with safe_open(code_off_at[0], "pt") as f:
-        co = f.get_slice(code_off_at[1])[0:2]
-    with safe_open(nbits_at[0], "pt") as f:
-        nb0 = int(f.get_slice(nbits_at[1])[0:1].item())
-    return (int(co[1].item() - co[0].item()) * 32) // nb0
 
 
 def _v5_k(block_off_at: tuple[Path, str], nbits_at: tuple[Path, str], rows: int) -> int:
@@ -232,10 +222,6 @@ def size_report(ckpt: Path, src: Path | None = None, by: str = "kind") -> dict:
             b["prec"] = _precision_weights_v5(
                 b["block_nbits_at"][0], b["block_nbits_at"][1], b["rows"], b["k"]
             )
-        else:
-            if b["k"] == 0 and "code_off_at" in b:
-                b["k"] = _v4_k(b["code_off_at"], b["nbits_at"])
-            b["prec"] = _precision_weights(*b["nbits_at"], b["k"])
         b["weights"] = b["rows"] * b["k"]
 
     key = {"kind": kind, "layer": layer, "tensor": lambda base: base}[by]

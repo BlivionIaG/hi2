@@ -192,8 +192,8 @@ def quality_artifact(tmp_path, monkeypatch):
     from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
     from hi2.cache import model_fingerprint
-    from hi2.encode_v4 import encode_rows_v4, rot_1d
-    from hi2.format_v4 import assemble_v4, tensor_bpw_v4, to_tensors_v4
+    from hi2.encode_v5 import encode_rows_v5, rot_1d
+    from hi2.format_v5 import assemble_v5, tensor_bpw_v5, to_tensors_v5
     from hi2.runtime import RunSession
 
     monkeypatch.delenv("HI2_NGRAM_MMAP", raising=False)
@@ -225,14 +225,15 @@ def quality_artifact(tmp_path, monkeypatch):
     }
     name = "model.layers.0.mlp.up_proj.weight"
     weight = state.pop(name).float()
-    encoded = encode_rows_v4(rot_1d(weight), torch.ones(128), 2, "gauss_lm")
-    tensor = assemble_v4(
+    encoded = encode_rows_v5(rot_1d(weight), torch.ones(128), 2, "gauss_lm_i8")
+    tensor = assemble_v5(
         [(torch.arange(128), encoded.codes, encoded.row_scale)],
-        torch.full((128,), 2, dtype=torch.uint8),
+        torch.full((2,), 2, dtype=torch.uint8),
         128,
-        codebook="gauss_lm",
+        128,
+        codebook="gauss_lm_i8",
     )
-    state.update(to_tensors_v4(tensor, name.removesuffix(".weight")))
+    state.update(to_tensors_v5(tensor, name.removesuffix(".weight")))
     calibration = tmp_path / "calibration.jsonl"
     calibration.write_text(
         json.dumps({"text": "calibration only calibration only"}) + "\n"
@@ -250,18 +251,20 @@ def quality_artifact(tmp_path, monkeypatch):
         config = json.loads((src / "config.json").read_text())
         config["quantization_config"] = {
             "quant_method": "hi2",
-            "format_version": "4.1",
-            "codebook": "gauss_lm",
+            "format_version": "5.0",
+            "codebook": "gauss_lm_i8",
+            "rot_in": 128,
+            "rot_out": 1,
             "col_seed": 1337,
             "moe_layout": "per-expert",
         }
         (dst / "config.json").write_text(json.dumps(config))
-        (dst / "hi2v4_report.json").write_text(
+        (dst / "hi2v5_report.json").write_text(
             json.dumps(
                 {
                     "quantized_layers": 1,
                     "tensors": {
-                        name: {"shape": [128, 128], "bpw": tensor_bpw_v4(tensor)}
+                        name: {"shape": [128, 128], "bpw": tensor_bpw_v5(tensor)}
                     },
                 }
             )

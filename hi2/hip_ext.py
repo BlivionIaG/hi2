@@ -72,12 +72,6 @@ def _load_ext() -> Any | None:
     return _load_named_ext("hi2_gptq_v5_ext", "gptq_v4_hip.hip", "gptq_v5_cuda.cu")
 
 
-def get_gptq_block_v4() -> Callable[..., None] | None:
-    """Return JIT-compiled ``gptq_block_v4`` callable, or ``None`` if unavailable."""
-    ext = _load_ext()
-    return None if ext is None else ext.gptq_block_v4
-
-
 def get_gptq_block_v5() -> Callable[..., None] | None:
     """Return JIT-compiled ``gptq_block_v5`` callable, or ``None`` if unavailable."""
     ext = _load_ext()

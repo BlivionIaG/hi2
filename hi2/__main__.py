@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""``hi2 quantize|verify|eval|quality|export-dense|export-portable|restack|size|calib|cache`` (or ``python -m hi2``).
+"""``hi2 quantize|verify|eval|quality|export-dense|export-portable|size|calib|cache`` (or ``python -m hi2``).
 
-``quantize`` runs HI2 v4.1 quantization by default (1D FWHT-128, Gaussian LM codebooks,
-GPTQ when calibrated, and layer-wise QAD by default when calibration text is given;
-``--no-qad`` for PTQ only). ``--format-version 5.0`` selects the current HI2 v5.0
-format; ``--format-version 6.0`` selects HI2 v6.0.
+``quantize`` runs HI2 v6.1 quantization by default (``u24_trellis`` + ``blk_k=128``
+block scales + ``1D FWHT-128``, GPTQ when calibrated, and layer-wise QAD by default
+when calibration text is given; ``--no-qad`` for PTQ only). ``--format-version 5.0``
+selects HI2 v5.0 (scalar A8).
 """
 
 import argparse
@@ -100,13 +100,13 @@ def _add_quantize_args(
         "--target-bpw",
         type=float,
         default=3.5,
-        help="model-wide target bits per weight (v4.1 default: 3.5)",
+        help="model-wide target bits per weight (default: 3.5)",
     )
     common.add_argument(
         "--format-version",
-        choices=("4.0", "4.1", "5.0", "6.0", "6.1"),
-        default="4.1",
-        help="HI2 checkpoint format version (4.1 default; 5.0 = v5-A8; 6.0 = v6 u24-trellis; 6.1 = v6 + blk128 block scales)",
+        choices=("5.0", "6.1"),
+        default="6.1",
+        help="HI2 checkpoint format version (6.1 default = v6 u24-trellis + blk128; 5.0 = v5-A8)",
     )
     common.add_argument(
         "--mode",
@@ -145,7 +145,7 @@ def _add_quantize_args(
         "--moe-layout",
         choices=("auto", "stacked", "per-expert"),
         default="auto",
-        help="routed expert export layout: stacked uses hi2v4_part_off",
+        help="routed expert export layout: stacked uses hi2v6_part_off / hi2v5_part_off",
     )
     common.add_argument(
         "--expert-min-tokens",
@@ -161,9 +161,9 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--codebook",
-        choices=("gauss_lm", "uniform_sym", "gauss_lm_i8"),
-        default="gauss_lm",
-        help="centroid codebook table (v5.0 uses gauss_lm_i8)",
+        choices=("u24_trellis", "gauss_lm_i8", "gauss_lm"),
+        default=None,
+        help="centroid codebook table (defaults to u24_trellis for v6.1, gauss_lm_i8 for v5.0)",
     )
     common.add_argument(
         "--bits",
@@ -493,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
         prog="hi2",
         formatter_class=_HelpFormatter,
-        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v5.0, v6.0 or legacy v4.1, then verify or evaluate.",
+        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v6.1 (default) or v5.0, then verify or evaluate.",
         epilog=(
             "Start here:\n"
             "  hi2 calib calib.txt corpus.jsonl --holdout heldout.txt\n"
@@ -544,7 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = command(
         "quantize",
-        "HF checkpoint -> HI2 checkpoint (v4.1 default; --format-version 5.0 selects v5-A8, 6.0 selects v6 u24-trellis)",
+        "HF checkpoint -> HI2 checkpoint (v6.1 default; --format-version 5.0 selects v5-A8)",
     )
     _add_quantize_args(q, is_alias=False)
     q.epilog = (
@@ -560,12 +560,6 @@ def build_parser() -> argparse.ArgumentParser:
         "Recovery: rerun the same command and workdir; cached/completed work is reused.\n"
         "Examples: docs/usage.md and docs/qad.md."
     )
-
-    qv4 = command(
-        "quantize-v4",
-        "Alias for `hi2 quantize` (HI2 v4.1 checkpoint)",
-    )
-    _add_quantize_args(qv4, is_alias=True)
 
     v = command(
         "verify",
@@ -613,12 +607,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="float32",
         help="math dtype of both models; float16 when an fp32 copy does not fit",
     )
-    r = command(
-        "restack", "rewrite MoE expert layout (data movement only, no re-encode)"
-    )
-    r.add_argument("dst", type=Path, help="HI2 checkpoint")
-    r.add_argument("out", type=Path, help="new directory")
-    r.add_argument("--layout", choices=("per-expert", "stacked"), default="stacked")
     z = command(
         "size", "where checkpoint bytes go (headers only; human table unless --json)"
     )
@@ -717,13 +705,13 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("path", type=Path)
     vspec = command(
         "verify-spec",
-        "run normative HI2 v5.0 / v6.0 / v6.1 conformance vectors and optional checkpoint / --plant-fault check",
+        "run normative HI2 v6.1 / v5.0 conformance vectors and optional checkpoint / --plant-fault check",
     )
     vspec.add_argument(
         "--format-version",
-        choices=("5.0", "6.0", "6.1"),
+        choices=("5.0", "6.1"),
         default=None,
-        help="spec conformance version (defaults to checkpoint's format_version or 5.0)",
+        help="spec conformance version (defaults to checkpoint's format_version or 6.1)",
     )
     vspec.add_argument(
         "--checkpoint",
@@ -861,26 +849,26 @@ def dispatch_command(a) -> dict:
             "blk_scale_byte",
         }:
             spec_ver = "6.1" if a.plant_fault == "blk_scale_byte" else "6.0"
-        if spec_ver in ("6.0", "6.1"):
-            from .conformance_v6 import run_spec_conformance_v6
+        if spec_ver == "5.0":
+            from .conformance_v5 import run_spec_conformance_v5
 
-            return run_spec_conformance_v6(
+            return run_spec_conformance_v5(
                 checkpoint=a.checkpoint,
                 plant_fault=a.plant_fault,
-                format_version=spec_ver,
             )
-        from .conformance_v5 import run_spec_conformance_v5
+        from .conformance_v6 import run_spec_conformance_v6
 
-        return run_spec_conformance_v5(
+        return run_spec_conformance_v6(
             checkpoint=a.checkpoint,
             plant_fault=a.plant_fault,
+            format_version=spec_ver or "6.1",
         )
     if a.cmd == "export-portable":
         from .checkpoint import export_portable
 
         return export_portable(a.src, a.out, assets_from=a.assets_from)
     if a.cmd == "quantize-engram":
-        from .streaming_v4 import quantize_checkpoint_engrams_int8
+        from .streaming_common import quantize_checkpoint_engrams_int8
 
         return quantize_checkpoint_engrams_int8(
             a.dst,
@@ -1031,12 +1019,6 @@ def dispatch_command(a) -> dict:
         return size_report(a.dst, a.src, a.by)
     if a.cmd == "cache":
         out = cache_command(a)
-    elif a.cmd == "restack":
-        from .stack import restack
-
-        out = restack(a.dst, a.out, a.layout, log=lambda m: print(m, file=sys.stderr))
-        for k in ("before", "after"):
-            out[k].pop("per_shard")
     elif a.cmd == "export-dense":
         from .checkpoint import export_dense
         from .paths import check_output_paths
@@ -1057,7 +1039,7 @@ def dispatch_command(a) -> dict:
             a.skip_tokens,
             dtype=a.dtype,
         )
-    elif a.cmd in ("quantize", "quantize-v4"):
+    elif a.cmd == "quantize":
         from .cache import default_root
         from .checkpoint import DEFAULT_EXCLUDE
         from .pipeline import RunConfig
@@ -1066,6 +1048,9 @@ def dispatch_command(a) -> dict:
         devices_spec = a.device_alias if a.device_alias is not None else a.devices
         calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
         cache_dir = None if a.no_cache else (a.cache_dir or default_root())
+        codebook = a.codebook or (
+            "u24_trellis" if a.format_version == "6.1" else "gauss_lm_i8"
+        )
         rc = RunConfig(
             src=a.src,
             dst=a.dst,
@@ -1081,7 +1066,7 @@ def dispatch_command(a) -> dict:
             expert_min_tokens=a.expert_min_tokens,
             max_shard_mb=a.max_shard_mb,
             target_bpw=a.target_bpw,
-            codebook=a.codebook,
+            codebook=codebook,
             bits=_parse_bits(a.bits),
             smooth=a.smooth,
             damp=a.damp,
@@ -1149,9 +1134,9 @@ def _artifacts(a, out=None) -> list[dict]:
             artifacts.append({"kind": "calibration", "path": str(a.out)})
             if a.holdout is not None:
                 artifacts.append({"kind": "holdout", "path": str(a.holdout)})
-        elif a.cmd in ("export-dense", "export-portable", "restack"):
+        elif a.cmd in ("export-dense", "export-portable"):
             artifacts.append({"kind": "checkpoint", "path": str(a.out)})
-        elif a.cmd in ("quantize", "quantize-v4") and not getattr(a, "dry_run", False):
+        elif a.cmd == "quantize" and not getattr(a, "dry_run", False):
             artifacts.append({"kind": "checkpoint", "path": str(a.dst)})
     return artifacts
 
