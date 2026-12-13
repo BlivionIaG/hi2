@@ -40,8 +40,8 @@ from hi2.format_v6 import (
 from hi2.streaming_v6 import _slice_v6_row_range
 
 
-def test_code_registry_has_33_codecs():
-    assert len(CODES_V6) == 33
+def test_code_registry_has_35_codecs():
+    assert len(CODES_V6) == 35
     seen_ids = set()
     for spec in CODES_V6.values():
         assert code_spec_v6(spec.code_id) == spec
@@ -49,7 +49,7 @@ def test_code_registry_has_33_codecs():
         assert code_words_v6(spec.code_id) == spec.n_words
         assert code_bpw_v6(spec.code_id) == pytest.approx(spec.n_words * 32.0 / 256.0)
         seen_ids.add(spec.code_id)
-    assert seen_ids == set(range(33))
+    assert seen_ids == set(range(35))
 
 
 @pytest.mark.parametrize("profile", ["fast", "quality"])
@@ -83,6 +83,8 @@ def test_quality_plan_uses_coarse_trellis_at_2p5():
     assert exact["high_frac"] == 0.0
 
     # 2.35 interpolates 2.0 p3sum -> 2.5 tri (70% high), not 2.0 -> 2.75.
+    # The 2.25 coarse anchor is registered but not wired in 6.1; it joins the
+    # ladders with the `format_version: 6.2` gate.
     mix = select_v6_code_plan(2.35, profile="quality")
     assert mix["low_code"] == "u24_p3sum_k2"
     assert mix["high_code"] == "u24_tri_k2p5"
@@ -102,7 +104,7 @@ def test_select_v6_code_plan_rejects_out_of_range():
 
 
 @pytest.mark.parametrize(
-    "code_id", [cid for cid in range(33) if code_spec_v6(cid).fam not in (5, 6, 7)]
+    "code_id", [cid for cid in range(35) if code_spec_v6(cid).fam not in (5, 6, 7)]
 )
 def test_u24_scalar_vs_batch_decode_parity(code_id):
     spec = code_spec_v6(code_id)
@@ -291,7 +293,7 @@ def test_allocate_v6_codes_mixed_tile_plan():
     )
     assert tile_ids.shape == (4, 8)
     assert tile_ids.dtype == torch.uint8
-    assert set(tile_ids.unique().tolist()).issubset(set(range(33)))
+    assert set(tile_ids.unique().tolist()).issubset(set(range(35)))
 
 
 @pytest.mark.parametrize("code_name", ["u24_tri_f1_k3_d3", "plain6", "plain8"])

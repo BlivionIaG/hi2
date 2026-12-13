@@ -592,9 +592,13 @@ ids and the scale mode before a v6.2 checkpoint is servable (same gate that
    makes `tile_code_id` authoritative and lets codecs mix inside a row.
 2. **Coarse anchors at every 0.25 bpw.** `u24_tri_k2p25` (kS=9, 18 words,
    2.25 bpw, id 33) and `u24_tri_k2p75` (kS=11, 22 words, 2.75 bpw, id 34),
-   family 0, decode identical to `u24_tri` (kS=9 and 11). Measured on six
-   LFM3-1.7B matrices: +1.40 dB (2.25) and +1.23 dB (2.50) over the `f1` codes
-   at the same width; `kS` costs encoder time only.
+   family 0, decode identical to `u24_tri`. Measured on six LFM3-1.7B
+   matrices: +1.40 dB at 2.25 and +1.23 dB at 2.50 over the `f1` codes at the
+   same width; `kS` costs encoder time only. Both are registered and the
+   reference encode/decode round-trips them; wiring them into the default
+   ladders is gated on the `format_version: 6.2` string so a v6.1
+   checkpoint stays decodable by the deployed runtime. 2.75 also waits for
+   its point to be measured (the six-matrix table covers 2.0/2.25/2.5).
 3. **Allocation** per row-tile by absolute `(w² · H_diag)` energy (the v6.1
    behaviour), extended to per-16×16 once (1) is in. Relative-error ranking is
    rejected: it improves low-energy tiles and worsens the absolute tail
@@ -606,8 +610,9 @@ ids and the scale mode before a v6.2 checkpoint is servable (same gate that
    +0.10…0.15 dB on kurtosis ≥ 9 rows at 0.125 bpw; per-tile scale is neutral
    after FWHT-128 (12.51–12.53 vs 12.57 dB at kurtosis 33), so it is not added.
 6. **Ladder**: quality anchors 2.00 `p3sum` → 2.50 coarse `tri` (implemented);
-   adding (2) gives every 0.25 step a native anchor.
+   the 2.25/2.75 anchors join once the version gate exists.
 
 Targets at a fixed **file** size (weight SQNR, LFM3-1.7B): 2.00 → ≈11.0 dB,
-2.35 → ≈13.1 dB, 2.50 → ≈14.0 dB. Decode stays 7 VALU/`4w` + one `__umul24`,
-0 LDS; prefill is unchanged (`int8` scratchpad → `sdot4`).
+2.35 → ≈13.1 dB now (≈13.2 dB once the 2.25 anchor is wired), 2.50 → ≈14.0 dB.
+Decode stays 7 VALU/`4w` + one `__umul24`, 0 LDS; prefill is unchanged
+(`int8` scratchpad → `sdot4`).
