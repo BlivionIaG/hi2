@@ -13,8 +13,10 @@ Key contracts validated on ``LiquidAI/LFM3-1.7B``:
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -35,6 +37,7 @@ from .format_v6 import (
     unpack_i8_stored_v6,
 )
 from .hip_ext import get_viterbi_v6
+from .moe import ExpertMLP, UnfusedExperts
 from .transform import rot_activation, unrot_output
 
 
@@ -204,6 +207,7 @@ class QuantizedLinearV6QAD(nn.Module):
         device: torch.device | str = "cpu",
         rfs_a: float = 0.06,
         tune_cb3: bool = True,
+        work_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         self._base_tensor = t
@@ -219,15 +223,6 @@ class QuantizedLinearV6QAD(nn.Module):
 
         dev = torch.device(device)
         q_i8 = unpack_i8_stored_v6(_on_v6(t, dev), strict=True)
-        self.register_buffer("q_i8", q_i8, persistent=False)
-        if t.blk_scale is not None:
-            self.register_buffer(
-                "blk_scale",
-                t.blk_scale.to(device=dev, dtype=torch.float32),
-                persistent=False,
-            )
-        else:
-            self.blk_scale = None
         self.row_scale = nn.Parameter(
             t.row_scale.to(device=dev, dtype=torch.float32).clone(),
             requires_grad=False,
@@ -241,6 +236,32 @@ class QuantizedLinearV6QAD(nn.Module):
             if tune_cb3
             else (None, None, 0.0)
         )
+        self._w_eff_cache: tuple[torch.dtype, torch.device, torch.Tensor] | None = None
+        if idx6_u8 is None and work_dtype is not None:
+            w_eff = q_i8.to(work_dtype)
+            if t.blk_scale is not None:
+                r_w, k_w = w_eff.shape
+                n_bk = int(t.blk_scale.shape[1])
+                bk = k_w // n_bk
+                bs_w = t.blk_scale.to(device=dev, dtype=work_dtype)
+                w_eff = (w_eff.reshape(r_w, n_bk, bk) * bs_w[:, :, None]).reshape(
+                    r_w, k_w
+                )
+            self.register_buffer("w_eff", w_eff, persistent=False)
+            self.register_buffer("q_i8", None, persistent=False)
+            self.register_buffer("blk_scale", None, persistent=False)
+        else:
+            self.register_buffer("w_eff", None, persistent=False)
+            self.register_buffer("q_i8", q_i8, persistent=False)
+            if t.blk_scale is not None:
+                self.register_buffer(
+                    "blk_scale",
+                    t.blk_scale.to(device=dev, dtype=torch.float32),
+                    persistent=False,
+                )
+            else:
+                self.register_buffer("blk_scale", None, persistent=False)
+
         if idx6_u8 is not None:
             self.register_buffer("idx6_u8", idx6_u8, persistent=False)
             if f_s_i8 is not None:
@@ -349,6 +370,37 @@ class QuantizedLinearV6QAD(nn.Module):
             blk_k=base.blk_k,
         )
 
+    def _effective_frozen_weight(
+        self, work_dtype: torch.dtype, dev: torch.device | None = None
+    ) -> torch.Tensor:
+        target_dev = dev if dev is not None else self.scale_mult.device
+        if self.w_eff is not None:
+            w_q = self.w_eff
+            if w_q.device != target_dev or w_q.dtype != work_dtype:
+                w_q = w_q.to(device=target_dev, dtype=work_dtype)
+            return w_q
+        cache = self._w_eff_cache
+        if cache is not None and cache[0] == work_dtype and cache[1] == target_dev:
+            return cache[2]
+        assert self.q_i8 is not None
+        w_q = self.q_i8.to(device=target_dev, dtype=work_dtype)
+        if self.blk_scale is not None:
+            r_w, k_w = w_q.shape
+            n_bk = int(self.blk_scale.shape[1])
+            bk = k_w // n_bk
+            w_q = (
+                w_q.reshape(r_w, n_bk, bk)
+                * self.blk_scale.to(device=target_dev, dtype=work_dtype)[:, :, None]
+            ).reshape(r_w, k_w)
+        self._w_eff_cache = (work_dtype, target_dev, w_q)
+        return w_q
+
+    def _free_weight_buffers(self) -> None:
+        self.register_buffer("q_i8", None, persistent=False)
+        self.register_buffer("blk_scale", None, persistent=False)
+        self.register_buffer("w_eff", None, persistent=False)
+        self._w_eff_cache = None
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         work_dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
@@ -377,15 +429,16 @@ class QuantizedLinearV6QAD(nn.Module):
                 self.b_hi,
                 work_dtype,
             )
+            if self.blk_scale is not None:
+                r_w, k_w = w_q.shape
+                n_bk = int(self.blk_scale.shape[1])
+                bk = k_w // n_bk
+                w_q = (
+                    w_q.reshape(r_w, n_bk, bk)
+                    * self.blk_scale.to(work_dtype)[:, :, None]
+                ).reshape(r_w, k_w)
         else:
-            w_q = self.q_i8.to(work_dtype)
-        if self.blk_scale is not None:
-            r_w, k_w = w_q.shape
-            n_bk = int(self.blk_scale.shape[1])
-            bk = k_w // n_bk
-            w_q = (
-                w_q.reshape(r_w, n_bk, bk) * self.blk_scale.to(work_dtype)[:, :, None]
-            ).reshape(r_w, k_w)
+            w_q = self._effective_frozen_weight(work_dtype, x.device)
 
         if torch.is_grad_enabled():
             x_q = RFSActPertokV6Fn.apply(x_rot, self.rfs_a)
@@ -557,10 +610,425 @@ def write_qheal_manifest_v6(
     return out_path
 
 
+def _qad_linear_sig(qm: QuantizedLinearV6QAD) -> tuple[int, int, bool, int, int, float]:
+    return (
+        qm.rot_in,
+        qm.rot_out,
+        qm.outer_svh,
+        qm.col_seed,
+        qm.col_off,
+        qm.rfs_a,
+    )
+
+
+def can_batch_v6_experts(experts: nn.Module) -> bool:
+    """Return True if ``UnfusedExperts`` can be stacked into ``BatchedQuantizedExpertsV6``."""
+    if not isinstance(experts, UnfusedExperts) or len(experts) == 0:
+        return False
+    mlps = [m for m in experts if isinstance(m, ExpertMLP)]
+    if not mlps:
+        return False
+    first = mlps[0]
+    g0, u0, d0 = first.gate_proj, first.up_proj, first.down_proj
+    if not (
+        isinstance(g0, QuantizedLinearV6QAD)
+        and isinstance(u0, QuantizedLinearV6QAD)
+        and isinstance(d0, QuantizedLinearV6QAD)
+    ):
+        return False
+    if g0.idx6_u8 is not None or u0.idx6_u8 is not None or d0.idx6_u8 is not None:
+        return False
+    inter_dim, h_dim = g0.row_scale.numel(), int(g0._base_tensor.shape[1])
+    if tuple(u0._base_tensor.shape) != (inter_dim, h_dim) or tuple(
+        d0._base_tensor.shape
+    ) != (h_dim, inter_dim):
+        return False
+    gu_sig = _qad_linear_sig(g0)
+    if gu_sig[1] != 1 or _qad_linear_sig(u0) != gu_sig:
+        return False
+    dn_sig = (*_qad_linear_sig(d0), d0.row_seed, d0.row_off)
+    for mlp in mlps[1:]:
+        if not isinstance(mlp, ExpertMLP):
+            return False
+        g, u, d = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+        if not (
+            isinstance(g, QuantizedLinearV6QAD)
+            and isinstance(u, QuantizedLinearV6QAD)
+            and isinstance(d, QuantizedLinearV6QAD)
+        ):
+            return False
+        if g.idx6_u8 is not None or u.idx6_u8 is not None or d.idx6_u8 is not None:
+            return False
+        if (
+            tuple(g._base_tensor.shape) != (inter_dim, h_dim)
+            or tuple(u._base_tensor.shape) != (inter_dim, h_dim)
+            or tuple(d._base_tensor.shape) != (h_dim, inter_dim)
+        ):
+            return False
+        if _qad_linear_sig(g) != gu_sig or _qad_linear_sig(u) != gu_sig:
+            return False
+        if (*_qad_linear_sig(d), d.row_seed, d.row_off) != dn_sig:
+            return False
+    return True
+
+
+class BatchedQuantizedExpertsV6(nn.Module):
+    """Stacked chunked-BMM ``UnfusedExperts`` replacement for frozen-code HI2 v6 QAD & prop."""
+
+    def __init__(
+        self,
+        experts: UnfusedExperts,
+        *,
+        work_dtype: torch.dtype | None = None,
+    ) -> None:
+        super().__init__()
+        if not can_batch_v6_experts(experts):
+            raise ValueError("experts are not eligible for BatchedQuantizedExpertsV6")
+        mlps = [m for m in experts if isinstance(m, ExpertMLP)]
+        self.num_experts = len(mlps)
+        self.act_fn = experts.act_fn
+        self.gated = bool(experts.gated)
+        self.acc_fp32 = bool(experts.acc_fp32)
+
+        g0 = mlps[0].gate_proj
+        d0 = mlps[0].down_proj
+        assert isinstance(g0, QuantizedLinearV6QAD)
+        assert isinstance(d0, QuantizedLinearV6QAD)
+
+        self.inter_dim = int(g0._base_tensor.shape[0])
+        self.h_dim = int(g0._base_tensor.shape[1])
+        self.gu_rot_in = g0.rot_in
+        self.gu_col_seed = g0.col_seed
+        self.gu_col_off = g0.col_off
+        self.gu_rfs_a = g0.rfs_a
+
+        self.dn_rot_in = d0.rot_in
+        self.dn_rot_out = d0.rot_out
+        self.dn_outer_svh = d0.outer_svh
+        self.dn_col_seed = d0.col_seed
+        self.dn_col_off = d0.col_off
+        self.dn_row_seed = d0.row_seed
+        self.dn_row_off = d0.row_off
+        self.dn_rfs_a = d0.rfs_a
+
+        dev = g0.scale_mult.device
+        eff_wd = (
+            work_dtype
+            if work_dtype is not None
+            else (g0.w_eff.dtype if g0.w_eff is not None else torch.float32)
+        )
+        child_projs: list[
+            tuple[QuantizedLinearV6QAD, QuantizedLinearV6QAD, QuantizedLinearV6QAD]
+        ] = []
+        plain8_id = code_spec_v6("plain8").code_id
+        plain8_mask_gu = torch.zeros(
+            (self.num_experts, 2 * self.inter_dim), dtype=torch.bool, device=dev
+        )
+        plain8_mask_dn = torch.zeros(
+            (self.num_experts, self.h_dim), dtype=torch.bool, device=dev
+        )
+        all_p8_gu = True
+        all_p8_dn = True
+        child_p8_flags: list[tuple[bool, bool, bool]] = []
+        for e_i, mlp in enumerate(mlps):
+            g, u, d = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+            assert isinstance(g, QuantizedLinearV6QAD)
+            assert isinstance(u, QuantizedLinearV6QAD)
+            assert isinstance(d, QuantizedLinearV6QAD)
+            child_projs.append((g, u, d))
+            g_p8 = bool((g._base_tensor.tile_code_id == plain8_id).all())
+            u_p8 = bool((u._base_tensor.tile_code_id == plain8_id).all())
+            d_p8 = bool((d._base_tensor.tile_code_id == plain8_id).all())
+            child_p8_flags.append((g_p8, u_p8, d_p8))
+            if g_p8:
+                plain8_mask_gu[e_i, : self.inter_dim] = True
+            else:
+                all_p8_gu = False
+            if u_p8:
+                plain8_mask_gu[e_i, self.inter_dim :] = True
+            else:
+                all_p8_gu = False
+            if d_p8:
+                plain8_mask_dn[e_i] = True
+            else:
+                all_p8_dn = False
+        self._child_projs = child_projs
+        self._child_plain8_flags = child_p8_flags
+        self.all_plain8_gu = all_p8_gu
+        self.all_plain8_dn = all_p8_dn
+        self.has_plain8_gu = bool(plain8_mask_gu.any())
+        self.has_plain8_dn = bool(plain8_mask_dn.any())
+        self.register_buffer("plain8_mask_gu", plain8_mask_gu, persistent=False)
+        self.register_buffer("plain8_mask_dn", plain8_mask_dn, persistent=False)
+
+        self.register_buffer(
+            "rs_gu",
+            torch.stack(
+                [
+                    torch.cat([g.row_scale.detach(), u.row_scale.detach()], dim=0)
+                    for g, u, _ in child_projs
+                ],
+                dim=0,
+            )
+            .to(device=dev, dtype=torch.float32)
+            .contiguous(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "rs_dn",
+            torch.stack([d.row_scale.detach() for _, _, d in child_projs], dim=0)
+            .to(device=dev, dtype=torch.float32)
+            .contiguous(),
+            persistent=False,
+        )
+        self.scale_mult_gu = nn.Parameter(
+            torch.stack(
+                [
+                    torch.cat([g.scale_mult.detach(), u.scale_mult.detach()], dim=0)
+                    for g, u, _ in child_projs
+                ],
+                dim=0,
+            )
+            .to(device=dev, dtype=torch.float32)
+            .clone()
+            .contiguous(),
+            requires_grad=False,
+        )
+        self.scale_mult_dn = nn.Parameter(
+            torch.stack([d.scale_mult.detach() for _, _, d in child_projs], dim=0)
+            .to(device=dev, dtype=torch.float32)
+            .clone()
+            .contiguous(),
+            requires_grad=False,
+        )
+
+        w_gu = torch.empty(
+            (self.num_experts, 2 * self.inter_dim, self.h_dim),
+            dtype=eff_wd,
+            device=dev,
+        )
+        for e_i, (g, u, _d) in enumerate(child_projs):
+            w_gu[e_i, : self.inter_dim].copy_(g._effective_frozen_weight(eff_wd, dev))
+            w_gu[e_i, self.inter_dim :].copy_(u._effective_frozen_weight(eff_wd, dev))
+            g._free_weight_buffers()
+            u._free_weight_buffers()
+        self.register_buffer("w_gu", w_gu, persistent=False)
+
+        w_dn = torch.empty(
+            (self.num_experts, self.h_dim, self.inter_dim),
+            dtype=eff_wd,
+            device=dev,
+        )
+        for e_i, (_g, _u, d) in enumerate(child_projs):
+            w_dn[e_i].copy_(d._effective_frozen_weight(eff_wd, dev))
+            d._free_weight_buffers()
+        self.register_buffer("w_dn", w_dn, persistent=False)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> BatchedQuantizedExpertsV6:
+        """Clone batched buffers/parameters for a replica without copying child bitstreams."""
+        saved_children = self._child_projs
+        self._child_projs = []
+        try:
+            dup = object.__new__(type(self))
+            memo[id(self)] = dup
+            for k, v in self.__dict__.items():
+                if k == "_child_projs":
+                    dup.__dict__[k] = []
+                else:
+                    dup.__dict__[k] = copy.deepcopy(v, memo)
+            return dup
+        finally:
+            self._child_projs = saved_children
+
+    @torch.no_grad()
+    def clamp_params(self) -> None:
+        self.scale_mult_gu.data.clamp_(0.5, 2.0)
+        self.scale_mult_dn.data.clamp_(0.5, 2.0)
+        if self.has_plain8_gu:
+            self.scale_mult_gu.data.masked_fill_(self.plain8_mask_gu, 1.0)
+        if self.has_plain8_dn:
+            self.scale_mult_dn.data.masked_fill_(self.plain8_mask_dn, 1.0)
+
+    @torch.no_grad()
+    def sync_to_wrapped(self) -> None:
+        gu = self.scale_mult_gu.detach()
+        dn = self.scale_mult_dn.detach()
+        for e_i, ((g, u, d), (g_p8, u_p8, d_p8)) in enumerate(
+            zip(self._child_projs, self._child_plain8_flags)
+        ):
+            if not g_p8:
+                g.scale_mult.data.copy_(
+                    gu[e_i, : self.inter_dim].to(
+                        device=g.scale_mult.device, dtype=g.scale_mult.dtype
+                    )
+                )
+            if not u_p8:
+                u.scale_mult.data.copy_(
+                    gu[e_i, self.inter_dim :].to(
+                        device=u.scale_mult.device, dtype=u.scale_mult.dtype
+                    )
+                )
+            if not d_p8:
+                d.scale_mult.data.copy_(
+                    dn[e_i].to(device=d.scale_mult.device, dtype=d.scale_mult.dtype)
+                )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        orig_dtype = hidden_states.dtype
+        work_dtype = torch.bfloat16 if orig_dtype == torch.bfloat16 else torch.float32
+        h_2d = hidden_states.reshape(-1, self.h_dim)
+        topk_i = top_k_index.reshape(h_2d.shape[0], -1)
+        topk_w = top_k_weights.reshape(h_2d.shape[0], -1)
+        k = topk_i.shape[-1]
+        acc = torch.float32 if self.acc_fp32 else orig_dtype
+        out = torch.zeros_like(h_2d, dtype=acc)
+        if h_2d.shape[0] == 0 or k == 0:
+            return out.to(orig_dtype).reshape(orig_shape)
+
+        x_rot = rot_activation(
+            h_2d.to(torch.float32),
+            col_seed=self.gu_col_seed,
+            col_off=self.gu_col_off,
+            tile=self.gu_rot_in,
+        )
+        grad_on = torch.is_grad_enabled()
+        if grad_on:
+            x_q_all = RFSActPertokV6Fn.apply(x_rot, self.gu_rfs_a).to(work_dtype)
+            dx_all = None
+        else:
+            amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            dx_all = amax / 127.0
+            x_q_all = torch.clamp(torch.round(x_rot / dx_all), -127.0, 127.0).to(
+                work_dtype
+            )
+
+        flat = topk_i.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=self.num_experts).tolist()
+        active: list[tuple[int, int, int]] = []
+        start = 0
+        for e_i, cnt in enumerate(counts):
+            if cnt > 0:
+                active.append((e_i, start, cnt))
+            start += cnt
+        if not active:
+            return out.to(orig_dtype).reshape(orig_shape)
+        active.sort(key=lambda item: item[2])
+
+        dev = h_2d.device
+        w_gu_v = (
+            self.w_gu if self.w_gu.dtype == work_dtype else self.w_gu.to(work_dtype)
+        )
+        w_dn_v = (
+            self.w_dn if self.w_dn.dtype == work_dtype else self.w_dn.to(work_dtype)
+        )
+        chunk_size = 64
+
+        for ci0 in range(0, len(active), chunk_size):
+            chunk = active[ci0 : ci0 + chunk_size]
+            c_len = len(chunk)
+            max_m = max(item[2] for item in chunk)
+            e_ids = torch.tensor(
+                [item[0] for item in chunk], device=dev, dtype=torch.long
+            )
+            cnt_t = torch.tensor(
+                [item[2] for item in chunk], device=dev, dtype=torch.long
+            )
+            src_sel = torch.cat([order[s : s + cnt] for _e, s, cnt in chunk], dim=0)
+            src_toks = src_sel // k
+            src_pos = src_sel % k
+            dst_c = torch.repeat_interleave(
+                torch.arange(c_len, device=dev, dtype=torch.long), cnt_t
+            )
+            c_offsets = torch.zeros(c_len + 1, device=dev, dtype=torch.long)
+            c_offsets[1:] = torch.cumsum(cnt_t, dim=0)
+            dst_m = torch.arange(
+                int(src_sel.numel()), device=dev, dtype=torch.long
+            ) - torch.repeat_interleave(c_offsets[:-1], cnt_t)
+
+            x_pad = x_q_all.new_zeros((c_len, max_m, self.h_dim))
+            x_pad[dst_c, dst_m] = x_q_all[src_toks]
+            gu_pad = torch.bmm(x_pad, w_gu_v[e_ids].transpose(1, 2)).to(torch.float32)
+            gu_valid = gu_pad[dst_c, dst_m]
+            if dx_all is not None:
+                gu_valid = gu_valid * dx_all[src_toks]
+            sm_gu = (
+                torch.where(self.plain8_mask_gu[e_ids], 1.0, self.scale_mult_gu[e_ids])
+                if self.has_plain8_gu
+                else self.scale_mult_gu[e_ids]
+            )
+            eff_gu = (self.rs_gu[e_ids] * sm_gu)[dst_c]
+            gu_valid = (gu_valid * eff_gu).to(orig_dtype)
+
+            gate = gu_valid[:, : self.inter_dim]
+            up = gu_valid[:, self.inter_dim :]
+            h = self.act_fn(gate, up) if self.gated else (self.act_fn(gate) * up)
+
+            h_rot = rot_activation(
+                h.to(torch.float32),
+                col_seed=self.dn_col_seed,
+                col_off=self.dn_col_off,
+                tile=self.dn_rot_in,
+            )
+            if grad_on:
+                h_q = RFSActPertokV6Fn.apply(h_rot, self.dn_rfs_a).to(work_dtype)
+                dh = None
+            else:
+                amax_h = h_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+                dh = amax_h / 127.0
+                h_q = torch.clamp(torch.round(h_rot / dh), -127.0, 127.0).to(work_dtype)
+
+            h_pad = h_q.new_zeros((c_len, max_m, self.inter_dim))
+            h_pad[dst_c, dst_m] = h_q
+            y_pad = torch.bmm(h_pad, w_dn_v[e_ids].transpose(1, 2)).to(torch.float32)
+            y_rot = y_pad[dst_c, dst_m]
+            if dh is not None:
+                y_rot = y_rot * dh
+            sm_dn = (
+                torch.where(self.plain8_mask_dn[e_ids], 1.0, self.scale_mult_dn[e_ids])
+                if self.has_plain8_dn
+                else self.scale_mult_dn[e_ids]
+            )
+            eff_dn = (self.rs_dn[e_ids] * sm_dn)[dst_c]
+            if self.dn_outer_svh:
+                if self.dn_rot_out > 1:
+                    y_rot = unrot_output(
+                        y_rot,
+                        row_seed=self.dn_row_seed,
+                        row_off=self.dn_row_off,
+                        tile=self.dn_rot_out,
+                    )
+                y_out = y_rot * eff_dn
+            else:
+                y_rot = y_rot * eff_dn
+                y_out = (
+                    unrot_output(
+                        y_rot,
+                        row_seed=self.dn_row_seed,
+                        row_off=self.dn_row_off,
+                        tile=self.dn_rot_out,
+                    )
+                    if self.dn_rot_out > 1
+                    else y_rot
+                )
+            y_w = (y_out.to(orig_dtype) * topk_w[src_toks, src_pos, None]).to(out.dtype)
+            out.index_add_(0, src_toks, y_w)
+
+        return out.to(orig_dtype).reshape(orig_shape)
+
+
 __all__ = [
+    "BatchedQuantizedExpertsV6",
     "LookupTable64FastV6Fn",
     "QuantizedLinearV6QAD",
     "RFSActPertokV6Fn",
+    "can_batch_v6_experts",
     "default_qad_lr_v6",
     "extract_p3_idx6_from_v6_tensor",
     "run_kl_qad_v6",

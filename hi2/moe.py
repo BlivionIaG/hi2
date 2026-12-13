@@ -236,8 +236,7 @@ def read_fused_expert_slice(
     src: Path | str, wmap: dict[str, str], logical_name: str
 ) -> torch.Tensor | None:
     """Slice one logical 2-D expert projection directly from a fused 3-D safetensor."""
-    from safetensors import safe_open
-
+    from .checkpoint import open_source
     from .model_loader import candidate_checkpoint_keys
 
     p = expert_parts(logical_name)
@@ -256,7 +255,7 @@ def read_fused_expert_slice(
             shard = wmap.get(cand)
             if shard is None:
                 continue
-            with safe_open(src_path / shard, framework="pt", device="cpu") as f:
+            with open_source(src_path, shard) as f:
                 sl = f.get_slice(cand)
                 shape = sl.get_shape()
                 if len(shape) != 3 or e >= int(shape[0]):
