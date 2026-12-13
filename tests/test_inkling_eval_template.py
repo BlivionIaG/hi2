@@ -94,7 +94,9 @@ def test_tools_declaration_and_sorted_arguments():
     )
     # The tool result takes the function name from the call id it answers.
     assert "<|message_tool|>get_weather<|content_text|>12 C<|end_message|>" in rendered
-    assert rendered.endswith("<|message_user|><|content_text|>And in Berlin?<|end_message|>")
+    assert rendered.endswith(
+        "<|message_user|><|content_text|>And in Berlin?<|end_message|>"
+    )
     assert rendered.count("<|content_model_end_sampling|>") == 1
 
 
@@ -123,7 +125,12 @@ def test_tool_call_arguments_must_be_parsed():
 
 def test_content_parts_and_effort_at_end():
     rendered = ct.render(
-        [{"role": "user", "content": [{"type": "text", "text": "one"}, {"type": "image"}]}]
+        [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "one"}, {"type": "image"}],
+            }
+        ]
     )
     assert "<|content_text|>one<|end_message|>" in rendered
     assert "<|content_image|><|unused_200054|>" in rendered
@@ -138,11 +145,16 @@ def _reference_template() -> Path | None:
     candidates = []
     if os.environ.get("INKLING_CHAT_TEMPLATE"):
         candidates.append(Path(os.environ["INKLING_CHAT_TEMPLATE"]))
-    local = Path.home() / ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+    local = (
+        Path.home()
+        / ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+    )
     candidates.extend(sorted(local.glob("*/chat_template.jinja")))
     candidates.extend(
         [
-            Path("/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/chat_template.jinja"),
+            Path(
+                "/home/chenco_adm/w4a8_runs/inkling-hi2/stage4/runs/bpw3.5/chat_template.jinja"
+            ),
         ]
     )
     for path in candidates:
@@ -216,5 +228,7 @@ def test_matches_reference_jinja_template():
     for effort in (0.0, 0.7, "none"):
         for messages in conversations:
             mine = ct.render(messages, tools=tools, reasoning_effort=effort)
-            theirs = template.render(messages=messages, tools=tools, reasoning_effort=effort)
+            theirs = template.render(
+                messages=messages, tools=tools, reasoning_effort=effort
+            )
             assert mine == theirs

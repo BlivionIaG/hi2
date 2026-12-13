@@ -17,6 +17,7 @@ runs the resulting JavaScript with ``qjs`` or the Python ``quickjs`` module.
 declarations without classes, enums or namespaces.
 """
 
+import contextlib
 import importlib.util
 import os
 import re
@@ -33,7 +34,9 @@ SCRATCH_ENV = "INKLING_EVAL_SCRATCH"
 
 def scratch_root() -> Path:
     """Where sandbox directories are made; never the box's tiny ``/tmp`` by default."""
-    root = Path(os.environ.get(SCRATCH_ENV) or (Path.home() / ".cache" / "inkling-eval" / "tmp"))
+    root = Path(
+        os.environ.get(SCRATCH_ENV) or (Path.home() / ".cache" / "inkling-eval" / "tmp")
+    )
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -51,10 +54,8 @@ def _wait(proc: subprocess.Popen, timeout: float) -> str:
         return "pass" if proc.returncode == 0 else "fail"
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
         return "timeout"
 
 
@@ -142,7 +143,13 @@ def _run_argv(argv: list[str], cwd: Path, timeout: float, env: dict) -> dict:
             start_new_session=True,
         )
     except OSError as e:
-        return {"status": "error", "error": str(e), "seconds": 0.0, "stdout": "", "stderr": ""}
+        return {
+            "status": "error",
+            "error": str(e),
+            "seconds": 0.0,
+            "stdout": "",
+            "stderr": "",
+        }
     status = _wait(proc, timeout)
     try:
         out, err = proc.communicate(timeout=5)
@@ -158,16 +165,16 @@ def _run_argv(argv: list[str], cwd: Path, timeout: float, env: dict) -> dict:
     }
 
 
-def run_python(source: str, tests: str, timeout: float = 10.0, memory_mb: int = 2048) -> dict:
+def run_python(
+    source: str, tests: str, timeout: float = 10.0, memory_mb: int = 2048
+) -> dict:
     """Run Python ``source`` plus hidden ``tests``; pass = exit 0 and 'OK' printed."""
     prelude = PY_PRELUDE.format(cpu=int(timeout) + 1, mem=memory_mb << 20)
     with tempfile.TemporaryDirectory(prefix="py-", dir=str(scratch_root())) as d:
         home = Path(d)
         prog = home / "prog.py"
         prog.write_text(prelude + source + "\n" + tests + "\n")
-        result = _run_argv(
-            [sys.executable, "-S", str(prog)], home, timeout, _env(home)
-        )
+        result = _run_argv([sys.executable, "-S", str(prog)], home, timeout, _env(home))
     result["language"] = "python"
     result["network_isolation"] = network_isolation()
     if result["status"] == "pass" and "OK" not in result.get("stdout", ""):
@@ -186,7 +193,10 @@ C_HEADER = """\
 
 def run_c(source: str, test_source: str, timeout: float = 10.0) -> dict:
     """Compile a C translation unit with a hidden test ``main`` and run it."""
-    cc = next((shutil.which(name) for name in ("gcc", "cc", "clang") if shutil.which(name)), None)
+    cc = next(
+        (shutil.which(name) for name in ("gcc", "cc", "clang") if shutil.which(name)),
+        None,
+    )
     if not cc:
         return {"status": "unavailable", "language": "c", "error": "no C compiler"}
     with tempfile.TemporaryDirectory(prefix="c-", dir=str(scratch_root())) as d:
@@ -194,7 +204,15 @@ def run_c(source: str, test_source: str, timeout: float = 10.0) -> dict:
         (home / "candidate.c").write_text(source + "\n")
         (home / "test.c").write_text(C_HEADER + test_source + "\n")
         compile_argv = [
-            cc, "-std=c11", "-O0", "-w", "-o", "prog", "candidate.c", "test.c", "-lm",
+            cc,
+            "-std=c11",
+            "-O0",
+            "-w",
+            "-o",
+            "prog",
+            "candidate.c",
+            "test.c",
+            "-lm",
         ]
         env = _env(home)
         compiled = _run_argv(compile_argv, home, 20.0, env)
@@ -220,7 +238,9 @@ def _node_supports_ts() -> bool:
     if not exe:
         return False
     try:
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=5
+        ).stdout
         major, minor = (int(x) for x in out.strip().lstrip("v").split(".")[:2])
         return (major, minor) >= (22, 6)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -237,7 +257,11 @@ def js_engine() -> dict:
         return dict(_ENGINE)
     forced = os.environ.get("INKLING_EVAL_JS_ENGINE")
     if forced in ("node", "bun", "deno", "qjs", "quickjs"):
-        _ENGINE = {"name": forced, "native_ts": forced in ("bun", "deno") or (forced == "node" and _node_supports_ts())}
+        _ENGINE = {
+            "name": forced,
+            "native_ts": forced in ("bun", "deno")
+            or (forced == "node" and _node_supports_ts()),
+        }
         return dict(_ENGINE)
     if shutil.which("node"):
         _ENGINE = {"name": "node", "native_ts": _node_supports_ts()}
@@ -319,7 +343,9 @@ def _match(masked: str, pos: int, open_ch: str, close_ch: str) -> int:
     return -1
 
 
-def _type_end(masked: str, start: int, stops: str = ",;=\n", stop_arrow: bool = False) -> int:
+def _type_end(
+    masked: str, start: int, stops: str = ",;=\n", stop_arrow: bool = False
+) -> int:
     """End of a type expression at ``start``; ``{`` starts code, not a type."""
     depth = 0
     i = start
@@ -341,15 +367,18 @@ def _type_end(masked: str, start: int, stops: str = ",;=\n", stop_arrow: bool = 
             if depth == 0:
                 return i
             depth -= 1
-        elif stop_arrow and depth == 0 and masked.startswith("=>", i):
-            return i
-        elif depth == 0 and c in stops and not (c == "=" and masked.startswith("=>", i)):
+        elif depth == 0 and (
+            (stop_arrow and masked.startswith("=>", i))
+            or (c in stops and not (c == "=" and masked.startswith("=>", i)))
+        ):
             return i
         i += 1
     return n
 
 
-def _strip_param_list(masked: str, open_paren: int, close_paren: int) -> list[tuple[int, int]]:
+def _strip_param_list(
+    masked: str, open_paren: int, close_paren: int
+) -> list[tuple[int, int]]:
     edits = []
     depth = 0
     i = open_paren + 1
@@ -402,10 +431,16 @@ def _strip_arrow_params(masked: str) -> list[tuple[int, int]]:
         else:
             # single identifier parameter: `x: T => ...`
             colon = masked.rfind(":", 0, match.start())
-            if colon != -1 and masked[colon - 1:colon].strip() == "" or (colon != -1 and masked[colon - 1].isalnum()):
-                ident = masked[masked.rfind(" ", 0, colon) + 1:colon].strip()
-                if ident and (ident[0].isalpha() or ident[0] in "_$") and all(
-                    ch.isalnum() or ch in "_$" for ch in ident
+            if (
+                colon != -1
+                and masked[colon - 1 : colon].strip() == ""
+                or (colon != -1 and masked[colon - 1].isalnum())
+            ):
+                ident = masked[masked.rfind(" ", 0, colon) + 1 : colon].strip()
+                if (
+                    ident
+                    and (ident[0].isalpha() or ident[0] in "_$")
+                    and all(ch.isalnum() or ch in "_$" for ch in ident)
                 ):
                     edits.append((colon, _type_end(masked, colon + 1)))
     return edits
@@ -428,7 +463,9 @@ def strip_typescript(src: str) -> str:
         lt = masked.find("<", match.start())
         gt = masked.find(">", lt)
         edits.append((lt, gt + 1))
-    for match in re.finditer(r"=\s*<[A-Za-z_$][\w$]*(\s*,\s*[A-Za-z_$][\w$]*)*>\s*\(", masked):
+    for match in re.finditer(
+        r"=\s*<[A-Za-z_$][\w$]*(\s*,\s*[A-Za-z_$][\w$]*)*>\s*\(", masked
+    ):
         lt = masked.find("<", match.start())
         gt = masked.find(">", lt)
         edits.append((lt, gt + 1))
@@ -494,7 +531,11 @@ def run_typescript(source: str, tests: str, timeout: float = 10.0) -> dict:
     """Run TypeScript ``source`` plus hidden JavaScript tests; pass = exit 0 and 'OK'."""
     engine = js_engine()
     if not engine["name"]:
-        return {"status": "unavailable", "language": "typescript", "error": "no JS engine"}
+        return {
+            "status": "unavailable",
+            "language": "typescript",
+            "error": "no JS engine",
+        }
     payload = _js_payload(source, tests)
     with tempfile.TemporaryDirectory(prefix="ts-", dir=str(scratch_root())) as d:
         home = Path(d)
@@ -502,7 +543,12 @@ def run_typescript(source: str, tests: str, timeout: float = 10.0) -> dict:
         if engine["name"] == "node" and engine["native_ts"]:
             path = home / "candidate.ts"
             path.write_text(payload)
-            argv = [shutil.which("node"), "--experimental-strip-types", "--no-warnings", str(path)]
+            argv = [
+                shutil.which("node"),
+                "--experimental-strip-types",
+                "--no-warnings",
+                str(path),
+            ]
             transform = "native"
         elif engine["name"] == "bun":
             path = home / "candidate.ts"

@@ -30,7 +30,10 @@ PROBE_TOOLS.update(
             "Rent a car.",
             {
                 "city": {"type": "string"},
-                "pickup_date": {"type": "string", "description": "ISO date, YYYY-MM-DD."},
+                "pickup_date": {
+                    "type": "string",
+                    "description": "ISO date, YYYY-MM-DD.",
+                },
                 "days": {"type": "integer", "minimum": 1, "maximum": 30},
                 "car_class": {"type": "string", "enum": ["economy", "compact", "suv"]},
             },
@@ -111,12 +114,20 @@ def _extras(k: int, count: int, tool_names: list[str], target: str) -> list[dict
                 "78.00 GBP",
             )
         elif name == "search_flights":
-            origin, destination = CITIES[(k + offset) % 10], CITIES[(k + offset + 4) % 10]
+            origin, destination = (
+                CITIES[(k + offset) % 10],
+                CITIES[(k + offset + 4) % 10],
+            )
             day = DATES[(k + offset) % len(DATES)]
             blocks += _prior(
                 f"Search flights from {origin} to {destination} on {day} for 1 passenger.",
                 "search_flights",
-                {"origin": origin, "destination": destination, "date": day, "passengers": 1},
+                {
+                    "origin": origin,
+                    "destination": destination,
+                    "date": day,
+                    "passengers": 1,
+                },
                 "2 results: 06:15 and 18:40",
             )
         elif name == "book_hotel":
@@ -156,10 +167,20 @@ def _ref_book_hotel(k: int):
         f"Book a hotel in {city} for the same check-in date and the same number "
         f"of nights as that reservation, for {guests} guests."
     )
-    return final, prior, ["book_hotel", "search_flights", "send_email", "get_weather"], {
-        "name": "book_hotel",
-        "args": {"city": city, "check_in": check_in, "nights": nights, "guests": guests},
-    }
+    return (
+        final,
+        prior,
+        ["book_hotel", "search_flights", "send_email", "get_weather"],
+        {
+            "name": "book_hotel",
+            "args": {
+                "city": city,
+                "check_in": check_in,
+                "nights": nights,
+                "guests": guests,
+            },
+        },
+    )
 
 
 def _ref_rent_car(k: int):
@@ -178,10 +199,20 @@ def _ref_rent_car(k: int):
         f"Rent a car in {city} for the same pickup date and the same number of "
         f"days as that rental, in the same class."
     )
-    return final, prior, ["rent_car", "book_hotel", "get_weather", "send_email"], {
-        "name": "rent_car",
-        "args": {"city": city, "pickup_date": pickup, "days": days, "car_class": car_class},
-    }
+    return (
+        final,
+        prior,
+        ["rent_car", "book_hotel", "get_weather", "send_email"],
+        {
+            "name": "rent_car",
+            "args": {
+                "city": city,
+                "pickup_date": pickup,
+                "days": days,
+                "car_class": car_class,
+            },
+        },
+    )
 
 
 def _ref_schedule(k: int):
@@ -193,27 +224,52 @@ def _ref_schedule(k: int):
         f"Schedule a {duration}-minute meeting with {participants[0]} and {participants[1]} "
         f"starting {start}.",
         "schedule_meeting",
-        {"participants": participants, "start_iso": start, "duration_minutes": duration},
+        {
+            "participants": participants,
+            "start_iso": start,
+            "duration_minutes": duration,
+        },
         "Scheduled.",
     )
     final = "Move that meeting exactly one week later, keeping the same participants and duration."
     day = int(start[8:10]) + 7
     shifted = f"2026-12-{day:02d}T{start[11:]}"
-    return final, prior, ["schedule_meeting", "lookup_customer", "send_email", "get_weather"], {
-        "name": "schedule_meeting",
-        "args": {"participants": participants, "start_iso": shifted, "duration_minutes": duration},
-    }
+    return (
+        final,
+        prior,
+        ["schedule_meeting", "lookup_customer", "send_email", "get_weather"],
+        {
+            "name": "schedule_meeting",
+            "args": {
+                "participants": participants,
+                "start_iso": shifted,
+                "duration_minutes": duration,
+            },
+        },
+    )
 
 
 def _ref_order(k: int):
-    restaurant = ("Cedar Table", "Harbor Kitchen", "Lantern Grill", "Meadow Cafe")[k % 4]
-    items = [("margherita", "salad"), ("ramen", "gyoza"), ("pilaf", "tea"), ("taco", "soup")][k % 4]
+    restaurant = ("Cedar Table", "Harbor Kitchen", "Lantern Grill", "Meadow Cafe")[
+        k % 4
+    ]
+    items = [
+        ("margherita", "salad"),
+        ("ramen", "gyoza"),
+        ("pilaf", "tea"),
+        ("taco", "soup"),
+    ][k % 4]
     total = 1800 + 125 * k
     deliver = f"2026-12-{5 + (k % 20):02d}T19:30"
     prior = _prior(
         f"Order {', '.join(items)} from {restaurant} for delivery by {deliver}.",
         "order_food",
-        {"restaurant": restaurant, "items": list(items), "deliver_by": deliver, "total_cents": total},
+        {
+            "restaurant": restaurant,
+            "items": list(items),
+            "deliver_by": deliver,
+            "total_cents": total,
+        },
         f"Order confirmed: {restaurant}, {', '.join(items)}, total {total} cents.",
     )
     new_date = f"2026-12-{6 + (k % 20):02d}T20:00"
@@ -221,15 +277,20 @@ def _ref_order(k: int):
         "Order the same items from that restaurant again with the same total, "
         f"delivering by {new_date}."
     )
-    return final, prior, ["order_food", "get_weather", "send_email", "search_flights"], {
-        "name": "order_food",
-        "args": {
-            "restaurant": restaurant,
-            "items": list(items),
-            "deliver_by": new_date,
-            "total_cents": total,
+    return (
+        final,
+        prior,
+        ["order_food", "get_weather", "send_email", "search_flights"],
+        {
+            "name": "order_food",
+            "args": {
+                "restaurant": restaurant,
+                "items": list(items),
+                "deliver_by": new_date,
+                "total_cents": total,
+            },
         },
-    }
+    )
 
 
 def _ref_transfer(k: int):
@@ -249,19 +310,24 @@ def _ref_transfer(k: int):
         f"Transferred {amount} cents in {currency}.",
     )
     final = "Send the same amount from the same source account to the same destination account again."
-    return final, prior, ["transfer_money", "lookup_customer", "send_email", "get_weather"], {
-        "name": "transfer_money",
-        "args": {
-            "from_account": from_account,
-            "to_account": to_account,
-            "amount_cents": amount,
-            "currency": currency,
+    return (
+        final,
+        prior,
+        ["transfer_money", "lookup_customer", "send_email", "get_weather"],
+        {
+            "name": "transfer_money",
+            "args": {
+                "from_account": from_account,
+                "to_account": to_account,
+                "amount_cents": amount,
+                "currency": currency,
+            },
         },
-    }
+    )
 
 
 def _ref_invoice(k: int):
-    person = PEOPLE[(k + 3) % 10]
+    person = PEOPLE[(k + 3) % 10]  # noqa: F841 - keeps the k-th persona in the distractor
     cid = f"C-{7100 + k}"
     amount = 3000 + 700 * (k % 5)
     currency = ("USD", "EUR", "GBP")[k % 3]
@@ -282,15 +348,20 @@ def _ref_invoice(k: int):
         f"Create another invoice for the same customer and amount in {currency}, "
         f"with the same customer id, due {new_due}."
     )
-    return final, prior, ["create_invoice", "lookup_customer", "send_email", "get_weather"], {
-        "name": "create_invoice",
-        "args": {
-            "customer_id": cid,
-            "amount_cents": amount,
-            "currency": currency,
-            "due_date": new_due,
+    return (
+        final,
+        prior,
+        ["create_invoice", "lookup_customer", "send_email", "get_weather"],
+        {
+            "name": "create_invoice",
+            "args": {
+                "customer_id": cid,
+                "amount_cents": amount,
+                "currency": currency,
+                "due_date": new_due,
+            },
         },
-    }
+    )
 
 
 def _ref_flights(k: int):
@@ -301,19 +372,31 @@ def _ref_flights(k: int):
     prior = _prior(
         f"Search flights from {origin} to {destination} on {day} for {passengers} passengers.",
         "search_flights",
-        {"origin": origin, "destination": destination, "date": day, "passengers": passengers},
-        "3 results: 07:10, 12:25 and 19:40",
-    )
-    final = "Search the reverse route on the same date for the same number of passengers."
-    return final, prior, ["search_flights", "get_weather", "book_hotel", "send_email"], {
-        "name": "search_flights",
-        "args": {
-            "origin": destination,
-            "destination": origin,
+        {
+            "origin": origin,
+            "destination": destination,
             "date": day,
             "passengers": passengers,
         },
-    }
+        "3 results: 07:10, 12:25 and 19:40",
+    )
+    final = (
+        "Search the reverse route on the same date for the same number of passengers."
+    )
+    return (
+        final,
+        prior,
+        ["search_flights", "get_weather", "book_hotel", "send_email"],
+        {
+            "name": "search_flights",
+            "args": {
+                "origin": destination,
+                "destination": origin,
+                "date": day,
+                "passengers": passengers,
+            },
+        },
+    )
 
 
 def _ref_email(k: int):
@@ -329,10 +412,15 @@ def _ref_email(k: int):
         "Sent.",
     )
     final = "Resend that exact email to the same address."
-    return final, prior, ["send_email", "lookup_customer", "get_weather", "convert_currency"], {
-        "name": "send_email",
-        "args": {"to": address, "subject": subject, "body": body},
-    }
+    return (
+        final,
+        prior,
+        ["send_email", "lookup_customer", "get_weather", "convert_currency"],
+        {
+            "name": "send_email",
+            "args": {"to": address, "subject": subject, "body": body},
+        },
+    )
 
 
 TOOL_SCENARIOS = (
@@ -374,9 +462,16 @@ def _tool_items(reasoning_effort: float) -> list[dict]:
                 "scorer": "agentic",
                 "max_tokens": BUDGET,
                 "prompt": prompt,
-                "expected": {"name": expected["name"], "args": expected["args"], "tools": tools},
+                "expected": {
+                    "name": expected["name"],
+                    "args": expected["args"],
+                    "tools": tools,
+                },
                 "gold": gold,
-                "meta": {"turn": "reference_earlier_call", "prior_calls": 1 + variant % 3},
+                "meta": {
+                    "turn": "reference_earlier_call",
+                    "prior_calls": 1 + variant % 3,
+                },
             }
         )
     return items
@@ -450,11 +545,20 @@ def _control_items(reasoning_effort: float) -> list[dict]:
             must = [check_in, str(nights)]
             tool_names = ["book_hotel", "search_flights", "send_email"]
         elif name == "rental":
-            city, pickup, days = CITIES[(k + 1) % 10], DATES[(k + 1) % len(DATES)], 2 + (k % 3)
+            city, pickup, days = (
+                CITIES[(k + 1) % 10],
+                DATES[(k + 1) % len(DATES)],
+                2 + (k % 3),
+            )
             prior = _prior(
                 f"Rent a car in {city} from {pickup} for {days} days.",
                 "rent_car",
-                {"city": city, "pickup_date": pickup, "days": days, "car_class": "compact"},
+                {
+                    "city": city,
+                    "pickup_date": pickup,
+                    "days": days,
+                    "car_class": "compact",
+                },
                 f"Reserved a compact car in {city} for {days} days.",
             )
             answer = f"The rental was in {city} for {days} days."
@@ -468,10 +572,16 @@ def _control_items(reasoning_effort: float) -> list[dict]:
             prior = _prior(
                 f"Schedule a {duration}-minute meeting with {address} starting {start}.",
                 "schedule_meeting",
-                {"participants": [address], "start_iso": start, "duration_minutes": duration},
+                {
+                    "participants": [address],
+                    "start_iso": start,
+                    "duration_minutes": duration,
+                },
                 "Scheduled.",
             )
-            answer = f"The meeting lasted {duration} minutes and started at {start[11:16]}."
+            answer = (
+                f"The meeting lasted {duration} minutes and started at {start[11:16]}."
+            )
             must = [str(duration), start[11:16]]
             tool_names = ["schedule_meeting", "lookup_customer", "send_email"]
         elif name == "order":
@@ -529,7 +639,12 @@ def _control_items(reasoning_effort: float) -> list[dict]:
             prior = _prior(
                 f"Search flights from {origin} to {destination} on {day} for 2 passengers.",
                 "search_flights",
-                {"origin": origin, "destination": destination, "date": day, "passengers": 2},
+                {
+                    "origin": origin,
+                    "destination": destination,
+                    "date": day,
+                    "passengers": 2,
+                },
                 "2 results: 08:05 and 17:30",
             )
             answer = f"The search was from {origin} to {destination}."
@@ -580,11 +695,13 @@ def _control_items(reasoning_effort: float) -> list[dict]:
     return items
 
 
-def build_plan(*, reasoning_effort: float = 0.0, max_model_len: int | None = None) -> dict:
+def build_plan(
+    *, reasoning_effort: float = 0.0, max_model_len: int | None = None
+) -> dict:
     """The 100-item probe plan, with its own hash and a separate ``set`` name."""
     items = _tool_items(reasoning_effort) + _control_items(reasoning_effort)
     mdd = stats.mdd(len(items), 0.10)
-    plan = tasks.finalize_plan(
+    return tasks.finalize_plan(
         items,
         reasoning_effort=reasoning_effort,
         wanted=("agentic",),
@@ -605,4 +722,3 @@ def build_plan(*, reasoning_effort: float = 0.0, max_model_len: int | None = Non
             }
         },
     )
-    return plan

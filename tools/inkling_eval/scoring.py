@@ -129,11 +129,7 @@ def extract_code(text: str, entry: str, language: str) -> str:
     """
     text = remove_thinking(text).replace("<|content_model_end_sampling|>", "")
     hints = CODE_HINTS[language]
-    blocks = [
-        (code, closed)
-        for lang, code, closed in _fenced(text)
-        if lang in hints
-    ]
+    blocks = [(code, closed) for lang, code, closed in _fenced(text) if lang in hints]
 
     def defines(code: str) -> bool:
         return bool(
@@ -233,14 +229,178 @@ SCRIPT_RANGES = {
     "hi": ((0x0900, 0x097F),),
 }
 LATIN_STOPWORDS = {
-    "de": {"der", "die", "das", "und", "ist", "nicht", "mit", "den", "dem", "des", "ein", "eine", "zu", "sich", "auf", "für", "vor", "wird", "sie", "um", "im", "am", "einer", "einem"},
-    "fr": {"le", "la", "les", "de", "des", "du", "et", "est", "une", "un", "dans", "pour", "pas", "que", "qui", "avant", "elle", "chaque", "à", "au", "aux"},
-    "es": {"el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "por", "para", "con", "no", "antes", "cada", "ella", "a", "al"},
-    "pt": {"o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "é", "do", "da", "para", "com", "não", "antes", "cada", "ela", "às", "ao", "todas"},
-    "pl": {"i", "w", "z", "na", "do", "nie", "jest", "się", "to", "że", "ale", "jak", "po", "co", "przed", "każdego", "książkę", "o"},
-    "nl": {"de", "het", "een", "en", "van", "dat", "is", "niet", "op", "te", "met", "aan", "er", "maar", "voor", "elke", "zij", "leest", "om"},
-    "tr": {"ve", "bir", "bu", "da", "de", "için", "ile", "değil", "olarak", "çok", "daha", "ne", "her", "önce", "kitap", "okur"},
-    "vi": {"và", "của", "là", "không", "được", "trong", "những", "có", "người", "một", "cho", "với", "mỗi", "trước", "cô", "đọc"},
+    "de": {
+        "der",
+        "die",
+        "das",
+        "und",
+        "ist",
+        "nicht",
+        "mit",
+        "den",
+        "dem",
+        "des",
+        "ein",
+        "eine",
+        "zu",
+        "sich",
+        "auf",
+        "für",
+        "vor",
+        "wird",
+        "sie",
+        "um",
+        "im",
+        "am",
+        "einer",
+        "einem",
+    },
+    "fr": {
+        "le",
+        "la",
+        "les",
+        "de",
+        "des",
+        "du",
+        "et",
+        "est",
+        "une",
+        "un",
+        "dans",
+        "pour",
+        "pas",
+        "que",
+        "qui",
+        "avant",
+        "elle",
+        "chaque",
+        "à",
+        "au",
+        "aux",
+    },
+    "es": {
+        "el",
+        "la",
+        "los",
+        "las",
+        "de",
+        "que",
+        "y",
+        "en",
+        "un",
+        "una",
+        "es",
+        "por",
+        "para",
+        "con",
+        "no",
+        "antes",
+        "cada",
+        "ella",
+        "a",
+        "al",
+    },
+    "pt": {
+        "o",
+        "a",
+        "os",
+        "as",
+        "de",
+        "que",
+        "e",
+        "em",
+        "um",
+        "uma",
+        "é",
+        "do",
+        "da",
+        "para",
+        "com",
+        "não",
+        "antes",
+        "cada",
+        "ela",
+        "às",
+        "ao",
+        "todas",
+    },
+    "pl": {
+        "i",
+        "w",
+        "z",
+        "na",
+        "do",
+        "nie",
+        "jest",
+        "się",
+        "to",
+        "że",
+        "ale",
+        "jak",
+        "po",
+        "co",
+        "przed",
+        "każdego",
+        "książkę",
+        "o",
+    },
+    "nl": {
+        "de",
+        "het",
+        "een",
+        "en",
+        "van",
+        "dat",
+        "is",
+        "niet",
+        "op",
+        "te",
+        "met",
+        "aan",
+        "er",
+        "maar",
+        "voor",
+        "elke",
+        "zij",
+        "leest",
+        "om",
+    },
+    "tr": {
+        "ve",
+        "bir",
+        "bu",
+        "da",
+        "de",
+        "için",
+        "ile",
+        "değil",
+        "olarak",
+        "çok",
+        "daha",
+        "ne",
+        "her",
+        "önce",
+        "kitap",
+        "okur",
+    },
+    "vi": {
+        "và",
+        "của",
+        "là",
+        "không",
+        "được",
+        "trong",
+        "những",
+        "có",
+        "người",
+        "một",
+        "cho",
+        "với",
+        "mỗi",
+        "trước",
+        "cô",
+        "đọc",
+    },
 }
 
 
@@ -249,11 +409,7 @@ def _script_ratio(text: str, lang: str) -> float:
     total = sum(1 for ch in text if not ch.isspace())
     if total == 0:
         return 0.0
-    inside = sum(
-        1
-        for ch in text
-        if any(lo <= ord(ch) <= hi for lo, hi in ranges)
-    )
+    inside = sum(1 for ch in text if any(lo <= ord(ch) <= hi for lo, hi in ranges))
     return inside / total
 
 
@@ -287,7 +443,11 @@ def language_signal(text: str, lang: str) -> dict:
         if lang == "zh":
             if kana >= 0.05:
                 return {"state": "mismatch", "reason": "kana", "han": round(han, 3)}
-            state = "match" if han >= 0.25 else ("mismatch" if han < 0.05 else "undetermined")
+            state = (
+                "match"
+                if han >= 0.25
+                else ("mismatch" if han < 0.05 else "undetermined")
+            )
             return {"state": state, "han": round(han, 3)}
         if lang == "ja":
             if kana >= 0.05:
@@ -296,7 +456,11 @@ def language_signal(text: str, lang: str) -> dict:
                 return {"state": "undetermined", "kana": round(kana, 3)}
             return {"state": "mismatch", "reason": "no_script"}
         ratio = _script_ratio(body, lang)
-        state = "match" if ratio >= 0.25 else ("mismatch" if ratio < 0.05 else "undetermined")
+        state = (
+            "match"
+            if ratio >= 0.25
+            else ("mismatch" if ratio < 0.05 else "undetermined")
+        )
         return {"state": state, "script_ratio": round(ratio, 3)}
     words = re.findall(r"[^\W\d_]+", body.casefold())
     if not words:
@@ -304,8 +468,7 @@ def language_signal(text: str, lang: str) -> dict:
     latin = sum(
         1
         for ch in body
-        if "a" <= ch.casefold() <= "z"
-        or ch in "àâäçéèêëîïôöùûüñáíóúãõåæøœłżźćńś"
+        if "a" <= ch.casefold() <= "z" or ch in "àâäçéèêëîïôöùûüñáíóúãõåæøœłżźćńś"
     )
     if latin / max(1, len([c for c in body if not c.isspace()])) < 0.6:
         return {"state": "mismatch", "reason": "not_latin"}
@@ -395,7 +558,13 @@ def parse_tool_calls(text: str) -> list[dict]:
             calls.extend(_calls_from_payload(payload, "bare_json"))
     if not calls:
         return [
-            {"name": None, "args": None, "format": "none", "json_ok": False, "raw": body[:200]}
+            {
+                "name": None,
+                "args": None,
+                "format": "none",
+                "json_ok": False,
+                "raw": body[:200],
+            }
         ]
     return calls
 
@@ -476,7 +645,10 @@ def arg_triples(name: str, args: dict) -> set:
 def score_math(item: dict, completion: str) -> dict:
     expected = canonical_number(item["expected"]["answer"])
     got = canonical_number(last_number(completion))
-    return {"ok": got is not None and got == expected, "detail": {"answer": got, "expected": expected}}
+    return {
+        "ok": got is not None and got == expected,
+        "detail": {"answer": got, "expected": expected},
+    }
 
 
 def score_qa_numeric(item: dict, completion: str) -> dict:
@@ -484,7 +656,11 @@ def score_qa_numeric(item: dict, completion: str) -> dict:
     got = canonical_number(last_number(completion))
     return {
         "ok": got is not None and got == expected,
-        "detail": {"answer": got, "expected": expected, "lang": item["expected"].get("lang")},
+        "detail": {
+            "answer": got,
+            "expected": expected,
+            "lang": item["expected"].get("lang"),
+        },
     }
 
 
@@ -511,7 +687,9 @@ def score_qa_word(item: dict, completion: str) -> dict:
     variants = {normalize_word(v) for v in item["expected"]["answers"]}
     segment = final_segment(completion)
     words = normalize_word(segment).split()
-    tails = {" ".join(words[index:]) for index in range(max(0, len(words) - 3), len(words))}
+    tails = {
+        " ".join(words[index:]) for index in range(max(0, len(words) - 3), len(words))
+    }
     got = " ".join(words)
     return {
         "ok": bool(words) and bool((tails | {got}) & variants),
@@ -530,7 +708,9 @@ def score_chrf(item: dict, completion: str) -> dict:
     score = chrf(body, expected["reference"])
     signal = language_signal(body, expected["lang"])
     return {
-        "ok": bool(body) and score >= expected["min_chrf"] and signal["state"] != "mismatch",
+        "ok": bool(body)
+        and score >= expected["min_chrf"]
+        and signal["state"] != "mismatch",
         "detail": {
             "chrf": round(score, 4),
             "min_chrf": expected["min_chrf"],
@@ -547,7 +727,9 @@ def score_needle(item: dict, completion: str) -> dict:
     body = answer_text(completion)
     value = expected["value"]
     found = value.casefold() in body.casefold()
-    distractors = [d for d in expected.get("distractors", []) if d.casefold() in body.casefold()]
+    distractors = [
+        d for d in expected.get("distractors", []) if d.casefold() in body.casefold()
+    ]
     return {
         "ok": found,
         "detail": {
@@ -621,13 +803,19 @@ def score_agentic(item: dict, completion: str) -> dict:
         graded = calls[0]
     errors = validate_args(graded["args"], tools.get(graded["name"], {}))
     name_ok = graded["name"] == expected["name"]
-    args_ok = graded["args"] is not None and canon(graded["args"]) == canon(expected["args"])
+    args_ok = graded["args"] is not None and canon(graded["args"]) == canon(
+        expected["args"]
+    )
     expected_triples = arg_triples(expected["name"], expected["args"])
     actual_triples = arg_triples(graded["name"] or "", graded["args"] or {})
     matched = len(expected_triples & actual_triples)
     precision = matched / max(1, len(actual_triples))
     recall = matched / max(1, len(expected_triples))
-    f1 = 0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall)
+    f1 = (
+        0.0
+        if precision + recall == 0
+        else 2 * precision * recall / (precision + recall)
+    )
     return {
         "ok": bool(graded["json_ok"]) and name_ok and args_ok and not errors,
         "detail": {
@@ -651,11 +839,17 @@ def score_code(item: dict, completion: str) -> dict:
     if not code:
         return {"ok": False, "detail": {"status": "empty", "language": language}}
     if language == "python":
-        result = sandbox.run_python(code, expected["tests"], timeout=expected.get("timeout", 10.0))
+        result = sandbox.run_python(
+            code, expected["tests"], timeout=expected.get("timeout", 10.0)
+        )
     elif language == "c":
-        result = sandbox.run_c(code, expected["tests"], timeout=expected.get("timeout", 10.0))
+        result = sandbox.run_c(
+            code, expected["tests"], timeout=expected.get("timeout", 10.0)
+        )
     elif language == "typescript":
-        result = sandbox.run_typescript(code, expected["tests"], timeout=expected.get("timeout", 10.0))
+        result = sandbox.run_typescript(
+            code, expected["tests"], timeout=expected.get("timeout", 10.0)
+        )
     else:  # pragma: no cover - plan validation rejects this
         raise ValueError(f"unknown code language: {language}")
     detail = {

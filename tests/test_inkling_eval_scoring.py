@@ -25,16 +25,36 @@ def test_chrf_edges_and_partial_credit():
     assert scoring.chrf("", "") == 1.0
     assert scoring.chrf("abc", "") == 0.0
     assert scoring.chrf("ab", "ac") == pytest.approx(1 / 12, abs=1e-9)
-    assert 0 < scoring.chrf("The train leaves at seven.", "The train leaves at seven in the morning.") < 1
+    assert (
+        0
+        < scoring.chrf(
+            "The train leaves at seven.", "The train leaves at seven in the morning."
+        )
+        < 1
+    )
 
 
 def test_language_guard_rejects_the_wrong_language():
     english = "The train leaves at seven in the morning."
-    assert scoring.language_signal("The train leaves at seven in the morning.", "de")["state"] == "undetermined"
-    assert scoring.language_signal("Le train part à sept heures du matin.", "de")["state"] == "mismatch"
+    assert (
+        scoring.language_signal("The train leaves at seven in the morning.", "de")[
+            "state"
+        ]
+        == "undetermined"
+    )
+    assert (
+        scoring.language_signal("Le train part à sept heures du matin.", "de")["state"]
+        == "mismatch"
+    )
     assert scoring.language_signal("火车在早上七点出发。", "zh")["state"] == "match"
-    assert scoring.language_signal("火車は朝七時に出発します。", "zh")["state"] == "mismatch"
-    assert scoring.language_signal("Поезд отправляется в семь часов утра.", "ru")["state"] == "match"
+    assert (
+        scoring.language_signal("火車は朝七時に出発します。", "zh")["state"]
+        == "mismatch"
+    )
+    assert (
+        scoring.language_signal("Поезд отправляется в семь часов утра.", "ru")["state"]
+        == "match"
+    )
     assert scoring.language_signal(english, "ru")["state"] == "mismatch"
 
 
@@ -108,7 +128,7 @@ def test_tool_call_formats_and_schema():
         }
     }
     inkling = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Lisbon","unit":"celsius","days":2}}'
         "<|end_message|>"
     )
@@ -139,30 +159,30 @@ def test_tool_call_formats_and_schema():
     result = scoring.score_agentic(item, invalid_json)
     assert result["ok"] is False
     missing = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Lisbon","unit":"celsius"}}<|end_message|>'
     )
     result = scoring.score_agentic(item, missing)
     assert result["ok"] is False and result["detail"]["schema_ok"] is False
     extra = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Lisbon","unit":"celsius","days":2,"rain":true}}'
     )
     assert scoring.score_agentic(item, extra)["ok"] is False
     wrong_enum = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Lisbon","unit":"kelvin","days":2}}'
     )
     result = scoring.score_agentic(item, wrong_enum)
     assert result["ok"] is False and result["detail"]["name_ok"] is True
     wrong_name = (
-        '<|message_model|>lookup_customer<|content_invoke_tool_json|>'
+        "<|message_model|>lookup_customer<|content_invoke_tool_json|>"
         '{"name":"lookup_customer","args":{"location":"Lisbon","unit":"celsius","days":2}}'
     )
     result = scoring.score_agentic(item, wrong_name)
     assert result["ok"] is False and result["detail"]["name_ok"] is False
     partial = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Porto","unit":"celsius","days":2}}'
     )
     result = scoring.score_agentic(item, partial)
@@ -171,14 +191,24 @@ def test_tool_call_formats_and_schema():
 
 def test_tool_call_arguments_as_json_string_and_bare_object():
     tool = _tool("lookup_customer", {"email": {"type": "string"}}, ["email"])
-    item = {"expected": {"name": "lookup_customer", "args": {"email": "ada@example.com"}, "tools": [tool]}}
+    item = {
+        "expected": {
+            "name": "lookup_customer",
+            "args": {"email": "ada@example.com"},
+            "tools": [tool],
+        }
+    }
     hermes = (
         "<tool_call>"
-        + json.dumps({"name": "lookup_customer", "arguments": '{"email": "ada@example.com"}'})
+        + json.dumps(
+            {"name": "lookup_customer", "arguments": '{"email": "ada@example.com"}'}
+        )
         + "</tool_call>"
     )
     assert scoring.score_agentic(item, hermes)["ok"] is True
-    bare = 'Sure: {"name": "lookup_customer", "arguments": {"email": "ada@example.com"}}'
+    bare = (
+        'Sure: {"name": "lookup_customer", "arguments": {"email": "ada@example.com"}}'
+    )
     assert scoring.score_agentic(item, bare)["ok"] is True
 
 
@@ -194,13 +224,24 @@ def test_extract_code_prefers_the_entry_point_block():
 
 def test_gold_completions_score_ok_for_every_scorer():
     plan = tasks.build_plan(limit=2, max_model_len=32768)
-    extra = tasks.build_plan(categories=["long_context", "multilingual"], max_model_len=32768)
+    extra = tasks.build_plan(
+        categories=["long_context", "multilingual"], max_model_len=32768
+    )
     seen = set()
     for item in plan["items"] + extra["items"]:
         result = scoring.score(item, item["gold"])
         assert result["ok"], (item["id"], result["detail"])
         seen.add(item["scorer"])
-    assert {"agentic", "code", "chrf", "qa_numeric", "qa_word", "needle", "summarize", "math"} <= seen
+    assert {
+        "agentic",
+        "code",
+        "chrf",
+        "qa_numeric",
+        "qa_word",
+        "needle",
+        "summarize",
+        "math",
+    } <= seen
 
 
 def test_answer_text_uses_the_last_text_channel_not_the_thinking_preamble():
@@ -260,7 +301,7 @@ def test_fenced_code_ignores_inline_prose_mentions_and_truncated_blocks():
     text = (
         "Need exactly one ```python code block and nothing else."
         "```python\ndef add(a, b):\n    return a + b\n```\n"
-        "A cut-off second attempt:\n```python\ndef add(a, b):\n    \"\"\"unterminated"
+        'A cut-off second attempt:\n```python\ndef add(a, b):\n    """unterminated'
     )
     assert "return a + b" in scoring.extract_code(text, "add", "python")
 
@@ -284,12 +325,14 @@ def test_plain_chat_control_rejects_a_tool_call_and_a_missing_answer():
     result = scoring.score_agentic(item, good)
     assert result["ok"] is True and result["detail"]["control"] is True
     called = good + (
-        '<|message_model|>book_hotel<|content_invoke_tool_json|>'
+        "<|message_model|>book_hotel<|content_invoke_tool_json|>"
         '{"name":"book_hotel","args":{"city":"Osaka"}}<|end_message|>'
     )
     result = scoring.score_agentic(item, called)
     assert result["ok"] is False and result["detail"]["attempted_tool_call"] is True
-    missing = "<|message_model|><|content_text|>The reservation is confirmed.<|end_message|>"
+    missing = (
+        "<|message_model|><|content_text|>The reservation is confirmed.<|end_message|>"
+    )
     result = scoring.score_agentic(item, missing)
     assert result["ok"] is False and result["detail"]["missing"] == ["2026-12-03", "2"]
 

@@ -141,9 +141,7 @@ class Client:
             )
         reasoning = message.get("reasoning_content") or ""
         if reasoning and "<|content_thinking|>" not in content:
-            content = (
-                f"<|content_thinking|>{reasoning}<|end_message|>" + content
-            )
+            content = f"<|content_thinking|>{reasoning}<|end_message|>" + content
         return {
             "text": content,
             "finish_reason": choice.get("finish_reason"),

@@ -172,7 +172,8 @@ class Canvas:
         )
         index = {color: position for position, color in enumerate(colors)}
         raw = b"".join(
-            b"\x00" + bytes(index[bytes(row[x * 3 : x * 3 + 3])] for x in range(self.width))
+            b"\x00"
+            + bytes(index[bytes(row[x * 3 : x * 3 + 3])] for x in range(self.width))
             for row in self.rows
         )
 
@@ -481,7 +482,9 @@ COUNT_SPECS = [
 
 def _count_items() -> list[dict]:
     items = []
-    for index, (total, target_shape, target_color, other_shape) in enumerate(COUNT_SPECS):
+    for index, (total, target_shape, target_color, other_shape) in enumerate(
+        COUNT_SPECS
+    ):
         rng = random.Random(index)
         positions = [(70 + (i % 4) * 100, 70 + (i // 4) * 70) for i in range(total)]
         rng.shuffle(positions)
@@ -517,7 +520,11 @@ def _count_items() -> list[dict]:
             count = target_count
             expected = {"answer": str(count)}
             gold = str(count)
-            detail = {"kind": "count_color_shape", "shape": target_shape, "color": target_color}
+            detail = {
+                "kind": "count_color_shape",
+                "shape": target_shape,
+                "color": target_color,
+            }
         items.append(
             _image_item(
                 item_id=f"vision-count-{index:02d}",
@@ -599,8 +606,7 @@ def _table_items() -> list[dict]:
         value = row[value_index]
         if field == "CODE":
             prompt = (
-                f"What is the code of the row for {row[1]}? "
-                "Answer with the value only."
+                f"What is the code of the row for {row[1]}? Answer with the value only."
             )
         else:
             prompt = (
@@ -615,7 +621,9 @@ def _table_items() -> list[dict]:
                 png=canvas.png(),
                 score_name=score_name,
                 expected=(
-                    {"answers": [value]} if score_name == "qa_word" else {"answer": value}
+                    {"answers": [value]}
+                    if score_name == "qa_word"
+                    else {"answer": value}
                 ),
                 gold=value,
                 family="table",
@@ -651,10 +659,15 @@ def _control_items() -> list[dict]:
             f"{nights} nights; {guests} guests. No image is attached."
         )
         field, question = questions[index % len(questions)]
-        value = {"CITY": city, "DATE": check_in, "NIGHTS": nights, "GUESTS": guests}[field]
+        value = {"CITY": city, "DATE": check_in, "NIGHTS": nights, "GUESTS": guests}[
+            field
+        ]
         messages = [
             CONTROL_SYSTEM,
-            {"role": "user", "content": [{"type": "text", "text": note + " " + question}]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": note + " " + question}],
+            },
         ]
         items.append(
             {
@@ -664,15 +677,22 @@ def _control_items() -> list[dict]:
                 "scorer": "qa_word" if field in ("CITY", "DATE") else "qa_numeric",
                 "max_tokens": 768,
                 "prompt": json.dumps(messages, sort_keys=True, separators=(",", ":")),
-                "approx_prompt_tokens": tasks.estimate_tokens(note + " " + question) + 20,
+                "approx_prompt_tokens": tasks.estimate_tokens(note + " " + question)
+                + 20,
                 "messages": messages,
                 "transport": "chat",
                 "image_parts": 0,
                 "expected": (
-                    {"answers": [value]} if field in ("CITY", "DATE") else {"answer": value}
+                    {"answers": [value]}
+                    if field in ("CITY", "DATE")
+                    else {"answer": value}
                 ),
                 "gold": value,
-                "meta": {"family": "control", "synthetic": True, "field": field.lower()},
+                "meta": {
+                    "family": "control",
+                    "synthetic": True,
+                    "field": field.lower(),
+                },
             }
         )
     return items
@@ -681,7 +701,9 @@ def _control_items() -> list[dict]:
 # --------------------------------------------------------------------------- plan
 
 
-def build_plan(*, seed: int = 0, reasoning_effort: float = 0.0, max_model_len: int | None = None) -> dict:
+def build_plan(
+    *, seed: int = 0, reasoning_effort: float = 0.0, max_model_len: int | None = None
+) -> dict:
     """The 88-item vision set, with its own hash and chat transport."""
     items = (
         _ocr_items()
@@ -705,7 +727,9 @@ def build_plan(*, seed: int = 0, reasoning_effort: float = 0.0, max_model_len: i
             "vision": {
                 "items": len(items),
                 "image_items": sum(1 for item in items if item.get("image_parts")),
-                "text_controls": sum(1 for item in items if not item.get("image_parts")),
+                "text_controls": sum(
+                    1 for item in items if not item.get("image_parts")
+                ),
                 "families": {
                     "ocr": 24,
                     "charts": 20,

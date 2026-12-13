@@ -58,7 +58,9 @@ def write_answers(items, path: Path) -> int:
             if key in seen and seen[key] != item["gold"]:
                 raise ValueError(f"two different answers for prompt {key[:12]}")
             seen[key] = item["gold"]
-            handle.write(json.dumps({"prompt_sha256": key, "completion": item["gold"]}) + "\n")
+            handle.write(
+                json.dumps({"prompt_sha256": key, "completion": item["gold"]}) + "\n"
+            )
     return len(seen)
 
 
@@ -154,17 +156,24 @@ class _Handler(BaseHTTPRequestHandler):
                         }
                     ],
                     "usage": {
-                        "prompt_tokens": max(1, sum(
-                            len(part.get("text") or "") if isinstance(part, dict) else len(part)
-                            for message in messages
-                            for part in (
-                                message.get("content")
-                                if isinstance(message.get("content"), list)
-                                else [message.get("content") or ""]
+                        "prompt_tokens": max(
+                            1,
+                            sum(
+                                len(part.get("text") or "")
+                                if isinstance(part, dict)
+                                else len(part)
+                                for message in messages
+                                for part in (
+                                    message.get("content")
+                                    if isinstance(message.get("content"), list)
+                                    else [message.get("content") or ""]
+                                )
                             )
-                        ) // 4),
+                            // 4,
+                        ),
                         "completion_tokens": max(1, len(completion) // 4),
-                        "total_tokens": max(1, len(prompt) // 4) + max(1, len(completion) // 4),
+                        "total_tokens": max(1, len(prompt) // 4)
+                        + max(1, len(completion) // 4),
                     },
                 },
             )
@@ -192,7 +201,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "usage": {
                     "prompt_tokens": max(1, len(prompt) // 4),
                     "completion_tokens": max(1, len(completion) // 4),
-                    "total_tokens": max(1, len(prompt) // 4) + max(1, len(completion) // 4),
+                    "total_tokens": max(1, len(prompt) // 4)
+                    + max(1, len(completion) // 4),
                 },
             },
         )

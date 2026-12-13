@@ -61,13 +61,19 @@ def _probe_agentic(module) -> None:
             },
         },
     }
-    item = {"expected": {"name": "get_weather", "args": {"location": "Berlin"}, "tools": [tool]}}
+    item = {
+        "expected": {
+            "name": "get_weather",
+            "args": {"location": "Berlin"},
+            "tools": [tool],
+        }
+    }
     wrong = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Lisbon"}}<|end_message|>'
     )
     right = (
-        '<|message_model|>get_weather<|content_invoke_tool_json|>'
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
         '{"name":"get_weather","args":{"location":"Berlin"}}<|end_message|>'
     )
     assert module.score_agentic(item, wrong)["ok"] is False
@@ -101,11 +107,13 @@ def _probe_agentic_control(module) -> None:
     )
     assert module.score_agentic(item, good)["ok"] is True
     called = good + (
-        '<|message_model|>book_hotel<|content_invoke_tool_json|>'
+        "<|message_model|>book_hotel<|content_invoke_tool_json|>"
         '{"name":"book_hotel","args":{"city":"Osaka"}}<|end_message|>'
     )
     assert module.score_agentic(item, called)["ok"] is False
-    missing = "<|message_model|><|content_text|>The reservation is confirmed.<|end_message|>"
+    missing = (
+        "<|message_model|><|content_text|>The reservation is confirmed.<|end_message|>"
+    )
     assert module.score_agentic(item, missing)["ok"] is False
 
 
@@ -131,8 +139,13 @@ def _probe_chrf(module) -> None:
             "min_chrf": 0.2,
         }
     }
-    assert module.score_chrf(item, "The train leaves at seven in the morning.")["ok"] is False
-    assert module.score_chrf(item, "Der Zug fährt um sieben Uhr morgens ab.")["ok"] is True
+    assert (
+        module.score_chrf(item, "The train leaves at seven in the morning.")["ok"]
+        is False
+    )
+    assert (
+        module.score_chrf(item, "Der Zug fährt um sieben Uhr morgens ab.")["ok"] is True
+    )
 
 
 def _probe_required(module) -> None:
@@ -142,7 +155,10 @@ def _probe_required(module) -> None:
             "name": "get_weather",
             "parameters": {
                 "type": "object",
-                "properties": {"location": {"type": "string"}, "unit": {"type": "string"}},
+                "properties": {
+                    "location": {"type": "string"},
+                    "unit": {"type": "string"},
+                },
                 "required": ["location", "unit"],
             },
         },
@@ -194,15 +210,23 @@ def _probe_truncation_gate(module) -> None:
 
 def _probe_truncation_by_finish_reason(module) -> None:
     records = {
-        "agentic-0": {"category": "agentic", "status": "complete", "finish_reason": "length"}
+        "agentic-0": {
+            "category": "agentic",
+            "status": "complete",
+            "finish_reason": "length",
+        }
     }
     summary = module.truncation_summary(records, {"agentic": {"items": 1}})
     assert summary["by_category"]["agentic"]["truncated"] == 1, summary
 
 
 def _probe_python(module) -> None:
-    good = module.run_python("def add(a, b):\n    return a + b\n", "assert add(1, 2) == 3\nprint('OK')")
-    bad = module.run_python("def add(a, b):\n    return a - b\n", "assert add(1, 2) == 3\nprint('OK')")
+    good = module.run_python(
+        "def add(a, b):\n    return a + b\n", "assert add(1, 2) == 3\nprint('OK')"
+    )
+    bad = module.run_python(
+        "def add(a, b):\n    return a - b\n", "assert add(1, 2) == 3\nprint('OK')"
+    )
     assert good["status"] == "pass", good
     assert bad["status"] == "fail", bad
 
@@ -218,7 +242,7 @@ MUTANTS = [
     (
         "agentic_args_always_match",
         "scoring.py",
-        '    args_ok = graded["args"] is not None and canon(graded["args"]) == canon(expected["args"])',
+        '    args_ok = graded["args"] is not None and canon(graded["args"]) == canon(\n        expected["args"]\n    )',
         "    args_ok = True",
         _probe_agentic,
     ),
@@ -253,15 +277,15 @@ MUTANTS = [
     (
         "math_accepts_any_number",
         "scoring.py",
-        "    return {\"ok\": got is not None and got == expected, \"detail\": {\"answer\": got, \"expected\": expected}}",
-        "    return {\"ok\": got is not None, \"detail\": {\"answer\": got, \"expected\": expected}}",
+        '    return {\n        "ok": got is not None and got == expected,\n        "detail": {"answer": got, "expected": expected},\n    }',
+        '    return {\n        "ok": got is not None,\n        "detail": {"answer": got, "expected": expected},\n    }',
         _probe_math,
     ),
     (
         "chrf_ignores_floor",
         "scoring.py",
-        '        "ok": bool(body) and score >= expected["min_chrf"] and signal["state"] != "mismatch",',
-        '        "ok": bool(body) and score >= 0.0 and signal["state"] != "mismatch",',
+        '        "ok": bool(body)\n        and score >= expected["min_chrf"]\n        and signal["state"] != "mismatch",',
+        '        "ok": bool(body)\n        and score >= 0.0\n        and signal["state"] != "mismatch",',
         _probe_chrf,
     ),
     (
@@ -309,7 +333,7 @@ MUTANTS = [
     (
         "truncation_counts_only_status",
         "runner.py",
-        '            if record.get("status") == "truncated" or record.get("finish_reason") == "length":',
+        '            if (\n                record.get("status") == "truncated"\n                or record.get("finish_reason") == "length"\n            ):',
         '            if record.get("status") == "truncated":',
         _probe_truncation_by_finish_reason,
     ),
@@ -345,12 +369,16 @@ def run_mutants(verbose: bool = True) -> list[dict]:
             try:
                 probe(originals[source_file])
             except Exception as error:  # noqa: BLE001
-                raise SystemExit(f"{name}: the probe does not hold on the original: {error}")
+                raise SystemExit(
+                    f"{name}: the probe does not hold on the original: {error}"
+                ) from error
             module = _mutated(name, source_file, old, new, root)
             try:
                 probe(module)
             except Exception as error:  # noqa: BLE001 - a killed mutant is any probe failure
-                results.append({"name": name, "killed": True, "by": type(error).__name__})
+                results.append(
+                    {"name": name, "killed": True, "by": type(error).__name__}
+                )
                 if verbose:
                     print(f"killed   {name} ({type(error).__name__})")
             else:

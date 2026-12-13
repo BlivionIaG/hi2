@@ -31,11 +31,15 @@ CHECK_KEYS = (
 
 
 def _truncated(record: dict) -> bool:
-    return record.get("status") == "truncated" or record.get("finish_reason") == "length"
+    return (
+        record.get("status") == "truncated" or record.get("finish_reason") == "length"
+    )
 
 
 def _items(records: dict[str, dict]) -> dict[str, dict]:
-    return {item_id: record for item_id, record in records.items() if record.get("category")}
+    return {
+        item_id: record for item_id, record in records.items() if record.get("category")
+    }
 
 
 def _paired(ref: dict, cand: dict, key: str) -> dict[str, dict]:
@@ -56,10 +60,14 @@ def _paired(ref: dict, cand: dict, key: str) -> dict[str, dict]:
         values[name]["pairs"].append((bool(left_score["ok"]), bool(right_score["ok"])))
     for item_id in set(ref) - set(cand):
         name = ref[item_id].get(key) or "unknown"
-        values.setdefault(name, {"pairs": [], "ref_only": 0, "cand_only": 0})["ref_only"] += 1
+        values.setdefault(name, {"pairs": [], "ref_only": 0, "cand_only": 0})[
+            "ref_only"
+        ] += 1
     for item_id in set(cand) - set(ref):
         name = cand[item_id].get(key) or "unknown"
-        values.setdefault(name, {"pairs": [], "ref_only": 0, "cand_only": 0})["cand_only"] += 1
+        values.setdefault(name, {"pairs": [], "ref_only": 0, "cand_only": 0})[
+            "cand_only"
+        ] += 1
     return values
 
 
@@ -103,8 +111,12 @@ def _add_trunc_counts(entries: dict, ref: dict, cand: dict) -> None:
         right_trunc = right.get("truncated") or 0
         entry["truncated_ref"] = left_trunc
         entry["truncated_cand"] = right_trunc
-        entry["truncated_rate_ref"] = round(left_trunc / left_items, 4) if left_items else 0.0
-        entry["truncated_rate_cand"] = round(right_trunc / right_items, 4) if right_items else 0.0
+        entry["truncated_rate_ref"] = (
+            round(left_trunc / left_items, 4) if left_items else 0.0
+        )
+        entry["truncated_rate_cand"] = (
+            round(right_trunc / right_items, 4) if right_items else 0.0
+        )
 
 
 def _planned(meta: dict | None) -> int | None:
@@ -148,10 +160,14 @@ def compare(
             mismatched.append(key)
     ref_planned, cand_planned = _planned(ref_meta), _planned(cand_meta)
     ref_complete = sum(
-        1 for record in ref.values() if record.get("status") == "complete" and not _truncated(record)
+        1
+        for record in ref.values()
+        if record.get("status") == "complete" and not _truncated(record)
     )
     cand_complete = sum(
-        1 for record in cand.values() if record.get("status") == "complete" and not _truncated(record)
+        1
+        for record in cand.values()
+        if record.get("status") == "complete" and not _truncated(record)
     )
     ref_truncated = sum(1 for record in ref.values() if _truncated(record))
     cand_truncated = sum(1 for record in cand.values() if _truncated(record))
@@ -174,16 +190,20 @@ def compare(
     )
     categories = _summarize(ref, cand, "category", reps=reps)
     tasks = _summarize(ref, cand, "subcategory", reps=reps)
-    _add_trunc_counts(categories, _trunc_counts(ref, "category"), _trunc_counts(cand, "category"))
-    _add_trunc_counts(tasks, _trunc_counts(ref, "subcategory"), _trunc_counts(cand, "subcategory"))
+    _add_trunc_counts(
+        categories, _trunc_counts(ref, "category"), _trunc_counts(cand, "category")
+    )
+    _add_trunc_counts(
+        tasks, _trunc_counts(ref, "subcategory"), _trunc_counts(cand, "subcategory")
+    )
     truncation = {
         "gate": runner.TRUNCATION_GATE,
         "ref": truncation_summary(ref, (ref_meta or {}).get("plan_counts")),
         "cand": truncation_summary(cand, (cand_meta or {}).get("plan_counts")),
     }
-    truncation["failed"] = [f"ref:{category}" for category in truncation["ref"]["failed"]] + [
-        f"cand:{category}" for category in truncation["cand"]["failed"]
-    ]
+    truncation["failed"] = [
+        f"ref:{category}" for category in truncation["ref"]["failed"]
+    ] + [f"cand:{category}" for category in truncation["cand"]["failed"]]
     truncation["unreliable"] = bool(truncation["failed"])
     status = (
         "mismatched"
@@ -303,7 +323,13 @@ def markdown(report: dict) -> str:
             f"{_pct(entry['ref_acc'])} | {_pct(entry['cand_acc'])} | "
             f"{_delta(entry['delta'])} | {ci} | {entry['mcnemar_p']} | {mdd} |"
         )
-    lines += ["", "## Tasks", "", "| task | n | trunc r/c | ref % | cand % | delta pp | flips (r/c) |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines += [
+        "",
+        "## Tasks",
+        "",
+        "| task | n | trunc r/c | ref % | cand % | delta pp | flips (r/c) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
     for name, entry in report["tasks"].items():
         lines.append(
             f"| {name} | {entry['n']} | {entry.get('truncated_ref', 0)}/{entry.get('truncated_cand', 0)} | "
@@ -318,7 +344,10 @@ def markdown(report: dict) -> str:
             f"max |delta| {_pct(floor['max_abs_delta'])} pp, {floor['total_flips']} flips",
         ]
     else:
-        lines += ["", "determinism floor: not requested (pass --floor with a second stock run)"]
+        lines += [
+            "",
+            "determinism floor: not requested (pass --floor with a second stock run)",
+        ]
     if report["status"] == "truncated":
         lines += [
             "",
@@ -327,7 +356,10 @@ def markdown(report: dict) -> str:
             "interpreting any delta or flip.",
         ]
     elif report["status"] != "complete":
-        lines += ["", f"incomplete or mismatched: {json.dumps(report['checks'], sort_keys=True)[:600]}"]
+        lines += [
+            "",
+            f"incomplete or mismatched: {json.dumps(report['checks'], sort_keys=True)[:600]}",
+        ]
     return "\n".join(lines) + "\n"
 
 

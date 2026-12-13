@@ -76,8 +76,7 @@ def effort_message(value) -> str:
     """The template's implicit system turn that selects reasoning effort."""
     num = _effort(value)
     return (
-        f"{ROLE_TOKEN['system']}{TEXT}Thinking effort level: "
-        f"{_effort_number(num)}{END}"
+        f"{ROLE_TOKEN['system']}{TEXT}Thinking effort level: {_effort_number(num)}{END}"
     )
 
 
@@ -155,7 +154,10 @@ def render(messages, tools=None, reasoning_effort=0.0) -> str:
         content = message.get("content")
         has_calls = bool(message.get("tool_calls"))
         if isinstance(content, str) and (
-            content or not (role == "assistant" and (has_calls or message.get("reasoning_content")))
+            content
+            or not (
+                role == "assistant" and (has_calls or message.get("reasoning_content"))
+            )
         ):
             out.append(f"{header}{TEXT}{content}{END}")
         elif content:
@@ -173,7 +175,9 @@ def render(messages, tools=None, reasoning_effort=0.0) -> str:
                 elif part.get("type") in ("audio", "input_audio", "audio_url"):
                     raise ValueError("Inkling 2 does not accept audio input")
                 else:
-                    raise ValueError(f"unsupported content part type: {part.get('type')}")
+                    raise ValueError(
+                        f"unsupported content part type: {part.get('type')}"
+                    )
         if role == "assistant" and has_calls:
             for call in message["tool_calls"]:
                 out.append(_call_block(call))

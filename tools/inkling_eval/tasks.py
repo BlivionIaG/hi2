@@ -50,7 +50,11 @@ BUDGETS = {
 
 
 def budget_for(category: str, subcategory: str) -> int:
-    return BUDGETS.get((category, subcategory), BUDGETS.get((category, "*"), MAX_TOKENS))
+    return BUDGETS.get(
+        (category, subcategory), BUDGETS.get((category, "*"), MAX_TOKENS)
+    )
+
+
 TEMPLATE_ID = "inkling2-mini chat_template.jinja transcription v1"
 SYSTEM = {
     "role": "system",
@@ -173,9 +177,40 @@ TOOLS = {
     ),
 }
 
-CITIES = ["Lisbon", "Berlin", "Osaka", "Toronto", "Nairobi", "Lima", "Helsinki", "Auckland", "Prague", "Seoul"]
-PEOPLE = ["Ada", "Bruno", "Chen", "Dara", "Elif", "Farid", "Greta", "Hugo", "Ines", "Jonas"]
-PROJECTS = ["Falcon", "Harbor", "Lantern", "Meadow", "Glacier", "Orchard", "Beacon", "Canyon"]
+CITIES = [
+    "Lisbon",
+    "Berlin",
+    "Osaka",
+    "Toronto",
+    "Nairobi",
+    "Lima",
+    "Helsinki",
+    "Auckland",
+    "Prague",
+    "Seoul",
+]
+PEOPLE = [
+    "Ada",
+    "Bruno",
+    "Chen",
+    "Dara",
+    "Elif",
+    "Farid",
+    "Greta",
+    "Hugo",
+    "Ines",
+    "Jonas",
+]
+PROJECTS = [
+    "Falcon",
+    "Harbor",
+    "Lantern",
+    "Meadow",
+    "Glacier",
+    "Orchard",
+    "Beacon",
+    "Canyon",
+]
 CURRENCIES = ["USD", "EUR", "GBP"]
 DATES = ["2026-12-03", "2026-12-10", "2026-12-17", "2027-01-07", "2027-01-14"]
 
@@ -189,7 +224,11 @@ def _assistant_call(name: str, args: dict) -> dict:
         "role": "assistant",
         "content": "",
         "tool_calls": [
-            {"id": "call_1", "type": "function", "function": {"name": name, "arguments": args}}
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }
         ],
     }
 
@@ -206,15 +245,24 @@ def _weather(k):
     city, other = CITIES[k % 10], CITIES[(k + 3) % 10]
     days, unit = k + 2, ("fahrenheit" if k % 2 else "celsius")
     prior = [
-        {"role": "user", "content": f"What is the weather in {other} for the next 2 days in celsius?"},
-        _assistant_call("get_weather", {"location": other, "unit": "celsius", "days": 2}),
+        {
+            "role": "user",
+            "content": f"What is the weather in {other} for the next 2 days in celsius?",
+        },
+        _assistant_call(
+            "get_weather", {"location": other, "unit": "celsius", "days": 2}
+        ),
         _tool_result("get_weather", "8 degrees celsius, light rain"),
     ]
     final = f"Now check {city} for the next {days} days in {unit}."
-    return ["get_weather", "search_flights", "lookup_customer"], _conversation(final, prior), {
-        "name": "get_weather",
-        "args": {"location": city, "unit": unit, "days": days},
-    }
+    return (
+        ["get_weather", "search_flights", "lookup_customer"],
+        _conversation(final, prior),
+        {
+            "name": "get_weather",
+            "args": {"location": city, "unit": unit, "days": days},
+        },
+    )
 
 
 def _flights(k):
@@ -222,30 +270,67 @@ def _flights(k):
     day = DATES[k % len(DATES)]
     passengers = 1 + (k % 4)
     prior = [
-        {"role": "user", "content": f"Find flights from {destination} to {origin} on {day}."},
-        _assistant_call("search_flights", {"origin": destination, "destination": origin, "date": day, "passengers": 1}),
+        {
+            "role": "user",
+            "content": f"Find flights from {destination} to {origin} on {day}.",
+        },
+        _assistant_call(
+            "search_flights",
+            {
+                "origin": destination,
+                "destination": origin,
+                "date": day,
+                "passengers": 1,
+            },
+        ),
         _tool_result("search_flights", "2 results: 06:15 and 18:40"),
     ]
     final = f"Book the search in reverse: from {origin} to {destination} on {DATES[(k + 1) % len(DATES)]} for {passengers} passengers."
-    return ["search_flights", "get_weather", "book_hotel"], _conversation(final, prior), {
-        "name": "search_flights",
-        "args": {"origin": origin, "destination": destination, "date": DATES[(k + 1) % len(DATES)], "passengers": passengers},
-    }
+    return (
+        ["search_flights", "get_weather", "book_hotel"],
+        _conversation(final, prior),
+        {
+            "name": "search_flights",
+            "args": {
+                "origin": origin,
+                "destination": destination,
+                "date": DATES[(k + 1) % len(DATES)],
+                "passengers": passengers,
+            },
+        },
+    )
 
 
 def _hotel(k):
     city, other = CITIES[(k + 2) % 10], CITIES[k % 10]
     check_in, nights, guests = DATES[k % len(DATES)], 2 + (k % 4), 1 + (k % 3)
     prior = [
-        {"role": "user", "content": f"Book a hotel in {other} for {nights} nights starting {check_in}."},
-        _assistant_call("book_hotel", {"city": other, "check_in": check_in, "nights": nights, "guests": 2}),
-        _tool_result("book_hotel", f"Booked in {other}: check-in {check_in}, {nights} nights."),
+        {
+            "role": "user",
+            "content": f"Book a hotel in {other} for {nights} nights starting {check_in}.",
+        },
+        _assistant_call(
+            "book_hotel",
+            {"city": other, "check_in": check_in, "nights": nights, "guests": 2},
+        ),
+        _tool_result(
+            "book_hotel", f"Booked in {other}: check-in {check_in}, {nights} nights."
+        ),
     ]
     final = f"Book a hotel in {city} for the same check-in date and the same number of nights as that reservation, for {guests} guests."
-    return ["book_hotel", "search_flights", "send_email"], _conversation(final, prior), {
-        "name": "book_hotel",
-        "args": {"city": city, "check_in": check_in, "nights": nights, "guests": guests},
-    }
+    return (
+        ["book_hotel", "search_flights", "send_email"],
+        _conversation(final, prior),
+        {
+            "name": "book_hotel",
+            "args": {
+                "city": city,
+                "check_in": check_in,
+                "nights": nights,
+                "guests": guests,
+            },
+        },
+    )
 
 
 def _email_after_lookup(k):
@@ -254,14 +339,21 @@ def _email_after_lookup(k):
     prior = [
         {"role": "user", "content": f"Look up the customer {address}."},
         _assistant_call("lookup_customer", {"email": address}),
-        _tool_result("lookup_customer", json.dumps({"customer_id": cid, "email": address, "name": person})),
+        _tool_result(
+            "lookup_customer",
+            json.dumps({"customer_id": cid, "email": address, "name": person}),
+        ),
     ]
     subject, body = f"Invoice {cid}", f"Your invoice {cid} is ready."
     final = f'Send an email to the customer you just looked up with subject "{subject}" and body "{body}"'
-    return ["lookup_customer", "send_email", "create_invoice"], _conversation(final, prior), {
-        "name": "send_email",
-        "args": {"to": address, "subject": subject, "body": body},
-    }
+    return (
+        ["lookup_customer", "send_email", "create_invoice"],
+        _conversation(final, prior),
+        {
+            "name": "send_email",
+            "args": {"to": address, "subject": subject, "body": body},
+        },
+    )
 
 
 def _invoice_after_lookup(k):
@@ -272,13 +364,24 @@ def _invoice_after_lookup(k):
     prior = [
         {"role": "user", "content": f"Look up {address}."},
         _assistant_call("lookup_customer", {"email": address}),
-        _tool_result("lookup_customer", json.dumps({"customer_id": cid, "email": address})),
+        _tool_result(
+            "lookup_customer", json.dumps({"customer_id": cid, "email": address})
+        ),
     ]
     final = f"Create an invoice for that customer for {amount} cents in {currency}, due {due}."
-    return ["lookup_customer", "create_invoice", "send_email"], _conversation(final, prior), {
-        "name": "create_invoice",
-        "args": {"customer_id": cid, "amount_cents": amount, "currency": currency, "due_date": due},
-    }
+    return (
+        ["lookup_customer", "create_invoice", "send_email"],
+        _conversation(final, prior),
+        {
+            "name": "create_invoice",
+            "args": {
+                "customer_id": cid,
+                "amount_cents": amount,
+                "currency": currency,
+                "due_date": due,
+            },
+        },
+    )
 
 
 def _meeting_from_result(k):
@@ -290,41 +393,71 @@ def _meeting_from_result(k):
         _assistant_call("lookup_customer", {"email": participants[0]}),
         _tool_result("lookup_customer", "Account team: " + ", ".join(participants)),
     ]
-    final = f"Schedule a 45-minute meeting with those three participants starting {start}."
-    return ["lookup_customer", "schedule_meeting", "send_email"], _conversation(final, prior), {
-        "name": "schedule_meeting",
-        "args": {"participants": participants, "start_iso": start, "duration_minutes": 45},
-    }
+    final = (
+        f"Schedule a 45-minute meeting with those three participants starting {start}."
+    )
+    return (
+        ["lookup_customer", "schedule_meeting", "send_email"],
+        _conversation(final, prior),
+        {
+            "name": "schedule_meeting",
+            "args": {
+                "participants": participants,
+                "start_iso": start,
+                "duration_minutes": 45,
+            },
+        },
+    )
 
 
 def _currency_chain(k):
     amount = 100 + 50 * k
     prior = [
         {"role": "user", "content": "Convert 100 USD to EUR."},
-        _assistant_call("convert_currency", {"amount": 100, "from_currency": "USD", "to_currency": "EUR"}),
+        _assistant_call(
+            "convert_currency",
+            {"amount": 100, "from_currency": "USD", "to_currency": "EUR"},
+        ),
         _tool_result("convert_currency", "92.50 EUR"),
     ]
     final = f"Now convert {amount} USD to EUR."
-    return ["convert_currency", "create_invoice", "get_weather"], _conversation(final, prior), {
-        "name": "convert_currency",
-        "args": {"amount": amount, "from_currency": "USD", "to_currency": "EUR"},
-    }
+    return (
+        ["convert_currency", "create_invoice", "get_weather"],
+        _conversation(final, prior),
+        {
+            "name": "convert_currency",
+            "args": {"amount": amount, "from_currency": "USD", "to_currency": "EUR"},
+        },
+    )
 
 
 def _distractor(k):
-    city, person = CITIES[(k + 5) % 10], PEOPLE[(k + 2) % 10]
+    city, _person = CITIES[(k + 5) % 10], PEOPLE[(k + 2) % 10]
     cid, amount = f"C-{3000 + k}", 1200 + 100 * k
     due = DATES[(k + 3) % len(DATES)]
     prior = [
         {"role": "user", "content": f"What is the weather in {city}?"},
-        _assistant_call("get_weather", {"location": city, "unit": "celsius", "days": 1}),
+        _assistant_call(
+            "get_weather", {"location": city, "unit": "celsius", "days": 1}
+        ),
         _tool_result("get_weather", "11 degrees celsius, clear"),
     ]
-    final = f"Create an invoice for customer {cid} for {amount} cents in GBP, due {due}."
-    return ["get_weather", "create_invoice", "search_flights", "book_hotel"], _conversation(final, prior), {
-        "name": "create_invoice",
-        "args": {"customer_id": cid, "amount_cents": amount, "currency": "GBP", "due_date": due},
-    }
+    final = (
+        f"Create an invoice for customer {cid} for {amount} cents in GBP, due {due}."
+    )
+    return (
+        ["get_weather", "create_invoice", "search_flights", "book_hotel"],
+        _conversation(final, prior),
+        {
+            "name": "create_invoice",
+            "args": {
+                "customer_id": cid,
+                "amount_cents": amount,
+                "currency": "GBP",
+                "due_date": due,
+            },
+        },
+    )
 
 
 def _retry_after_error(k):
@@ -336,10 +469,14 @@ def _retry_after_error(k):
         _tool_result("lookup_customer", "No customer found."),
     ]
     final = f"The address had a typo. Look it up again with {good}."
-    return ["lookup_customer", "send_email", "create_invoice"], _conversation(final, prior), {
-        "name": "lookup_customer",
-        "args": {"email": good},
-    }
+    return (
+        ["lookup_customer", "send_email", "create_invoice"],
+        _conversation(final, prior),
+        {
+            "name": "lookup_customer",
+            "args": {"email": good},
+        },
+    )
 
 
 def _date_shift(k):
@@ -347,30 +484,57 @@ def _date_shift(k):
     participants = [_email(person) for person in people]
     start = date(2026, 12, 3) + timedelta(days=k)
     prior = [
-        {"role": "user", "content": f"Schedule a 30-minute meeting with {participants[0]} and {participants[1]} on {start.isoformat()} at 10:00."},
-        _assistant_call("schedule_meeting", {"participants": participants, "start_iso": f"{start.isoformat()}T10:00", "duration_minutes": 30}),
+        {
+            "role": "user",
+            "content": f"Schedule a 30-minute meeting with {participants[0]} and {participants[1]} on {start.isoformat()} at 10:00.",
+        },
+        _assistant_call(
+            "schedule_meeting",
+            {
+                "participants": participants,
+                "start_iso": f"{start.isoformat()}T10:00",
+                "duration_minutes": 30,
+            },
+        ),
         _tool_result("schedule_meeting", "Scheduled."),
     ]
     final = "Move that meeting exactly one week later, keeping the same participants and duration."
     shifted = start + timedelta(days=7)
-    return ["schedule_meeting", "lookup_customer", "send_email"], _conversation(final, prior), {
-        "name": "schedule_meeting",
-        "args": {"participants": participants, "start_iso": f"{shifted.isoformat()}T10:00", "duration_minutes": 30},
-    }
+    return (
+        ["schedule_meeting", "lookup_customer", "send_email"],
+        _conversation(final, prior),
+        {
+            "name": "schedule_meeting",
+            "args": {
+                "participants": participants,
+                "start_iso": f"{shifted.isoformat()}T10:00",
+                "duration_minutes": 30,
+            },
+        },
+    )
 
 
 def _unit_change(k):
     city, days = CITIES[(k + 6) % 10], 2 + (k % 5)
     prior = [
-        {"role": "user", "content": f"What is the weather in {city} for the next {days} days in celsius?"},
-        _assistant_call("get_weather", {"location": city, "unit": "celsius", "days": days}),
+        {
+            "role": "user",
+            "content": f"What is the weather in {city} for the next {days} days in celsius?",
+        },
+        _assistant_call(
+            "get_weather", {"location": city, "unit": "celsius", "days": days}
+        ),
         _tool_result("get_weather", "9 degrees celsius on average"),
     ]
     final = "Same place and the same number of days, but give it in fahrenheit."
-    return ["get_weather", "convert_currency", "search_flights"], _conversation(final, prior), {
-        "name": "get_weather",
-        "args": {"location": city, "unit": "fahrenheit", "days": days},
-    }
+    return (
+        ["get_weather", "convert_currency", "search_flights"],
+        _conversation(final, prior),
+        {
+            "name": "get_weather",
+            "args": {"location": city, "unit": "fahrenheit", "days": days},
+        },
+    )
 
 
 def _two_prior_calls(k):
@@ -379,18 +543,27 @@ def _two_prior_calls(k):
     prior = [
         {"role": "user", "content": f"Look up {address}."},
         _assistant_call("lookup_customer", {"email": address}),
-        _tool_result("lookup_customer", json.dumps({"customer_id": cid, "email": address})),
+        _tool_result(
+            "lookup_customer", json.dumps({"customer_id": cid, "email": address})
+        ),
         {"role": "user", "content": "Convert 100 USD to GBP."},
-        _assistant_call("convert_currency", {"amount": 100, "from_currency": "USD", "to_currency": "GBP"}),
+        _assistant_call(
+            "convert_currency",
+            {"amount": 100, "from_currency": "USD", "to_currency": "GBP"},
+        ),
         _tool_result("convert_currency", "78.00 GBP"),
     ]
     subject = f"Transfer {cid}"
     body = f"Converted 100 USD to 78 GBP for {cid}."
     final = f'Send an email to {address} with subject "{subject}" and body "{body}"'
-    return ["lookup_customer", "convert_currency", "send_email"], _conversation(final, prior), {
-        "name": "send_email",
-        "args": {"to": address, "subject": subject, "body": body},
-    }
+    return (
+        ["lookup_customer", "convert_currency", "send_email"],
+        _conversation(final, prior),
+        {
+            "name": "send_email",
+            "args": {"to": address, "subject": subject, "body": body},
+        },
+    )
 
 
 SCENARIOS = (
@@ -416,7 +589,9 @@ def _agentic_items(reasoning_effort: float) -> list[dict]:
         variant = index // len(SCENARIOS)
         tool_names, messages, expected = scenario(variant)
         tools = [TOOLS[name] for name in tool_names]
-        prompt = chat_template.render(messages, tools=tools, reasoning_effort=reasoning_effort)
+        prompt = chat_template.render(
+            messages, tools=tools, reasoning_effort=reasoning_effort
+        )
         gold_args = json.dumps(expected["args"], sort_keys=True, separators=(",", ":"))
         gold = (
             f"<|message_model|>{expected['name']}<|content_invoke_tool_json|>"
@@ -431,7 +606,11 @@ def _agentic_items(reasoning_effort: float) -> list[dict]:
                 "scorer": "agentic",
                 "max_tokens": budget_for("agentic", scenario.__name__.lstrip("_")),
                 "prompt": prompt,
-                "expected": {"name": expected["name"], "args": expected["args"], "tools": tools},
+                "expected": {
+                    "name": expected["name"],
+                    "args": expected["args"],
+                    "tools": tools,
+                },
                 "gold": gold,
                 "meta": {"turn": scenario.__name__.lstrip("_")},
             }
@@ -459,15 +638,23 @@ def _code_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "python_humaneval",
                 "scorer": "code",
                 "max_tokens": budget_for("code", "python_humaneval"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {
                     "language": "python",
                     "entry": entry,
                     "tests": tests,
                     "source": f"openai/openai_humaneval:{row['task_id']}",
                 },
-                "gold": "```python\n" + row["prompt"] + row["canonical_solution"] + "\n```",
-                "meta": {"source": "openai/openai_humaneval", "task_id": row["task_id"]},
+                "gold": "```python\n"
+                + row["prompt"]
+                + row["canonical_solution"]
+                + "\n```",
+                "meta": {
+                    "source": "openai/openai_humaneval",
+                    "task_id": row["task_id"],
+                },
             }
         )
     for row in load_jsonl("mbpp.jsonl"):
@@ -486,7 +673,9 @@ def _code_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "python_mbpp",
                 "scorer": "code",
                 "max_tokens": budget_for("code", "python_mbpp"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {
                     "language": "python",
                     "entry": row["entry_point"],
@@ -494,7 +683,10 @@ def _code_items(reasoning_effort: float) -> list[dict]:
                     "source": f"google-research-datasets/mbpp:{row['task_id']}",
                 },
                 "gold": "```python\n" + row["code"] + "\n```",
-                "meta": {"source": "google-research-datasets/mbpp", "task_id": row["task_id"]},
+                "meta": {
+                    "source": "google-research-datasets/mbpp",
+                    "task_id": row["task_id"],
+                },
             }
         )
     for row in load_jsonl("c_code.jsonl"):
@@ -510,7 +702,9 @@ def _code_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "c",
                 "scorer": "code",
                 "max_tokens": budget_for("code", "c"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {
                     "language": "c",
                     "entry": row["id"],
@@ -535,7 +729,9 @@ def _code_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "typescript",
                 "scorer": "code",
                 "max_tokens": budget_for("code", "typescript"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {
                     "language": "typescript",
                     "entry": row["id"],
@@ -568,7 +764,9 @@ def _multilingual_items(reasoning_effort: float) -> list[dict]:
                     "subcategory": "translation",
                     "scorer": "chrf",
                     "max_tokens": budget_for("multilingual", "translation"),
-                    "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                    "prompt": chat_template.user_prompt(
+                        prompt, reasoning_effort=reasoning_effort
+                    ),
                     "expected": {"reference": reference, "lang": lang, "min_chrf": 0.2},
                     "gold": reference,
                     "meta": {"lang": lang, "language": name, "source": "authored"},
@@ -585,7 +783,9 @@ def _multilingual_items(reasoning_effort: float) -> list[dict]:
                         "subcategory": "qa_numeric",
                         "scorer": "qa_numeric",
                         "max_tokens": budget_for("multilingual", "qa_numeric"),
-                        "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                        "prompt": chat_template.user_prompt(
+                            prompt, reasoning_effort=reasoning_effort
+                        ),
                         "expected": {"answer": spec["answer"], "lang": lang},
                         "gold": spec["answer"],
                         "meta": {"lang": lang, "language": name, "source": "authored"},
@@ -600,7 +800,9 @@ def _multilingual_items(reasoning_effort: float) -> list[dict]:
                         "subcategory": "qa_word",
                         "scorer": "qa_word",
                         "max_tokens": budget_for("multilingual", "qa_word"),
-                        "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                        "prompt": chat_template.user_prompt(
+                            prompt, reasoning_effort=reasoning_effort
+                        ),
                         "expected": {"answers": answers, "lang": lang},
                         "gold": answers[0],
                         "meta": {"lang": lang, "language": name, "source": "authored"},
@@ -632,9 +834,7 @@ def _take_pieces(corpus: str, pieces: int) -> str:
     text = corpus
     while estimate_tokens(text) < pieces:
         text = text + "\n\n" + corpus
-    count = 0
-    for match in PIECE.finditer(text):
-        count += 1
+    for count, match in enumerate(PIECE.finditer(text), 1):
         if count >= pieces:
             return text[: match.end()]
     return text
@@ -668,9 +868,7 @@ def _long_context_items(contexts, seed: int, reasoning_effort: float) -> list[di
             project = PROJECTS[int(position * 100) % len(PROJECTS)]
             value, sentence = _needle(rng, project)
             document = _insert_at(haystack_base, position, sentence)
-            question = (
-                f"What is the access code for project {project}? Answer with the code only."
-            )
+            question = f"What is the access code for project {project}? Answer with the code only."
             prompt = (
                 "Read the document below and answer the question at the end.\n\n"
                 f"<document>\n{document}\n</document>\n\n{question}"
@@ -682,10 +880,16 @@ def _long_context_items(contexts, seed: int, reasoning_effort: float) -> list[di
                     "subcategory": "single_needle",
                     "scorer": "needle",
                     "max_tokens": budget_for("long_context", "single_needle"),
-                    "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                    "prompt": chat_template.user_prompt(
+                        prompt, reasoning_effort=reasoning_effort
+                    ),
                     "expected": {"value": value, "distractors": []},
                     "gold": value,
-                    "meta": {"length": length, "position": position, "haystack_sha256": corpus_hash},
+                    "meta": {
+                        "length": length,
+                        "position": position,
+                        "haystack_sha256": corpus_hash,
+                    },
                 }
             )
         for position in (0.15, 0.5, 0.85):
@@ -693,21 +897,26 @@ def _long_context_items(contexts, seed: int, reasoning_effort: float) -> list[di
             pairs = []
             sentinel = set()
             while len(pairs) < 4:
-                project = PROJECTS[(len(pairs) * 3 + int(position * 10)) % len(PROJECTS)]
+                project = PROJECTS[
+                    (len(pairs) * 3 + int(position * 10)) % len(PROJECTS)
+                ]
                 value, sentence = _needle(rng, project)
                 if value in sentinel or project in [p for p, _, _ in pairs]:
                     continue
                 sentinel.add(value)
                 pairs.append((project, value, sentence))
             document = haystack_base
-            offsets = (position - 0.15, position - 0.05, position + 0.05, position + 0.15)
+            offsets = (
+                position - 0.15,
+                position - 0.05,
+                position + 0.05,
+                position + 0.15,
+            )
             for pair, offset in sorted(zip(pairs, offsets), key=lambda item: -item[1]):
                 document = _insert_at(document, min(0.95, max(0.02, offset)), pair[2])
             asked_project, asked_value = pairs[0][0], pairs[0][1]
             distractors = [value for _, value, _ in pairs[1:]]
-            question = (
-                f"What is the access code for project {asked_project}? Answer with the code only."
-            )
+            question = f"What is the access code for project {asked_project}? Answer with the code only."
             prompt = (
                 "Read the document below and answer the question at the end.\n\n"
                 f"<document>\n{document}\n</document>\n\n{question}"
@@ -719,10 +928,16 @@ def _long_context_items(contexts, seed: int, reasoning_effort: float) -> list[di
                     "subcategory": "multi_needle",
                     "scorer": "needle",
                     "max_tokens": budget_for("long_context", "multi_needle"),
-                    "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                    "prompt": chat_template.user_prompt(
+                        prompt, reasoning_effort=reasoning_effort
+                    ),
                     "expected": {"value": asked_value, "distractors": distractors},
                     "gold": asked_value,
-                    "meta": {"length": length, "position": position, "haystack_sha256": corpus_hash},
+                    "meta": {
+                        "length": length,
+                        "position": position,
+                        "haystack_sha256": corpus_hash,
+                    },
                 }
             )
         memo = (
@@ -744,13 +959,19 @@ def _long_context_items(contexts, seed: int, reasoning_effort: float) -> list[di
                 "subcategory": "summarize_then_answer",
                 "scorer": "summarize",
                 "max_tokens": budget_for("long_context", "summarize_then_answer"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {"answer": "Team Cedar", "summary_max_words": 60},
                 "gold": (
                     "The document is long; the December maintenance window is 03:00-05:00 UTC "
                     "on 2026-12-05 and Team Cedar owns the rollback. Answer: Team Cedar"
                 ),
-                "meta": {"length": length, "position": 0.5, "haystack_sha256": corpus_hash},
+                "meta": {
+                    "length": length,
+                    "position": 0.5,
+                    "haystack_sha256": corpus_hash,
+                },
             }
         )
     return items
@@ -777,7 +998,9 @@ def _math_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "gsm8k",
                 "scorer": "math",
                 "max_tokens": budget_for("math", "gsm8k"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {"answer": answer},
                 "gold": f"The answer is {answer}.",
                 "meta": {"source": "openai/gsm8k", "row": row["row"]},
@@ -796,7 +1019,9 @@ def _math_items(reasoning_effort: float) -> list[dict]:
                 "subcategory": "authored",
                 "scorer": "math",
                 "max_tokens": budget_for("math", "authored"),
-                "prompt": chat_template.user_prompt(prompt, reasoning_effort=reasoning_effort),
+                "prompt": chat_template.user_prompt(
+                    prompt, reasoning_effort=reasoning_effort
+                ),
                 "expected": {"answer": answer},
                 "gold": f"The answer is {answer}.",
                 "meta": {"source": "authored"},
@@ -849,7 +1074,11 @@ def finalize_plan(
     plan_sha = sha256_text(
         json.dumps(
             [
-                {"id": item["id"], "prompt": item["prompt_sha256"], "max_tokens": item["max_tokens"]}
+                {
+                    "id": item["id"],
+                    "prompt": item["prompt_sha256"],
+                    "max_tokens": item["max_tokens"],
+                }
                 for item in items
             ],
             sort_keys=True,
@@ -898,7 +1127,9 @@ def build_plan(
     if set_name == "agentic-probe":
         from tools.inkling_eval import agentic_probe
 
-        return agentic_probe.build_plan(reasoning_effort=reasoning_effort, max_model_len=max_model_len)
+        return agentic_probe.build_plan(
+            reasoning_effort=reasoning_effort, max_model_len=max_model_len
+        )
     if set_name == "vision":
         from tools.inkling_eval import vision_data
 
@@ -915,7 +1146,9 @@ def build_plan(
             max_model_len is not None
             and int(FILL * (length - RESERVE)) + RESERVE + 128 > max_model_len
         ):
-            skipped_contexts.append({"length": length, "reason": f"max_model_len={max_model_len}"})
+            skipped_contexts.append(
+                {"length": length, "reason": f"max_model_len={max_model_len}"}
+            )
         else:
             usable.append(length)
     items: list[dict] = []

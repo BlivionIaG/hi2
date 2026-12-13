@@ -79,7 +79,9 @@ def read_meta(out: Path) -> dict | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def truncation_summary(records: dict[str, dict], plan_counts: dict | None = None) -> dict:
+def truncation_summary(
+    records: dict[str, dict], plan_counts: dict | None = None
+) -> dict:
     """Per-category length truncation and the 5% reliability gate.
 
     ``length`` means the server hit ``max_tokens`` before the model stopped, so
@@ -89,7 +91,9 @@ def truncation_summary(records: dict[str, dict], plan_counts: dict | None = None
     run meta so an interrupted run cannot hide truncation.
     """
     plan_counts = plan_counts or {}
-    categories = set(plan_counts) | {record.get("category") for record in records.values()}
+    categories = set(plan_counts) | {
+        record.get("category") for record in records.values()
+    }
     categories.discard(None)
     by_category = {}
     failed = []
@@ -102,7 +106,10 @@ def truncation_summary(records: dict[str, dict], plan_counts: dict | None = None
             if record.get("category") != category:
                 continue
             seen += 1
-            if record.get("status") == "truncated" or record.get("finish_reason") == "length":
+            if (
+                record.get("status") == "truncated"
+                or record.get("finish_reason") == "length"
+            ):
                 truncated += 1
         items = max(planned, seen)
         rate = truncated / items if items else 0.0
@@ -127,7 +134,10 @@ def _check_meta(existing: dict, wanted: dict, *, force: bool) -> None:
     differences = {}
     for key in META_KEYS:
         if existing.get(key) != wanted.get(key):
-            differences[key] = {"existing": existing.get(key), "wanted": wanted.get(key)}
+            differences[key] = {
+                "existing": existing.get(key),
+                "wanted": wanted.get(key),
+            }
     if differences and not force:
         raise RunMismatch(
             "the output file was written with a different run configuration: "
@@ -210,7 +220,9 @@ def run_plan(
             "label": label,
             "prompt_sha256": item["prompt_sha256"],
             "prompt": item["prompt"],
-            "transport": item.get("transport", plan["meta"].get("transport", "/v1/completions")),
+            "transport": item.get(
+                "transport", plan["meta"].get("transport", "/v1/completions")
+            ),
             "max_tokens": item["max_tokens"],
             "approx_prompt_tokens": item["approx_prompt_tokens"],
             "timestamp": _now(),
@@ -239,7 +251,9 @@ def run_plan(
         except TransportError as error:
             record.update({"status": "error", "error": f"transport: {error}"})
         except Exception as error:  # noqa: BLE001 - recorded, not swallowed
-            record.update({"status": "error", "error": f"{type(error).__name__}: {error}"})
+            record.update(
+                {"status": "error", "error": f"{type(error).__name__}: {error}"}
+            )
         record["latency_s"] = round(time.monotonic() - started, 3)
         return record
 
@@ -249,44 +263,54 @@ def run_plan(
             if tail.read(1) != b"\n":
                 with out.open("a", encoding="utf-8") as repair:
                     repair.write("\n")
-    with out.open("a", encoding="utf-8") as handle:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(one, item): item for item in pending}
-            finished = 0
-            try:
-                for future in as_completed(futures):
-                    record = future.result()
-                    with lock:
-                        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-                        handle.flush()
-                    status = record["status"]
-                    if status == "complete":
-                        counters["complete"] += 1
-                        if record["score"]["ok"]:
-                            counters["ok"] += 1
-                        else:
-                            counters["wrong"] += 1
-                    elif status == "truncated":
-                        counters["truncated"] += 1
+    with (
+        out.open("a", encoding="utf-8") as handle,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        futures = {pool.submit(one, item): item for item in pending}
+        finished = 0
+        try:
+            for future in as_completed(futures):
+                record = future.result()
+                with lock:
+                    handle.write(
+                        json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                    )
+                    handle.flush()
+                status = record["status"]
+                if status == "complete":
+                    counters["complete"] += 1
+                    if record["score"]["ok"]:
+                        counters["ok"] += 1
                     else:
-                        counters["error"] += 1
-                    finished += 1
-                    if finished % progress_every == 0 or finished == len(pending):
-                        log(
-                            f"[{label}] {finished}/{len(pending)} requested; "
-                            f"{counters['ok']} ok, {counters['wrong']} wrong, "
-                            f"{counters['truncated']} truncated, {counters['error']} errors"
-                        )
-            except KeyboardInterrupt:
-                for future in futures:
-                    future.cancel()
-                raise
+                        counters["wrong"] += 1
+                elif status == "truncated":
+                    counters["truncated"] += 1
+                else:
+                    counters["error"] += 1
+                finished += 1
+                if finished % progress_every == 0 or finished == len(pending):
+                    log(
+                        f"[{label}] {finished}/{len(pending)} requested; "
+                        f"{counters['ok']} ok, {counters['wrong']} wrong, "
+                        f"{counters['truncated']} truncated, {counters['error']} errors"
+                    )
+        except KeyboardInterrupt:
+            for future in futures:
+                future.cancel()
+            raise
     records = load_records(out)
+
     def _truncated(record: dict) -> bool:
-        return record.get("status") == "truncated" or record.get("finish_reason") == "length"
+        return (
+            record.get("status") == "truncated"
+            or record.get("finish_reason") == "length"
+        )
 
     complete = sum(
-        1 for record in records.values() if record.get("status") == "complete" and not _truncated(record)
+        1
+        for record in records.values()
+        if record.get("status") == "complete" and not _truncated(record)
     )
     ok = sum(
         1

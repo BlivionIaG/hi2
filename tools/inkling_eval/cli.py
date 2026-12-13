@@ -23,6 +23,7 @@ from tools.inkling_eval import compare as compare_mod
 from tools.inkling_eval import mock_server, runner, sandbox, tasks
 from tools.inkling_eval.client import Client, TransportError
 
+
 def _categories(value: str):
     names = [part.strip() for part in value.split(",") if part.strip()]
     unknown = [name for name in names if name not in tasks.CATEGORIES]
@@ -35,7 +36,9 @@ def _contexts(value: str):
     try:
         lengths = [int(part) for part in value.split(",") if part.strip()]
     except ValueError as error:
-        raise argparse.ArgumentTypeError(f"context lengths must be integers: {error}")
+        raise argparse.ArgumentTypeError(
+            f"context lengths must be integers: {error}"
+        ) from error
     if any(length < 512 for length in lengths):
         raise argparse.ArgumentTypeError("context lengths must be >= 512")
     return lengths
@@ -116,7 +119,9 @@ def _dry_run_assertions(plan: dict, summary: dict, out: Path) -> list[str]:
         elif not (record.get("score") or {}).get("ok"):
             problems.append(f"{item['id']}: gold completion did not score ok")
     if summary["requested"] != len(plan["items"]):
-        problems.append(f"first pass requested {summary['requested']} of {len(plan['items'])}")
+        problems.append(
+            f"first pass requested {summary['requested']} of {len(plan['items'])}"
+        )
     return problems
 
 
@@ -126,7 +131,9 @@ def cmd_dry_run(args) -> int:
         out_dir = Path(args.out_dir)
     else:
         out_dir = Path(
-            tempfile.mkdtemp(prefix="inkling-eval-dry-", dir=str(sandbox.scratch_root()))
+            tempfile.mkdtemp(
+                prefix="inkling-eval-dry-", dir=str(sandbox.scratch_root())
+            )
         )
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "dry-run.jsonl"
@@ -163,7 +170,9 @@ def cmd_dry_run(args) -> int:
             workers=args.workers,
             progress_every=1000,
         )
-        if resumed["requested"] != 0 or resumed["skipped_complete"] != len(plan["items"]):
+        if resumed["requested"] != 0 or resumed["skipped_complete"] != len(
+            plan["items"]
+        ):
             problems.append(
                 f"resume requested {resumed['requested']} and skipped "
                 f"{resumed['skipped_complete']} of {len(plan['items'])}"
@@ -193,7 +202,9 @@ def cmd_dry_run(args) -> int:
         return 1
     seconds = round(time.monotonic() - started, 1)
     print(
-        "dry-run OK: " + json.dumps(counts, sort_keys=True) + f"; {len(plan['items'])} items, "
+        "dry-run OK: "
+        + json.dumps(counts, sort_keys=True)
+        + f"; {len(plan['items'])} items, "
         f"0 requests on resume, self-comparison delta 0; {seconds}s; nothing measured"
     )
     return 0
@@ -217,8 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(p, *, needs_plan=True):
         if needs_plan:
-            p.add_argument("--set", choices=("main", "agentic-probe", "vision"), default="main")
-            p.add_argument("--categories", type=_categories, default=list(tasks.CATEGORIES))
+            p.add_argument(
+                "--set", choices=("main", "agentic-probe", "vision"), default="main"
+            )
+            p.add_argument(
+                "--categories", type=_categories, default=list(tasks.CATEGORIES)
+            )
             p.add_argument("--contexts", type=_contexts, default=[8192, 16384, 32768])
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--limit", type=int, default=None, help="items per category")
@@ -246,7 +261,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--progress-every", type=int, default=10)
     p_run.set_defaults(func=cmd_run)
 
-    p_dry = sub.add_parser("dry-run", help="validate every task against a canned server")
+    p_dry = sub.add_parser(
+        "dry-run", help="validate every task against a canned server"
+    )
     common(p_dry)
     p_dry.add_argument("--out-dir")
     p_dry.add_argument("--workers", type=int, default=2)
@@ -255,7 +272,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp = sub.add_parser("compare", help="paired comparison of two runs")
     p_cmp.add_argument("--ref", required=True)
     p_cmp.add_argument("--cand", required=True)
-    p_cmp.add_argument("--floor", help="a second reference (stock) run for the noise floor")
+    p_cmp.add_argument(
+        "--floor", help="a second reference (stock) run for the noise floor"
+    )
     p_cmp.add_argument("--out", required=True)
     p_cmp.add_argument("--md")
     p_cmp.add_argument("--reps", type=int, default=10000)
