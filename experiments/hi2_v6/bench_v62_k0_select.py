@@ -59,7 +59,16 @@ def load_tiles(path: str, name: str, n_rows: int, n_chunks: int) -> torch.Tensor
 def encode(x: torch.Tensor, ks: int, beam: int, k0: tuple[int, ...]):
     B.U24_K0 = k0  # family-0 decoder reads this module constant
     codec = B.SWARCodec(
-        f"k{ks}", "RDNA2 u24", 2 * ks / 8.0, 24, ks, 0, 0.0, 0.0, 7, False,
+        f"k{ks}",
+        "RDNA2 u24",
+        2 * ks / 8.0,
+        24,
+        ks,
+        0,
+        0.0,
+        0.0,
+        7,
+        False,
         B._fn_u24_tri,
     )
     _, sigma_c = codec.estimate_mean_std()
@@ -92,7 +101,9 @@ def main() -> None:
     rng = torch.Generator().manual_seed(0)
     sets = [base, B.U24_K1]
     while len(sets) < max(2, a.sets):
-        sets.append(tuple(int(v) for v in (torch.randint(1, 1 << 24, (4,), generator=rng) | 1)))
+        sets.append(
+            tuple(int(v) for v in (torch.randint(1, 1 << 24, (4,), generator=rng) | 1))
+        )
     sig = float((x * x).mean())
     per_set, rows = [], []
     for i, k0 in enumerate(sets[: a.sets]):
@@ -104,7 +115,9 @@ def main() -> None:
         print(f"set[{i}] sqnr={sq:.3f} dB ({rows[-1]['secs']}s)", flush=True)
     pick = torch.stack(per_set, 0).min(0).values
     out = {
-        "matrix": a.matrix, "ks": a.ks, "beam": a.beam,
+        "matrix": a.matrix,
+        "ks": a.ks,
+        "beam": a.beam,
         "sets": rows,
         "per_tile_pick_sqnr": 10 * math.log10(sig / float(pick.mean())),
         "base_sqnr": rows[0]["sqnr"],

@@ -116,8 +116,17 @@ def main() -> None:
     for name, tiles in data.items():
         for cname, ks, fb, delta, beam in CODECS:
             codec = B.SWARCodec(
-                cname, "RDNA2 u24", (2 * ks + 8 * fb) / 8.0, 24, ks, fb, delta,
-                0.0, 10 if fb else 7, False, B._fn_u24_tri,
+                cname,
+                "RDNA2 u24",
+                (2 * ks + 8 * fb) / 8.0,
+                24,
+                ks,
+                fb,
+                delta,
+                0.0,
+                10 if fb else 7,
+                False,
+                B._fn_u24_tri,
             )
             _, sigma_c = codec.estimate_mean_std()
             t0 = time.time()
