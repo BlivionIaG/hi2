@@ -42,7 +42,7 @@ they do not replace current help or guarantee installation compatibility.
 | [results.md](results.md) | Model/corpus-specific numerical, task and runtime results |
 | [design-notes.md](design-notes.md) | Rotation and comparisons with GGUF/EXL3 |
 | [inkling-task-eval.md](inkling-task-eval.md) | Paired task-level evaluation of served checkpoints: tool calls, executable code, multilingual, long context, math; determinism floor and minimum detectable difference |
-| [research/v62-lowbit-2p35bpw-2026-12-13.md](research/v62-lowbit-2p35bpw-2026-12-13.md) | 2.35–2.5 bpw study: container overhead, real-weight SQNR, outlier tail, allocation, v6.2 standard and v7 extension |
+| [research/v62-lowbit-2p35bpw-2026-12-13.md](research/v62-lowbit-2p35bpw-2026-12-13.md) | 2.35-2.5 bpw study: container overhead, real-weight SQNR, outlier tail, allocation, v6.2 standard; v7 evaluated and rejected |
 | [experiments/README.md](../experiments/README.md) | Scripts and provenance for reported numbers |
 
 ## Historical maintainer material
