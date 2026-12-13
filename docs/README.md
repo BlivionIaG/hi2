@@ -41,4 +41,11 @@ they do not replace current help or guarantee installation compatibility.
 | [speed.md](speed.md) | Cache identities, GPU/CPU behavior, and encoding cost |
 | [results.md](results.md) | Model/corpus-specific numerical, task and runtime results |
 | [design-notes.md](design-notes.md) | Rotation and comparisons with GGUF/EXL3 |
-| [experiments/README.md](../experiments/README.md) | Scripts and provenance for HI2 v4.1 ablations and studies |
+| [inkling-task-eval.md](inkling-task-eval.md) | Paired task-level evaluation of served checkpoints: tool calls, executable code, multilingual, long context, math; determinism floor and minimum detectable difference |
+| [experiments/README.md](../experiments/README.md) | Scripts and provenance for reported numbers |
+
+## Historical maintainer material
+
+[Handover, 2026-10-29](handover.md) records the state of one session, including
+then-current runtime blockers and superseded next steps. It is not current
+installation, recovery or serving guidance; later results are linked from its header.
