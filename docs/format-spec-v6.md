@@ -571,8 +571,43 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 
 1. **Optional `hi2v6_blk_scale` (`float16[R, K // blk_k]`, `+0.125 bpw` at `blk_k = 128`):**
    - Normalized relative per-block multipliers (`mean_k(blk_scale[r, :]) ≈ 1.0`, strictly positive finite) applied inside the `K`-loop before `outer_svh` / `row_scale` / `unrot_output`.
-   - `blk_k` MUST be a positive multiple of `rot_in` dividing `K` (`blk_k = rot_in = 128` by default in `6.1`), preserving exact `FWHT-128` homogeneity per block while bounding outlier dynamic range inside wide projection matrices (`K = 2560..4096+`).
+   - `blk_k` MUST be a positive multiple of `rot_in` dividing `K` (opt-in: `--blk-k 128`; the default is off), preserving exact `FWHT-128` homogeneity per block while bounding outlier dynamic range inside wide projection matrices (`K = 2560..4096+`).
    - Stacked MoE containers concatenate `blk_scale` along dim 0 matching `row_scale` and `part_off`.
    - Conformance negative control: `hi2 verify-spec --format-version 6.1 --plant-fault blk_scale_byte`.
 2. **Per-Role & Per-Expert Mixed Recipe (`--moe-down-bpw`, `--expert-protect-frac`, `--expert-protect-bpw`):**
    - Allows higher bitrates on MoE `down_proj` (`w2`) than `gate_up_proj` (`w13`) and promotes the top sensitive/active experts per layer (ranked by calibration `H_rot` trace energy, or weight Frobenius energy when data-free) to higher bpw inside existing stacked `hi2v6` containers with zero wire-format change.
+
+---
+
+## 9. `HI2 v6.2` (draft, 2026-12-13): codec-neutral row scale, 0.25-bpw anchors, 0.020-bpw metadata
+
+Encoder + loader + one scalar per tile; **no per-weight instruction added**.
+Quantizer support lands first; the `vllm-rdna` kernel needs a case for the new
+ids and the scale mode before a v6.2 checkpoint is servable (same gate that
+`#270` cleared for v6.0).
+
+1. **Codec-neutral `row_scale`.** Store `row_std · g` (no `σ_c`). The decoder
+   multiplies each 16×16 output tile by `1/σ_c[tile_code_id]` once — one scalar
+   select plus one accumulator multiply per tile, zero per-weight cost. This
+   makes `tile_code_id` authoritative and lets codecs mix inside a row.
+2. **Coarse anchors at every 0.25 bpw.** `u24_tri_k2p25` (kS=9, 18 words,
+   2.25 bpw, id 33) and `u24_tri_k2p75` (kS=11, 22 words, 2.75 bpw, id 34),
+   family 0, decode identical to `u24_tri` (kS=9 and 11). Measured on six
+   LFM3-1.7B matrices: +1.40 dB (2.25) and +1.23 dB (2.50) over the `f1` codes
+   at the same width; `kS` costs encoder time only.
+3. **Allocation** per row-tile by absolute `(w² · H_diag)` energy (the v6.1
+   behaviour), extended to per-16×16 once (1) is in. Relative-error ranking is
+   rejected: it improves low-energy tiles and worsens the absolute tail
+   (q_proj 12.17 → 11.60 dB worst tile).
+4. **Metadata 0.169 → 0.020 bpw.** `tile_off` is derived from `tile_code_id`
+   (fixed `n_words` per codec) and ids pack at 2 bits; the loader computes
+   offsets once. +0.149 bpw returns to codes, zero per-token cost.
+5. **`blk_scale` stays opt-in** (`--blk-k 128`). It is the outlier tail tool:
+   +0.10…0.15 dB on kurtosis ≥ 9 rows at 0.125 bpw; per-tile scale is neutral
+   after FWHT-128 (12.51–12.53 vs 12.57 dB at kurtosis 33), so it is not added.
+6. **Ladder**: quality anchors 2.00 `p3sum` → 2.50 coarse `tri` (implemented);
+   adding (2) gives every 0.25 step a native anchor.
+
+Targets at a fixed **file** size (weight SQNR, LFM3-1.7B): 2.00 → ≈11.0 dB,
+2.35 → ≈13.1 dB, 2.50 → ≈14.0 dB. Decode stays 7 VALU/`4w` + one `__umul24`,
+0 LDS; prefill is unchanged (`int8` scratchpad → `sdot4`).

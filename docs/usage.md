@@ -25,7 +25,7 @@ hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5
 The command runs the HI2 v6.1 pipeline (`quant_method: "hi2"`, tensor prefix `hi2v6_*`):
 
 1. `1D FWHT-128` transform and A8 activation Hessian collection over `--calib` tokens.
-2. Row/tile code-plan allocation + `u24_trellis` Block-LDLQ encoding with `blk_k=128` block scales.
+2. Row/tile code-plan allocation + `u24_trellis` Block-LDLQ encoding; per-128 block scales are opt-in (`--blk-k 128`).
 3. Layer-wise A8 `RFS-Act` QAD (training per-row `scale_mult`, optional `cb3` LUTs, and 1-D norms).
 
 Defaults: `--format-version 6.1`, `--target-bpw 3.5`, `--codebook u24_trellis`

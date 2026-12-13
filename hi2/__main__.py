@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
 """``hi2 quantize|verify|eval|quality|export-dense|export-portable|size|calib|cache`` (or ``python -m hi2``).
 
-``quantize`` runs HI2 v6.1 quantization by default (``u24_trellis`` + ``blk_k=128``
-block scales + ``1D FWHT-128``, GPTQ when calibrated, and layer-wise QAD by default
-when calibration text is given; ``--no-qad`` for PTQ only). ``--format-version 5.0``
-selects HI2 v5.0 (scalar A8).
+``quantize`` runs HI2 v6.1 quantization by default (``u24_trellis`` +
+``1D FWHT-128``, GPTQ when calibrated, and layer-wise QAD by default when
+calibration text is given; ``--no-qad`` for PTQ only). Per-128 block scales
+are opt-in (``--blk-k 128``). ``--format-version 5.0`` selects HI2 v5.0
+(scalar A8).
 """
 
 import argparse
@@ -215,7 +216,7 @@ def _add_quantize_args(
         "--blk-k",
         type=int,
         default=None,
-        help="v6.1 per-block scale group size along K (default: rot_in when --format-version 6.1)",
+        help="v6.1 opt-in per-block scale group size along K (e.g. 128; default: off)",
     )
     common.add_argument(
         "--moe-down-bpw",
