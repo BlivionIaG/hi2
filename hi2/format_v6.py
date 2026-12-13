@@ -219,6 +219,7 @@ def select_v6_code_plan(target_bpw: float, *, profile: str = "fast") -> dict:
         ladder = (
             (1.50, "u24_tri_k1p5"),
             (2.00, "u24_p3sum_k2"),
+            (2.50, "u24_tri_k2p5"),
             (2.75, "u24_p3sum_k2p75"),
             (3.00, "u24_p4sum_k3"),
             (3.25, "u24_p4sum_k3p25"),

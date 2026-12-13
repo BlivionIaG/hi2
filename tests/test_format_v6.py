@@ -75,6 +75,25 @@ def test_select_v6_code_plan_monotone(profile, bpw):
         assert plan["high_frac"] == pytest.approx(0.5)
 
 
+def test_quality_plan_uses_coarse_trellis_at_2p5():
+    # The quality ladder anchors 2.50 on the coarse kS=10 trellis, which beats
+    # the 1-bit-fine fast code by ~1.2 dB of weight SQNR at the same 20 words.
+    exact = select_v6_code_plan(2.5, profile="quality")
+    assert exact["low_code"] == exact["high_code"] == "u24_tri_k2p5"
+    assert exact["high_frac"] == 0.0
+
+    # 2.35 interpolates 2.0 p3sum -> 2.5 tri (70% high), not 2.0 -> 2.75.
+    mix = select_v6_code_plan(2.35, profile="quality")
+    assert mix["low_code"] == "u24_p3sum_k2"
+    assert mix["high_code"] == "u24_tri_k2p5"
+    assert mix["high_frac"] == pytest.approx(0.7)
+
+    # The fast profile keeps the 2.65x-3.35x faster fine code.
+    fast = select_v6_code_plan(2.5, profile="fast")
+    assert fast["low_code"] == "u24_tri_f1_k2p5_d6"
+    assert fast["high_frac"] == 0.0
+
+
 def test_select_v6_code_plan_rejects_out_of_range():
     with pytest.raises(ValueError):
         select_v6_code_plan(1.4)
