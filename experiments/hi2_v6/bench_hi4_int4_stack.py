@@ -59,7 +59,9 @@ def best_clip(x: torch.Tensor, g: int, fb: bool, cs=(5.0, 5.5, 6.0, 6.5, 7.0, 7.
     return max(((sqnr(x, quantize(x, g, c, fb)), c) for c in cs), key=lambda t: t[0])
 
 
-def learn_signs(x: torch.Tensor, sample: torch.Tensor, block: int = 128, iters: int = 2):
+def learn_signs(
+    x: torch.Tensor, sample: torch.Tensor, block: int = 128, iters: int = 2
+):
     h = hadamard(block)
     k = x.shape[1]
     nb = k // block
