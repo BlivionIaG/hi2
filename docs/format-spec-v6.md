@@ -1,13 +1,13 @@
 # HadamardINT2-INT8/Trellis v6.0 (`hi2v6`) — Normative Specification
 
-> **Status (`format_version: "6.0"`, `hi2v6_*` schema): IMPLEMENTED — quantizer (`hi2 quantize --format-version 6.0`), conformance verifier (`hi2 verify-spec --format-version 6.0`), and native `gfx1030` runtime (`vllm-rdna` `#270`).**
+> **Status (`format_version: "6.1"` default / `"6.0"` read-compat, `hi2v6_*` schema): DEFAULT — quantizer (`hi2 quantize`, default `"6.1"`), conformance verifier (`hi2 verify-spec`), and native `gfx1030` runtime (`vllm-rdna` `#270` for `6.0`).**
 >
-> **Production policy:** **`HI2 v5.0`** ([`format-spec-v5.md`](format-spec-v5.md), `hi2v5_*`) is the current default track; **`HI2 v4.1`** ([`format-spec-v4.md`](format-spec-v4.md), `hi2v4_*`) is legacy and still the CLI default. **`HI2 v6.0`** (`hi2v6_*`) is ready: RDNA2-native `u24` zero-mean vector trellis (`1.5–8.0 bpw`) plus EXLR8-style `int8` scratchpad heavy prefill, higher quality per bit than `v5.0` at lower decode bandwidth. **`FITQ v1`** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) is also supported in `opengfx1030/vllm-rdna` on `4x Radeon PRO V620`.
+> **Production policy:** **`HI2 v6.1`** (`hi2v6_*`) is now the CLI/pipeline default (`"6.1"` adds `blk_k=128` block scales, MoE expert protection, and lazy HF shard streaming; existing `"6.0"` checkpoints remain readable/validatable). **`HI2 v5.0`** ([`format-spec-v5.md`](format-spec-v5.md), `hi2v5_*`) remains supported via `--format-version 5.0` as the faster scalar-A8 track (`1.24–1.65x` faster `gfx1030` MoE kernels and mature `vllm-rdna` serving). Legacy **`HI2 v4.x`** has been removed. **`FITQ v1`** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) is also supported in `opengfx1030/vllm-rdna` on `4x Radeon PRO V620`.
 
 | Property | Scope |
 |---|---|
-| **Status** | **Implemented in `hi2` (`--format-version 6.0`) and `vllm-rdna` (`#270`); `Qwen4-35B-A3B-HI2-v6-4bpw` qualified** |
-| **Active Default Track** | **Scalar `HI2 v5.0`** (`BlivionIaG/hi2` PRs `#128`–`#135`; `vllm-rdna` PRs `#265`–`#266`); **`HI2 v4.1`** legacy; **`HI2 v6.0`** ready (`vllm-rdna` `#270`); **`.fitq` runtime** (`vllm-rdna` PRs `#261`, `#263`) |
+| **Status** | **CLI default (`--format-version 6.1`); `"6.0"` qualified (`Qwen4-35B-A3B-HI2-v6-4bpw`, `vllm-rdna` `#270`)** |
+| **Supported Tracks** | **Default: `HI2 v6.1`** (`u24_trellis` + `blk_k=128`); **Supported fast track: scalar `HI2 v5.0`** (`--format-version 5.0`, `vllm-rdna` PRs `#265`–`#268`); **`HI2 v6.0`** read/validation compat; **`.fitq` runtime** (`vllm-rdna` PRs `#261`, `#263`) |
 | **v6 Track** | **RDNA2-native `u24` zero-mean `int8` vector trellis (`HI2 v6.0`)** (`bench_trellis_sqnr.py`, `bench_v6_quality_frontier.py`, `bench_v6_perm_codebooks.py`, `hi2v6_viterbi_hip.hip`, `eval_lfm3_v5_vs_v6.py`, `eval_lfm3_partb_a8_qad.py`, `eval_lfm3_partb2_clean.py`) |
 | **Primary Targets** | AMD RDNA2 (`gfx1030`: `v_mul_u32_u24` via `__umul24` + `v_dot4c_i32_i8` `sdot4`) and RDNA3 (`gfx1100`: `WMMA-INT8` + `int8` scratchpad GEMM) |
 | **Core Architecture** | 1-cycle `__umul24` zero-mean `u24` trellis (`0` `v_mul_lo_u32`, `0` `a_sum`, `0` LDS decode) + `int8` scratchpad heavy prefill + Bitonic Top-128 HIP Viterbi + multi-width containers + non-destructive `qheal` |

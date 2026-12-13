@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""CPU E2E export, QAD, streaming, validation, size, and CLI tests for HI2 v6.0."""
+"""CPU E2E export, QAD, streaming, validation, size, and CLI tests for HI2 v6.1."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from hi2.pipeline import RunConfig, plan  # noqa: E402
 from hi2.service import inspect_artifact  # noqa: E402
 from hi2.size import size_report  # noqa: E402
 from hi2.streaming_v6 import quantize_streaming_v6  # noqa: E402
-from tests.test_export_v4 import _make_tiny_qwen2  # noqa: E402
+from tests.helpers import _make_tiny_qwen2  # noqa: E402
 from tests.test_streaming_v5 import (  # noqa: E402
     _build_meta_qwen4_model,
     _make_qwen4_like_checkpoint,
@@ -88,11 +88,11 @@ def test_in_memory_export_v6_qad_manifest_plain6_plain8_row_table(tmp_path):
         device="cpu",
         verify=True,
     )
-    assert rep["format_version"] == "6.0"
+    assert rep["format_version"] == "6.1"
     assert (dst / "manifests" / "hi2v6-manifest.safetensors").is_file()
 
     val = validate_checkpoint(dst, require_report=True)
-    assert val["format_version"] == "6.0"
+    assert val["format_version"] == "6.1"
     ver = verify_checkpoint(src, dst, max_tensors=8)
     assert ver["checked"] >= 1
 
@@ -108,7 +108,7 @@ def test_in_memory_export_v6_qad_manifest_plain6_plain8_row_table(tmp_path):
     sr = size_report(dst)
     assert sr["linears"]["bytes"] > 0
     insp = inspect_artifact(dst)
-    assert insp["validation"]["format_version"] == "6.0"
+    assert insp["validation"]["format_version"] == "6.1"
 
 
 def test_streaming_v6_moe_nearest_and_calibrated(tmp_path):
@@ -125,7 +125,7 @@ def test_streaming_v6_moe_nearest_and_calibrated(tmp_path):
         devices=("cpu",),
         workdir=tmp_path / "work_near",
     )
-    assert rep_near["format_version"] == "6.0"
+    assert rep_near["format_version"] == "6.1"
     validate_checkpoint(dst_near, require_report=True)
     verify_checkpoint(src, dst_near, max_tensors=8)
 
@@ -155,7 +155,7 @@ def test_streaming_v6_moe_nearest_and_calibrated(tmp_path):
         workdir=tmp_path / "work_moe_cal",
         model_factory=make_model,
     )
-    assert rep_moe_cal["format_version"] == "6.0"
+    assert rep_moe_cal["format_version"] == "6.1"
     assert "u24_p4sum_f4" in rep_moe_cal["quantization_config"]["requires"]
     assert "plain8" in rep_moe_cal["quantization_config"]["requires"]
     validate_checkpoint(dst_moe_cal, require_report=True)
@@ -178,7 +178,7 @@ def test_streaming_v6_moe_nearest_and_calibrated(tmp_path):
         devices=("cpu",),
         workdir=tmp_path / "work_cal",
     )
-    assert rep_cal["format_version"] == "6.0"
+    assert rep_cal["format_version"] == "6.1"
     validate_checkpoint(dst_cal, require_report=True)
 
 
@@ -191,14 +191,14 @@ def test_pipeline_plan_and_cli_quantize_v6(tmp_path):
         RunConfig(
             src=src,
             dst=dst,
-            format_version="6.0",
+            format_version="6.1",
             v6_profile="quality",
             target_bpw=3.5,
             plain6_include=r"lm_head",
             qad_manifest=True,
         )
     )
-    assert p["format_version"] == "6.0"
+    assert p["format_version"] == "6.1"
     assert p["v6_profile"] == "quality"
 
     proc = _run_cli(
@@ -206,7 +206,7 @@ def test_pipeline_plan_and_cli_quantize_v6(tmp_path):
         str(src),
         str(dst),
         "--format-version",
-        "6.0",
+        "6.1",
         "--target-bpw",
         "3.0",
         "--v6-profile",
@@ -376,7 +376,7 @@ def test_streaming_v6_qad_validation_rollback_and_report(tmp_path, monkeypatch):
         devices=("cpu",),
         workdir=tmp_path / "wk_qad",
     )
-    assert rep["format_version"] == "6.0"
+    assert rep["format_version"] == "6.1"
     qad_rep = rep["qad"]
     assert qad_rep["enabled"] is True
     assert qad_rep["qad_steps"] == 4
@@ -1107,3 +1107,46 @@ def test_v61_streaming_resume_fingerprint_weights_only_and_stale_norms(
     assert enc_calls > 0
     assert not stale_norm.exists()
     assert validate_checkpoint(dst2, require_report=True)["ok"] is True
+
+
+def test_v5_and_v61_supported_with_v61_default_and_removed_versions_rejected(tmp_path):
+    from hi2.service import SUPPORTED_FORMAT_VERSIONS, resolve_config
+
+    src = _make_tiny_qwen2(tmp_path / "src_contract")
+    default_rc = RunConfig(src=src, dst=tmp_path / "dst_default")
+    assert default_rc.format_version == "6.1"
+    assert SUPPORTED_FORMAT_VERSIONS == ("5.0", "6.1")
+
+    p61 = plan(default_rc)
+    assert p61["format_version"] == "6.1"
+    assert p61["codebook"] == "u24_trellis"
+
+    p50 = plan(RunConfig(src=src, dst=tmp_path / "dst_v5", format_version="5.0"))
+    assert p50["format_version"] == "5.0"
+    assert p50["codebook"] == "gauss_lm_i8"
+
+    for bad_ver in ("4.0", "4.1", "6.0"):
+        with pytest.raises(ValueError, match="format_version"):
+            resolve_config(
+                RunConfig(
+                    src=src, dst=tmp_path / f"dst_{bad_ver}", format_version=bad_ver
+                )
+            )
+
+
+def test_legacy_v60_checkpoint_remains_readable_and_validatable(tmp_path):
+    src = _make_tiny_qwen2(tmp_path / "src_v60")
+    dst = tmp_path / "dst_v60"
+    rep = quantize_and_export_v6(
+        src,
+        dst,
+        format_version="6.0",
+        target_bpw=3.0,
+        qad=False,
+        device="cpu",
+        verify=False,
+    )
+    assert rep["format_version"] == "6.0"
+    assert validate_checkpoint(dst, require_report=True)["format_version"] == "6.0"
+    assert verify_checkpoint(src, dst, max_tensors=4)["checked"] >= 1
+    assert "model.layers.0.self_attn.q_proj.weight" in load_dequantized(dst)

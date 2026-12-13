@@ -24,7 +24,7 @@ from .format_v6 import (
     CODES_V6,
     DEFAULT_CB3_A,
     DEFAULT_CB3_B,
-    FORMAT_VERSION_V60,
+    FORMAT_VERSION_V61,
     SUPPORTED_ROT_IN_V6,
     SUPPORTED_V6_VERSIONS,
     HI2V6Tensor,
@@ -100,7 +100,7 @@ CONFORMANCE_VECTORS_V6: dict[str, tuple[int, list[int], str]] = {
 
 
 def write_sha256_manifest_v6(
-    ckpt_dir: Path, *, format_version: str = FORMAT_VERSION_V60
+    ckpt_dir: Path, *, format_version: str = FORMAT_VERSION_V61
 ) -> Path:
     """Write ``tensor_sha256_manifest.json`` for every v6 tensor and metadata file."""
     from safetensors import safe_open
@@ -397,7 +397,7 @@ def run_spec_conformance_v6(
     *,
     checkpoint: Path | None = None,
     plant_fault: str | None = None,
-    format_version: str = FORMAT_VERSION_V60,
+    format_version: str = FORMAT_VERSION_V61,
 ) -> dict:
     """Run ``HI2 v6.0 / v6.1`` conformance vectors and optional checkpoint / fault checks."""
     if format_version not in SUPPORTED_V6_VERSIONS:

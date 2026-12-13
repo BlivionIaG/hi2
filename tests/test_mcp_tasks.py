@@ -285,7 +285,7 @@ async def test_production_quantize_opt_in_same_job_completion_and_reconnect(
     record = await _terminal(jobs, job_id)
     assert record["state"] == "succeeded", record["error"]
     assert record["result"] is not None
-    assert (outputs / "quantized" / "hi2v4_report.json").is_file()
+    assert (outputs / "quantized" / "hi2v6_report.json").is_file()
     restored = JobStore(jobs.root)
     async with wire(create_server(policy, restored, enable_tasks=True)) as client:
         completed = await client.request("tasks/get", {"taskId": job_id}, tasks=True)
@@ -350,8 +350,9 @@ async def test_failed_worker_returns_persisted_tool_error_not_protocol_failure(
     assert record["state"] == "failed"
     assert record["error"]["type"] == "ValueError"
     assert (
-        "hi2v4_report" in record["error"]["message"]
+        "hi2v6_report" in record["error"]["message"]
         or "quantization config" in record["error"]["message"]
+        or "unsupported quant_method" in record["error"]["message"]
     )
 
     async with wire(_validator_server(JobStore(jobs.root))) as client:

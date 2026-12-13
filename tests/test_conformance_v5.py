@@ -45,7 +45,9 @@ def test_conformance_plant_fault_fails_loudly(fault):
     with pytest.raises(ValueError):
         run_spec_conformance_v5(plant_fault=fault)
 
-    proc = _cli("verify-spec", "--plant-fault", fault, "--json")
+    proc = _cli(
+        "verify-spec", "--format-version", "5.0", "--plant-fault", fault, "--json"
+    )
     assert proc.returncode != 0
     payload = json.loads(proc.stdout)
     assert payload["status"] == "error"
@@ -56,7 +58,7 @@ def test_verify_spec_cli_and_no_torch_help():
     assert help_proc.returncode == 0, help_proc.stderr
     assert "--plant-fault" in help_proc.stdout
 
-    ok_proc = _cli("verify-spec", "--json")
+    ok_proc = _cli("verify-spec", "--format-version", "5.0", "--json")
     assert ok_proc.returncode == 0, ok_proc.stderr
     payload = json.loads(ok_proc.stdout)
     assert payload["status"] == "ok"

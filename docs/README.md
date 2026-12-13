@@ -3,9 +3,9 @@
 Start with three concepts:
 
 1. **Inputs and quantization:** use eligible local model weights (`K % 128 == 0`)
-   and calibration text to produce an HI2 checkpoint. HI2 v5.0 (`hi2v5_*`) is
-   the current spec, HI2 v6.0 (`hi2v6_*`) is ready via `--format-version 6.0`,
-   and `hi2 quantize` still defaults to legacy v4.1 (`hi2v4_*`).
+   and calibration text to produce an HI2 checkpoint. **HI2 v6.1** (`hi2v6_*`,
+   `--format-version 6.1`) is the default format, and **HI2 v5.0** (`hi2v5_*`,
+   `--format-version 5.0`) is supported as the fast scalar-A8 track (legacy v4.x has been removed).
 2. **Validation scope:** check structure, dense numerical quality and native
    runtime behavior separately. One does not establish the others.
 3. **Execution and recovery:** choose devices, plan resources and keep the source,
@@ -32,10 +32,9 @@ they do not replace current help or guarantee installation compatibility.
 
 | Document | Content |
 | --- | --- |
-| [architecture.md](architecture.md) | HI2 pipeline phases (v5.0, v6.0 and v4.1), module map, and execution boundaries |
-| [format-spec-v4.md](format-spec-v4.md) | **Legacy** HI2 v4.1 (`hi2v4_*`, `quant_method: "hi2"`) normative specification, architecture/wire diagrams, and RDNA2 `sdot4`/`v_dot2` execution contract; still the `hi2 quantize` default |
-| [format-spec-v5.md](format-spec-v5.md) | **Current specification** (`--format-version 5.0`; native runtime in `vllm-rdna` `#265`/`#268`) for HI2 v5.0 (`hi2v5_*` `v5-A8` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance; `v5-W4A4` dropped) |
-| [format-spec-v6.md](format-spec-v6.md) | **Ready** HI2 v6.0 (`hi2v6_*`, `--format-version 6.0`) 16×16 `u24_trellis` 33-codec specification, `plain6`/`plain7`/`plain8`, row tables, QAD/qheal, and `gfx1030` runtime contract (`vllm-rdna` `#270`) |
+| [architecture.md](architecture.md) | HI2 pipeline phases (v6.1 and v5.0), module map, and execution boundaries |
+| [format-spec-v6.md](format-spec-v6.md) | **Default specification** (`--format-version 6.1`; read-compat `"6.0"`, native runtime `vllm-rdna` `#270`) for HI2 v6.1 (`hi2v6_*`) 16×16 `u24_trellis` 33-codec vector quantization, `blk_k=128` block scales, `plain6`/`plain7`/`plain8`, row tables, MoE protection, and QAD |
+| [format-spec-v5.md](format-spec-v5.md) | **Supported fast scalar-A8 specification** (`--format-version 5.0`; native runtime in `vllm-rdna` `#265`/`#268`) for HI2 v5.0 (`hi2v5_*` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance) |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints (`hi2/inkling_source.py`) used via `checkpoint.source_map` / `open_source` |
 | [qad.md](qad.md) | Quantization-aware distillation (QAD), keep-best gating, and final logit-KL behavior |

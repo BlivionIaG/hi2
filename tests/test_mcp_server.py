@@ -285,7 +285,7 @@ def test_cpu_jobs_reconnect_validate_evaluate_and_artifact_ids(workspace):
             assert replay["job_id"] == handle["job_id"]
             done = await finished(client, handle["job_id"])
             assert done["state"] == "succeeded", done
-            assert (workspace["output"] / "hi2v4_report.json").is_file()
+            assert (workspace["output"] / "hi2v6_report.json").is_file()
             changed = recipe(workspace, target_bpw=3.25)
             conflict = await client.call_tool(
                 "hi2_quantize", {"recipe": changed, "idempotency_key": "quantize-once"}
@@ -599,7 +599,7 @@ def test_resources_are_bounded_pageable_and_named_only(workspace, tmp_path):
             # or a filesystem change; a named evidence symlink is not authority.
             secret = tmp_path / "secret.json"
             secret.write_text('{"credential":"not-a-tool-resource"}')
-            report = workspace["output"] / "hi2v4_report.json"
+            report = workspace["output"] / "hi2v6_report.json"
             report.unlink()
             report.symlink_to(secret)
             with pytest.raises(MCPError):

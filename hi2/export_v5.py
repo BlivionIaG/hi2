@@ -39,7 +39,6 @@ from .conformance_v5 import (
     verify_sha256_manifest,
     write_sha256_manifest,
 )
-from .encode_v4 import is_moe_w13_name
 from .encode_v5 import (
     TensorTableV5,
     allocate_blocks_v5,
@@ -49,12 +48,6 @@ from .encode_v5 import (
     transform_sigma_v5,
 )
 from .executor import Executor, activate
-from .export_v4 import (
-    _collect_hessians,
-    _copy_auxiliary_files,
-    _load_token_windows,
-    _smoothing_from_diag,
-)
 from .format_v5 import (
     CODEBOOKS_V5,
     FIELDS_V5,
@@ -85,7 +78,13 @@ from .format_v5 import (
     unpack_i8_stored_v5,
 )
 from .model_loader import load_hf_model, load_tokenizer
-from .moe import read_fused_expert_slice, unfuse_experts
+from .moe import is_moe_w13_name, read_fused_expert_slice, unfuse_experts
+from .streaming_common import (
+    _collect_hessians,
+    _copy_auxiliary_files,
+    _load_token_windows,
+    _smoothing_from_diag,
+)
 from .transform import SEED_COL, SEED_ROW, rot_1d, rot_rows_1d
 
 DEFAULT_ROW_TABLE_INCLUDE = (
@@ -261,7 +260,7 @@ def validate_v5_checkpoint(
     log=print,
 ) -> dict:
     """Full CPU structural validation of an HI2 v5.0 checkpoint."""
-    from .stack import GROUPS
+    from .format_v5 import GROUPS_V5 as GROUPS
 
     ckpt_dir = Path(ckpt_dir)
     cfg_path = _local_path(ckpt_dir, "config.json")
@@ -301,9 +300,9 @@ def validate_v5_checkpoint(
     if require_report and not has_report:
         raise ValueError(f"{ckpt_dir}: missing hi2v5_report.json")
 
-    idx_path = ckpt_dir / "model.safetensors.index.json"
+    idx_path = _local_path(ckpt_dir, "model.safetensors.index.json")
     idx_meta: dict = {}
-    if idx_path.exists() or idx_path.is_symlink():
+    if idx_path.exists():
         idx_meta = _read_json(idx_path).get("metadata", {})
 
     try:

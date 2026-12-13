@@ -17,7 +17,7 @@ from hi2.conformance_v6 import (
     verify_sha256_manifest,
 )
 from hi2.export_v6 import quantize_and_export_v6
-from tests.test_export_v4 import _make_tiny_qwen2
+from tests.helpers import _make_tiny_qwen2
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,7 +40,7 @@ def _cli(*args, no_torch=False):
 
 def test_conformance_v6_33_vectors_pass():
     res = run_spec_conformance_v6()
-    assert res["format_version"] == "6.0"
+    assert res["format_version"] == "6.1"
     res61 = run_spec_conformance_v6(format_version="6.1")
     assert res61["format_version"] == "6.1"
     assert res61["vectors_verified"] == 33
@@ -72,10 +72,11 @@ def test_verify_spec_v6_cli_and_no_torch_help():
     assert "--format-version" in help_proc.stdout
     assert "--plant-fault" in help_proc.stdout
 
-    ok_proc = _cli("verify-spec", "--format-version", "6.0", "--json")
+    ok_proc = _cli("verify-spec", "--json")
     assert ok_proc.returncode == 0, ok_proc.stderr
     payload = json.loads(ok_proc.stdout)
     assert payload["status"] == "ok"
+    assert payload["format_version"] == "6.1"
     assert payload["vectors_verified"] == 33
 
 
@@ -93,14 +94,14 @@ def test_v6_checkpoint_manifest_and_tamper_detection(tmp_path):
     man = verify_sha256_manifest(dst)
     assert man["manifest_ok"] is True
 
-    # Auto-detect v6.0 via checkpoint config.json without explicit --format-version.
+    # Auto-detect v6.1 via checkpoint config.json without explicit --format-version.
     res = run_spec_conformance_v6(checkpoint=dst)
     assert res["manifest"]["manifest_ok"] is True
 
     proc = _cli("verify-spec", "--checkpoint", str(dst), "--json")
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
-    assert payload["format_version"] == "6.0"
+    assert payload["format_version"] == "6.1"
     assert payload["vectors_verified"] == 33
 
     # Corrupt config.json and verify tamper detection triggers.

@@ -99,7 +99,7 @@ def test_ids_persist_and_remain_kind_scoped(workspace):
     policy, source, corpus, destination = workspace
     artifact = destination.parent / "existing"
     artifact.mkdir()
-    (artifact / "hi2v4_report.json").write_text("{}")
+    (artifact / "hi2v6_report.json").write_text("{}")
     entries = {
         "model": source,
         "calibration": corpus,
@@ -873,7 +873,7 @@ def test_linked_model_assets_remain_read_only_capabilities(workspace):
     assert reopen(policy).resolve_artifact(identifier) == destination
     # An allowed ancillary link cannot promote model files into writable output
     # files or redirect the named evidence exposed by MCP.
-    for name in ("config.json", "model.safetensors", "hi2v4_report.json"):
+    for name in ("config.json", "model.safetensors", "hi2v6_report.json"):
         link = destination / name
         link.symlink_to(source / "config.json")
         with pytest.raises(WorkspacePolicyError):

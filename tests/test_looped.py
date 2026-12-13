@@ -147,7 +147,7 @@ def test_the_program_reproduces_the_models_head_input(
     """The replay of ``Inkling2LoopTextModel.forward`` (block states, the messages of the
     second pass, the final attention residual and norm) gives the LM head's input of the
     model's own forward, sequence by sequence."""
-    from hi2.qad_v4 import _head_input
+    from hi2.qad_common import _head_input
 
     monkeypatch.setenv("HI2_LOOP_SEQS", seqs)
     with torch.no_grad():
@@ -201,7 +201,7 @@ def test_three_passes_are_what_the_model_calls(model3, ids):
 
 
 def test_three_passes_reproduce_the_models_head_input(model3, ids, monkeypatch):
-    from hi2.qad_v4 import _head_input
+    from hi2.qad_common import _head_input
 
     monkeypatch.setenv("HI2_LOOP_SEQS", "1")
     with torch.no_grad():
@@ -232,7 +232,7 @@ def test_the_include_preset_is_the_routed_experts_of_a_looped_model(src, tmp_pat
 
 def test_the_logit_softcap_is_part_of_the_kl_loss(model):
     """The model's logits are ``softcap(lm_head(h).float())``."""
-    from hi2.qad_v4 import _kl_loss, _logits_fn
+    from hi2.qad_common import _kl_loss, _logits_fn
 
     cap = model.logit_softcap.softcap
     g = torch.Generator().manual_seed(2)
@@ -259,7 +259,7 @@ def test_a_half_precision_head_takes_the_float32_loss_inputs(model):
     """The loss hands the head float32 hidden states even when the head is fp16."""
     import math
 
-    from hi2.qad_v4 import _kl_loss, _logits_fn
+    from hi2.qad_common import _kl_loss, _logits_fn
 
     cap = model.logit_softcap.softcap
     head = nn.Linear(16, 40).half()
@@ -279,7 +279,7 @@ def test_a_half_precision_head_takes_the_float32_loss_inputs(model):
 
 
 def test_a_model_without_a_soft_cap_keeps_its_head(model):
-    from hi2.qad_v4 import _logits_fn
+    from hi2.qad_common import _logits_fn
 
     plain = nn.Module()
     plain.get_output_embeddings = lambda: model.lm_head

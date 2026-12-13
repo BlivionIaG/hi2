@@ -27,7 +27,6 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from .checkpoint import _read_json, make_resolver
-from .encode_v4 import is_moe_w13_name
 from .executor import Executor, activate
 from .format_v5 import (
     GROUPS_V5,
@@ -56,9 +55,15 @@ from .model_loader import (
     release_module_to_meta,
     resolve_torch_dtype,
 )
-from .moe import ExpertMLP, UnfusedExperts, expert_parts, unfuse_experts
+from .moe import (
+    ExpertMLP,
+    UnfusedExperts,
+    expert_parts,
+    is_moe_w13_name,
+    unfuse_experts,
+)
 from .pinned import PinnedWindow, module_to_device
-from .qad_v4 import (
+from .qad_common import (
     _codebook_surrogate,
     _rfs_codebook_grad_scale,
     _validate_surrogate,
@@ -2019,7 +2024,7 @@ def _eval_layer_val(
     stager: PinnedWindow,
     seq_idx_ref: list[int | None] | None = None,
 ) -> float:
-    from .streaming_v4 import _move_obj
+    from .streaming_common import _move_obj
 
     tot = 0.0
     with torch.no_grad():
@@ -2073,7 +2078,7 @@ def qad_streaming_layerwise_v5(
     log=print,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Run memory-bounded layer-by-layer ``A8-STE`` + ``STE latents`` + ``cb_i8`` QAD for ``HI2 v5.0``."""
-    from .streaming_v4 import (
+    from .streaming_common import (
         _capture_layer0,
         _layer_activation_dtype,
         _materialize_pre_layers,

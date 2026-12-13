@@ -51,7 +51,6 @@ from .checkpoint import (
     verify_checkpoint,
 )
 from .conformance_v5 import write_sha256_manifest
-from .encode_v4 import is_moe_w13_name
 from .encode_v5 import (
     TensorTableV5,
     allocate_blocks_v5,
@@ -64,7 +63,6 @@ from .encode_v5 import (
     transform_sigma_v5,
 )
 from .executor import Executor, activate
-from .export_v4 import _copy_auxiliary_files, _load_token_windows, _smoothing_from_diag
 from .export_v5 import (
     DEFAULT_ROW_TABLE_INCLUDE,
     default_bits_v5,
@@ -105,20 +103,24 @@ from .moe import (
     expert_weights,
     fused_expert_parts,
     is_fused_expert_tensor,
+    is_moe_w13_name,
     unfuse_experts,
 )
 from .pinned import PinnedWindow, module_to_device
 from .runtime import atomic_json, atomic_torch_save
-from .streaming_v4 import (
+from .streaming_common import (
     _DTYPE_BYTES,
     _DTYPE_FROM_STR,
     _capture_layer0,
+    _copy_auxiliary_files,
     _layer_activation_dtype,
     _layer_index,
+    _load_token_windows,
     _materialize_pre_layers,
     _move_obj,
     _pack_upper_tri,
     _set_config_fp16,
+    _smoothing_from_diag,
     _SourceEntry,
     _unpack_upper_tri,
 )

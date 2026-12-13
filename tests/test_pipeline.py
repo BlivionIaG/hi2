@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""End-to-end HI2 v4.1 pipeline on a tiny random Llama model (CPU)."""
+"""End-to-end HI2 v6.1 pipeline on a tiny random Llama model (CPU)."""
 
 import json
 
@@ -69,7 +69,7 @@ def _logits_err(model, state, ids):
     return ((a - b).norm() / a.norm()).item()
 
 
-def test_calibrated_v41_qad_end_to_end(tiny, tmp_path):
+def test_calibrated_v61_qad_end_to_end(tiny, tmp_path):
     src, model, calib, ids = tiny
     rc = RunConfig(
         src=src,
@@ -88,12 +88,12 @@ def test_calibrated_v41_qad_end_to_end(tiny, tmp_path):
         verify=True,
     )
     rep = run(rc, log=lambda *_: None)
-    assert rep["format_version"] == "4.1"
+    assert rep["format_version"] == "6.1"
     assert rep["quantized_layers"] == 14
     cfgj = json.loads((rc.dst / "config.json").read_text())
     assert cfgj["quantization_config"]["quant_method"] == "hi2"
-    assert cfgj["quantization_config"]["format_version"] == "4.1"
-    assert cfgj["quantization_config"]["rounding"] == "gptq"
+    assert cfgj["quantization_config"]["format_version"] == "6.1"
+    assert cfgj["quantization_config"]["rounding"] == "ldlq"
     assert cfgj["quantization_config"]["qad"] is True
     assert verify_checkpoint(rc.src, rc.dst, 5, log=lambda *_: None)["checked"] == 5
     assert _logits_err(model, load_dequantized(rc.dst), ids) < 0.8
@@ -121,7 +121,7 @@ def test_more_bits_means_less_logit_error(tiny, tmp_path):
     assert errs[4.0] < errs[2.5]
 
 
-def test_data_free_v41_run(tiny, tmp_path):
+def test_data_free_v61_run(tiny, tmp_path):
     src, _, _, _ = tiny
     rc = RunConfig(
         src=src,

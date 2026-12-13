@@ -16,8 +16,9 @@ sys.path.insert(0, str(ROOT / "experiments"))
 
 import eval_suite as es  # noqa: E402
 
-from hi2.encode_v4 import quantize_linear_v4  # noqa: E402
-from hi2.format_v4 import HI2V4Tensor  # noqa: E402
+from hi2.encode_v5 import encode_rows_v5  # noqa: E402
+from hi2.format_v5 import HI2V5Tensor, assemble_v5  # noqa: E402
+from hi2.transform import rot_1d  # noqa: E402
 
 REF_SOLUTIONS = {
     "fibonacci": """
@@ -220,8 +221,8 @@ def test_eval_suite_compare_table_and_mismatch_warning():
                 "decision": {"tool_agree": 1.0, "tool_and_arg_agree": 1.0},
                 "code": {"pass_at_1": 0.5, "syntax_ok_rate": 1.0},
             },
-            "v4": {
-                "format": "hi2v4",
+            "v5": {
+                "format": "hi2v5",
                 "size": {"actual_bpw": 3.531, "body_mib": 209.4},
                 "text": {"wiki": {"kl_nats": 0.1643, "top1": 0.796}},
                 "decision": {"tool_agree": 0.85, "tool_and_arg_agree": 0.75},
@@ -232,39 +233,45 @@ def test_eval_suite_compare_table_and_mismatch_warning():
     rep_b = json.loads(json.dumps(rep_a))
     rep_b["text_sets_sha256"] = {"wiki": "zzz"}
     md, warnings = es.format_compare_markdown([rep_a, rep_b])
-    assert "| v4 | hi2v4 | 3.531 | 209.4 | 0.1643 (79.6%) |" in md
+    assert "| v5 | hi2v5 | 3.531 | 209.4 | 0.1643 (79.6%) |" in md
     assert any("text_sets_sha256" in w for w in warnings)
 
 
-def test_qad_workdir_loads_v4_layerwise_and_final_kl(tmp_path: Path):
+def test_qad_workdir_loads_v5_layerwise_and_final_kl(tmp_path: Path):
     torch.manual_seed(0)
     w = torch.randn(16, 128) * 0.05
-    t_v4 = quantize_linear_v4(w, torch.full((16,), 3, dtype=torch.uint8))
+    enc = encode_rows_v5(rot_1d(w), torch.ones(16, 128), 3)
+    t_v5 = assemble_v5(
+        [(torch.arange(16), enc.codes, enc.row_scale)],
+        torch.tensor([3], dtype=torch.uint8),
+        16,
+        128,
+    )
 
-    d_v4 = tmp_path / "w_v4" / "qad_v4"
-    d_v4.mkdir(parents=True)
+    d_v5 = tmp_path / "w_v5" / "qad_v5"
+    d_v5.mkdir(parents=True)
     torch.save(
         {
-            "tensors": {"model.layers.0.up.weight": t_v4},
+            "tensors": {"model.layers.0.up.weight": t_v5},
             "norms": {"input_layernorm.weight": torch.ones(128, dtype=torch.float16)},
         },
-        d_v4 / "layer000.pt",
+        d_v5 / "layer000.pt",
     )
-    t_map, d_map = es.load_workdir_overlay(tmp_path / "w_v4")
-    assert isinstance(t_map["model.layers.0.up.weight"], HI2V4Tensor)
+    t_map, d_map = es.load_workdir_overlay(tmp_path / "w_v5")
+    assert isinstance(t_map["model.layers.0.up.weight"], HI2V5Tensor)
     assert "model.layers.0.input_layernorm.weight" in d_map
 
     d_fk = tmp_path / "w_fk"
     d_fk.mkdir(parents=True)
     torch.save(
         {
-            "tensors": {"model.layers.0.up.weight": t_v4},
+            "tensors": {"model.layers.0.up.weight": t_v5},
             "dense": {"model.norm.weight": torch.ones(128, dtype=torch.float16)},
         },
         d_fk / "final_kl.pt",
     )
     t_map2, d_map2 = es.load_workdir_overlay(d_fk)
-    assert isinstance(t_map2["model.layers.0.up.weight"], HI2V4Tensor)
+    assert isinstance(t_map2["model.layers.0.up.weight"], HI2V5Tensor)
     assert "model.norm.weight" in d_map2
 
 

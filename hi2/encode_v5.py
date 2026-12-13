@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import regex as re
 import torch
 
-from .encode_v4 import is_moe_w13_name
 from .format_v5 import (
     CODEBOOKS_V5,
     GAUSS_LM_MAX_ABS,
@@ -28,6 +27,7 @@ from .format_v5 import (
 )
 from .hessian import BLOCK_COLUMNS, inverse_factor
 from .hip_ext import get_gptq_block_v5
+from .moe import is_moe_w13_name
 from .transform import SEED_COL, SEED_ROW, rot_1d, rot_rows_1d, unrot_1d, unrot_rows_1d
 
 _MLP_DOWN_RE = re.compile(r"(?:^|\.)(?:down_proj|w2)(?:\.|$)")

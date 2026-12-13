@@ -1,28 +1,23 @@
-# hi2: quantizer for HI2 v5.0 weights
+# hi2: quantizer for HI2 v6.1 & v5.0 weights
 
 `hi2` converts a local Hugging Face model into an HI2 checkpoint for AMD
-RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v5.0 is the current spec**;
-v4.1 is legacy; v6.0 is ready.
+RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v6.1 is the default**;
+**HI2 v5.0** is supported as the fast scalar-A8 track (legacy v4.x has been removed).
 
 | Format | Status | Quantizer | Native runtime |
 | --- | --- | --- | --- |
-| **HI2 v5.0** (`hi2v5_*`) | current | `hi2 quantize SRC DST --format-version 5.0` | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) `--quantization hi2` (`#265`, `#268`) |
-| HI2 v4.1 (`hi2v4_*`) | legacy | `hi2 quantize SRC DST` (default) or `--format-version 4.1` | `vllm-rdna` (`#240`, `#242`) |
-| HI2 v6.0 (`hi2v6_*`) | ready | `hi2 quantize SRC DST --format-version 6.0` | `vllm-rdna` `format_version="6.0"` (`#270`) |
+| **HI2 v6.1** (`hi2v6_*`) | **default** | `hi2 quantize SRC DST` (default) or `--format-version 6.1` | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`6.0` runtime in `#270`; `6.1` runtime pending) |
+| **HI2 v5.0** (`hi2v5_*`) | supported | `hi2 quantize SRC DST --format-version 5.0` | `vllm-rdna` `--quantization hi2` (`#265`, `#268`) |
 
-- **v5.0 (`v5-A8`):** symmetric per-token INT8 activations on `v_dot4c_i32_i8`
-  (`sdot4`; RDNA3 `WMMA-INT8`), `v_dot2` A16 fallback, `R_GROUP = 64`
-  block-row allocation at `{2,3,4,8}` bits, `gauss_lm_i8` codebooks,
-  `plain8`, `int8row`/`packedrow`, `rot_in ∈ {128,256,512}`, optional
-  `rot_out = 128`. Closed-loop GPTQ plus layer-wise/looped QAD.
-- **v4.1 (legacy):** `1D FWHT-128`, single `fp16` `row_scale`, `gauss_lm`
-  codebooks (`cb2`/`cb3`/`cb4`), `2+1` INT3 and mixed `2/3/4`-bit allocation.
-- **v6.0 (ready):** 16×16 tiles with `u24_trellis` 33-codec vector
-  quantization (1.5–8.0 bpw), `plain6`/`plain7`/`plain8`, per-row `row_scale`,
-  `outer_svh`, FWHT-{128,256,512} and A8 per-token activations. Quantizer
-  profiles: `--v6-profile fast|quality`; optional `--plain6-include`,
-  `--tier6-include`, `--qad-manifest`. Verified on
-  `Qwen4-35B-A3B-HI2-v6-4bpw`.
+- **v6.1 (default):** 16×16 tiles with `u24_trellis` 33-codec vector
+  quantization (1.5–8.0 bpw), `blk_k=128` block scales, `plain6`/`plain7`/`plain8`,
+  per-row `row_scale`, `outer_svh`, FWHT-{128,256,512}, A8 per-token activations,
+  MoE sensitivity controls (`--moe-down-bpw`, `--expert-protect-frac`), and lazy
+  HF shard streaming. Quantizer profiles: `--v6-profile fast|quality`.
+- **v5.0 (`v5-A8`):** fast scalar-A8 track with symmetric per-token INT8
+  activations on `v_dot4c_i32_i8` (`sdot4`; RDNA3 `WMMA-INT8`), `v_dot2` A16 fallback,
+  `R_GROUP = 64` block-row allocation at `{2,3,4,8}` bits, `gauss_lm_i8` codebooks,
+  `plain8`, `int8row`/`packedrow`, `rot_in ∈ {128,256,512}`, and optional `rot_out = 128`.
 
 Measurements and specs describe specific models and runtime configurations,
 not every backend. An allocation target is not a model-quality guarantee.
@@ -33,8 +28,8 @@ flowchart LR
     B --> C["Allocate<br/>2/3/4/8-bit blocks under --target-bpw"]
     C --> D["Encode<br/>gauss_lm_i8 + GPTQ + refine"]
     D --> E["Distill<br/>layer-wise / looped QAD + optional final-KL"]
-    E --> F["hi2v5_* checkpoint<br/>(quant_method: hi2)"]
-    F --> G["vllm-rdna<br/>A8 sdot4 / A16 v_dot2"]
+    E --> F["hi2v6_* / hi2v5_* checkpoint<br/>(quant_method: hi2)"]
+    F --> G["vllm-rdna<br/>u24_trellis / A8 sdot4"]
 ```
 
 ## Quick start
@@ -47,10 +42,8 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e .
 
 hi2 calib calib.txt corpus.jsonl --tokenizer MODEL
-hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5 \
-    --format-version 5.0 --dry-run          # inspect the resolved plan
-hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5 \
-    --format-version 5.0
+hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5 --dry-run  # plans HI2 v6.1 (default)
+hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5            # or add --format-version 5.0
 hi2 validate OUT
 hi2 eval MODEL OUT --text heldout.txt
 ```
@@ -78,9 +71,8 @@ hi2 eval MODEL OUT --text heldout.txt
 | Plan resources, resume, distribute | [operations.md](docs/operations.md) |
 | Automate with recipes, jobs or MCP | [usage.md](docs/usage.md#automation-errors-and-recovery), [mcp.md](docs/mcp.md) |
 | Run task benchmarks against a server | [bench/README.md](bench/README.md) |
-| Read the current v5.0 spec | [format-spec-v5.md](docs/format-spec-v5.md) |
-| Read the legacy v4.1 spec | [format-spec-v4.md](docs/format-spec-v4.md) |
-| Read the v6.0 spec | [format-spec-v6.md](docs/format-spec-v6.md), runtime [`#270`](https://github.com/opengfx1030/vllm-rdna/pull/270) |
+| Read the v6.1 / v6.0 spec (default) | [format-spec-v6.md](docs/format-spec-v6.md), runtime [`#270`](https://github.com/opengfx1030/vllm-rdna/pull/270) |
+| Read the v5.0 spec | [format-spec-v5.md](docs/format-spec-v5.md) |
 | Understand the pipeline | [architecture.md](docs/architecture.md) |
 | See measured quality and speed | [results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [moe.md](docs/moe.md) |
@@ -92,15 +84,14 @@ The full document index is [docs/README.md](docs/README.md).
 
 ## Status
 
-- **v5.0:** quantizer implemented (`--format-version 5.0`, `hi2 verify-spec`
-  conformance vectors); native `gfx1030` runtime in `vllm-rdna` (`#265`,
+- **v6.1 (default):** quantizer (`--format-version 6.1`, default) with `blk_k=128`
+  block scales, MoE sensitivity controls, lazy HF shard streaming, and atomic resume.
+  Existing `v6.0` checkpoints (`Qwen4-35B-A3B-HI2-v6-4bpw`, `vllm-rdna` `#270`)
+  remain readable and validatable.
+- **v5.0 (supported):** quantizer (`--format-version 5.0`, `hi2 verify-spec --format-version 5.0`
+  conformance vectors); mature native `gfx1030` runtime in `vllm-rdna` (`#265`,
   `#268`). Verified on
   [`Qwen4-35B-A3B-HI2-4bpw`](https://huggingface.co/BlivionIaG/Qwen4-35B-A3B-HI2-4bpw).
-- **v4.1:** legacy, still the `hi2 quantize` default. Verified on
-  [`Inkling-2-Mini-HI2-3.5bpw`](https://huggingface.co/BlivionIaG/Inkling-2-Mini-HI2-3.5bpw).
-- **v6.0:** quantizer (`--format-version 6.0`) and native runtime
-  (`vllm-rdna` `#270`) ready; checkpoint
-  [`Qwen4-35B-A3B-HI2-v6-4bpw`](https://huggingface.co/BlivionIaG/Qwen4-35B-A3B-HI2-v6-4bpw).
 
 ## Development tests
 
@@ -126,5 +117,4 @@ Tests that need a GPU, HIP compiler, multiple GPUs or the optional
   ExLlamaV3, `llama.cpp`/GGUF, Hugging Face Transformers/safetensors.
 
 Per-concept attributions are in
-[format-spec-v4.md](docs/format-spec-v4.md#0-credits-and-attribution) and
 [format-spec-v5.md](docs/format-spec-v5.md#7-credits-attribution--references).

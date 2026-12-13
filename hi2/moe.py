@@ -34,6 +34,19 @@ FUSED_EXPERT_RE = re.compile(
 )
 # Siblings of an expert that always receive the same input (gate/up; Mixtral w1/w3).
 SHARED_INPUT = {"up_proj": "gate_proj", "w3": "w1"}
+_MOE_W13_RE = re.compile(
+    r"(?:^|\.)experts?(?:\.\d+)?\."
+    r"(?:gate_proj|up_proj|gate_up_proj|gate_up|w1|w3|w13)(?:\.|$)"
+)
+
+
+def is_moe_w13_name(name: str) -> bool:
+    """Return True for MoE gate/up (``w13``) projections that must keep ``col_scale=None``.
+
+    Keeping ``col_scale=None`` on MoE ``w13`` preserves ``R_out = T`` shared-token
+    ``FWHT-128`` activation transforms in ``vllm-rdna`` instead of ``T * top_k``.
+    """
+    return bool(_MOE_W13_RE.search(name))
 
 
 def expert_parts(name: str) -> tuple[str, int, str] | None:

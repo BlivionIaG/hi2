@@ -30,7 +30,6 @@ from .checkpoint import (
 )
 from .conformance_v5 import MANIFEST_FILENAME, verify_sha256_manifest
 from .conformance_v6 import write_sha256_manifest_v6
-from .encode_v4 import is_moe_w13_name
 from .encode_v6 import (
     allocate_v6_codes,
     damping_for_name_v5,
@@ -39,7 +38,6 @@ from .encode_v6 import (
     transform_sigma_v5,
 )
 from .executor import Executor, activate
-from .export_v4 import _collect_hessians, _copy_auxiliary_files, _load_token_windows
 from .export_v5 import DEFAULT_ROW_TABLE_INCLUDE
 from .format_v5 import (
     ROW_TABLE_MODES_V5,
@@ -53,7 +51,6 @@ from .format_v5 import (
 from .format_v6 import (
     CODEBOOKS_V6,
     CODES_V6,
-    FORMAT_VERSION_V60,
     FORMAT_VERSION_V61,
     QUANT_METHOD_V6,
     STACK_MARK_V6,
@@ -76,11 +73,16 @@ from .format_v6 import (
     unpack_i8_stored_v6,
 )
 from .model_loader import load_hf_model, load_tokenizer
-from .moe import read_fused_expert_slice, unfuse_experts
+from .moe import is_moe_w13_name, read_fused_expert_slice, unfuse_experts
 from .qad_v6 import (
     QuantizedLinearV6QAD,
     run_kl_qad_v6,
     write_qheal_manifest_v6,
+)
+from .streaming_common import (
+    _collect_hessians,
+    _copy_auxiliary_files,
+    _load_token_windows,
 )
 from .transform import SEED_COL, SEED_ROW, rot_1d
 
@@ -293,7 +295,7 @@ def validate_v6_checkpoint(
     log=print,
 ) -> dict:
     """Full CPU structural validation of an HI2 v6.0 checkpoint."""
-    from .stack import GROUPS
+    from .format_v5 import GROUPS_V5 as GROUPS
 
     ckpt_dir = Path(ckpt_dir)
     cfg_path = _local_path(ckpt_dir, "config.json")
@@ -331,9 +333,9 @@ def validate_v6_checkpoint(
     if require_report and not has_report:
         raise ValueError(f"{ckpt_dir}: missing hi2v6_report.json")
 
-    idx_path = ckpt_dir / "model.safetensors.index.json"
+    idx_path = _local_path(ckpt_dir, "model.safetensors.index.json")
     idx_meta: dict = {}
-    if idx_path.exists() or idx_path.is_symlink():
+    if idx_path.exists():
         idx_meta = _read_json(idx_path).get("metadata", {})
 
     try:
@@ -659,7 +661,7 @@ def quantize_and_export_v6(
     src: Path,
     dst: Path,
     *,
-    format_version: str = FORMAT_VERSION_V60,
+    format_version: str = FORMAT_VERSION_V61,
     blk_k: int | None = None,
     target_bpw: float = 3.0,
     profile: str = "fast",

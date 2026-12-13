@@ -14,8 +14,8 @@ Scores stock (unquantized) and quantized candidates across three controlled axes
 
 Supports uniform loading of:
   - unquantized HF stock directories (``bf16`` weights cast to ``--eval-dtype``)
-  - HI2 v4.x safetensors checkpoints (``hi2v4_*``)
-  - QAD workdirs (``final_kl.pt`` or ``qad_v4/layer*.pt``)
+  - HI2 v5.0 safetensors checkpoints (``hi2v5_*``)
+  - QAD workdirs (``final_kl.pt`` or ``qad_v5/layer*.pt``)
 """
 
 from __future__ import annotations
@@ -44,13 +44,14 @@ from safetensors import safe_open  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
 
 from hi2.checkpoint import make_resolver, weight_map  # noqa: E402
-from hi2.format_v4 import (  # noqa: E402
-    TENSOR_PREFIX_V4,
-    HI2V4Tensor,
-    dequantize_v4,
-    from_tensors_v4,
-    tensor_bpw_v4,
-    tensor_nbytes_v4,
+from hi2.format_v5 import (  # noqa: E402
+    ROW_GROUP_V5,
+    TENSOR_PREFIX_V5,
+    HI2V5Tensor,
+    dequantize_v5,
+    from_tensors_v5,
+    tensor_bpw_v5,
+    tensor_nbytes_v5,
 )
 
 SUITE_VERSION = "1.0"
@@ -294,7 +295,7 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def _summarize_quant_dict(qmap: dict[str, HI2V4Tensor]) -> dict:
+def _summarize_quant_dict(qmap: dict[str, HI2V5Tensor]) -> dict:
     if not qmap:
         return {
             "modeled_bpw": 16.0,
@@ -311,12 +312,11 @@ def _summarize_quant_dict(qmap: dict[str, HI2V4Tensor]) -> dict:
         r, k = t.shape
         total_w += r * k
         tot_rows += r
-        modeled_bits += tensor_bpw_v4(t) * (r * k)
-        total_bytes += tensor_nbytes_v4(t)
-        for nb in sorted(set(t.row_nbits.tolist())):
-            nb_counts[int(nb)] = nb_counts.get(int(nb), 0) + int(
-                (t.row_nbits == nb).sum()
-            )
+        modeled_bits += tensor_bpw_v5(t) * (r * k)
+        total_bytes += tensor_nbytes_v5(t)
+        for g_idx, nb in enumerate(t.block_nbits.tolist()):
+            br = min(ROW_GROUP_V5, r - g_idx * ROW_GROUP_V5)
+            nb_counts[int(nb)] = nb_counts.get(int(nb), 0) + br
     return {
         "tensors": len(qmap),
         "modeled_bpw": modeled_bits / total_w,
@@ -329,19 +329,19 @@ def _summarize_quant_dict(qmap: dict[str, HI2V4Tensor]) -> dict:
 
 def load_workdir_overlay(
     workdir: Path,
-) -> tuple[dict[str, HI2V4Tensor], dict[str, torch.Tensor]]:
-    """Load quantized tensors and trained norms from ``final_kl.pt`` or ``qad_v4/layer*.pt``."""
+) -> tuple[dict[str, HI2V5Tensor], dict[str, torch.Tensor]]:
+    """Load quantized tensors and trained norms from ``final_kl.pt`` or ``qad_v5/layer*.pt``."""
     workdir = Path(workdir)
     fk = workdir / "final_kl.pt"
     if fk.exists():
         rec = torch.load(fk, weights_only=False)
         return dict(rec.get("tensors", {})), dict(rec.get("dense", {}))
-    qad_dir = workdir / "qad_v4" if (workdir / "qad_v4").is_dir() else workdir / "qad"
+    qad_dir = workdir / "qad_v5" if (workdir / "qad_v5").is_dir() else workdir / "qad"
     if not qad_dir.is_dir():
         raise FileNotFoundError(
-            f"{workdir}: no final_kl.pt and no qad_v4/ or qad/ directory"
+            f"{workdir}: no final_kl.pt and no qad_v5/ or qad/ directory"
         )
-    tensors: dict[str, HI2V4Tensor] = {}
+    tensors: dict[str, HI2V5Tensor] = {}
     dense: dict[str, torch.Tensor] = {}
     for layer_file in sorted(qad_dir.glob("layer*.pt")):
         rec = torch.load(layer_file, weights_only=False)
@@ -361,14 +361,14 @@ def load_workdir_overlay(
 
 def _load_safetensors_dir(
     ckpt_dir: Path,
-) -> tuple[str, dict[str, HI2V4Tensor]]:
+) -> tuple[str, dict[str, HI2V5Tensor]]:
     cfg = json.loads((ckpt_dir / "config.json").read_text())
     qcfg = cfg.get("quantization_config", {})
     wmap = weight_map(ckpt_dir)
     all_keys = set(wmap)
-    v4_suffix = f".{TENSOR_PREFIX_V4}codes"
-    v4_bases = sorted(k[: -len(v4_suffix)] for k in all_keys if k.endswith(v4_suffix))
-    if not v4_bases:
+    v5_suffix = f".{TENSOR_PREFIX_V5}codes"
+    v5_bases = sorted(k[: -len(v5_suffix)] for k in all_keys if k.endswith(v5_suffix))
+    if not v5_bases:
         return "stock", {}
 
     by_shard: dict[str, list[str]] = {}
@@ -382,14 +382,27 @@ def _load_safetensors_dir(
                 if ".hi2" in k:
                     raw[k] = f.get_tensor(k)
 
-    qmap: dict[str, HI2V4Tensor] = {}
-    codebook = qcfg.get("codebook", "gauss_lm")
-    col_seed = int(qcfg.get("col_seed", 0x12345678))
-    for base in v4_bases:
-        qmap[base + ".weight"] = from_tensors_v4(
-            raw, base, codebook=codebook, col_seed=col_seed
+    qmap: dict[str, HI2V5Tensor] = {}
+    codebook = qcfg.get("codebook", "gauss_lm_i8")
+    rot_in = int(qcfg.get("rot_in", 128))
+    rot_out = int(qcfg.get("rot_out", 1))
+    overrides = qcfg.get("layer_overrides", {})
+    extra = {
+        k: int(qcfg[k])
+        for k in ("col_seed", "row_seed", "col_off", "row_off")
+        if k in qcfg
+    }
+    for base in v5_bases:
+        ov = overrides.get(base) or overrides.get(f"{base}.weight") or {}
+        qmap[base + ".weight"] = from_tensors_v5(
+            raw,
+            base,
+            codebook=codebook,
+            rot_in=int(ov.get("rot_in", rot_in)),
+            rot_out=int(ov.get("rot_out", rot_out)),
+            **extra,
         )
-    return "hi2v4", qmap
+    return "hi2v5", qmap
 
 
 def load_model_for_eval(
@@ -397,7 +410,7 @@ def load_model_for_eval(
     candidate: Path | None,
     eval_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.nn.Module, dict]:
-    """Load stock or quantized model (HI2 v4.x or QAD workdir) into CPU RAM."""
+    """Load stock or quantized model (HI2 v5.0 or QAD workdir) into CPU RAM."""
     src_dir = Path(src_dir)
     if candidate is None or Path(candidate).resolve() == src_dir.resolve():
         model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=eval_dtype)
@@ -407,16 +420,16 @@ def load_model_for_eval(
     candidate = Path(candidate)
     if (
         (candidate / "final_kl.pt").exists()
-        or (candidate / "qad_v4").is_dir()
+        or (candidate / "qad_v5").is_dir()
         or (candidate / "qad").is_dir()
     ):
         qmap, dense = load_workdir_overlay(candidate)
-        fmt = "workdir_v4"
+        fmt = "workdir_v5"
         model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=eval_dtype)
     else:
         fmt, qmap = _load_safetensors_dir(candidate)
         dense = {}
-        ckpt_for_nonquant = candidate if fmt == "hi2v4" else src_dir
+        ckpt_for_nonquant = candidate if fmt == "hi2v5" else src_dir
         model = AutoModelForCausalLM.from_pretrained(
             ckpt_for_nonquant, dtype=eval_dtype
         )
@@ -430,7 +443,7 @@ def load_model_for_eval(
                     ck = resolve(f"{mod_name}.weight") or f"{mod_name}.weight"
                     if ck in qmap:
                         mod.weight.data.copy_(
-                            dequantize_v4(qmap[ck]).to(mod.weight.dtype)
+                            dequantize_v5(qmap[ck]).to(mod.weight.dtype)
                         )
     if dense:
         with torch.no_grad():

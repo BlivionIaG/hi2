@@ -28,7 +28,7 @@ _JOB_ID = re.compile(r"job_[0-9a-f]{32}\Z")
 _ARTIFACT_ID = re.compile(r"artifact:[0-9a-f]{32}\Z")
 _ARTIFACT_FILES = {
     "manifest": ("hi2_run.json", "hi2_portable_manifest.json"),
-    "report": ("hi2v4_report.json", "hi2_report.json"),
+    "report": ("hi2v6_report.json", "hi2v5_report.json", "hi2_report.json"),
     "quality": ("hi2_quality.json",),
 }
 JobState = Literal[
@@ -184,7 +184,7 @@ def _file_page(directory: Path, name: str, cursor: int, limit: int) -> dict:
 
 
 def _recipe_model(ConfigDict, Field, create_model):
-    """Reuse HI2 v4.1+ RunConfig dataclass, excluding application-owned paths."""
+    """Reuse HI2 v5.0 / v6.1 RunConfig dataclass, excluding application-owned paths."""
     from .pipeline import RunConfig
 
     configuration = ConfigDict(
@@ -204,8 +204,9 @@ def _recipe_model(ConfigDict, Field, create_model):
         "eval_seqs",
     }
     enums = {
-        "format_version": Literal["4.0", "4.1", "5.0"],
-        "codebook": Literal["gauss_lm", "uniform_sym", "gauss_lm_i8"],
+        "format_version": Literal["5.0", "6.1"],
+        "codebook": Literal["u24_trellis", "gauss_lm_i8", "gauss_lm"],
+        "v6_profile": Literal["fast", "quality"],
         "rot_in": Literal[128, 256, 512],
         "rot_out": Literal[1, 128],
         "row_table_quant": Literal["none", "int8row", "packedrow"],
@@ -247,7 +248,7 @@ def _recipe_model(ConfigDict, Field, create_model):
             cls.__name__ + "Input", __config__=configuration, **definitions
         )
 
-    bit_value = Literal[2, 3, 4, 8]
+    bit_value = Literal[2, 3, 4, 6, 8]
     run = model(
         RunConfig,
         {
