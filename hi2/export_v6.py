@@ -737,6 +737,7 @@ def quantize_and_export_v6(
     encode_devices: str | None = None,
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
+    qad_seq_len: int | None = None,
     qad_manifest: bool = False,
     device: str = "cpu",
     workdir: Path | None = None,
@@ -1013,6 +1014,7 @@ def quantize_and_export_v6(
             lr_scale=qad_lr_p,
             lr_cb=qad_lr_cb,
             train_norms=True,
+            qad_seq_len=qad_seq_len,
             log=log,
         )
         if qad_manifest:

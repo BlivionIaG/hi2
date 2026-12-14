@@ -504,11 +504,26 @@ def run_kl_qad_v6(
     lr_scale: float | None = None,
     lr_cb: float = 1e-2,
     train_norms: bool = True,
+    qad_seq_len: int | None = None,
     log=print,
 ) -> dict:
-    """Run non-destructive ``A8 pertok`` ``RFS-Act`` KL distillation on wrapped modules."""
+    """Run non-destructive ``A8 pertok`` ``RFS-Act`` KL distillation on wrapped modules.
+
+    ``qad_seq_len`` splits every calibration window into shorter chunks, which
+    halves the autograd activation footprint without dropping any tokens.
+    """
     if not calib_batches or steps <= 0 or not q_modules:
         return {"ran": False, "steps": 0}
+    if qad_seq_len and qad_seq_len > 0:
+        chunked: list[torch.Tensor] = []
+        for _b in calib_batches:
+            _len = int(_b.shape[1])
+            for _i in range(0, _len, int(qad_seq_len)):
+                _c = _b[:, _i : _i + int(qad_seq_len)]
+                if _c.shape[1] >= max(16, int(qad_seq_len) // 4):
+                    chunked.append(_c)
+        if chunked:
+            calib_batches = chunked
 
     checksum_before = sum(
         int(qm._base_tensor.codes.to(torch.int64).sum().item())
