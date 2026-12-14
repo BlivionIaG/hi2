@@ -71,20 +71,24 @@ def encode_one_v6(
     h = h_cpu.to(dev) if h_cpu is not None else None
     h_diag = h.diagonal().float() if h is not None else None
     w_rot = rot_1d(w_f, tile=rot_in)
-    if fmt_ver == FORMAT_VERSION_V62:
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
         # --target-bpw is the model-wide WIRE budget, but the allocator picks
-        # codec bits only. Subtract the per-tensor overhead so the stored
-        # average matches the request: tile_off (i32) + tile_code_id (u8) per
-        # 256-weight tile, row_scale (f32) per row, blk_scale (f16) per blk_k.
+        # codec bits. Subtract the per-tensor wire overhead so the stored
+        # average matches the request.
+        # v6.2: tile_off i32 + tile_code_id u8 per 256-weight tile.
+        # v6.3: one codec per 16-row strip, tile_off derived.
         _r, _k = w_rot.shape
-        _n_tiles = (_r // TILE_H_V6) * (_k // TILE_W_V6)
-        _overhead = (32.0 + 8.0) * _n_tiles / float(_r * _k) + 32.0 / float(_k)
+        if fmt_ver == FORMAT_VERSION_V63:
+            _overhead = 8.0 / (float(TILE_H_V6) * _k) + 32.0 / float(_k)
+        else:
+            _n_tiles = (_r // TILE_H_V6) * (_k // TILE_W_V6)
+            _overhead = (32.0 + 8.0) * _n_tiles / float(_r * _k) + 32.0 / float(_k)
         if blk_k:
             _overhead += 16.0 / float(blk_k)
         code_bpw = max(0.5, float(layer_bpw) - _overhead)
     else:
         code_bpw = float(layer_bpw)
-    if fmt_ver == FORMAT_VERSION_V62:
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
         tile_codes = allocate_v6_codes_v62(
             w_rot,
             h_diag,
