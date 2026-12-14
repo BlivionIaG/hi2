@@ -39,6 +39,44 @@ from .hi4 import (
 )
 from .hi4 import to_tensors_hi4
 from .hi4 import dequantize_hi4
+
+
+def load_dequantized_hi4(dst: Path) -> dict[str, torch.Tensor]:
+    """Dense fp32 state dict of an HI4 v0 checkpoint (rotated weights unrotated)."""
+    cfg = json.loads((Path(dst) / "config.json").read_text())
+    qc = cfg.get("quantization_config") or {}
+    rotation = qc.get("rotation", "had")
+    smap = source_map(Path(dst))
+    out: dict[str, torch.Tensor] = {}
+    parts: dict[str, dict[str, torch.Tensor]] = {}
+    for shard in sorted(set(smap.values())):
+        with open_source(Path(dst), shard) as f:
+            for name in f.keys():  # noqa: SIM118
+                if ".hi4_" in name:
+                    base, _, field = name.rpartition(".hi4_")
+                    parts.setdefault(base, {})[field] = f.get_tensor(name)
+                else:
+                    out[name] = f.get_tensor(name)
+    for base, fields in parts.items():
+        w = fields["weight"]
+        shape = (int(w.shape[0]), int(w.shape[1]) * 8)
+        t = Hi4Tensor(
+            weight=w,
+            row_scale=fields["row_scale"],
+            group_scale=fields["group_scale"],
+            rot_signs=fields["rot_signs"],
+            shape=shape,
+            esc_rows=fields.get("esc_rows"),
+            esc_weight8=fields.get("esc_weight8"),
+            esc_cols=fields.get("esc_cols"),
+            esc_col_weight8=fields.get("esc_col_weight8"),
+            esc_col_scale=fields.get("esc_col_scale"),
+        )
+        dense = dequantize_hi4(t)
+        if rotation != "none":
+            dense = unrot_1d(dense, tile=HI4_ROT)
+        out[f"{base}.weight"] = dense.float()
+    return out
 from .model_loader import load_hf_model, load_tokenizer
 from .transform import unrot_1d
 
