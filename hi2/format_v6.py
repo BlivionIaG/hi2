@@ -916,9 +916,9 @@ def to_tensors_v6(
                 f"{base}: v6.3 needs one codec per 16-row strip; strip ids differ"
             )
         out = {
-            f"{base}.{TENSOR_PREFIX_V6}codes": t.codes,
-            f"{base}.{TENSOR_PREFIX_V6}tile_code_id": ids[:, 0].to(torch.uint8),
-            f"{base}.{TENSOR_PREFIX_V6}row_scale": t.row_scale,
+            f"{base}.{TENSOR_PREFIX_V6}codes": t.codes.contiguous(),
+            f"{base}.{TENSOR_PREFIX_V6}tile_code_id": ids[:, 0].to(torch.uint8).contiguous(),
+            f"{base}.{TENSOR_PREFIX_V6}row_scale": t.row_scale.contiguous(),
         }
     else:
         out = {f"{base}.{TENSOR_PREFIX_V6}{f}": getattr(t, f) for f in FIELDS_V6}
