@@ -98,6 +98,8 @@ def quantize_matrix_hi4(
     if k % HI4_ROT or k % group:
         raise ValueError(f"K={k} must be divisible by {HI4_ROT} and {group}")
     dev = w.device
+    if h_rot is not None:
+        h_rot = h_rot.to(dev)
     wf = w.detach().to(torch.float32)
     s1 = wf.std(dim=1).clamp_min(1e-6)
     u_rot = rot_1d(wf / s1.unsqueeze(1), col_seed=col_seed, col_off=col_off, tile=HI4_ROT)

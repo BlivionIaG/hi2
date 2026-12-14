@@ -24,7 +24,7 @@ _ALLOWED_V6_PROFILES = ("fast", "quality")
 _ALLOWED_ROT_IN_V5 = {128, 256, 512}
 _ALLOWED_ROT_OUT_V5 = {1, 128}
 _ALLOWED_ROW_TABLE_MODES_V5 = {"none", "int8row", "packedrow"}
-SUPPORTED_FORMAT_VERSIONS = ("5.0", "6.1", "6.2")
+SUPPORTED_FORMAT_VERSIONS = ("5.0", "6.1", "6.2", "6.3")
 
 
 def config_dict(rc) -> dict:
@@ -185,7 +185,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             f"unsupported HI2 format_version {rc.format_version!r}; "
             f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
         )
-    if rc.format_version in ("6.1", "6.2"):
+    if rc.format_version in ("6.1", "6.2", "6.3"):
         if rc.codebook in ("gauss_lm", "gauss_lm_i8"):
             rc.codebook = "u24_trellis"
         if rc.codebook != "u24_trellis":

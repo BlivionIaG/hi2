@@ -112,7 +112,7 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
-    is_v6 = rc.format_version in ("6.1", "6.2")
+    is_v6 = rc.format_version in ("6.1", "6.2", "6.3")
     p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
     t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
     p8_re = re.compile(rc.plain8_include) if rc.plain8_include else None
@@ -233,7 +233,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    if resolved.format_version in ("6.1", "6.2"):
+    if resolved.format_version in ("6.1", "6.2", "6.3"):
         from .format_v6 import code_spec_v6, select_v6_code_plan
 
         v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)

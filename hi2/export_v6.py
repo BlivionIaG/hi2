@@ -54,6 +54,7 @@ from .format_v6 import (
     CODES_V6,
     FORMAT_VERSION_V61,
     FORMAT_VERSION_V62,
+    FORMAT_VERSION_V63,
     QUANT_METHOD_V6,
     STACK_MARK_V6,
     SUPPORTED_ROT_IN_V6,
@@ -215,8 +216,11 @@ def _validate_v6_container(
     nparts: int | None,
     base: str,
 ) -> tuple[int, int, float, bool, set[str]]:
-    req = {"codes", "tile_off", "tile_code_id", "row_scale"}
-    opt = {STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"}
+    slim = "tile_off" not in d
+    req = {"codes", "tile_code_id", "row_scale"}
+    if not slim:
+        req.add("tile_off")
+    opt = {STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale", "tile_off"}
     if not req.issubset(d) or set(d) - req - opt:
         raise ValueError(
             f"{label}: missing or unsupported hi2v6 fields {sorted(set(d))}"
@@ -233,6 +237,8 @@ def _validate_v6_container(
         "blk_scale": torch.float16,
     }
     for fld, tensor in d.items():
+        if fld not in dtypes:
+            continue
         if tensor.dtype != dtypes[fld]:
             raise ValueError(
                 f"{label}.hi2v6_{fld}: expected {dtypes[fld]}, got {tensor.dtype}"
@@ -243,8 +249,21 @@ def _validate_v6_container(
     r = rs.numel()
     if rs.ndim != 1 or r == 0 or r % TILE_H_V6 or bool((rs < 0).any()):
         raise ValueError(f"{label}.hi2v6_row_scale: invalid shape or negative scale")
-    if d["codes"].ndim != 1 or d["tile_code_id"].ndim != 1 or d["tile_off"].ndim != 1:
-        raise ValueError(f"{label}: codes/tile_off/tile_code_id must be 1-D")
+    if d["codes"].ndim != 1 or d["tile_code_id"].ndim != 1:
+        raise ValueError(f"{label}: codes/tile_code_id must be 1-D")
+    n_rt_all = r // TILE_H_V6
+    if slim:
+        from .format_v6 import expand_slim_layout_v6
+
+        exp_id, exp_off, _n_kt = expand_slim_layout_v6(
+            d["tile_code_id"], d["codes"].numel(), n_rt_all
+        )
+        d = dict(d)
+        d["tile_code_id"] = exp_id
+        d["tile_off"] = exp_off
+    else:
+        if d["tile_off"].ndim != 1:
+            raise ValueError(f"{label}: tile_off must be 1-D")
 
     used_codes = {
         code_spec_v6(int(cid)).name for cid in set(d["tile_code_id"].tolist())
@@ -287,6 +306,8 @@ def _validate_v6_container(
                 n_logical += 1
                 nw = qt.shape[0] * qt.shape[1]
                 w_sum += nw
+                if slim:
+                    qt.slim = True
                 b_sum += tensor_bpw_v6(qt) * nw
                 if ei == 0 or (e_count <= 2 and qt.shape[0] <= 128):
                     q_i8 = unpack_i8_stored_v6(qt, strict=True)
@@ -762,11 +783,17 @@ def quantize_and_export_v6(
     bpw_rules = _parse_bpw_map(bpw_map)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
-    eff_blk_k = (
-        (int(blk_k) if blk_k is not None else int(rot_in))
-        if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
-        else None
-    )
+    if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62):
+        eff_blk_k = int(blk_k) if blk_k is not None else int(rot_in)
+    elif fmt_ver == FORMAT_VERSION_V63:
+        # Low-bit default: codec bits beat block scales (~10x per the
+        # 2.35/2.5 study), so v6.3 drops blk_scale unless asked or high bpw.
+        if blk_k is not None:
+            eff_blk_k = int(blk_k)
+        else:
+            eff_blk_k = 0 if float(target_bpw) <= 2.5 else int(rot_in)
+    else:
+        eff_blk_k = None
     if rot_out not in SUPPORTED_ROT_OUT_V6:
         raise ValueError(f"rot_out must be in {SUPPORTED_ROT_OUT_V6}, got {rot_out}")
     if row_table_quant not in ROW_TABLE_MODES_V5:
@@ -895,7 +922,7 @@ def quantize_and_export_v6(
         layer_bpw = _resolve_bpw(wname, target_bpw, bpw_rules)
         _blk = (
             ri
-            if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
+            if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62, FORMAT_VERSION_V63)
             and eff_blk_k == rot_in
             else eff_blk_k
         )
@@ -1057,7 +1084,9 @@ def quantize_and_export_v6(
                 if k_name in quant_by_ckpt:
                     out_tensors.update(
                         to_tensors_v6(
-                            quant_by_ckpt[k_name], k_name.removesuffix(".weight")
+                            quant_by_ckpt[k_name],
+                            k_name.removesuffix(".weight"),
+                            slim=(fmt_ver == FORMAT_VERSION_V63),
                         )
                     )
                 else:
@@ -1128,7 +1157,7 @@ def quantize_and_export_v6(
     }
     if eff_blk_k is not None:
         qcfg["blk_k"] = eff_blk_k
-    if fmt_ver == FORMAT_VERSION_V62:
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
         qcfg["tile_alloc"] = "error_v1"
     if bpw_map:
         qcfg["bpw_map"] = bpw_map
