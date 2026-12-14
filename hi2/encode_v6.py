@@ -561,7 +561,12 @@ def allocate_v6_codes_v62(
     cids = torch.tensor([s.code_id for s in specs], dtype=torch.uint8, device=dev)
 
     if n_rt == 1 or float((bpw.max() - bpw.min()).item()) < 1e-9:
-        pick = int(torch.argmin((bpw - float(target_bpw)).abs()).item())
+        # Budget-safe: the best codec that does not exceed the target.
+        feasible = bpw <= float(target_bpw) + 1e-9
+        if bool(feasible.any()):
+            pick = int(bpw.masked_fill(~feasible, float("-inf")).argmax().item())
+        else:
+            pick = int(bpw.argmin().item())
         return torch.full((n_rt, n_kt), int(cids[pick].item()), dtype=torch.uint8)
 
     e_scale = (err.max() - err.min()).clamp_min(1e-12)
@@ -580,7 +585,61 @@ def allocate_v6_codes_v62(
             best_score = score
             best_pick = pick
     assert best_pick is not None
-    row_cids = cids[best_pick]  # [n_rt]
+
+    # The Lagrangian sweep minimises |mean - target|, so it can land above the
+    # budget when the per-strip error ratios are similar (codec switching is
+    # all-or-nothing).  Make the budget hard: keep the sweep result and swap
+    # whole strips along the cheapest error-per-bit direction until the mean
+    # is at or below the requested code bpw.
+    def _budget_adjust(pick: torch.Tensor) -> torch.Tensor:
+        r = pick.shape[0]
+        idx = torch.arange(r, device=dev)
+        mean = float(bpw[pick].mean().item())
+        for _ in range(4):
+            cur_b = bpw[pick]
+            cur_e = err[pick, idx]
+            if mean > target_bpw + 1e-6:
+                save = cur_b[None, :] - bpw[:, None]
+                pen = err - cur_e[None, :]
+                ok = save > 1e-9
+                ratio = torch.where(
+                    ok, pen / save.clamp_min(1e-9), torch.full_like(save, float("inf"))
+                )
+                best = ratio.argmin(dim=0)
+                step_s = save[best, idx]
+                order = torch.argsort(ratio[best, idx])
+                need = (mean - target_bpw) * r
+                cum = torch.cumsum(step_s[order], 0)
+                k = min(r, int(torch.searchsorted(cum, need).item()) + 1)
+                pick = pick.clone()
+                pick[order[:k]] = best[order[:k]]
+            elif mean < target_bpw - 1e-6:
+                add = bpw[:, None] - cur_b[None, :]
+                gain = cur_e[None, :] - err
+                ok = add > 1e-9
+                ratio = torch.where(
+                    ok, gain / add.clamp_min(1e-9), torch.full_like(add, float("-inf"))
+                )
+                best = ratio.argmax(dim=0)
+                step_a = add[best, idx]
+                order = torch.argsort(ratio[best, idx], descending=True)
+                budget = (target_bpw - mean) * r
+                cum = torch.cumsum(step_a[order], 0)
+                k = min(r, int(torch.searchsorted(cum, budget, right=True).item()))
+                if k > 0:
+                    pick = pick.clone()
+                    pick[order[:k]] = best[order[:k]]
+            else:
+                break
+            new_mean = float(bpw[pick].mean().item())
+            if new_mean <= target_bpw + 1e-6 and (target_bpw - new_mean) < 0.05:
+                break
+            if abs(new_mean - mean) < 1e-9:
+                break
+            mean = new_mean
+        return pick
+
+    row_cids = cids[_budget_adjust(best_pick)]  # [n_rt]
     return row_cids[:, None].repeat(1, n_kt)
 
 
