@@ -118,7 +118,9 @@ def _install_rope_compat() -> None:
         )
         base = float(getattr(config, "rope_theta", None) or 10_000.0)
         partial = getattr(config, "partial_rotary_factor", None)
-        if partial is None and isinstance(getattr(config, "rope_parameters", None), dict):
+        if partial is None and isinstance(
+            getattr(config, "rope_parameters", None), dict
+        ):
             for val in config.rope_parameters.values():
                 if isinstance(val, dict) and val.get("partial_rotary_factor"):
                     partial = val["partial_rotary_factor"]
@@ -149,7 +151,7 @@ def _install_rope_compat() -> None:
 
             def _init_weights_no_rope(self, module):
                 if getattr(module, "inv_freq", None) is not None:
-                    return
+                    return None
                 return orig(self, module)
 
             _init_weights_no_rope._hi2_rope_skip = True

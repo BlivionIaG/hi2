@@ -100,11 +100,7 @@ def dequantize_hi4(t: Hi4Tensor, *, include_col_escapes: bool = True) -> torch.T
         rows = t.esc_rows.long()
         q8 = t.esc_weight8.to(torch.float32)
         out[rows] = q8 * s1[rows].unsqueeze(1) * g2[rows]
-    if (
-        include_col_escapes
-        and t.esc_cols is not None
-        and t.esc_cols.numel() > 0
-    ):
+    if include_col_escapes and t.esc_cols is not None and t.esc_cols.numel() > 0:
         cols = t.esc_cols.long()
         vals = t.esc_col_weight8.to(torch.float32) * t.esc_col_scale.to(
             torch.float32
@@ -203,9 +199,7 @@ def quantize_matrix_hi4(
     u_rot = rot_1d(
         wf / s1.unsqueeze(1), col_seed=col_seed, col_off=col_off, tile=HI4_ROT
     )
-    signs = _col_signs(
-        k // HI4_ROT, col_seed, col_off, torch.int8, dev, tile=HI4_ROT
-    )
+    signs = _col_signs(k // HI4_ROT, col_seed, col_off, torch.int8, dev, tile=HI4_ROT)
     ng = k // group
     n_er = max(0, min(int(escape_rows), r))
     n_ec = max(0, min(int(escape_cols), k))
@@ -218,8 +212,7 @@ def quantize_matrix_hi4(
         excess = top2[..., 0] - (top2[..., 1] if top2.shape[2] > 1 else 0.0)
         local_idx = ua.argmax(dim=2)
         col_ids = (
-            torch.arange(ng, device=dev, dtype=torch.long)[None, :] * group
-            + local_idx
+            torch.arange(ng, device=dev, dtype=torch.long)[None, :] * group + local_idx
         ).reshape(-1)
         col_score = torch.zeros(k, device=dev, dtype=torch.float64)
         col_score.index_add_(0, col_ids, excess.reshape(-1).to(torch.float64))
@@ -377,9 +370,7 @@ def quantize_activations_hi4(
         for dz in HI4_ACT_QAD_SHIFTS:
             # grid center is zp - 0.5*sa; keep it at mid + dz*sa
             zp_c = mid + (0.5 + dz) * sa_c
-            q_c = torch.round(
-                (x - zp_c.unsqueeze(2)) / sa_c.unsqueeze(2)
-            ).clamp(-8, 7)
+            q_c = torch.round((x - zp_c.unsqueeze(2)) / sa_c.unsqueeze(2)).clamp(-8, 7)
             recon = q_c * sa_c.unsqueeze(2) + zp_c.unsqueeze(2)
             cost = (x - recon).square().sum(dim=2)
             upd = cost < best_cost

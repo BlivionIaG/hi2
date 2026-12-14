@@ -2,6 +2,7 @@ import json
 
 import torch
 from safetensors.torch import save_file
+
 from hi2.checkpoint import load_dequantized
 from hi2.hi4 import (
     dequantize_activations_hi4,
@@ -81,8 +82,10 @@ def test_hi4_escapes_roundtrip_and_gain():
     d_base = dequantize_hi4(base)
     d_esc = dequantize_hi4(esc)
     assert d_esc.shape == w.shape and torch.isfinite(d_esc).all()
+
     def sq(x, y):
         return float(10.0 * torch.log10(x.square().sum() / (x - y).square().sum()))
+
     assert sq(w, d_esc) > sq(w, d_base)
     # Column escapes are applied only to non-escaped rows.
     rows = set(esc.esc_rows.tolist())

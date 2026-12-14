@@ -10,6 +10,7 @@ filter and rotation/Hessian capture; swaps the per-layer quantizer for
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -27,19 +28,19 @@ from .calib import (
 )
 from .checkpoint import open_source, source_map, weight_map
 from .export_v6 import _collect_a8_rot_stats_in_memory, is_eligible_v6
-from .moe import unfuse_experts
-from .streaming_common import _copy_auxiliary_files, _load_token_windows
 from .hi4 import (
     HI4_GROUP,
     HI4_GROUPS,
     HI4_ROT,
     HI4_VERSION,
     Hi4Tensor,
+    dequantize_hi4,
     quantize_matrix_hi4,
+    to_tensors_hi4,
 )
-from .hi4 import to_tensors_hi4
-from .hi4 import dequantize_hi4
 from .model_loader import load_hf_model, load_tokenizer
+from .moe import unfuse_experts
+from .streaming_common import _copy_auxiliary_files, _load_token_windows
 from .transform import unrot_1d
 
 
@@ -175,10 +176,8 @@ def quantize_and_export_hi4(
         src, model_dtype=model_dtype, trust_remote_code=trust_remote_code
     )
     model.eval()
-    try:
+    with contextlib.suppress(Exception):
         unfuse_experts(model)
-    except Exception:
-        pass
 
     elig = _eligible_modules(model, src, include=include, exclude=exclude)
     if not elig:
@@ -232,7 +231,9 @@ def quantize_and_export_hi4(
                     non_quant += 1
 
     st_tmp = dst / "model.safetensors.tmp"
-    save_file(out_tensors, str(st_tmp), metadata={"format": "pt", "hi4_version": HI4_VERSION})
+    save_file(
+        out_tensors, str(st_tmp), metadata={"format": "pt", "hi4_version": HI4_VERSION}
+    )
     st_tmp.replace(dst / "model.safetensors")
     del out_tensors
 

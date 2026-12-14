@@ -591,14 +591,14 @@ def build_parser() -> argparse.ArgumentParser:
         "Examples: docs/usage.md and docs/qad.md."
     )
 
-    h4 = command(
-        "hi4", "HF checkpoint -> HI4 v0 checkpoint (int4 W4A4, v_dot8_i32_i4)"
-    )
+    h4 = command("hi4", "HF checkpoint -> HI4 v0 checkpoint (int4 W4A4, v_dot8_i32_i4)")
     h4.add_argument("src", type=Path)
     h4.add_argument("dst", type=Path)
     h4.add_argument("--include", default=None, help="regex: only these weights")
     h4.add_argument("--exclude", default=None, help="regex: keep dense")
-    h4.add_argument("--calib", type=Path, default=None, help=".txt or text-field .jsonl")
+    h4.add_argument(
+        "--calib", type=Path, default=None, help=".txt or text-field .jsonl"
+    )
     h4.add_argument("--calib-seqs", type=int, default=128)
     h4.add_argument("--seq-len", type=int, default=2048)
     h4.add_argument("--allow-short-calib", action="store_true")
@@ -609,22 +609,31 @@ def build_parser() -> argparse.ArgumentParser:
     h4.add_argument("--trust-remote-code", action="store_true")
     h4.add_argument("--damp", type=float, default=0.01)
     h4.add_argument(
-        "--group", type=int, choices=(16, 32), default=32,
+        "--group",
+        type=int,
+        choices=(16, 32),
+        default=32,
         help="stage-2 / activation group size (16 costs +0.25 bpw)",
     )
     h4.add_argument("--no-gptq", dest="gptq", action="store_false")
     h4.add_argument("--no-qad", dest="qad", action="store_false")
     h4.add_argument("--no-act-order", dest="act_order", action="store_false")
     h4.add_argument(
-        "--escape-rows-frac", type=float, default=0.0,
+        "--escape-rows-frac",
+        type=float,
+        default=0.0,
         help="fraction of output rows stored as A8 (int8) escapes",
     )
     h4.add_argument(
-        "--escape-cols-frac", type=float, default=0.0,
+        "--escape-cols-frac",
+        type=float,
+        default=0.0,
         help="fraction of rotated input columns stored as A8 escapes",
     )
     h4.add_argument(
-        "--no-act-qad", dest="activation_qad", action="store_false",
+        "--no-act-qad",
+        dest="activation_qad",
+        action="store_false",
         help="disable the runtime per-group activation scale/zp QAD search",
     )
     h4.add_argument("--no-verify", dest="verify", action="store_false")

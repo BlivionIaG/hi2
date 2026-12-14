@@ -5,11 +5,11 @@ Compares act-order GPTQ, g16 scales, A8 row/column escapes and activation QAD
 by held-out output relative error (weight-only and full runtime simulation
 with int4 activations + column-escape fp16 correction).
 """
+
 from __future__ import annotations
 
 import glob
 import json
-import math
 import time
 from pathlib import Path
 
@@ -52,7 +52,9 @@ def sqnr(w: torch.Tensor, q: torch.Tensor) -> float:
 
 
 def tensor_bpw(t, r: int, k: int) -> float:
-    b = sum(int(v.numel()) * int(v.element_size()) for v in to_tensors_hi4(t, "x").values())
+    b = sum(
+        int(v.numel()) * int(v.element_size()) for v in to_tensors_hi4(t, "x").values()
+    )
     return 8.0 * b / (r * k)
 
 
@@ -71,6 +73,7 @@ def main() -> None:
     print(f"tokens available: {ids.numel()} dev={dev}", flush=True)
     t0 = time.time()
     from transformers import AutoConfig
+
     cfg = AutoConfig.from_pretrained(snap, trust_remote_code=True)
     # transformers 5.15 canonicalizes the remote code's "conv" layer type to
     # "linear_attention"; the LFM3-1.7B remote modeling expects "conv".
@@ -80,12 +83,18 @@ def main() -> None:
         ]
     try:
         model = AutoModelForCausalLM.from_pretrained(
-            snap, config=cfg, dtype=torch.float32, low_cpu_mem_usage=True,
+            snap,
+            config=cfg,
+            dtype=torch.float32,
+            low_cpu_mem_usage=True,
             trust_remote_code=True,
         )
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(
-            snap, config=cfg, torch_dtype=torch.float32, low_cpu_mem_usage=True,
+            snap,
+            config=cfg,
+            torch_dtype=torch.float32,
+            low_cpu_mem_usage=True,
             trust_remote_code=True,
         )
     model = model.to(dev).eval()
@@ -162,8 +171,7 @@ def main() -> None:
                 if t.esc_cols is not None and t.esc_cols.numel():
                     cols = t.esc_cols.long().to(dev)
                     cw = (
-                        t.esc_col_weight8.float()
-                        * t.esc_col_scale.float().unsqueeze(0)
+                        t.esc_col_weight8.float() * t.esc_col_scale.float().unsqueeze(0)
                     ).to(dev)
                     y_sim = y_sim + x_held_rot[:, cols] @ cw.T
                 full[qad] = rel_err(y_ref, y_sim)

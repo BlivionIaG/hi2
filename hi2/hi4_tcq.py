@@ -42,7 +42,9 @@ def _tables(
 ) -> tuple[int, torch.Tensor, torch.Tensor]:
     """Return ``(m, subset[S,2], sub_levels[4,4])``."""
     if n_states not in _TCQ_CODES:
-        raise ValueError(f"n_states must be one of {sorted(_TCQ_CODES)}, got {n_states}")
+        raise ValueError(
+            f"n_states must be one of {sorted(_TCQ_CODES)}, got {n_states}"
+        )
     m = n_states.bit_length() - 1
     g0, g1 = _TCQ_CODES[n_states]
     q = torch.arange(n_states, device=device, dtype=torch.int64)
@@ -77,7 +79,6 @@ def tcq_encode(
     dev = x.device
     m, sub, sub_lv = _tables(n_states, dev, swap=swap)
     s_states = n_states
-    mask = s_states - 1
     qs = torch.arange(s_states, device=dev, dtype=torch.int64)
     q0 = qs >> 1
     q1 = q0 | (s_states >> 1)
@@ -85,8 +86,12 @@ def tcq_encode(
     lv_state = sub_lv[sub]  # [S, 2, 4]
 
     out_q = torch.empty((r, k), dtype=torch.int8, device=dev)
-    out_b = torch.empty((r, k), dtype=torch.uint8, device=dev) if return_stream else None
-    out_k = torch.empty((r, k), dtype=torch.uint8, device=dev) if return_stream else None
+    out_b = (
+        torch.empty((r, k), dtype=torch.uint8, device=dev) if return_stream else None
+    )
+    out_k = (
+        torch.empty((r, k), dtype=torch.uint8, device=dev) if return_stream else None
+    )
 
     for start in range(0, r, chunk):
         stop = min(start + chunk, r)
