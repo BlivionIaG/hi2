@@ -237,6 +237,7 @@ class QuantizedLinearV6QAD(nn.Module):
             else (None, None, 0.0)
         )
         self._w_eff_cache: tuple[torch.dtype, torch.device, torch.Tensor] | None = None
+        self._no_weight_cache = False
         if idx6_u8 is None and work_dtype is not None:
             w_eff = q_i8.to(work_dtype)
             if t.blk_scale is not None:
@@ -392,6 +393,8 @@ class QuantizedLinearV6QAD(nn.Module):
                 w_q.reshape(r_w, n_bk, bk)
                 * self.blk_scale.to(device=target_dev, dtype=work_dtype)[:, :, None]
             ).reshape(r_w, k_w)
+        if self._no_weight_cache:
+            return w_q
         self._w_eff_cache = (work_dtype, target_dev, w_q)
         return w_q
 

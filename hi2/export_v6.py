@@ -922,6 +922,9 @@ def quantize_and_export_v6(
                 rfs_a=0.06,
                 tune_cb3=not is_moe_w13_name(wname),
             )
+            # Never cache the fp32 dequant across QAD steps: 153 layers of it
+            # is ~6 GiB and is the step-1 peak.
+            wrap._no_weight_cache = True
             _set_submodule_attr(model, mod_name, wrap)
             q_wrapped[wname] = wrap
         # ``elig`` still holds the replaced nn.Linear objects (their fp16 weights).
