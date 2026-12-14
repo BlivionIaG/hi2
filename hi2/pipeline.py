@@ -508,6 +508,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad=bool(resolved.qad and calib_file is not None),
                     qad_steps=resolved.qad_steps,
                     qad_batch=resolved.qad_batch,
+                    qad_layers=resolved.qad_layers,
                     qad_lr_p=resolved.qad_lr_p,
                     qad_lr_cb=resolved.qad_lr_cb,
                     qad_manifest=resolved.qad_manifest,

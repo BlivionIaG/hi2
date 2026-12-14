@@ -689,6 +689,21 @@ def _set_submodule_attr(
     setattr(parent, attr, new_mod)
 
 
+def _parse_qad_layers(spec: str) -> set[int]:
+    """Parse ``"1"`` / ``"1-5,8"`` into 0-based layer indices."""
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
 def quantize_and_export_v6(
     src: Path,
     dst: Path,
@@ -717,6 +732,7 @@ def quantize_and_export_v6(
     qad: bool = True,
     qad_steps: int = 128,
     qad_batch: int = 2,
+    qad_layers: str | None = None,
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
     qad_manifest: bool = False,
@@ -915,7 +931,12 @@ def quantize_and_export_v6(
         teacher = load_hf_model(src, model_dtype=model_dtype).to(dev)
         teacher.eval()
         q_wrapped: dict[str, QuantizedLinearV6QAD] = {}
+        qad_sel = _parse_qad_layers(qad_layers) if qad_layers else None
         for mod_name, _mod, wname, _ in elig:
+            if qad_sel is not None:
+                m = re.search(r"\.layers\.(\d+)\.", wname)
+                if m is None or int(m.group(1)) not in qad_sel:
+                    continue
             wrap = QuantizedLinearV6QAD(
                 quant_by_ckpt[wname],
                 device=dev,
