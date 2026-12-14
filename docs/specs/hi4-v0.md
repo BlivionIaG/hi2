@@ -63,8 +63,11 @@ The decoder never needs `W`, `H`, or the encoder state.
 
 Per token `m` and group `g` of the current block:
 
-1. `sa[m, g] = (max(a) - min(a)) / 15`, `zp[m, g] = round(min(a))` (or the
-   QAD-tuned pair).
+1. `sa[m, g] = (max(a) - min(a)) / 15`, `zp[m, g] = round((max(a) + min(a)) / 2)`
+   (or the QAD-tuned pair). The zero point must be the **center** of the group:
+   `q in [-8, 7]` with `sa = (max-min)/15` then spans exactly `[min, max]`.
+   Anchoring `zp` at `min` (an earlier draft) saturates every value above
+   `min + 7*sa`, measured as a 1.6x larger group error.
 2. `qa = clamp(round((a - zp) / sa), -8, 7)`; pack 8 per int32 with the
    same little-endian nibble order.
 3. `sa`/`zp` are runtime values, not stored in the checkpoint.
@@ -94,8 +97,12 @@ Per 32-group of `K`:
 acc = 0
 for i in 0..3:                      # 4 words = 32 weights
     acc = v_dot8_i32_i4(a_word[i], w_word[i], acc)
-y += s1[r] * s2[r, g] * sa[m, g] * acc
+y += s1[r] * s2[r, g] * (sa[m, g] * acc + zp[m, g] * sumq[r, g])
 ```
+`sumq[r, g] = sum of the 32 int4 weight codes of the group` is a per-row-group
+constant computed once at load time (`hix2_hi4_prep_sums`); it removes the
+activation zero point from the dot product: `sum(w*(sa*q+zp)) =
+sa*sum(w*q) + zp*sum(w)`.
 
 `acc` is int32 (32 products of 7-bit values fit exactly). Scales are applied
 per group in fp32; `s1` can be hoisted to the epilogue. Decode cost per 8
