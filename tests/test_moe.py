@@ -391,8 +391,10 @@ def test_olmoe_end_to_end_layout_and_export(olmoe, tmp_path):
     for k in expert_src:
         base = k.removesuffix(".weight")
         assert k not in wmap
-        for f in ("codes", "tile_off", "tile_code_id", "row_scale", "blk_scale"):
+        for f in ("codes", "tile_code_id", "row_scale", "blk_scale"):
             assert f"{base}.hi2v6_{f}" in wmap
+        # v6.2 slim containers derive tile offsets; tile_off is optional/absent.
+        assert f"{base}.hi2v6_tile_off" not in wmap
     for li in range(2):
         assert f"model.layers.{li}.mlp.gate.weight" in wmap  # router stays dense
         assert f"model.layers.{li}.post_attention_layernorm.weight" in wmap

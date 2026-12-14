@@ -1115,7 +1115,7 @@ def test_v5_and_v61_supported_with_v61_default_and_removed_versions_rejected(tmp
     src = _make_tiny_qwen2(tmp_path / "src_contract")
     default_rc = RunConfig(src=src, dst=tmp_path / "dst_default")
     assert default_rc.format_version == "6.1"
-    assert SUPPORTED_FORMAT_VERSIONS == ("5.0", "6.1")
+    assert SUPPORTED_FORMAT_VERSIONS == ("5.0", "6.1", "6.2", "6.3")
 
     p61 = plan(default_rc)
     assert p61["format_version"] == "6.1"
