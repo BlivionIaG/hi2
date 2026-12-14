@@ -97,6 +97,38 @@ _HARD_EXCLUDE_V6 = re.compile(
 )
 
 
+def _parse_bpw_map(spec: str | None) -> tuple[tuple[re.Pattern[str], float], ...]:
+    """Parse ``pattern=bpw[,pattern=bpw...]`` into ordered regex rules."""
+    if not spec:
+        return ()
+    rules: list[tuple[re.Pattern[str], float]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        pat, sep, val = part.rpartition("=")
+        if not sep or not pat:
+            raise ValueError(f"--bpw-map entry {part!r} must be 'regex=bpw'")
+        try:
+            bpw = float(val)
+        except ValueError as exc:
+            raise ValueError(f"--bpw-map entry {part!r}: bad bpw {val!r}") from exc
+        if not 0.5 <= bpw <= 16.0:
+            raise ValueError(f"--bpw-map entry {part!r}: bpw out of range")
+        rules.append((re.compile(pat), bpw))
+    return tuple(rules)
+
+
+def _resolve_bpw(
+    name: str, default: float, rules: tuple[tuple[re.Pattern[str], float], ...]
+) -> float:
+    """First matching rule wins; put specific patterns before fallbacks."""
+    for pat, val in rules:
+        if pat.search(name):
+            return val
+    return default
+
+
 def is_eligible_v6(
     name: str,
     shape,
@@ -666,6 +698,7 @@ def quantize_and_export_v6(
     format_version: str = FORMAT_VERSION_V61,
     blk_k: int | None = None,
     target_bpw: float = 3.0,
+    bpw_map: str | None = None,
     profile: str = "fast",
     calib_path: Path | None = None,
     calib_ids: torch.Tensor | None = None,
@@ -707,6 +740,7 @@ def quantize_and_export_v6(
             f"format_version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
         )
     fmt_ver = str(format_version)
+    bpw_rules = _parse_bpw_map(bpw_map)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
     eff_blk_k = (
@@ -827,11 +861,12 @@ def quantize_and_export_v6(
         h_rot = h_rot_map.get(wname)
         h_diag = h_rot.diagonal().float() if h_rot is not None else None
         w_rot_alloc = rot_1d(w_f, tile=ri)
+        layer_bpw = _resolve_bpw(wname, target_bpw, bpw_rules)
         if fmt_ver == FORMAT_VERSION_V62:
             tile_codes = allocate_v6_codes_v62(
                 w_rot_alloc,
                 h_diag,
-                target_bpw=target_bpw,
+                target_bpw=layer_bpw,
                 profile=profile,
                 use_sensitivity=use_sensitivity,
                 force_code_name=forced,
@@ -840,7 +875,7 @@ def quantize_and_export_v6(
             tile_codes = allocate_v6_codes(
                 w_rot_alloc,
                 h_diag,
-                target_bpw=target_bpw,
+                target_bpw=layer_bpw,
                 profile=profile,
                 use_sensitivity=use_sensitivity,
                 force_code_name=forced,
@@ -1003,6 +1038,8 @@ def quantize_and_export_v6(
         qcfg["blk_k"] = eff_blk_k
     if fmt_ver == FORMAT_VERSION_V62:
         qcfg["tile_alloc"] = "error_v1"
+    if bpw_map:
+        qcfg["bpw_map"] = bpw_map
     if layer_overrides:
         qcfg["layer_overrides"] = layer_overrides
     if row_table_metrics:

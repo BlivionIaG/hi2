@@ -33,6 +33,7 @@ class RunConfig:
     expert_min_tokens: int = 128
     max_shard_mb: int = 4096
     target_bpw: float = 3.5
+    bpw_map: str | None = None
     codebook: str = "u24_trellis"
     bits: tuple[int, ...] | None = None
     smooth: float = 0.0
@@ -107,7 +108,7 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
-    is_v6 = rc.format_version == "6.1"
+    is_v6 = rc.format_version in ("6.1", "6.2")
     p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
     t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
     p8_re = re.compile(rc.plain8_include) if rc.plain8_include else None
@@ -244,6 +245,8 @@ def plan(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
+    if resolved.bpw_map:
+        exec_mode = "inmemory"
     will_qad = bool(resolved.qad and calibrated)
     is_moe = bool(
         resolved._checkpoint_info.get("is_moe")
@@ -272,6 +275,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         ),
         "codebook": resolved.codebook,
         "target_bpw": resolved.target_bpw,
+        "bpw_map": resolved.bpw_map,
         "bits": bits_out,
         "rounding": "gptq" if calibrated else "nearest",
         "post_gptq_col_scale": bool(resolved.post_gptq_col_scale and calibrated),
@@ -307,6 +311,8 @@ def run(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
+    if resolved.bpw_map:
+        exec_mode = "inmemory"
     identity = (
         resolved._identity
         if getattr(resolved, "_identity", None) is not None
@@ -483,6 +489,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     format_version=resolved.format_version,
                     blk_k=resolved.blk_k,
                     target_bpw=resolved.target_bpw,
+                    bpw_map=resolved.bpw_map,
                     profile=resolved.v6_profile,
                     calib_path=calib_file,
                     calib_seqs=resolved.calib_seqs,
