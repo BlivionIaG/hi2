@@ -594,3 +594,49 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 4. **Wire accounting at a 2.5 target (slim, blk off):** row_scale `0.0156` (K=2048) + strip ids `0.00024` -> ~`0.016` metadata, `2.484` code, `2.499` stored. At a 2.35 target: `2.349` stored. A full-layout 2.5 file with `blk_k=128` costs `2.794`.
 5. **Decode cost does not grow:** no per-tile offset table, no per-block scale multiply; each 16 weights still costs one `__umul24` + `v_perm_b32` (plus the outer row scale).
 
+### 9.1 Continuous Rate Planning, `2.0-8.0` bpw
+
+There are no fixed deployment points: the anchors are only the measured wire
+formats. Any requested **wire** bpw is reached by per-strip mixing, with
+granularity `0.25 / n_rt` (0.0007 bpw at `n_rt = 384`).
+
+1. **Wire -> code budget** for a tensor `(R, K)`:
+   `R_code = R_wire - (32/K + 8/(16*K) + (16/blk_k if blk else 0))`.
+   `blk_k` is `0` below 3.0 bpw (measured: the block scale is a bad deal at
+   2.35-2.5) and `128` at/above 3.0 unless `--blk-k` overrides.
+2. **Anchors** (`V62_RATE_ANCHORS`, fast = lowest decode cost, max = lowest
+   measured KL):
+
+| code bpw | fast | max |
+|---|---|---|
+| 2.00 | `u24_tri_k2` | `u24_p3sum_k2` |
+| 2.50 | `u24_tri_f1_k2p5_d6` | `u24_tri_k2p5` |
+| 2.75 | `u24_tri_f1_k2p75_d4` | `u24_p3sum_k2p75` |
+| 3.00 | `u24_tri_f1_k3_d3` | `u24_p4sum_k3` |
+| 3.25 | `u24_p4sum_k3p25` | `u24_p3sum_k3p25` |
+| 3.50 | `u24_ih4s_k3p5` | `u24_ih4s_k3p5_d3` |
+| 3.75 | `u24_p3sum_k3p75` | `u24_p4sum_k3p25` |
+| 4.00 | `u24_tri_f2_k4_d2` | `u24_q2z_k4` |
+| 4.25 | `u24_tri_f2_k4p25_d2` | `u24_p4sum_k4p25` |
+| 5.00 | `u24_p3sum_f3` | `u24_p4sum_f3` |
+| 5.25 | `u24_p3sum_f3_k5p25` | `u24_p4sum_f3_k5p25` |
+| 6.00 | `u24_p3sum_f4` | `u24_p4sum_f4` |
+| 7.00 | `u24_p3sum_f5`, `plain8` | `u24_p4sum_f5` |
+| 8.00 | `plain8` | `plain8` |
+
+3. **Window**: the nearest anchor below and above plus anchors within 0.5 bpw,
+   capped at 4 anchors (`plan_codec_names`). Between 5.25 and 6.0 this yields
+   6 candidates; at 8.0 only `plain8`.
+4. **Mix**: the allocator encodes every candidate on the real tensor and
+   chooses per 16-row strip from measured error, then adjusts strips along the
+   cheapest error-per-bit direction until the mean is `<= R_code`. Linear
+   interpolation is only the equal-error fallback. Examples (equal-error
+   fallback ratios): 2.30 = 60 % 2.0 + 40 % 2.5; 2.67 = 32 % 2.5 + 68 % 2.75;
+   3.42 = 32 % 3.25 + 68 % 3.5; 5.50 = 67 % 5.25 + 33 % 6.0; 7.50 = 50 %
+   7.0 + 50 % 8.0.
+5. **`plain6` / `plain7` are not in the auto envelope.** Measured (section 2):
+   `u24_p4sum_f3_k5p25` at 5.25 beats `plain6` at 6.0; `u24_p4sum_f4` at 6.0
+   cuts KL 54.5 % vs `plain6`; `u24_p4sum_f5` at 7.0 beats `plain7`. They remain
+   registered as the cheapest-decode options and can be forced explicitly;
+   `plain8` is the 8.0 endpoint (int8 floor, 0 unpack ops).
+

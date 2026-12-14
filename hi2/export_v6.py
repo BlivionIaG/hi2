@@ -793,7 +793,7 @@ def quantize_and_export_v6(
         if blk_k is not None:
             eff_blk_k = int(blk_k)
         else:
-            eff_blk_k = 0 if float(target_bpw) <= 2.5 else int(rot_in)
+            eff_blk_k = 0 if float(target_bpw) < 3.0 else int(rot_in)
     else:
         eff_blk_k = None
     if rot_out not in SUPPORTED_ROT_OUT_V6:

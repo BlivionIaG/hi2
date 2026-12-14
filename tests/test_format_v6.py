@@ -406,3 +406,18 @@ def test_v63_slim_wire_roundtrip_and_bytes() -> None:
     assert back.tile_code_id.numel() == n_rt * n_kt
     assert int(back.tile_off[-1]) == words
     assert tensor_nbytes_v6(back) == words * 4 + n_rt + r * 4
+
+
+def test_plan_codec_names_covers_2_to_8_continuously() -> None:
+    from hi2.encode_v6 import plan_codec_names
+    from hi2.format_v6 import code_spec_v6
+
+    for t in (2.0, 2.3, 2.5, 2.67, 3.0, 3.42, 4.0, 4.5, 5.5, 6.0, 7.0, 7.5, 8.0):
+        names = plan_codec_names(t)
+        assert 1 <= len(names) <= 8, (t, names)
+        b = [code_spec_v6(n).bpw for n in names]
+        assert min(b) <= t + 1e-9 and max(b) >= t - 1e-9, (t, names)
+    assert plan_codec_names(8.0) == ("plain8",)
+    low = plan_codec_names(2.3)
+    assert any(code_spec_v6(n).bpw == 2.0 for n in low)
+    assert any(code_spec_v6(n).bpw == 2.5 for n in low)
