@@ -1,4 +1,8 @@
+import json
+
 import torch
+from safetensors.torch import save_file
+from hi2.checkpoint import load_dequantized
 from hi2.hi4 import (
     dequantize_activations_hi4,
     dequantize_hi4,
@@ -92,6 +96,32 @@ def test_hi4_escapes_roundtrip_and_gain():
             assert torch.count_nonzero(d_no_col[r, cols]) == 0
     keys = set(to_tensors_hi4(esc, "m").keys())
     assert "m.hi4_esc_rows" in keys and "m.hi4_esc_cols" in keys
+
+
+def test_load_dequantized_hi4(tmp_path):
+    torch.manual_seed(5)
+    w = torch.randn(16, 256)
+    t = quantize_matrix_hi4(
+        w, None, gptq=False, lwc=True, qad=True, escape_rows=2, escape_cols=4
+    )
+    tensors = to_tensors_hi4(t, "m")
+    tensors["keep.weight"] = torch.randn(2, 2)
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "hi4",
+                    "version": "hi4-v0",
+                    "rotation": "had",
+                }
+            }
+        )
+    )
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    state = load_dequantized(tmp_path)
+    expected = unrot_1d(dequantize_hi4(t), tile=128).float()
+    assert torch.equal(state["m.weight"], expected)
+    assert "keep.weight" in state and state["keep.weight"].shape == (2, 2)
 
 
 def test_hi4_activation_qad():

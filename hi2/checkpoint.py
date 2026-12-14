@@ -432,6 +432,10 @@ def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
     """Dense fp32 state dict of an HI2 v5.0 or v6.0/v6.1 checkpoint."""
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
+    if isinstance(qc, dict) and qc.get("quant_method") == "hi4":
+        from .hi4_export import load_dequantized_hi4
+
+        return load_dequantized_hi4(dst)
     ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
     if ver in ("6.0", "6.1", "6.2", "6.3"):
         from .export_v6 import load_dequantized_v6
