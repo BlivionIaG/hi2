@@ -738,6 +738,7 @@ def quantize_and_export_v6(
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
     qad_seq_len: int | None = None,
+    qad_train_norms: bool = False,
     qad_manifest: bool = False,
     device: str = "cpu",
     workdir: Path | None = None,
@@ -1024,7 +1025,7 @@ def quantize_and_export_v6(
             steps=min(qad_steps, max(1, len(batches) * 4)),
             lr_scale=qad_lr_p,
             lr_cb=qad_lr_cb,
-            train_norms=True,
+            train_norms=bool(qad_train_norms),
             qad_seq_len=qad_seq_len,
             log=log,
         )
