@@ -1,0 +1,9 @@
+device: AMD Radeon Pro V620 CU=36 clock=2570000 kHz
+T=1 N=18432 K=2560 | int4 0.0333 ms  1417.0 GMAC/s    708 GB/s | int8 0.0462 ms  1021.6 GMAC/s   1022 GB/s | 1.39x
+T=1 N= 2560 K=9216 | int4 0.0220 ms  1071.1 GMAC/s    536 GB/s | int8 0.0374 ms   631.2 GMAC/s    631 GB/s | 1.70x
+T=1 N=12288 K=2560 | int4 0.0215 ms  1465.0 GMAC/s    733 GB/s | int8 0.0343 ms   918.4 GMAC/s    918 GB/s | 1.60x
+T=1 N= 2560 K=4096 | int4 0.0187 ms   562.2 GMAC/s    281 GB/s | int8 0.0337 ms   311.4 GMAC/s    311 GB/s | 1.81x
+T=8 N=18432 K=2560 | int4 0.0630 ms  5994.1 GMAC/s    375 GB/s | int8 0.1163 ms  3244.5 GMAC/s    406 GB/s | 1.85x
+T=8 N= 2560 K=9216 | int4 0.0375 ms  5030.5 GMAC/s    314 GB/s | int8 0.0672 ms  2809.5 GMAC/s    351 GB/s | 1.79x
+T=8 N=12288 K=2560 | int4 0.0458 ms  5489.0 GMAC/s    343 GB/s | int8 0.0820 ms  3067.2 GMAC/s    383 GB/s | 1.79x
+T=8 N= 2560 K=4096 | int4 0.0225 ms  3722.3 GMAC/s    233 GB/s | int8 0.0488 ms  1717.7 GMAC/s    215 GB/s | 2.17x

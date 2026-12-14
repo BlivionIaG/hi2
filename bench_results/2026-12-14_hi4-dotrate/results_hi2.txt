@@ -1,0 +1,12 @@
+gate_up       R= 18432 K= 2560 M=  1 | f16    40.1 us (474.9 GB/s) | i8    34.0 us | dense fp16   721.1 us
+gate_up       R= 18432 K= 2560 M=  8 | f16   136.0 us (140.0 GB/s) | i8   123.2 us | dense fp16   782.0 us
+gate_up       R= 18432 K= 2560 M= 64 | f16   967.7 us ( 19.7 GB/s) | i8   967.9 us | dense fp16   827.4 us
+down          R=  2560 K= 9216 M=  1 | f16    28.5 us (333.4 GB/s) | i8    18.5 us | dense fp16   669.9 us
+down          R=  2560 K= 9216 M=  8 | f16    71.7 us (132.7 GB/s) | i8    73.0 us | dense fp16   670.2 us
+down          R=  2560 K= 9216 M= 64 | f16   745.7 us ( 12.8 GB/s) | i8   748.5 us | dense fp16   682.0 us
+in_proj_qkvz  R= 12288 K= 2560 M=  1 | f16    30.5 us (414.9 GB/s) | i8    29.2 us | dense fp16   240.0 us
+in_proj_qkvz  R= 12288 K= 2560 M=  8 | f16    87.7 us (144.6 GB/s) | i8    81.6 us | dense fp16   273.8 us
+in_proj_qkvz  R= 12288 K= 2560 M= 64 | f16   706.6 us ( 17.9 GB/s) | i8   706.8 us | dense fp16   598.4 us
+out_proj      R=  2560 K= 4096 M=  1 | f16    15.6 us (272.0 GB/s) | i8    12.7 us | dense fp16    91.6 us
+out_proj      R=  2560 K= 4096 M=  8 | f16    36.7 us (115.9 GB/s) | i8    35.0 us | dense fp16    98.2 us
+out_proj      R=  2560 K= 4096 M= 64 | f16   299.1 us ( 14.2 GB/s) | i8   299.2 us | dense fp16   253.7 us
