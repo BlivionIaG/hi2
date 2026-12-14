@@ -105,7 +105,7 @@ def _add_quantize_args(
     )
     common.add_argument(
         "--format-version",
-        choices=("5.0", "6.1"),
+        choices=("5.0", "6.1", "6.2"),
         default="6.1",
         help="HI2 checkpoint format version (6.1 default = v6 u24-trellis + blk128; 5.0 = v5-A8)",
     )
@@ -710,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vspec.add_argument(
         "--format-version",
-        choices=("5.0", "6.1"),
+        choices=("5.0", "6.1", "6.2"),
         default=None,
         help="spec conformance version (defaults to checkpoint's format_version or 6.1)",
     )
@@ -1050,7 +1050,7 @@ def dispatch_command(a) -> dict:
         calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
         cache_dir = None if a.no_cache else (a.cache_dir or default_root())
         codebook = a.codebook or (
-            "u24_trellis" if a.format_version == "6.1" else "gauss_lm_i8"
+            "u24_trellis" if a.format_version in ("6.1", "6.2") else "gauss_lm_i8"
         )
         rc = RunConfig(
             src=a.src,

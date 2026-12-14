@@ -32,6 +32,7 @@ from .conformance_v5 import MANIFEST_FILENAME, verify_sha256_manifest
 from .conformance_v6 import write_sha256_manifest_v6
 from .encode_v6 import (
     allocate_v6_codes,
+    allocate_v6_codes_v62,
     damping_for_name_v5,
     encode_matrix_v6,
     resolve_role_rot_v6,
@@ -52,6 +53,7 @@ from .format_v6 import (
     CODEBOOKS_V6,
     CODES_V6,
     FORMAT_VERSION_V61,
+    FORMAT_VERSION_V62,
     QUANT_METHOD_V6,
     STACK_MARK_V6,
     SUPPORTED_ROT_IN_V6,
@@ -709,7 +711,7 @@ def quantize_and_export_v6(
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
     eff_blk_k = (
         (int(blk_k) if blk_k is not None else int(rot_in))
-        if fmt_ver == FORMAT_VERSION_V61
+        if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
         else None
     )
     if rot_out not in SUPPORTED_ROT_OUT_V6:
@@ -824,14 +826,25 @@ def quantize_and_export_v6(
         w_f = mod.weight.detach().to(dev, torch.float32)
         h_rot = h_rot_map.get(wname)
         h_diag = h_rot.diagonal().float() if h_rot is not None else None
-        tile_codes = allocate_v6_codes(
-            rot_1d(w_f, tile=ri),
-            h_diag,
-            target_bpw=target_bpw,
-            profile=profile,
-            use_sensitivity=use_sensitivity,
-            force_code_name=forced,
-        )
+        w_rot_alloc = rot_1d(w_f, tile=ri)
+        if fmt_ver == FORMAT_VERSION_V62:
+            tile_codes = allocate_v6_codes_v62(
+                w_rot_alloc,
+                h_diag,
+                target_bpw=target_bpw,
+                profile=profile,
+                use_sensitivity=use_sensitivity,
+                force_code_name=forced,
+            )
+        else:
+            tile_codes = allocate_v6_codes(
+                w_rot_alloc,
+                h_diag,
+                target_bpw=target_bpw,
+                profile=profile,
+                use_sensitivity=use_sensitivity,
+                force_code_name=forced,
+            )
         eff_damp = damping_for_name_v5(wname) if damp == 0.01 else float(damp)
         qt = encode_matrix_v6(
             w_f,
@@ -845,7 +858,8 @@ def quantize_and_export_v6(
             damp_frac=eff_damp,
             blk_k=(
                 ri
-                if fmt_ver == FORMAT_VERSION_V61 and eff_blk_k == rot_in
+                if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
+                and eff_blk_k == rot_in
                 else eff_blk_k
             ),
         )
@@ -987,6 +1001,8 @@ def quantize_and_export_v6(
     }
     if eff_blk_k is not None:
         qcfg["blk_k"] = eff_blk_k
+    if fmt_ver == FORMAT_VERSION_V62:
+        qcfg["tile_alloc"] = "error_v1"
     if layer_overrides:
         qcfg["layer_overrides"] = layer_overrides
     if row_table_metrics:
