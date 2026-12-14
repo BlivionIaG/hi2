@@ -652,6 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="float32",
         help="math dtype of both models; float16 when an fp32 copy does not fit",
     )
+    e.add_argument("--trust-remote-code", action="store_true")
     z = command(
         "size", "where checkpoint bytes go (headers only; human table unless --json)"
     )
@@ -817,6 +818,7 @@ def build_parser() -> argparse.ArgumentParser:
     quality.add_argument("--samples", type=int, default=8)
     quality.add_argument("--seq-len", type=int, default=2048)
     quality.add_argument("--device", default="cpu")
+    quality.add_argument("--trust-remote-code", action="store_true")
     quality.add_argument(
         "--dtype", choices=("float32", "float16", "bfloat16"), default="float32"
     )
@@ -935,6 +937,7 @@ def dispatch_command(a) -> dict:
             seq_len=a.seq_len,
             device=a.device,
             dtype=a.dtype,
+            trust_remote_code=a.trust_remote_code,
             log=progress,
         )
     if a.cmd == "recipe":
@@ -1083,6 +1086,7 @@ def dispatch_command(a) -> dict:
             a.device,
             a.skip_tokens,
             dtype=a.dtype,
+            trust_remote_code=a.trust_remote_code,
         )
     elif a.cmd == "hi4":
         from .hi4_export import quantize_and_export_hi4

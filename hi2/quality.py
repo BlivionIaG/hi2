@@ -161,6 +161,7 @@ def evaluate_quality(
     seq_len=2048,
     device="cpu",
     dtype="float32",
+    trust_remote_code=False,
     log=print,
 ) -> dict:
     from .cache import auxiliary_model_inputs, model_fingerprint
@@ -207,6 +208,7 @@ def evaluate_quality(
             skip_tokens=0,
             log=log,
             dtype=dtype,
+            trust_remote_code=trust_remote_code,
         )
         report = assess(metrics, max_kld=max_kld, max_ppl_ratio=max_ppl_ratio)
         report.update(
