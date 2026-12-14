@@ -556,6 +556,9 @@ def run_kl_qad_v6(
         opt, T_max=steps, eta_min=eff_lr_scale * 0.1
     )
     all_params = params_scale + params_lut
+    _pname = {}
+    for _n, _p in student.named_parameters():
+        _pname[id(_p)] = _n
 
     student.eval()
     teacher.eval()
@@ -588,6 +591,7 @@ def run_kl_qad_v6(
         )
         opt.zero_grad(set_to_none=True)
         if not torch.isfinite(loss):
+            del s_out, s_logits, s_logp, loss
             log(f"qad_v6: step {st} non-finite loss, skipped")
             sched.step()
             continue
@@ -601,7 +605,19 @@ def run_kl_qad_v6(
             sched.step()
             continue
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+        _snap = [(p, p.detach().clone()) for p in all_params]
         opt.step()
+        _bad = [p for p in all_params if not torch.isfinite(p).all()]
+        if _bad:
+            for _p, _s in _snap:
+                _p.data.copy_(_s)
+            log(
+                "qad_v6: step %d non-finite params %s, rolled back"
+                % (st, [_pname.get(id(p), "?") for p in _bad][:4])
+            )
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
         for qm in q_modules.values():
             qm.clamp_params()
         sched.step()
