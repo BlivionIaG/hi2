@@ -395,6 +395,11 @@ class QuantizedLinearV6QAD(nn.Module):
         self._w_eff_cache = (work_dtype, target_dev, w_q)
         return w_q
 
+    def _drop_weight_cache(self) -> None:
+        """Drop only the dequantized fp32 weight cache; keep the bitstream."""
+        self.register_buffer("w_eff", None, persistent=False)
+        self._w_eff_cache = None
+
     def _free_weight_buffers(self) -> None:
         self.register_buffer("q_i8", None, persistent=False)
         self.register_buffer("blk_scale", None, persistent=False)
@@ -556,6 +561,7 @@ def run_kl_qad_v6(
         opt.step()
         for qm in q_modules.values():
             qm.clamp_params()
+            qm._drop_weight_cache()
         sched.step()
         val = float(loss.item())
         if st == 0:
