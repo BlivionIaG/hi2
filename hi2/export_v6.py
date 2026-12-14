@@ -734,6 +734,7 @@ def quantize_and_export_v6(
     qad_batch: int = 2,
     qad_layers: str | None = None,
     v62_candidates: str | None = None,
+    encode_devices: str | None = None,
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
     qad_manifest: bool = False,
@@ -870,60 +871,87 @@ def quantize_and_export_v6(
     quant_by_ckpt: dict[str, HI2V6Tensor] = {}
     code_weight_counts: dict[str, int] = {}
     tot_weights = 0
+    from .encode_pool import encode_one_v6, encode_tensors
+
+    _enc_devs = (
+        [d.strip() for d in encode_devices.split(",") if d.strip()]
+        if encode_devices
+        else []
+    )
+    _pool = len(_enc_devs) > 1
+    _cands = (
+        tuple(x.strip() for x in v62_candidates.split(",") if x.strip())
+        if v62_candidates
+        else None
+    )
+    _jobs: list[dict[str, Any]] = []
     for _mname, mod, wname, forced in elig:
         ri, ro = rot_map[wname]
-        w_f = mod.weight.detach().to(dev, torch.float32)
-        h_rot = h_rot_map.get(wname)
-        h_diag = h_rot.diagonal().float() if h_rot is not None else None
-        w_rot_alloc = rot_1d(w_f, tile=ri)
         layer_bpw = _resolve_bpw(wname, target_bpw, bpw_rules)
-        if fmt_ver == FORMAT_VERSION_V62:
-            tile_codes = allocate_v6_codes_v62(
-                w_rot_alloc,
-                h_diag,
-                target_bpw=layer_bpw,
-                profile=profile,
-                use_sensitivity=use_sensitivity,
-                force_code_name=forced,
-                candidates=(
-                    tuple(x.strip() for x in v62_candidates.split(",") if x.strip())
-                    if v62_candidates
-                    else None
-                ),
+        _blk = (
+            ri
+            if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
+            and eff_blk_k == rot_in
+            else eff_blk_k
+        )
+        _damp = damping_for_name_v5(wname) if damp == 0.01 else float(damp)
+        _h = h_rot_map.get(wname)
+        if _pool:
+            _h_cpu = _h.detach().cpu().contiguous() if _h is not None else None
+            if _h_cpu is not None:
+                _h_cpu.share_memory_()
+            _w_cpu = mod.weight.detach().cpu().contiguous()
+            _w_cpu.share_memory_()
+            _jobs.append(
+                dict(
+                    w_cpu=_w_cpu,
+                    h_cpu=_h_cpu,
+                    layer_bpw=layer_bpw,
+                    fmt_ver=fmt_ver,
+                    profile=profile,
+                    use_sensitivity=use_sensitivity,
+                    forced=forced,
+                    candidates=_cands,
+                    damp=_damp,
+                    rot_in=ri,
+                    rot_out=ro,
+                    outer_svh=outer_svh,
+                    blk_k=_blk,
+                )
             )
         else:
-            tile_codes = allocate_v6_codes(
-                w_rot_alloc,
-                h_diag,
-                target_bpw=layer_bpw,
+            qt = encode_one_v6(
+                w_cpu=mod.weight.detach(),
+                h_cpu=_h.detach() if _h is not None else None,
+                layer_bpw=layer_bpw,
+                fmt_ver=fmt_ver,
                 profile=profile,
                 use_sensitivity=use_sensitivity,
-                force_code_name=forced,
+                forced=forced,
+                candidates=_cands,
+                damp=_damp,
+                rot_in=ri,
+                rot_out=ro,
+                outer_svh=outer_svh,
+                blk_k=_blk,
+                device=str(dev),
             )
-        eff_damp = damping_for_name_v5(wname) if damp == 0.01 else float(damp)
-        qt = encode_matrix_v6(
-            w_f,
-            h_rot,
-            g_cq_rot=None,
-            tile_codes=tile_codes,
-            rot_in=ri,
-            rot_out=ro,
-            outer_svh=outer_svh,
-            use_gptaq=False,
-            damp_frac=eff_damp,
-            blk_k=(
-                ri
-                if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62)
-                and eff_blk_k == rot_in
-                else eff_blk_k
-            ),
-        )
-        quant_by_ckpt[wname] = qt
-        r, k = qt.shape
-        tot_weights += r * k
-        for cid in qt.tile_code_id.tolist():
-            cname = code_spec_v6(int(cid)).name
-            code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+            quant_by_ckpt[wname] = qt
+            r, k = qt.shape
+            tot_weights += r * k
+            for cid in qt.tile_code_id.tolist():
+                cname = code_spec_v6(int(cid)).name
+                code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+    if _jobs:
+        _qts = encode_tensors(_jobs, devices=_enc_devs)
+        for (_mname, _mod, wname, _forced), qt in zip(elig, _qts, strict=True):
+            quant_by_ckpt[wname] = qt
+            r, k = qt.shape
+            tot_weights += r * k
+            for cid in qt.tile_code_id.tolist():
+                cname = code_spec_v6(int(cid)).name
+                code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+        del _jobs, _qts
 
     # The rotated per-layer Hessians are K x K (several GiB for a 2B model).
     # Nothing after this point needs them; keep them out of the QAD peak.
