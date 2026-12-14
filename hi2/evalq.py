@@ -107,17 +107,20 @@ def evaluate(
     skip_tokens: int = 0,
     log=print,
     dtype: str = "float32",
+    trust_remote_code: bool = False,
 ) -> dict:
     from .inkling_source import register_auto_class
 
     register_auto_class(src)  # Inkling-2 only: transformers has no auto class for it
     devices = [d for d in device.split(",") if d]
-    tok = load_tokenizer(src, trust_remote_code=False)
+    tok = load_tokenizer(src, trust_remote_code=trust_remote_code)
     ids = load_calibration_ids_offset(text, tok, samples, seq_len, skip_tokens)
     if os.environ.get("HI2_NGRAM_MMAP"):
         _shrink_ngram_embedding(log)
     model, first = _place(
-        load_hf_model(src, model_dtype=dtype, trust_remote_code=False).eval(),
+        load_hf_model(
+            src, model_dtype=dtype, trust_remote_code=trust_remote_code
+        ).eval(),
         devices,
     )
     _attach_mmap_ngram(model, log)
@@ -139,7 +142,9 @@ def evaluate(
         dense = Path(tmp) / "dense"
         export_dense(src, dst, dense)
         model, first = _place(
-            load_hf_model(dense, model_dtype=dtype, trust_remote_code=False).eval(),
+            load_hf_model(
+                dense, model_dtype=dtype, trust_remote_code=trust_remote_code
+            ).eval(),
             devices,
         )
         _attach_mmap_ngram(model, log)

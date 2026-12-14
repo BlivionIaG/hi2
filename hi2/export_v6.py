@@ -31,9 +31,7 @@ from .checkpoint import (
 from .conformance_v5 import MANIFEST_FILENAME, verify_sha256_manifest
 from .conformance_v6 import write_sha256_manifest_v6
 from .encode_v6 import (
-    allocate_v6_codes,
     damping_for_name_v5,
-    encode_matrix_v6,
     resolve_role_rot_v6,
     transform_sigma_v5,
 )
@@ -52,6 +50,8 @@ from .format_v6 import (
     CODEBOOKS_V6,
     CODES_V6,
     FORMAT_VERSION_V61,
+    FORMAT_VERSION_V62,
+    FORMAT_VERSION_V63,
     QUANT_METHOD_V6,
     STACK_MARK_V6,
     SUPPORTED_ROT_IN_V6,
@@ -84,7 +84,7 @@ from .streaming_common import (
     _copy_auxiliary_files,
     _load_token_windows,
 )
-from .transform import SEED_COL, SEED_ROW, rot_1d
+from .transform import SEED_COL, SEED_ROW
 
 _HARD_EXCLUDE_V6 = re.compile(
     r"(norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"
@@ -93,6 +93,38 @@ _HARD_EXCLUDE_V6 = re.compile(
     r"|ngram_embedding\.shard_\d+|engram_layer\.multi_head_embedding"
     r"|hc_(attn|mlp)_layer|(attn|ffn)_hc|hc_head|\.bias$)"
 )
+
+
+def _parse_bpw_map(spec: str | None) -> tuple[tuple[re.Pattern[str], float], ...]:
+    """Parse ``pattern=bpw[,pattern=bpw...]`` into ordered regex rules."""
+    if not spec:
+        return ()
+    rules: list[tuple[re.Pattern[str], float]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        pat, sep, val = part.rpartition("=")
+        if not sep or not pat:
+            raise ValueError(f"--bpw-map entry {part!r} must be 'regex=bpw'")
+        try:
+            bpw = float(val)
+        except ValueError as exc:
+            raise ValueError(f"--bpw-map entry {part!r}: bad bpw {val!r}") from exc
+        if not 0.5 <= bpw <= 16.0:
+            raise ValueError(f"--bpw-map entry {part!r}: bpw out of range")
+        rules.append((re.compile(pat), bpw))
+    return tuple(rules)
+
+
+def _resolve_bpw(
+    name: str, default: float, rules: tuple[tuple[re.Pattern[str], float], ...]
+) -> float:
+    """First matching rule wins; put specific patterns before fallbacks."""
+    for pat, val in rules:
+        if pat.search(name):
+            return val
+    return default
 
 
 def is_eligible_v6(
@@ -181,8 +213,11 @@ def _validate_v6_container(
     nparts: int | None,
     base: str,
 ) -> tuple[int, int, float, bool, set[str]]:
-    req = {"codes", "tile_off", "tile_code_id", "row_scale"}
-    opt = {STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"}
+    slim = "tile_off" not in d
+    req = {"codes", "tile_code_id", "row_scale"}
+    if not slim:
+        req.add("tile_off")
+    opt = {STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale", "tile_off"}
     if not req.issubset(d) or set(d) - req - opt:
         raise ValueError(
             f"{label}: missing or unsupported hi2v6 fields {sorted(set(d))}"
@@ -199,6 +234,8 @@ def _validate_v6_container(
         "blk_scale": torch.float16,
     }
     for fld, tensor in d.items():
+        if fld not in dtypes:
+            continue
         if tensor.dtype != dtypes[fld]:
             raise ValueError(
                 f"{label}.hi2v6_{fld}: expected {dtypes[fld]}, got {tensor.dtype}"
@@ -209,8 +246,21 @@ def _validate_v6_container(
     r = rs.numel()
     if rs.ndim != 1 or r == 0 or r % TILE_H_V6 or bool((rs < 0).any()):
         raise ValueError(f"{label}.hi2v6_row_scale: invalid shape or negative scale")
-    if d["codes"].ndim != 1 or d["tile_code_id"].ndim != 1 or d["tile_off"].ndim != 1:
-        raise ValueError(f"{label}: codes/tile_off/tile_code_id must be 1-D")
+    if d["codes"].ndim != 1 or d["tile_code_id"].ndim != 1:
+        raise ValueError(f"{label}: codes/tile_code_id must be 1-D")
+    n_rt_all = r // TILE_H_V6
+    if slim:
+        from .format_v6 import expand_slim_layout_v6
+
+        exp_id, exp_off, _n_kt = expand_slim_layout_v6(
+            d["tile_code_id"], d["codes"].numel(), n_rt_all
+        )
+        d = dict(d)
+        d["tile_code_id"] = exp_id
+        d["tile_off"] = exp_off
+    else:
+        if d["tile_off"].ndim != 1:
+            raise ValueError(f"{label}: tile_off must be 1-D")
 
     used_codes = {
         code_spec_v6(int(cid)).name for cid in set(d["tile_code_id"].tolist())
@@ -253,6 +303,8 @@ def _validate_v6_container(
                 n_logical += 1
                 nw = qt.shape[0] * qt.shape[1]
                 w_sum += nw
+                if slim:
+                    qt.slim = True
                 b_sum += tensor_bpw_v6(qt) * nw
                 if ei == 0 or (e_count <= 2 and qt.shape[0] <= 128):
                     q_i8 = unpack_i8_stored_v6(qt, strict=True)
@@ -343,11 +395,9 @@ def validate_v6_checkpoint(
     except (OSError, SafetensorError) as exc:
         raise ValueError(f"{ckpt_dir}: unreadable index or shards: {exc}") from exc
     shards = set(wmap.values())
-    present = {
-        str(p.relative_to(ckpt_dir))
-        for p in ckpt_dir.rglob("*.safetensors")
-        if p.parent.name != "manifests"
-    }
+    # Only the indexed root shards count; multimodal checkpoints carry auxiliary
+    # component safetensors (e.g. audio_tokenizer/) that the index does not list.
+    present = {p.name for p in ckpt_dir.glob("*.safetensors")}
     if present != shards:
         raise ValueError(
             f"{ckpt_dir}: shard/index mismatch; missing={sorted(shards - present)}, unindexed={sorted(present - shards)}"
@@ -657,6 +707,21 @@ def _set_submodule_attr(
     setattr(parent, attr, new_mod)
 
 
+def _parse_qad_layers(spec: str) -> set[int]:
+    """Parse ``"1"`` / ``"1-5,8"`` into 0-based layer indices."""
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
 def quantize_and_export_v6(
     src: Path,
     dst: Path,
@@ -664,6 +729,7 @@ def quantize_and_export_v6(
     format_version: str = FORMAT_VERSION_V61,
     blk_k: int | None = None,
     target_bpw: float = 3.0,
+    bpw_map: str | None = None,
     profile: str = "fast",
     calib_path: Path | None = None,
     calib_ids: torch.Tensor | None = None,
@@ -684,8 +750,13 @@ def quantize_and_export_v6(
     qad: bool = True,
     qad_steps: int = 128,
     qad_batch: int = 2,
+    qad_layers: str | None = None,
+    v62_candidates: str | None = None,
+    encode_devices: str | None = None,
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
+    qad_seq_len: int | None = None,
+    qad_train_norms: bool = False,
     qad_manifest: bool = False,
     device: str = "cpu",
     workdir: Path | None = None,
@@ -705,13 +776,23 @@ def quantize_and_export_v6(
             f"format_version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
         )
     fmt_ver = str(format_version)
+    if fmt_ver == FORMAT_VERSION_V63:
+        # 6.3 was never released: its slim layout is an optional v6.2 layout.
+        fmt_ver = FORMAT_VERSION_V62
+    bpw_rules = _parse_bpw_map(bpw_map)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
-    eff_blk_k = (
-        (int(blk_k) if blk_k is not None else int(rot_in))
-        if fmt_ver == FORMAT_VERSION_V61
-        else None
-    )
+    if fmt_ver == FORMAT_VERSION_V61:
+        eff_blk_k = int(blk_k) if blk_k is not None else int(rot_in)
+    elif fmt_ver == FORMAT_VERSION_V62:
+        # Low-bit default: codec bits beat block scales (~10x per the
+        # 2.35/2.5 study), so 6.2 drops blk_scale unless asked or high bpw.
+        if blk_k is not None:
+            eff_blk_k = int(blk_k)
+        else:
+            eff_blk_k = 0 if float(target_bpw) < 3.0 else int(rot_in)
+    else:
+        eff_blk_k = None
     if rot_out not in SUPPORTED_ROT_OUT_V6:
         raise ValueError(f"rot_out must be in {SUPPORTED_ROT_OUT_V6}, got {rot_out}")
     if row_table_quant not in ROW_TABLE_MODES_V5:
@@ -819,42 +900,108 @@ def quantize_and_export_v6(
     quant_by_ckpt: dict[str, HI2V6Tensor] = {}
     code_weight_counts: dict[str, int] = {}
     tot_weights = 0
+    from .encode_pool import encode_one_v6, encode_tensors
+
+    _enc_devs = (
+        [d.strip() for d in encode_devices.split(",") if d.strip()]
+        if encode_devices
+        else []
+    )
+    _pool = len(_enc_devs) > 1
+    _cands = (
+        tuple(x.strip() for x in v62_candidates.split(",") if x.strip())
+        if v62_candidates
+        else None
+    )
+    _jobs: list[dict[str, Any]] = []
     for _mname, mod, wname, forced in elig:
         ri, ro = rot_map[wname]
-        w_f = mod.weight.detach().to(dev, torch.float32)
-        h_rot = h_rot_map.get(wname)
-        h_diag = h_rot.diagonal().float() if h_rot is not None else None
-        tile_codes = allocate_v6_codes(
-            rot_1d(w_f, tile=ri),
-            h_diag,
-            target_bpw=target_bpw,
-            profile=profile,
-            use_sensitivity=use_sensitivity,
-            force_code_name=forced,
+        layer_bpw = _resolve_bpw(wname, target_bpw, bpw_rules)
+        _blk = (
+            ri
+            if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62, FORMAT_VERSION_V63)
+            and eff_blk_k == rot_in
+            else eff_blk_k
         )
-        eff_damp = damping_for_name_v5(wname) if damp == 0.01 else float(damp)
-        qt = encode_matrix_v6(
-            w_f,
-            h_rot,
-            g_cq_rot=None,
-            tile_codes=tile_codes,
-            rot_in=ri,
-            rot_out=ro,
-            outer_svh=outer_svh,
-            use_gptaq=False,
-            damp_frac=eff_damp,
-            blk_k=(
-                ri
-                if fmt_ver == FORMAT_VERSION_V61 and eff_blk_k == rot_in
-                else eff_blk_k
-            ),
-        )
-        quant_by_ckpt[wname] = qt
-        r, k = qt.shape
-        tot_weights += r * k
-        for cid in qt.tile_code_id.tolist():
-            cname = code_spec_v6(int(cid)).name
-            code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+        _damp = damping_for_name_v5(wname) if damp == 0.01 else float(damp)
+        _h = h_rot_map.get(wname)
+        if _pool:
+            _h_cpu = _h.detach().cpu().contiguous() if _h is not None else None
+            if _h_cpu is not None:
+                _h_cpu.share_memory_()
+            _w_cpu = mod.weight.detach().cpu().contiguous()
+            _w_cpu.share_memory_()
+            _jobs.append(
+                dict(
+                    w_cpu=_w_cpu,
+                    h_cpu=_h_cpu,
+                    layer_bpw=layer_bpw,
+                    fmt_ver=fmt_ver,
+                    profile=profile,
+                    use_sensitivity=use_sensitivity,
+                    forced=forced,
+                    candidates=_cands,
+                    damp=_damp,
+                    rot_in=ri,
+                    rot_out=ro,
+                    outer_svh=outer_svh,
+                    blk_k=_blk,
+                )
+            )
+        else:
+            qt = encode_one_v6(
+                w_cpu=mod.weight.detach(),
+                h_cpu=_h.detach() if _h is not None else None,
+                layer_bpw=layer_bpw,
+                fmt_ver=fmt_ver,
+                profile=profile,
+                use_sensitivity=use_sensitivity,
+                forced=forced,
+                candidates=_cands,
+                damp=_damp,
+                rot_in=ri,
+                rot_out=ro,
+                outer_svh=outer_svh,
+                blk_k=_blk,
+                device=str(dev),
+            )
+            for _f in ("row_scale", "blk_scale", "cb3_a", "cb3_b"):
+                _v = getattr(qt, _f)
+                if (
+                    _v is not None
+                    and _v.is_floating_point()
+                    and not torch.isfinite(_v).all()
+                ):
+                    raise ValueError(f"{wname}: non-finite {_f} after encode")
+            quant_by_ckpt[wname] = qt
+            r, k = qt.shape
+            tot_weights += r * k
+            for cid in qt.tile_code_id.tolist():
+                cname = code_spec_v6(int(cid)).name
+                code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+    if _jobs:
+        _qts = encode_tensors(_jobs, devices=_enc_devs)
+        for (_mname, _mod, wname, _forced), qt in zip(elig, _qts, strict=True):
+            for _f in ("row_scale", "blk_scale", "cb3_a", "cb3_b"):
+                _v = getattr(qt, _f)
+                if (
+                    _v is not None
+                    and _v.is_floating_point()
+                    and not torch.isfinite(_v).all()
+                ):
+                    raise ValueError(f"{wname}: non-finite {_f} after encode")
+            quant_by_ckpt[wname] = qt
+            r, k = qt.shape
+            tot_weights += r * k
+            for cid in qt.tile_code_id.tolist():
+                cname = code_spec_v6(int(cid)).name
+                code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
+        del _jobs, _qts
+
+    # The rotated per-layer Hessians are K x K (several GiB for a 2B model).
+    # Nothing after this point needs them; keep them out of the QAD peak.
+    h_rot_map.clear()
+    n_toks_map.clear()
 
     qad_res: dict[str, Any] = {"ran": False, "steps": 0}
     manifest_qheal_path: Path | None = None
@@ -863,15 +1010,30 @@ def quantize_and_export_v6(
         teacher = load_hf_model(src, model_dtype=model_dtype).to(dev)
         teacher.eval()
         q_wrapped: dict[str, QuantizedLinearV6QAD] = {}
+        qad_sel = _parse_qad_layers(qad_layers) if qad_layers else None
         for mod_name, _mod, wname, _ in elig:
+            if qad_sel is not None:
+                m = re.search(r"\.layers\.(\d+)\.", wname)
+                if m is None or int(m.group(1)) not in qad_sel:
+                    continue
             wrap = QuantizedLinearV6QAD(
                 quant_by_ckpt[wname],
                 device=dev,
                 rfs_a=0.06,
                 tune_cb3=not is_moe_w13_name(wname),
             )
+            # Never cache the fp32 dequant across QAD steps: 153 layers of it
+            # is ~6 GiB and is the step-1 peak.
+            wrap._cache_fp16 = True
             _set_submodule_attr(model, mod_name, wrap)
             q_wrapped[wname] = wrap
+        # ``elig`` still holds the replaced nn.Linear objects (their fp16 weights).
+        # Drop them before QAD: teacher + student + caches otherwise exceed 30 GiB.
+        del elig
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
         model.to(dev)
         batches = [
             calib_ids[i : i + max(1, qad_batch)]  # type: ignore[index]
@@ -890,7 +1052,8 @@ def quantize_and_export_v6(
             steps=min(qad_steps, max(1, len(batches) * 4)),
             lr_scale=qad_lr_p,
             lr_cb=qad_lr_cb,
-            train_norms=True,
+            train_norms=bool(qad_train_norms),
+            qad_seq_len=qad_seq_len,
             log=log,
         )
         if qad_manifest:
@@ -916,7 +1079,9 @@ def quantize_and_export_v6(
                 if k_name in quant_by_ckpt:
                     out_tensors.update(
                         to_tensors_v6(
-                            quant_by_ckpt[k_name], k_name.removesuffix(".weight")
+                            quant_by_ckpt[k_name],
+                            k_name.removesuffix(".weight"),
+                            slim=True,
                         )
                     )
                 else:
@@ -987,6 +1152,10 @@ def quantize_and_export_v6(
     }
     if eff_blk_k is not None:
         qcfg["blk_k"] = eff_blk_k
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
+        qcfg["tile_alloc"] = "error_v1"
+    if bpw_map:
+        qcfg["bpw_map"] = bpw_map
     if layer_overrides:
         qcfg["layer_overrides"] = layer_overrides
     if row_table_metrics:
@@ -998,6 +1167,11 @@ def quantize_and_export_v6(
     cfg_tmp.write_text(json.dumps(cfg, indent=2) + "\n")
     cfg_tmp.replace(dst / "config.json")
 
+    # The in-memory exporter writes the v6.2 slim container; account its
+    # wire bytes, not the encoder's expanded per-tile-offset view.
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
+        for _qt in quant_by_ckpt.values():
+            _qt.slim = True
     tot_qbytes = sum(tensor_nbytes_v6(qt) for qt in quant_by_ckpt.values())
     modeled_sum = sum(
         tensor_bpw_v6(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_by_ckpt.values()

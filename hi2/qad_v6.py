@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +238,8 @@ class QuantizedLinearV6QAD(nn.Module):
             else (None, None, 0.0)
         )
         self._w_eff_cache: tuple[torch.dtype, torch.device, torch.Tensor] | None = None
+        self._no_weight_cache = False
+        self._cache_fp16 = False
         if idx6_u8 is None and work_dtype is not None:
             w_eff = q_i8.to(work_dtype)
             if t.blk_scale is not None:
@@ -380,8 +383,8 @@ class QuantizedLinearV6QAD(nn.Module):
                 w_q = w_q.to(device=target_dev, dtype=work_dtype)
             return w_q
         cache = self._w_eff_cache
-        if cache is not None and cache[0] == work_dtype and cache[1] == target_dev:
-            return cache[2]
+        if cache is not None and cache[1] == target_dev:
+            return cache[2] if cache[0] == work_dtype else cache[2].to(work_dtype)
         assert self.q_i8 is not None
         w_q = self.q_i8.to(device=target_dev, dtype=work_dtype)
         if self.blk_scale is not None:
@@ -392,8 +395,20 @@ class QuantizedLinearV6QAD(nn.Module):
                 w_q.reshape(r_w, n_bk, bk)
                 * self.blk_scale.to(device=target_dev, dtype=work_dtype)[:, :, None]
             ).reshape(r_w, k_w)
-        self._w_eff_cache = (work_dtype, target_dev, w_q)
+        if self._no_weight_cache:
+            return w_q
+        if self._cache_fp16 and work_dtype == torch.float32:
+            # Half the footprint of the fp32 cache, still avoids re-dequantizing
+            # on every QAD step; int4 weights have far less precision than fp16.
+            self._w_eff_cache = (torch.float16, target_dev, w_q.to(torch.float16))
+        else:
+            self._w_eff_cache = (work_dtype, target_dev, w_q)
         return w_q
+
+    def _drop_weight_cache(self) -> None:
+        """Drop only the dequantized fp32 weight cache; keep the bitstream."""
+        self.register_buffer("w_eff", None, persistent=False)
+        self._w_eff_cache = None
 
     def _free_weight_buffers(self) -> None:
         self.register_buffer("q_i8", None, persistent=False)
@@ -490,11 +505,26 @@ def run_kl_qad_v6(
     lr_scale: float | None = None,
     lr_cb: float = 1e-2,
     train_norms: bool = True,
+    qad_seq_len: int | None = None,
     log=print,
 ) -> dict:
-    """Run non-destructive ``A8 pertok`` ``RFS-Act`` KL distillation on wrapped modules."""
+    """Run non-destructive ``A8 pertok`` ``RFS-Act`` KL distillation on wrapped modules.
+
+    ``qad_seq_len`` splits every calibration window into shorter chunks, which
+    halves the autograd activation footprint without dropping any tokens.
+    """
     if not calib_batches or steps <= 0 or not q_modules:
         return {"ran": False, "steps": 0}
+    if qad_seq_len and qad_seq_len > 0:
+        chunked: list[torch.Tensor] = []
+        for _b in calib_batches:
+            _len = int(_b.shape[1])
+            for _i in range(0, _len, int(qad_seq_len)):
+                _c = _b[:, _i : _i + int(qad_seq_len)]
+                if _c.shape[1] >= max(16, int(qad_seq_len) // 4):
+                    chunked.append(_c)
+        if chunked:
+            calib_batches = chunked
 
     checksum_before = sum(
         int(qm._base_tensor.codes.to(torch.int64).sum().item())
@@ -521,11 +551,14 @@ def run_kl_qad_v6(
     groups = [{"params": params_scale, "lr": eff_lr_scale}]
     if params_lut and lr_cb > 0.0:
         groups.append({"params": params_lut, "lr": float(lr_cb)})
-    opt = torch.optim.AdamW(groups, eps=1e-12, weight_decay=0.0)
+    opt = torch.optim.AdamW(groups, eps=1e-8, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=steps, eta_min=eff_lr_scale * 0.1
     )
     all_params = params_scale + params_lut
+    _pname = {}
+    for _n, _p in student.named_parameters():
+        _pname[id(_p)] = _n
 
     student.eval()
     teacher.eval()
@@ -541,19 +574,50 @@ def run_kl_qad_v6(
             t_logits = (t_out.logits if hasattr(t_out, "logits") else t_out)[
                 :, :-1, :
             ].float()
-            t_logp = F.log_softmax(t_logits, dim=-1)
+            t_logp = F.log_softmax(t_logits, dim=-1).clamp(min=-100.0)
         s_out = student(inp, use_cache=False)
         s_logits = (s_out.logits if hasattr(s_out, "logits") else s_out)[
             :, :-1, :
         ].float()
-        s_logp = F.log_softmax(s_logits, dim=-1)
+        s_logp = F.log_softmax(s_logits, dim=-1).clamp(min=-100.0)
+        if st < 3 and os.environ.get("HI2_QAD_DEBUG") == "1":
+            log(
+                f"qad_dbg st={st} t_finite={bool(torch.isfinite(t_logits).all())} "
+                f"s_finite={bool(torch.isfinite(s_logits).all())} "
+                f"t_min={float(t_logits.min()):.3g}"
+            )
         loss = F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean") / max(
             s_logits.shape[1], 1
         )
         opt.zero_grad(set_to_none=True)
+        if not torch.isfinite(loss):
+            del s_out, s_logits, s_logp, loss
+            log(f"qad_v6: step {st} non-finite loss, skipped")
+            sched.step()
+            continue
         loss.backward()
+        bad = any(
+            p.grad is not None and not torch.isfinite(p.grad).all() for p in all_params
+        )
+        if bad:
+            log(f"qad_v6: step {st} non-finite grads, skipped")
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+        _snap = [(p, p.detach().clone()) for p in all_params]
         opt.step()
+        _bad = [p for p in all_params if not torch.isfinite(p).all()]
+        if _bad:
+            for _p, _s in _snap:
+                _p.data.copy_(_s)
+            log(
+                f"qad_v6: step {st} non-finite params "
+                f"{[_pname.get(id(p), '?') for p in _bad][:4]}, rolled back"
+            )
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
         for qm in q_modules.values():
             qm.clamp_params()
         sched.step()

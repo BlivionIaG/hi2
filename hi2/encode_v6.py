@@ -475,6 +475,270 @@ def allocate_v6_codes(
     return out
 
 
+# Measured rate anchors for the continuous 2.0-8.0 planner
+# (docs/format-spec-v6.md sections 2-3): fast = lowest decode cost, max = lowest
+# measured KL at that rate. Any intermediate bpw is a per-strip mix of anchors;
+# plain6/plain7 are dominated by the p-sum families and stay out of "max".
+V62_RATE_ANCHORS: tuple[tuple[float, tuple[str, ...], tuple[str, ...]], ...] = (
+    (2.00, ("u24_tri_k2",), ("u24_p3sum_k2",)),
+    (2.50, ("u24_tri_f1_k2p5_d6",), ("u24_tri_k2p5",)),
+    (2.75, ("u24_tri_f1_k2p75_d4",), ("u24_p3sum_k2p75",)),
+    (3.00, ("u24_tri_f1_k3_d3",), ("u24_p4sum_k3",)),
+    (3.25, ("u24_p4sum_k3p25",), ("u24_p3sum_k3p25",)),
+    (3.50, ("u24_ih4s_k3p5",), ("u24_ih4s_k3p5_d3",)),
+    (3.75, ("u24_p3sum_k3p75",), ("u24_p4sum_k3p25",)),
+    (4.00, ("u24_tri_f2_k4_d2",), ("u24_q2z_k4",)),
+    (4.25, ("u24_tri_f2_k4p25_d2",), ("u24_p4sum_k4p25",)),
+    (5.00, ("u24_p3sum_f3",), ("u24_p4sum_f3",)),
+    (5.25, ("u24_p3sum_f3_k5p25",), ("u24_p4sum_f3_k5p25",)),
+    (6.00, ("u24_p3sum_f4",), ("u24_p4sum_f4",)),
+    (7.00, ("u24_p3sum_f5",), ("u24_p4sum_f5",)),
+    (8.00, ("plain8",), ("plain8",)),
+)
+
+
+def plan_codec_names(
+    target_bpw: float, *, window: float = 0.5, max_anchors: int = 4
+) -> tuple[str, ...]:
+    """Candidate codecs for a continuous code-bpw target in [2.0, 8.0].
+
+    Anchors are the measured wire points; any intermediate rate is reached by
+    per-strip mixing, so this only selects the nearest anchors (always the
+    nearest below and above) within ``window`` bpw, capped at ``max_anchors``
+    to bound encode cost.
+    """
+    t = float(target_bpw)
+    pts = sorted(V62_RATE_ANCHORS, key=lambda p: p[0])
+    below = max((p for p in pts if p[0] <= t), default=pts[0], key=lambda p: p[0])
+    above = min((p for p in pts if p[0] >= t), default=pts[-1], key=lambda p: p[0])
+    picked: list[tuple[float, tuple[str, ...], tuple[str, ...]]] = []
+    seen: set[float] = set()
+    # The bracketing anchors are always included: a target between sparse
+    # high-rate anchors (e.g. 7.5 between 7.0 and 8.0) needs both endpoints.
+    for point in (below, above):
+        if point[0] not in seen:
+            picked.append(point)
+            seen.add(point[0])
+    for point in sorted(pts, key=lambda p: abs(p[0] - t)):
+        if len(picked) >= max_anchors:
+            break
+        if point[0] in seen or abs(point[0] - t) > window:
+            continue
+        picked.append(point)
+        seen.add(point[0])
+    chosen: set[str] = set()
+    for point in picked:
+        chosen.update(point[1])
+        chosen.update(point[2])
+    return tuple(sorted(chosen, key=lambda n: (code_spec_v6(n).bpw, n)))
+
+
+_V62_CANDIDATES = (
+    "u24_tri_k1p5",
+    "u24_tri_k2",
+    "u24_tri_k2p5",
+    "u24_tri_f1_k2p5_d6",
+    "u24_tri_f1_k2p75_d4",
+    "u24_p3sum_k2",
+)
+
+
+def allocate_v6_codes_v62(
+    w_hf: torch.Tensor,
+    h_diag: torch.Tensor | None,
+    *,
+    target_bpw: float,
+    profile: str = "fast",
+    use_sensitivity: bool = True,
+    force_code_name: str | None = None,
+    candidates: tuple[str, ...] | None = None,
+) -> torch.Tensor:
+    """v6.2 per-strip rate allocation from measured encoding error.
+
+    Each 16-row strip receives one codec, uniform across ``K``, so the
+    serving ``row_nbits`` GEMM is unchanged. Candidate codecs are encoded
+    for real with the same Viterbi as the final encode, and a Lagrangian
+    sweep selects the per-strip codec whose measured Hessian-weighted error
+    is lowest at the requested average code bpw.
+    """
+    r, k = w_hf.shape
+    n_rt, n_kt = r // TILE_H_V6, k // TILE_W_V6
+    # 7.0-8.0: plain8 uses a per-row scale convention that the u24 error
+    # model does not describe, so mix it rate-first: allocate at the 7.0
+    # anchors, then promote the highest-std strips to plain8.
+    _names = (
+        list(candidates)
+        if candidates is not None
+        else list(plan_codec_names(float(target_bpw)))
+    )
+    _plain = tuple(n for n in _names if code_spec_v6(n).fam == 6)
+    if float(target_bpw) > 7.0 and _plain:
+        rest = tuple(n for n in _names if n not in _plain)
+        base = allocate_v6_codes_v62(
+            w_hf,
+            h_diag,
+            target_bpw=7.0,
+            profile=profile,
+            use_sensitivity=use_sensitivity,
+            candidates=rest if rest else ("u24_p3sum_f5",),
+        )
+        frac = min(1.0, (float(target_bpw) - 7.0))
+        n_up = int(round(frac * n_rt))
+        if n_up:
+            bid = code_spec_v6(_plain[0]).code_id
+            strip_std = (
+                w_hf.detach().float().std(dim=1).reshape(n_rt, TILE_H_V6).mean(dim=1)
+            )
+            order = torch.argsort(strip_std, descending=True)
+            base = base.clone()
+            base[order[:n_up], :] = bid
+        return base
+    if force_code_name is not None:
+        cid = code_spec_v6(force_code_name).code_id
+        return torch.full((n_rt, n_kt), cid, dtype=torch.uint8)
+
+    plan = select_v6_code_plan(float(target_bpw), profile=profile)
+    names = (
+        list(candidates)
+        if candidates is not None
+        else list(plan_codec_names(float(target_bpw)))
+    )
+    for name in (plan["low_code"], plan["high_code"]):
+        if name not in names:
+            names.append(name)
+    seen: set[int] = set()
+    specs: list[V6CodeSpec] = []
+    for name in names:
+        spec = code_spec_v6(name)
+        # fam > 4 (plain) uses its own scale convention; plain8 is mixed
+        # rate-first in the 7.0-8.0 segment below, not error-selected here.
+        if spec.fam <= 4 and spec.n_words > 0 and spec.code_id not in seen:
+            seen.add(spec.code_id)
+            specs.append(spec)
+    if not specs:
+        raise ValueError("v6.2: no usable candidate codecs")
+
+    dev = w_hf.device
+    wf = w_hf.detach().to(torch.float32)
+    row_std = wf.std(dim=1).clamp_min(1e-6)
+    hw: torch.Tensor | None = None
+    if h_diag is not None and use_sensitivity:
+        hw = h_diag.to(device=dev, dtype=torch.float32).clamp_min(0.0).sqrt()
+
+    w_norm = wf / row_std[:, None]
+    errs: list[torch.Tensor] = []
+    for spec in specs:
+        g = spec.default_g
+        sig = spec.sigma_c
+        tgt = w_norm * (sig / g)
+        # One Viterbi launch for the whole tensor instead of one per k-tile
+        # (1.26x measured on a V620); tiles are independent, so identical bits.
+        tiles = (
+            tgt.reshape(n_rt, TILE_H_V6, n_kt, TILE_W_V6)
+            .permute(0, 2, 1, 3)
+            .reshape(n_rt * n_kt, TILE_H_V6 * TILE_W_V6)
+            .contiguous()
+        )
+        q, _ = encode_u24_tiles_v6(spec, tiles)
+        q = (
+            q.reshape(n_rt, n_kt, TILE_H_V6, TILE_W_V6)
+            .permute(0, 2, 1, 3)
+            .reshape(r, k)
+        )
+        recon = q.to(torch.float32) * (g / sig) * row_std[:, None]
+        d = wf - recon
+        if hw is not None:
+            d = d * hw[None, :]
+        errs.append((d * d).reshape(n_rt, TILE_H_V6 * k).sum(dim=1))
+    err = torch.stack(errs)  # [C, n_rt]
+    bpw = torch.tensor([s.bpw for s in specs], dtype=torch.float64, device=dev)
+    cids = torch.tensor([s.code_id for s in specs], dtype=torch.uint8, device=dev)
+
+    if n_rt == 1 or float((bpw.max() - bpw.min()).item()) < 1e-9:
+        # Budget-safe: the best codec that does not exceed the target.
+        feasible = bpw <= float(target_bpw) + 1e-9
+        if bool(feasible.any()):
+            pick = int(bpw.masked_fill(~feasible, float("-inf")).argmax().item())
+        else:
+            pick = int(bpw.argmin().item())
+        return torch.full((n_rt, n_kt), int(cids[pick].item()), dtype=torch.uint8)
+
+    e_scale = (err.max() - err.min()).clamp_min(1e-12)
+    b_scale = (bpw.max() - bpw.min()).clamp_min(1e-12)
+    lams = (
+        e_scale
+        / b_scale
+        * torch.logspace(-3.0, 3.0, 129, device=dev, dtype=torch.float64)
+    )
+    best_score = float("inf")
+    best_pick: torch.Tensor | None = None
+    for lam in lams:
+        cost = err.to(torch.float64) + lam * bpw[:, None]
+        pick = cost.argmin(dim=0)  # [n_rt]
+        mbpw = float(bpw[pick].mean().item())
+        score = abs(mbpw - float(target_bpw))
+        if score < best_score:
+            best_score = score
+            best_pick = pick
+    assert best_pick is not None
+
+    # The Lagrangian sweep minimises |mean - target|, so it can land above the
+    # budget when the per-strip error ratios are similar (codec switching is
+    # all-or-nothing).  Make the budget hard: keep the sweep result and swap
+    # whole strips along the cheapest error-per-bit direction until the mean
+    # is at or below the requested code bpw.
+    def _budget_adjust(pick: torch.Tensor) -> torch.Tensor:
+        r = pick.shape[0]
+        idx = torch.arange(r, device=dev)
+        mean = float(bpw[pick].mean().item())
+        for _ in range(4):
+            cur_b = bpw[pick]
+            cur_e = err[pick, idx]
+            if mean > target_bpw + 1e-6:
+                save = cur_b[None, :] - bpw[:, None]
+                pen = err - cur_e[None, :]
+                ok = save > 1e-9
+                ratio = torch.where(
+                    ok, pen / save.clamp_min(1e-9), torch.full_like(save, float("inf"))
+                )
+                best = ratio.argmin(dim=0)
+                step_s = save[best, idx]
+                order = torch.argsort(ratio[best, idx])
+                need = (mean - target_bpw) * r
+                cum = torch.cumsum(step_s[order], 0)
+                k = min(r, int(torch.searchsorted(cum, need).item()) + 1)
+                pick = pick.clone()
+                pick[order[:k]] = best[order[:k]]
+            elif mean < target_bpw - 1e-6:
+                add = bpw[:, None] - cur_b[None, :]
+                gain = cur_e[None, :] - err
+                ok = add > 1e-9
+                ratio = torch.where(
+                    ok, gain / add.clamp_min(1e-9), torch.full_like(add, float("-inf"))
+                )
+                best = ratio.argmax(dim=0)
+                step_a = add[best, idx]
+                order = torch.argsort(ratio[best, idx], descending=True)
+                budget = (target_bpw - mean) * r
+                cum = torch.cumsum(step_a[order], 0)
+                k = min(r, int(torch.searchsorted(cum, budget, right=True).item()))
+                if k > 0:
+                    pick = pick.clone()
+                    pick[order[:k]] = best[order[:k]]
+            else:
+                break
+            new_mean = float(bpw[pick].mean().item())
+            if new_mean <= target_bpw + 1e-6 and (target_bpw - new_mean) < 0.05:
+                break
+            if abs(new_mean - mean) < 1e-9:
+                break
+            mean = new_mean
+        return pick
+
+    row_cids = cids[_budget_adjust(best_pick)]  # [n_rt]
+    return row_cids[:, None].repeat(1, n_kt)
+
+
 def _encode_plain_slab(
     spec: V6CodeSpec,
     w_slab: torch.Tensor,  # [M_r, 16] float32
@@ -868,6 +1132,7 @@ def encode_matrix_v6(
 __all__ = [
     "PreparedHessianV6",
     "allocate_v6_codes",
+    "allocate_v6_codes_v62",
     "cold_expert_threshold_v5",
     "damping_for_name_v5",
     "encode_matrix_v6",

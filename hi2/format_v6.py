@@ -37,7 +37,14 @@ from .transform import (
 
 FORMAT_VERSION_V60 = "6.0"
 FORMAT_VERSION_V61 = "6.1"
-SUPPORTED_V6_VERSIONS = (FORMAT_VERSION_V60, FORMAT_VERSION_V61)
+FORMAT_VERSION_V62 = "6.2"
+FORMAT_VERSION_V63 = "6.3"
+SUPPORTED_V6_VERSIONS = (
+    FORMAT_VERSION_V60,
+    FORMAT_VERSION_V61,
+    FORMAT_VERSION_V62,
+    FORMAT_VERSION_V63,
+)
 QUANT_METHOD_V6 = "hi2"
 TENSOR_PREFIX_V6 = "hi2v6_"
 STACK_MARK_V6 = "part_off"
@@ -719,6 +726,7 @@ class HI2V6Tensor:
     cb3_b: torch.Tensor | None = None  # optional int8[8]
     blk_scale: torch.Tensor | None = None  # optional float16[R, K // blk_k] (v6.1)
     blk_k: int = 0  # block size along K for blk_scale (0 when None)
+    slim: bool = False  # v6.3 wire: per-strip tile_code_id, tile_off derived
 
 
 def _validate_rot_params_v6(
@@ -900,8 +908,26 @@ def reference_linear_v6(
     return y
 
 
-def to_tensors_v6(t: HI2V6Tensor, base: str) -> dict[str, torch.Tensor]:
-    out = {f"{base}.{TENSOR_PREFIX_V6}{f}": getattr(t, f) for f in FIELDS_V6}
+def to_tensors_v6(
+    t: HI2V6Tensor, base: str, *, slim: bool = False
+) -> dict[str, torch.Tensor]:
+    if slim:
+        n_rt = t.shape[0] // TILE_H_V6
+        n_kt = t.shape[1] // TILE_W_V6
+        ids = t.tile_code_id.reshape(n_rt, n_kt)
+        if not bool((ids == ids[:, :1]).all()):
+            raise ValueError(
+                f"{base}: v6.3 needs one codec per 16-row strip; strip ids differ"
+            )
+        out = {
+            f"{base}.{TENSOR_PREFIX_V6}codes": t.codes.contiguous(),
+            f"{base}.{TENSOR_PREFIX_V6}tile_code_id": ids[:, 0]
+            .to(torch.uint8)
+            .contiguous(),
+            f"{base}.{TENSOR_PREFIX_V6}row_scale": t.row_scale.contiguous(),
+        }
+    else:
+        out = {f"{base}.{TENSOR_PREFIX_V6}{f}": getattr(t, f) for f in FIELDS_V6}
     if t.cb3_a is not None:
         out[f"{base}.{TENSOR_PREFIX_V6}cb3_a"] = t.cb3_a.to(torch.int8)
     if t.cb3_b is not None:
@@ -923,26 +949,42 @@ def from_tensors_v6(
     col_off: int = 0,
     row_off: int = 0,
 ) -> HI2V6Tensor:
-    g = {f: d[f"{base}.{TENSOR_PREFIX_V6}{f}"] for f in FIELDS_V6}
-    r = g["row_scale"].numel()
-    if r == 0 or g["row_scale"].ndim != 1 or r % TILE_H_V6:
+    raw = {f: d.get(f"{base}.{TENSOR_PREFIX_V6}{f}") for f in FIELDS_V6}
+    rs = raw["row_scale"]
+    if rs is None:
+        raise ValueError(f"{base}: missing hi2v6_row_scale")
+    r = rs.numel()
+    if r == 0 or rs.ndim != 1 or r % TILE_H_V6:
         raise ValueError(f"{base}: invalid row_scale length {r}")
     n_rt = r // TILE_H_V6
-    n_tiles = g["tile_code_id"].numel()
-    if n_tiles == 0 or n_tiles % n_rt:
-        raise ValueError(
-            f"{base}: tile_code_id length {n_tiles} not divisible by {n_rt}"
-        )
-    n_kt = n_tiles // n_rt
+    codes = raw["codes"]
+    if codes is None:
+        raise ValueError(f"{base}: missing hi2v6_codes")
+    slim = raw["tile_off"] is None
+    n_tiles = 0
+    if slim:
+        cid = raw["tile_code_id"]
+        if cid is None:
+            raise ValueError(f"{base}: missing hi2v6_tile_code_id")
+        tile_code_id, tile_off, n_kt = expand_slim_layout_v6(cid, codes.numel(), n_rt)
+    else:
+        n_tiles = raw["tile_code_id"].numel()
+        if n_tiles == 0 or n_tiles % n_rt:
+            raise ValueError(
+                f"{base}: tile_code_id length {n_tiles} not divisible by {n_rt}"
+            )
+        n_kt = n_tiles // n_rt
+        to_l = raw["tile_off"].to(torch.int64)
+        if (
+            to_l.shape != (n_tiles + 1,)
+            or int(to_l[0]) != 0
+            or int(to_l[-1]) != codes.numel()
+        ):
+            raise ValueError(f"{base}: invalid tile_off bounds")
+        tile_off = raw["tile_off"]
+        tile_code_id = raw["tile_code_id"]
     k = n_kt * TILE_W_V6
     _validate_rot_params_v6(r, k, rot_in, rot_out)
-    to_l = g["tile_off"].to(torch.int64)
-    if (
-        to_l.shape != (n_tiles + 1,)
-        or int(to_l[0]) != 0
-        or int(to_l[-1]) != g["codes"].numel()
-    ):
-        raise ValueError(f"{base}: invalid tile_off bounds")
 
     cb3_a = _normalize_cb3_override(
         d.get(f"{base}.{TENSOR_PREFIX_V6}cb3_a"), f"{base}.hi2v6_cb3_a"
@@ -958,10 +1000,10 @@ def from_tensors_v6(
         label=f"{base}.hi2v6_blk_scale",
     )
     return HI2V6Tensor(
-        codes=g["codes"],
-        tile_off=g["tile_off"],
-        tile_code_id=g["tile_code_id"],
-        row_scale=g["row_scale"],
+        codes=codes,
+        tile_off=tile_off,
+        tile_code_id=tile_code_id,
+        row_scale=rs,
         shape=(r, k),
         rot_in=rot_in,
         rot_out=rot_out,
@@ -974,6 +1016,7 @@ def from_tensors_v6(
         cb3_b=cb3_b,
         blk_scale=blk_scale,
         blk_k=blk_k,
+        slim=slim,
     )
 
 
@@ -1116,8 +1159,46 @@ def split_stack_v6(
     return out
 
 
+def expand_slim_layout_v6(
+    cid: torch.Tensor, codes_len: int, n_rt: int
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """v6.3 per-strip code ids -> (per-tile ids, tile_off, n_kt); offsets derived."""
+    if cid.ndim != 1 or cid.numel() != n_rt:
+        raise ValueError(
+            f"v6.3 tile_code_id must be [n_rt={n_rt}], got {tuple(cid.shape)}"
+        )
+    nws = [int(code_spec_v6(int(c)).n_words) for c in cid.tolist()]
+    if any(n <= 0 for n in nws):
+        raise ValueError("v6.3 unknown codec id")
+    tot = sum(nws)
+    if tot == 0 or codes_len % tot:
+        raise ValueError(
+            f"v6.3 codes {codes_len} is not a multiple of {tot} words/strip-set"
+        )
+    n_kt = codes_len // tot
+    cid_t = cid.to(torch.uint8).repeat_interleave(n_kt)
+    nw_t = torch.tensor(nws, dtype=torch.int64) * n_kt
+    base = torch.cumsum(nw_t, 0) - nw_t
+    kt = torch.arange(n_kt, dtype=torch.int64)
+    offs = (
+        base[:, None] + kt[None, :] * torch.tensor(nws, dtype=torch.int64)[:, None]
+    ).reshape(-1)
+    if offs.numel() != n_rt * n_kt or (offs < 0).any():
+        raise ValueError("v6.3 derived tile offsets are invalid")
+    off = torch.cat([offs, torch.tensor([codes_len], dtype=torch.int64)]).to(
+        torch.int32
+    )
+    return cid_t, off, n_kt
+
+
 def tensor_nbytes_v6(t: HI2V6Tensor) -> int:
-    total = sum(getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V6)
+    if getattr(t, "slim", False):
+        n_rt = t.shape[0] // TILE_H_V6
+        total = t.codes.numel() * 4 + n_rt + t.row_scale.numel() * 4
+    else:
+        total = sum(
+            getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V6
+        )
     if t.cb3_a is not None:
         total += t.cb3_a.numel() * t.cb3_a.element_size()
     if t.cb3_b is not None:
@@ -1132,7 +1213,12 @@ def tensor_bpw_v6(t: HI2V6Tensor) -> float:
 
 
 def _read_v6_fields(f, base: str, keys: set[str]) -> dict[str, torch.Tensor]:
-    out = {fld: f.get_tensor(f"{base}.{TENSOR_PREFIX_V6}{fld}") for fld in FIELDS_V6}
+    # v6.2 slim containers omit tile_off; from_tensors_v6 derives it.
+    out: dict[str, torch.Tensor] = {}
+    for fld in FIELDS_V6:
+        k = f"{base}.{TENSOR_PREFIX_V6}{fld}"
+        if k in keys:
+            out[fld] = f.get_tensor(k)
     for opt in (STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"):
         k = f"{base}.{TENSOR_PREFIX_V6}{opt}"
         if k in keys:
@@ -1344,6 +1430,8 @@ __all__ = [
     "FIELDS_V6",
     "FORMAT_VERSION_V60",
     "FORMAT_VERSION_V61",
+    "FORMAT_VERSION_V62",
+    "FORMAT_VERSION_V63",
     "HIP_MODE_TO_CODE_NAME",
     "HI2V5RowTable",
     "HI2V6Checkpoint",
@@ -1354,6 +1442,7 @@ __all__ = [
     "SUPPORTED_ROT_IN_V6",
     "SUPPORTED_ROT_OUT_V6",
     "SUPPORTED_V6_VERSIONS",
+    "expand_slim_layout_v6",
     "TENSOR_PREFIX_V6",
     "TILE_ELEMS_V6",
     "TILE_H_V6",

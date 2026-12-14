@@ -204,7 +204,7 @@ def _recipe_model(ConfigDict, Field, create_model):
         "eval_seqs",
     }
     enums = {
-        "format_version": Literal["5.0", "6.1"],
+        "format_version": Literal["5.0", "6.1", "6.2", "6.3"],
         "codebook": Literal["u24_trellis", "gauss_lm_i8", "gauss_lm"],
         "v6_profile": Literal["fast", "quality"],
         "rot_in": Literal[128, 256, 512],

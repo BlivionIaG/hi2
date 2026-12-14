@@ -379,7 +379,7 @@ def validate_checkpoint(
             f"{dst}/config.json: unsupported quant_method in HI2 quantization_config"
         )
     fmt_ver = str(qc.get("format_version") or "")
-    if fmt_ver in ("6.0", "6.1"):
+    if fmt_ver in ("6.0", "6.1", "6.2", "6.3"):
         from .export_v6 import validate_v6_checkpoint
 
         result = validate_v6_checkpoint(
@@ -417,7 +417,7 @@ def verify_checkpoint(src: Path, dst: Path, max_tensors: int = 8, log=print) -> 
             f"{dst}/config.json: unsupported quant_method in HI2 quantization_config"
         )
     ver = str(qc.get("format_version") or qc.get("version") or "")
-    if ver in ("6.0", "6.1"):
+    if ver in ("6.0", "6.1", "6.2", "6.3"):
         from .export_v6 import verify_v6_sampled
 
         return verify_v6_sampled(src, dst, max_tensors=max_tensors, log=log)
@@ -433,7 +433,7 @@ def load_dequantized(dst: Path) -> dict[str, torch.Tensor]:
     cfg = _read_json(_local_path(dst, "config.json"))
     qc = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
     ver = str(qc.get("format_version") or "") if isinstance(qc, dict) else ""
-    if ver in ("6.0", "6.1"):
+    if ver in ("6.0", "6.1", "6.2", "6.3"):
         from .export_v6 import load_dequantized_v6
 
         return load_dequantized_v6(dst)
@@ -510,7 +510,9 @@ def _portable_files(src: Path, assets_from: Path | None, shards: set[str]):
         str(qc_doc.get("format_version") or "") if isinstance(qc_doc, dict) else ""
     )
     report_name = (
-        "hi2v6_report.json" if fmt_ver in ("6.0", "6.1") else "hi2v5_report.json"
+        "hi2v6_report.json"
+        if fmt_ver in ("6.0", "6.1", "6.2", "6.3")
+        else "hi2v5_report.json"
     )
     reserved = {
         "config.json",

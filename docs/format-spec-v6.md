@@ -579,40 +579,64 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 
 ---
 
-## 9. `HI2 v6.2` (draft, 2026-12-13): codec-neutral row scale, 0.25-bpw anchors, 0.020-bpw metadata
+## 9. `HI2 v6.2` (`format_version: "6.2"`): Strip Rate Allocation + Optional Slim Container
 
-Encoder + loader + one scalar per tile; **no per-weight instruction added**.
-Quantizer support lands first; the `vllm-rdna` kernel needs a case for the new
-ids and the scale mode before a v6.2 checkpoint is servable (same gate that
-`#270` cleared for v6.0).
+`v6.2` keeps every `v6.1` wire element and adds two things. There is **no `6.3` format**: the slim layout below was developed under that internal label and is part of `v6.2` (`6.3` is accepted by readers as an alias only).
 
-1. **Codec-neutral `row_scale`.** Store `row_std · g` (no `σ_c`). The decoder
-   multiplies each 16×16 output tile by `1/σ_c[tile_code_id]` once — one scalar
-   select plus one accumulator multiply per tile, zero per-weight cost. This
-   makes `tile_code_id` authoritative and lets codecs mix inside a row.
-2. **Coarse anchors at every 0.25 bpw.** `u24_tri_k2p25` (kS=9, 18 words,
-   2.25 bpw, id 33) and `u24_tri_k2p75` (kS=11, 22 words, 2.75 bpw, id 34),
-   family 0, decode identical to `u24_tri`. Measured on six LFM3-1.7B
-   matrices: +1.40 dB at 2.25 and +1.23 dB at 2.50 over the `f1` codes at the
-   same width; `kS` costs encoder time only. Both are registered and the
-   reference encode/decode round-trips them; wiring them into the default
-   ladders is gated on the `format_version: 6.2` string so a v6.1
-   checkpoint stays decodable by the deployed runtime. 2.75 also waits for
-   its point to be measured (the six-matrix table covers 2.0/2.25/2.5).
-3. **Allocation** per row-tile by absolute `(w² · H_diag)` energy (the v6.1
-   behaviour), extended to per-16×16 once (1) is in. Relative-error ranking is
-   rejected: it improves low-energy tiles and worsens the absolute tail
-   (q_proj 12.17 → 11.60 dB worst tile).
-4. **Metadata 0.169 → 0.020 bpw.** `tile_off` is derived from `tile_code_id`
-   (fixed `n_words` per codec) and ids pack at 2 bits; the loader computes
-   offsets once. +0.149 bpw returns to codes, zero per-token cost.
-5. **`blk_scale` stays opt-in** (`--blk-k 128`). It is the outlier tail tool:
-   +0.10…0.15 dB on kurtosis ≥ 9 rows at 0.125 bpw; per-tile scale is neutral
-   after FWHT-128 (12.51–12.53 vs 12.57 dB at kurtosis 33), so it is not added.
-6. **Ladder**: quality anchors 2.00 `p3sum` → 2.50 coarse `tri` (implemented);
-   the 2.25/2.75 anchors join once the version gate exists.
+1. **Per-strip rate allocation (`tile_alloc: "error_v1"`).** Each 16-row strip gets one codec, uniform across `K`, chosen from the registered ladder by a Lagrangian sweep over the codecs encoded for real, then adjusted to the requested budget. `--target-bpw` is the **stored wire** bpw: the encoder subtracts the per-tensor metadata overhead before selecting codecs and never exceeds the request.
+2. **Optional slim container (writer default).** Instead of `hi2v6_tile_off` (`int32[n_tiles+1]`, +0.125 bpw) and per-tile `hi2v6_tile_code_id` (+0.031 bpw):
+   - `hi2v6_tile_off` is **absent**;
+   - `hi2v6_tile_code_id` is `uint8[n_rt]`, one codec per 16-row strip;
+   - `hi2v6_codes` stays strip-contiguous; per-tile ids and offsets are derived at load
+     (`n_kt = codes.numel() / sum(n_words(codec[strip]))`, offset = strip base + `kt * n_words`).
+   Readers MUST accept both layouts for `format_version: "6.2"` (tile_off present or absent); older full-layout checkpoints stay valid. Writers SHOULD emit the slim layout.
+3. **`blk_scale` stays optional; low-bit default is off.** At 2.35-2.5 bpw the 0.125 bpw block scale buys +0.10-0.15 dB while the same 0.125 bpw of codes buys ~+0.65 dB (`v62-study/docs/research/v62-lowbit-2p35bpw-2026-12-13.md`), so the encoder enables it only when asked (`--blk-k`) or at > 2.5 bpw.
+4. **Wire accounting at a 2.5 target (slim, blk off):** row_scale `0.0156` (K=2048) + strip ids `0.00024` -> ~`0.016` metadata, `2.484` code, `2.499` stored. At a 2.35 target: `2.349` stored. A full-layout 2.5 file with `blk_k=128` costs `2.794`.
+5. **Decode cost does not grow:** no per-tile offset table, no per-block scale multiply; each 16 weights still costs one `__umul24` + `v_perm_b32` (plus the outer row scale).
 
-Targets at a fixed **file** size (weight SQNR, LFM3-1.7B): 2.00 → ≈11.0 dB,
-2.35 → ≈13.1 dB now (≈13.2 dB once the 2.25 anchor is wired), 2.50 → ≈14.0 dB.
-Decode stays 7 VALU/`4w` + one `__umul24`, 0 LDS; prefill is unchanged
-(`int8` scratchpad → `sdot4`).
+### 9.1 Continuous Rate Planning, `2.0-8.0` bpw
+
+There are no fixed deployment points: the anchors are only the measured wire
+formats. Any requested **wire** bpw is reached by per-strip mixing, with
+granularity `0.25 / n_rt` (0.0007 bpw at `n_rt = 384`).
+
+1. **Wire -> code budget** for a tensor `(R, K)`:
+   `R_code = R_wire - (32/K + 8/(16*K) + (16/blk_k if blk else 0))`.
+   `blk_k` is `0` below 3.0 bpw (measured: the block scale is a bad deal at
+   2.35-2.5) and `128` at/above 3.0 unless `--blk-k` overrides.
+2. **Anchors** (`V62_RATE_ANCHORS`, fast = lowest decode cost, max = lowest
+   measured KL):
+
+| code bpw | fast | max |
+|---|---|---|
+| 2.00 | `u24_tri_k2` | `u24_p3sum_k2` |
+| 2.50 | `u24_tri_f1_k2p5_d6` | `u24_tri_k2p5` |
+| 2.75 | `u24_tri_f1_k2p75_d4` | `u24_p3sum_k2p75` |
+| 3.00 | `u24_tri_f1_k3_d3` | `u24_p4sum_k3` |
+| 3.25 | `u24_p4sum_k3p25` | `u24_p3sum_k3p25` |
+| 3.50 | `u24_ih4s_k3p5` | `u24_ih4s_k3p5_d3` |
+| 3.75 | `u24_p3sum_k3p75` | `u24_p4sum_k3p25` |
+| 4.00 | `u24_tri_f2_k4_d2` | `u24_q2z_k4` |
+| 4.25 | `u24_tri_f2_k4p25_d2` | `u24_p4sum_k4p25` |
+| 5.00 | `u24_p3sum_f3` | `u24_p4sum_f3` |
+| 5.25 | `u24_p3sum_f3_k5p25` | `u24_p4sum_f3_k5p25` |
+| 6.00 | `u24_p3sum_f4` | `u24_p4sum_f4` |
+| 7.00 | `u24_p3sum_f5`, `plain8` | `u24_p4sum_f5` |
+| 8.00 | `plain8` | `plain8` |
+
+3. **Window**: the nearest anchor below and above plus anchors within 0.5 bpw,
+   capped at 4 anchors (`plan_codec_names`). Between 5.25 and 6.0 this yields
+   6 candidates; at 8.0 only `plain8`.
+4. **Mix**: the allocator encodes every candidate on the real tensor and
+   chooses per 16-row strip from measured error, then adjusts strips along the
+   cheapest error-per-bit direction until the mean is `<= R_code`. Linear
+   interpolation is only the equal-error fallback. Examples (equal-error
+   fallback ratios): 2.30 = 60 % 2.0 + 40 % 2.5; 2.67 = 32 % 2.5 + 68 % 2.75;
+   3.42 = 32 % 3.25 + 68 % 3.5; 5.50 = 67 % 5.25 + 33 % 6.0; 7.50 = 50 %
+   7.0 + 50 % 8.0.
+5. **`plain6` / `plain7` are not in the auto envelope.** Measured (section 2):
+   `u24_p4sum_f3_k5p25` at 5.25 beats `plain6` at 6.0; `u24_p4sum_f4` at 6.0
+   cuts KL 54.5 % vs `plain6`; `u24_p4sum_f5` at 7.0 beats `plain7`. They remain
+   registered as the cheapest-decode options and can be forced explicitly;
+   `plain8` is the 8.0 endpoint (int8 floor, 0 unpack ops).
+

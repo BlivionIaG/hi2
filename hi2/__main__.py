@@ -104,8 +104,16 @@ def _add_quantize_args(
         help="model-wide target bits per weight (default: 3.5)",
     )
     common.add_argument(
+        "--bpw-map",
+        default=None,
+        help=(
+            "per-module target bpw overrides, 'regex=bpw[,regex=bpw]'; "
+            "first match wins; put specific rules first (v6.1/v6.2)"
+        ),
+    )
+    common.add_argument(
         "--format-version",
-        choices=("5.0", "6.1"),
+        choices=("5.0", "6.1", "6.2", "6.3"),
         default="6.1",
         help="HI2 checkpoint format version (6.1 default = v6 u24-trellis + blk128; 5.0 = v5-A8)",
     )
@@ -185,6 +193,16 @@ def _add_quantize_args(
         choices=(1, 128),
         default=1,
         help="v5.0 selective output rotation on w2/down_proj/o_proj only (never w13)",
+    )
+    common.add_argument(
+        "--encode-devices",
+        default=None,
+        help="comma list of cuda devices for a per-tensor encode pool (e.g. cuda:0,cuda:1)",
+    )
+    common.add_argument(
+        "--v62-candidates",
+        default=None,
+        help="comma list of codec names for v6.2 rate allocation (default: built-in 6)",
     )
     common.add_argument(
         "--v6-profile",
@@ -410,6 +428,12 @@ def _add_quantize_args(
     qad_group.add_argument("--qad-val", type=int, default=8)
     qad_group.add_argument("--qad-lr-w", type=float, default=2e-3)
     qad_group.add_argument("--qad-lr-p", type=float, default=1e-3)
+    qad_group.add_argument(
+        "--qad-seq-len",
+        type=int,
+        default=None,
+        help="split QAD calibration windows into chunks of this length",
+    )
     qad_group.add_argument("--qad-lr-cb", type=float, default=5e-3)
     qad_group.add_argument(
         "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
@@ -608,6 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="float32",
         help="math dtype of both models; float16 when an fp32 copy does not fit",
     )
+    e.add_argument("--trust-remote-code", action="store_true")
     z = command(
         "size", "where checkpoint bytes go (headers only; human table unless --json)"
     )
@@ -710,7 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vspec.add_argument(
         "--format-version",
-        choices=("5.0", "6.1"),
+        choices=("5.0", "6.1", "6.2", "6.3"),
         default=None,
         help="spec conformance version (defaults to checkpoint's format_version or 6.1)",
     )
@@ -773,6 +798,7 @@ def build_parser() -> argparse.ArgumentParser:
     quality.add_argument("--samples", type=int, default=8)
     quality.add_argument("--seq-len", type=int, default=2048)
     quality.add_argument("--device", default="cpu")
+    quality.add_argument("--trust-remote-code", action="store_true")
     quality.add_argument(
         "--dtype", choices=("float32", "float16", "bfloat16"), default="float32"
     )
@@ -891,6 +917,7 @@ def dispatch_command(a) -> dict:
             seq_len=a.seq_len,
             device=a.device,
             dtype=a.dtype,
+            trust_remote_code=a.trust_remote_code,
             log=progress,
         )
     if a.cmd == "recipe":
@@ -1039,6 +1066,7 @@ def dispatch_command(a) -> dict:
             a.device,
             a.skip_tokens,
             dtype=a.dtype,
+            trust_remote_code=a.trust_remote_code,
         )
     elif a.cmd == "quantize":
         from .cache import default_root
@@ -1050,7 +1078,9 @@ def dispatch_command(a) -> dict:
         calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
         cache_dir = None if a.no_cache else (a.cache_dir or default_root())
         codebook = a.codebook or (
-            "u24_trellis" if a.format_version == "6.1" else "gauss_lm_i8"
+            "u24_trellis"
+            if a.format_version in ("6.1", "6.2", "6.3")
+            else "gauss_lm_i8"
         )
         rc = RunConfig(
             src=a.src,
@@ -1067,6 +1097,7 @@ def dispatch_command(a) -> dict:
             expert_min_tokens=a.expert_min_tokens,
             max_shard_mb=a.max_shard_mb,
             target_bpw=a.target_bpw,
+            bpw_map=a.bpw_map,
             codebook=codebook,
             bits=_parse_bits(a.bits),
             smooth=a.smooth,
@@ -1089,6 +1120,7 @@ def dispatch_command(a) -> dict:
             qad_lr_w=a.qad_lr_w,
             qad_lr_p=a.qad_lr_p,
             qad_lr_cb=a.qad_lr_cb,
+            qad_seq_len=a.qad_seq_len,
             qad_train_norms=a.qad_train_norms,
             qad_kl_layers=a.qad_kl_layers,
             qad_surrogate=a.qad_surrogate,
@@ -1105,6 +1137,8 @@ def dispatch_command(a) -> dict:
             rot_in=a.rot_in,
             rot_out=a.rot_out,
             v6_profile=a.v6_profile,
+            v62_candidates=a.v62_candidates,
+            encode_devices=a.encode_devices,
             plain6_include=a.plain6_include,
             tier6_include=a.tier6_include,
             plain8_include=a.plain8_include,

@@ -373,3 +373,51 @@ def test_v61_blk128_rotout128_outer_svh_reconstruction() -> None:
     w_rec = dequantize_v6(qt)
     rel_l2 = float(((w_rec - w).pow(2).sum() / w.pow(2).sum()).sqrt().item())
     assert rel_l2 < 0.25, f"rot_out=128 blk_k=128 rel_l2={rel_l2:.4f} too large"
+
+
+def test_v63_slim_wire_roundtrip_and_bytes() -> None:
+    """v6.3: per-strip code ids, tile_off derived, wire bytes exclude tile_off."""
+    from hi2.format_v6 import (
+        TILE_H_V6,
+        TILE_W_V6,
+        HI2V6Tensor,
+        code_spec_v6,
+        from_tensors_v6,
+        tensor_nbytes_v6,
+        to_tensors_v6,
+    )
+
+    r, k = 32, 128
+    n_rt, n_kt = r // TILE_H_V6, k // TILE_W_V6
+    spec = code_spec_v6(2)  # u24_tri_k2p5
+    words = n_rt * n_kt * spec.n_words
+    t = HI2V6Tensor(
+        codes=torch.zeros(words, dtype=torch.int32),
+        tile_off=(torch.arange(n_rt * n_kt + 1, dtype=torch.int32) * spec.n_words),
+        tile_code_id=torch.full((n_rt * n_kt,), 2, dtype=torch.uint8),
+        row_scale=torch.ones(r, dtype=torch.float32),
+        shape=(r, k),
+    )
+    out = to_tensors_v6(t, "x", slim=True)
+    assert "x.hi2v6_tile_off" not in out
+    assert out["x.hi2v6_tile_code_id"].numel() == n_rt
+    back = from_tensors_v6(out, "x")
+    assert back.slim
+    assert back.tile_code_id.numel() == n_rt * n_kt
+    assert int(back.tile_off[-1]) == words
+    assert tensor_nbytes_v6(back) == words * 4 + n_rt + r * 4
+
+
+def test_plan_codec_names_covers_2_to_8_continuously() -> None:
+    from hi2.encode_v6 import plan_codec_names
+    from hi2.format_v6 import code_spec_v6
+
+    for t in (2.0, 2.3, 2.5, 2.67, 3.0, 3.42, 4.0, 4.5, 5.5, 6.0, 7.0, 7.5, 8.0):
+        names = plan_codec_names(t)
+        assert 1 <= len(names) <= 8, (t, names)
+        b = [code_spec_v6(n).bpw for n in names]
+        assert min(b) <= t + 1e-9 and max(b) >= t - 1e-9, (t, names)
+    assert plan_codec_names(8.0) == ("plain8",)
+    low = plan_codec_names(2.3)
+    assert any(code_spec_v6(n).bpw == 2.0 for n in low)
+    assert any(code_spec_v6(n).bpw == 2.5 for n in low)

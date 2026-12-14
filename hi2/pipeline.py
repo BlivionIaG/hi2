@@ -33,6 +33,7 @@ class RunConfig:
     expert_min_tokens: int = 128
     max_shard_mb: int = 4096
     target_bpw: float = 3.5
+    bpw_map: str | None = None
     codebook: str = "u24_trellis"
     bits: tuple[int, ...] | None = None
     smooth: float = 0.0
@@ -76,6 +77,9 @@ class RunConfig:
     rot_in: int = 128
     rot_out: int = 1
     v6_profile: str = "fast"
+    v62_candidates: str | None = None
+    encode_devices: str | None = None
+    qad_seq_len: int | None = None
     plain6_include: str | None = None
     tier6_include: str | None = None
     plain8_include: str | None = None
@@ -107,7 +111,7 @@ def check_inputs(rc: RunConfig, log=print) -> dict:
     wmap = source_map(src)
     inc = re.compile(rc.include) if rc.include else None
     exc = re.compile(rc.exclude)
-    is_v6 = rc.format_version == "6.1"
+    is_v6 = rc.format_version in ("6.1", "6.2", "6.3")
     p6_re = re.compile(rc.plain6_include) if (is_v6 and rc.plain6_include) else None
     t6_re = re.compile(rc.tier6_include) if (is_v6 and rc.tier6_include) else None
     p8_re = re.compile(rc.plain8_include) if rc.plain8_include else None
@@ -228,7 +232,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    if resolved.format_version == "6.1":
+    if resolved.format_version in ("6.1", "6.2", "6.3"):
         from .format_v6 import code_spec_v6, select_v6_code_plan
 
         v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)
@@ -244,6 +248,8 @@ def plan(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
+    if resolved.bpw_map:
+        exec_mode = "inmemory"
     will_qad = bool(resolved.qad and calibrated)
     is_moe = bool(
         resolved._checkpoint_info.get("is_moe")
@@ -272,6 +278,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         ),
         "codebook": resolved.codebook,
         "target_bpw": resolved.target_bpw,
+        "bpw_map": resolved.bpw_map,
         "bits": bits_out,
         "rounding": "gptq" if calibrated else "nearest",
         "post_gptq_col_scale": bool(resolved.post_gptq_col_scale and calibrated),
@@ -307,6 +314,8 @@ def run(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
+    if resolved.bpw_map:
+        exec_mode = "inmemory"
     identity = (
         resolved._identity
         if getattr(resolved, "_identity", None) is not None
@@ -483,6 +492,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     format_version=resolved.format_version,
                     blk_k=resolved.blk_k,
                     target_bpw=resolved.target_bpw,
+                    bpw_map=resolved.bpw_map,
                     profile=resolved.v6_profile,
                     calib_path=calib_file,
                     calib_seqs=resolved.calib_seqs,
@@ -501,8 +511,12 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad=bool(resolved.qad and calib_file is not None),
                     qad_steps=resolved.qad_steps,
                     qad_batch=resolved.qad_batch,
+                    qad_layers=resolved.qad_layers,
                     qad_lr_p=resolved.qad_lr_p,
                     qad_lr_cb=resolved.qad_lr_cb,
+                    qad_seq_len=resolved.qad_seq_len,
+                    qad_train_norms=resolved.qad_train_norms,
+                    encode_devices=resolved.encode_devices,
                     qad_manifest=resolved.qad_manifest,
                     device=resolved.devices[0],
                     workdir=resolved.workdir / "v6_work",
