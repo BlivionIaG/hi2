@@ -238,6 +238,7 @@ class QuantizedLinearV6QAD(nn.Module):
         )
         self._w_eff_cache: tuple[torch.dtype, torch.device, torch.Tensor] | None = None
         self._no_weight_cache = False
+        self._cache_fp16 = False
         if idx6_u8 is None and work_dtype is not None:
             w_eff = q_i8.to(work_dtype)
             if t.blk_scale is not None:
@@ -381,8 +382,8 @@ class QuantizedLinearV6QAD(nn.Module):
                 w_q = w_q.to(device=target_dev, dtype=work_dtype)
             return w_q
         cache = self._w_eff_cache
-        if cache is not None and cache[0] == work_dtype and cache[1] == target_dev:
-            return cache[2]
+        if cache is not None and cache[1] == target_dev:
+            return cache[2] if cache[0] == work_dtype else cache[2].to(work_dtype)
         assert self.q_i8 is not None
         w_q = self.q_i8.to(device=target_dev, dtype=work_dtype)
         if self.blk_scale is not None:
@@ -395,7 +396,12 @@ class QuantizedLinearV6QAD(nn.Module):
             ).reshape(r_w, k_w)
         if self._no_weight_cache:
             return w_q
-        self._w_eff_cache = (work_dtype, target_dev, w_q)
+        if self._cache_fp16 and work_dtype == torch.float32:
+            # Half the footprint of the fp32 cache, still avoids re-dequantizing
+            # on every QAD step; int4 weights have far less precision than fp16.
+            self._w_eff_cache = (torch.float16, target_dev, w_q.to(torch.float16))
+        else:
+            self._w_eff_cache = (work_dtype, target_dev, w_q)
         return w_q
 
     def _drop_weight_cache(self) -> None:
@@ -564,7 +570,6 @@ def run_kl_qad_v6(
         opt.step()
         for qm in q_modules.values():
             qm.clamp_params()
-            qm._drop_weight_cache()
         sched.step()
         val = float(loss.item())
         if st == 0:
