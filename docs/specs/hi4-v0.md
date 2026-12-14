@@ -234,6 +234,29 @@ bits. The float grid offset is essential: with the old integer `zp`,
 base g32 full QAD on `q_proj` was 0.0843 vs 0.0718 now (and g16 was
 worse than g32 on full error; with float `zp`, g16 is 0.0611 vs 0.0716).
 
+### End-to-end quality gate (LFM3-Omni-2B, 2026-12-14)
+
+The baseline `hi4-lm` checkpoint (v0, g32, before the act-order/escape
+lever stack; config target 4.78, actual quantized-weight bpw **4.266** from
+781,911,392 B / 1,466,269,696 weights; safetensors 2,182,030,840 B) was
+scored with the same held-out `eval_mix.txt` corpus, 8 x 2048 tokens,
+16,376 tokens, fp32 dense dequant (`hi2.evalq.evaluate`):
+
+| Metric | Hi4 v0 g32 | v6.2 2.35 slim | v6.2 2.5 slim | v6.2 2.795 full |
+| --- | ---: | ---: | ---: | ---: |
+| Quantized-weight bpw | 4.266 | 2.349 | 2.654 | 2.795 |
+| PPL (orig 6.1484) | 6.2748 | 6.5523 | 6.3208 | 6.2726 |
+| PPL ratio | 1.0206 | 1.0657 | 1.0280 | 1.0202 |
+| KLD (nats/tok) | 0.04494 | 0.26371 | 0.20328 | 0.18572 |
+| Top-1 agreement | 0.9146 | 0.7982 | 0.8183 | 0.8312 |
+| EAR | 0.9261 | 0.8083 | 0.8340 | 0.8416 |
+
+Hi4 buys a much lower KLD than any low-bit v6.2 point (about 4x lower than
+2.795 full) at roughly 2x the quantized-weight bits; this is the expected
+rate-quality tradeoff, not a same-size comparison. The g16/act-order/escape/
+QAD levers above improve matrix-level error but the baseline checkpoint
+predates them, so a re-quantized Hi4 checkpoint is the next end-to-end gate.
+
 ## 10. Mixed variant (optional, not v0)
 
 A per-16-row-tile `uint8` selector may switch a tile to a v6.2 trellis codec
