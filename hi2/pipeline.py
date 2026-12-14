@@ -517,6 +517,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad_lr_p=resolved.qad_lr_p,
                     qad_lr_cb=resolved.qad_lr_cb,
                     qad_seq_len=resolved.qad_seq_len,
+                    qad_train_norms=resolved.qad_train_norms,
                     encode_devices=resolved.encode_devices,
                     qad_manifest=resolved.qad_manifest,
                     device=resolved.devices[0],

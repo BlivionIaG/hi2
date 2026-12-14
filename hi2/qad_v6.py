@@ -551,7 +551,7 @@ def run_kl_qad_v6(
     groups = [{"params": params_scale, "lr": eff_lr_scale}]
     if params_lut and lr_cb > 0.0:
         groups.append({"params": params_lut, "lr": float(lr_cb)})
-    opt = torch.optim.AdamW(groups, eps=1e-12, weight_decay=0.0)
+    opt = torch.optim.AdamW(groups, eps=1e-8, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=steps, eta_min=eff_lr_scale * 0.1
     )
