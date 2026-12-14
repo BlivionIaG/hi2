@@ -39,6 +39,8 @@ from .hi4 import (
 )
 from .hi4 import to_tensors_hi4
 from .hi4 import dequantize_hi4
+from .model_loader import load_hf_model, load_tokenizer
+from .transform import unrot_1d
 
 
 def load_dequantized_hi4(dst: Path) -> dict[str, torch.Tensor]:
@@ -77,8 +79,6 @@ def load_dequantized_hi4(dst: Path) -> dict[str, torch.Tensor]:
             dense = unrot_1d(dense, tile=HI4_ROT)
         out[f"{base}.weight"] = dense.float()
     return out
-from .model_loader import load_hf_model, load_tokenizer
-from .transform import unrot_1d
 
 
 def _eligible_modules(
