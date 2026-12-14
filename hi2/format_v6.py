@@ -1203,7 +1203,12 @@ def tensor_bpw_v6(t: HI2V6Tensor) -> float:
 
 
 def _read_v6_fields(f, base: str, keys: set[str]) -> dict[str, torch.Tensor]:
-    out = {fld: f.get_tensor(f"{base}.{TENSOR_PREFIX_V6}{fld}") for fld in FIELDS_V6}
+    # v6.2 slim containers omit tile_off; from_tensors_v6 derives it.
+    out: dict[str, torch.Tensor] = {}
+    for fld in FIELDS_V6:
+        k = f"{base}.{TENSOR_PREFIX_V6}{fld}"
+        if k in keys:
+            out[fld] = f.get_tensor(k)
     for opt in (STACK_MARK_V6, "cb3_a", "cb3_b", "blk_scale"):
         k = f"{base}.{TENSOR_PREFIX_V6}{opt}"
         if k in keys:
