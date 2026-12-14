@@ -97,8 +97,8 @@ def is_multimodal_config(cfg: dict[str, Any]) -> bool:
     )
 
 
-def _install_rope_aliases() -> None:
-    """Alias custom rope types some checkpoints use (e.g. LFM3 axial) to default.
+def _install_rope_aliases():
+    """Temporarily alias custom rope types some checkpoints use (e.g. LFM3 axial).
 
     Transformers only ships a fixed ``ROPE_INIT_FUNCTIONS`` table; a custom
     model written against an older table (or using its own axial rotary code)
@@ -108,7 +108,7 @@ def _install_rope_aliases() -> None:
     try:
         from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
     except Exception:
-        return
+        return lambda: None
     import torch
 
     def _compat_rope_init(config, device=None, seq_len=None, **kwargs):
@@ -135,8 +135,17 @@ def _install_rope_aliases() -> None:
         )
         return inv, 1.0
 
+    added = []
     for alias in ("axial", "default_2d", "2d"):
-        ROPE_INIT_FUNCTIONS.setdefault(alias, _compat_rope_init)
+        if alias not in ROPE_INIT_FUNCTIONS:
+            ROPE_INIT_FUNCTIONS[alias] = _compat_rope_init
+            added.append(alias)
+
+    def undo():
+        for alias in added:
+            ROPE_INIT_FUNCTIONS.pop(alias, None)
+
+    return undo
 
 
 def _rope_skip_during_init():
@@ -218,7 +227,7 @@ def load_hf_model(
     trust_remote_code: bool = False,
 ):
     """Load an HF model in its native checkpoint dtype by default (never forced fp32)."""
-    _install_rope_aliases()
+    undo_aliases = _install_rope_aliases()
     from transformers import AutoModelForImageTextToText
 
     src = Path(src)
@@ -253,6 +262,7 @@ def load_hf_model(
             raise
     finally:
         restore()
+        undo_aliases()
 
 
 def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
@@ -272,7 +282,6 @@ def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
 
 def build_meta_model(src: Path, *, trust_remote_code: bool = False):
     """Instantiate the model architecture on ``meta`` device (zero weight RAM allocated)."""
-    _install_rope_aliases()
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
