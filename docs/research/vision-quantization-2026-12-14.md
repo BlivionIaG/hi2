@@ -2,6 +2,16 @@
 
 Status: research / decision study, 2026-12-14. Ground truth: `~/models/LFM3-Omni-2B-PHOTON/config.json` and the matching `-v5` directory (both identical except for the variant tag); the LFM3 Technical Report ([`arXiv:2612.00514`](https://arxiv.org/abs/2612.00514), 2026-11-30) §4.1, §4.2, §10, §12; the HuggingFace `transformers` LFM3-VL modeling code (commit `main` on 2026-12-09); the SGLang `lfm3_vl_vision.py` mirror. This report does not edit the model or the quantizer; it is a written brief for the main agent and the HI2 maintainers.
 
+> **Revision 2026-12-14 (quality-first, supersedes the 3.00 bpw proposal below):**
+> the shipping policy is frozen in [`../specs/vision-v0.md`](../specs/vision-v0.md):
+> vision, audio, projectors, patchifier and depth decoder stay **dense fp16**;
+> only the text decoder is quantized (v6.2 2.50, 2.75 + QAD). Rationale: the
+> runtime vision/audio path is fp16 (`lfm3_vision.hip` dot2/vconv, VCN hardware
+> decode) with no quantized vision GEMM, so quantizing the towers adds error
+> without speed on gfx1030. Floors in §6 are advisory only and apply solely if
+> byte pressure forces quantization (vision ≥ 4.00 v6.2 or plain8, audio ≥ 4.00,
+> with per-modality calibration and the quality gates in vision-v0.md).
+
 ---
 
 ## 0. Executive decision table (read this first)
