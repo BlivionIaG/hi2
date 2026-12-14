@@ -1,0 +1,10 @@
+{
+  "tokens": 16376,
+  "ppl_original": 6.148374557495117,
+  "ppl_quantized": 6.2747955322265625,
+  "kld_nats_per_token": 0.044937515351966814,
+  "top1_agreement": 0.9146311675622862,
+  "ear": 0.9260614988683897,
+  "lossless": false,
+  "dtype": "float32"
+}

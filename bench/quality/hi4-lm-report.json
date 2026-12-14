@@ -1,0 +1,15 @@
+{
+  "quant_method": "hi4",
+  "version": "hi4-v0",
+  "quantized_layers": 153,
+  "non_quant_tensors": 512,
+  "weights": 1466269696,
+  "elapsed_s": 1126.0,
+  "sqnr_db": {
+    "model.language_model.layers.0.conv.in_proj.weight": 19.664,
+    "model.language_model.layers.0.conv.out_proj.weight": 19.165,
+    "model.language_model.layers.0.feed_forward.w1.weight": 19.836,
+    "model.language_model.layers.0.feed_forward.w3.weight": 19.834
+  },
+  "sqnr_min_db": 19.165
+}

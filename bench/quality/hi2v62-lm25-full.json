@@ -1,0 +1,43 @@
+{
+  "artifact": {
+    "path": "/home/chenco_adm/w4a8_runs/v62_lfm3omni/hi2v62-lm25",
+    "run_id": "7eec809d2503ee01baaec6135cd59c39f0e795f33e6be8beb8bb2d9afbe53ec4"
+  },
+  "context": "dense_numerical",
+  "criteria": {},
+  "dataset": {
+    "documents": 90,
+    "exact_overlap_checked_against": [
+      "/home/chenco_adm/w4a8_runs/hadamard-int2/calib_qad.txt",
+      "/home/chenco_adm/w4a8_runs/hadamard-int2/calib_qad.txt"
+    ],
+    "path": "/home/chenco_adm/w4a8_runs/hadamard-int2/eval_mix.txt",
+    "semantic_deduplication": "not_measured",
+    "sha256": "3564dc0a4eb0cd7c1360d1e95dce03903a85a5ce13b3f79c700ece27552bd69c"
+  },
+  "failures": [],
+  "metrics": {
+    "dtype": "float32",
+    "ear": 0.8416321590928607,
+    "kld_nats_per_token": 0.18571529379109958,
+    "lossless": false,
+    "ppl_original": 6.148374557495117,
+    "ppl_quantized": 6.272562026977539,
+    "ppl_ratio": 1.0201984229036651,
+    "tokens": 16376,
+    "top1_agreement": 0.8312164142647778
+  },
+  "native_runtime": "not_measured",
+  "reference": {
+    "auxiliary_inputs": [],
+    "matches_quantization_source": true,
+    "source_fingerprint": "696e3b86e7805f881ea3bba9432d7e30a250bc9bedaf1811a64a9a88d37e8f78"
+  },
+  "sampling": {
+    "dtype": "float32",
+    "samples": 8,
+    "seq_len": 2048
+  },
+  "schema_version": 1,
+  "status": "measured"
+}
