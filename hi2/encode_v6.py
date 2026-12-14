@@ -475,6 +475,108 @@ def allocate_v6_codes(
     return out
 
 
+_V62_CANDIDATES = (
+    "u24_tri_k1p5",
+    "u24_tri_k2",
+    "u24_tri_k2p5",
+    "u24_tri_f1_k2p5_d6",
+    "u24_tri_f1_k2p75_d4",
+    "u24_p3sum_k2",
+)
+
+
+def allocate_v6_codes_v62(
+    w_hf: torch.Tensor,
+    h_diag: torch.Tensor | None,
+    *,
+    target_bpw: float,
+    profile: str = "fast",
+    use_sensitivity: bool = True,
+    force_code_name: str | None = None,
+    candidates: tuple[str, ...] | None = None,
+) -> torch.Tensor:
+    """v6.2 per-strip rate allocation from measured encoding error.
+
+    Each 16-row strip receives one codec, uniform across ``K``, so the
+    serving ``row_nbits`` GEMM is unchanged. Candidate codecs are encoded
+    for real with the same Viterbi as the final encode, and a Lagrangian
+    sweep selects the per-strip codec whose measured Hessian-weighted error
+    is lowest at the requested average code bpw.
+    """
+    r, k = w_hf.shape
+    n_rt, n_kt = r // TILE_H_V6, k // TILE_W_V6
+    if force_code_name is not None:
+        cid = code_spec_v6(force_code_name).code_id
+        return torch.full((n_rt, n_kt), cid, dtype=torch.uint8)
+
+    plan = select_v6_code_plan(float(target_bpw), profile=profile)
+    names = list(candidates or _V62_CANDIDATES)
+    for name in (plan["low_code"], plan["high_code"]):
+        if name not in names:
+            names.append(name)
+    seen: set[int] = set()
+    specs: list[V6CodeSpec] = []
+    for name in names:
+        spec = code_spec_v6(name)
+        if spec.fam <= 4 and spec.n_words > 0 and spec.code_id not in seen:
+            seen.add(spec.code_id)
+            specs.append(spec)
+    if not specs:
+        raise ValueError("v6.2: no usable candidate codecs")
+
+    dev = w_hf.device
+    wf = w_hf.detach().to(torch.float32)
+    row_std = wf.std(dim=1).clamp_min(1e-6)
+    hw: torch.Tensor | None = None
+    if h_diag is not None and use_sensitivity:
+        hw = h_diag.to(device=dev, dtype=torch.float32).clamp_min(0.0).sqrt()
+
+    errs: list[torch.Tensor] = []
+    for spec in specs:
+        g = spec.default_g
+        sig = spec.sigma_c
+        tgt = (wf / row_std[:, None]) * (sig / g)
+        recon = torch.empty_like(wf)
+        for kt in range(n_kt):
+            g0, g1 = kt * TILE_W_V6, (kt + 1) * TILE_W_V6
+            q, _ = encode_u24_tiles_v6(
+                spec, tgt[:, g0:g1].reshape(n_rt, TILE_H_V6 * TILE_W_V6)
+            )
+            recon[:, g0:g1] = (
+                q.to(torch.float32) * (g / sig)
+            ).reshape(r, TILE_W_V6) * row_std[:, None]
+        d = wf - recon
+        if hw is not None:
+            d = d * hw[None, :]
+        errs.append((d * d).reshape(n_rt, TILE_H_V6 * k).sum(dim=1))
+    err = torch.stack(errs)  # [C, n_rt]
+    bpw = torch.tensor([s.bpw for s in specs], dtype=torch.float64, device=dev)
+    cids = torch.tensor([s.code_id for s in specs], dtype=torch.uint8, device=dev)
+
+    if n_rt == 1 or float((bpw.max() - bpw.min()).item()) < 1e-9:
+        pick = int(torch.argmin((bpw - float(target_bpw)).abs()).item())
+        return torch.full((n_rt, n_kt), int(cids[pick].item()), dtype=torch.uint8)
+
+    e_scale = (err.max() - err.min()).clamp_min(1e-12)
+    b_scale = (bpw.max() - bpw.min()).clamp_min(1e-12)
+    lams = e_scale / b_scale * torch.logspace(
+        -3.0, 3.0, 129, device=dev, dtype=torch.float64
+    )
+    best_score = float("inf")
+    best_pick: torch.Tensor | None = None
+    for lam in lams:
+        cost = err.to(torch.float64) + lam * bpw[:, None]
+        pick = cost.argmin(dim=0)  # [n_rt]
+        mbpw = float(bpw[pick].mean().item())
+        score = abs(mbpw - float(target_bpw))
+        if score < best_score:
+            best_score = score
+            best_pick = pick
+    assert best_pick is not None
+    row_cids = cids[best_pick]  # [n_rt]
+    return row_cids[:, None].repeat(1, n_kt)
+
+
 def _encode_plain_slab(
     spec: V6CodeSpec,
     w_slab: torch.Tensor,  # [M_r, 16] float32
@@ -868,6 +970,7 @@ def encode_matrix_v6(
 __all__ = [
     "PreparedHessianV6",
     "allocate_v6_codes",
+    "allocate_v6_codes_v62",
     "cold_expert_threshold_v5",
     "damping_for_name_v5",
     "encode_matrix_v6",
