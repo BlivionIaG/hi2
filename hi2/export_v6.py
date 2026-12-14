@@ -908,6 +908,11 @@ def quantize_and_export_v6(
             cname = code_spec_v6(int(cid)).name
             code_weight_counts[cname] = code_weight_counts.get(cname, 0) + 256
 
+    # The rotated per-layer Hessians are K x K (several GiB for a 2B model).
+    # Nothing after this point needs them; keep them out of the QAD peak.
+    h_rot_map.clear()
+    n_toks_map.clear()
+
     qad_res: dict[str, Any] = {"ran": False, "steps": 0}
     manifest_qheal_path: Path | None = None
     trained_norms: dict[str, torch.Tensor] = {}
