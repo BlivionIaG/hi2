@@ -97,7 +97,7 @@ def is_multimodal_config(cfg: dict[str, Any]) -> bool:
     )
 
 
-def _install_rope_compat() -> None:
+def _install_rope_aliases() -> None:
     """Alias custom rope types some checkpoints use (e.g. LFM3 axial) to default.
 
     Transformers only ships a fixed ``ROPE_INIT_FUNCTIONS`` table; a custom
@@ -138,6 +138,10 @@ def _install_rope_compat() -> None:
     for alias in ("axial", "default_2d", "2d"):
         ROPE_INIT_FUNCTIONS.setdefault(alias, _compat_rope_init)
 
+
+def _rope_skip_during_init():
+    """Patch ``_init_weights`` only for the duration of a checkpoint load."""
+
     # Custom rotary modules compute their own per-layer-type buffers in
     # __init__; the generic PreTrainedModel._init_weights rope branch tries to
     # refill them from the model config and can mismatch (or KeyError) on
@@ -160,8 +164,10 @@ def _install_rope_compat() -> None:
 
             _init_weights_no_rope._hi2_rope_skip = True
             PreTrainedModel._init_weights = _init_weights_no_rope
+            return lambda: setattr(PreTrainedModel, "_init_weights", orig)
     except Exception:
         pass
+    return lambda: None
 
 
 def load_tokenizer(src: Path | str, *, trust_remote_code: bool = False):
@@ -212,37 +218,41 @@ def load_hf_model(
     trust_remote_code: bool = False,
 ):
     """Load an HF model in its native checkpoint dtype by default (never forced fp32)."""
-    _install_rope_compat()
+    _install_rope_aliases()
     from transformers import AutoModelForImageTextToText
 
     src = Path(src)
     cfg = read_config_dict(src)
     dtype = resolve_torch_dtype(model_dtype)
     auto_cls = _auto_model_class(cfg)
+    restore = _rope_skip_during_init()
     try:
-        return auto_cls.from_pretrained(
-            src,
-            dtype=dtype,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-            trust_remote_code=trust_remote_code,
-        )
-    except ValueError as exc:
-        if auto_cls is not AutoModelForImageTextToText:
-            try:
-                return AutoModelForImageTextToText.from_pretrained(
-                    src,
-                    dtype=dtype,
-                    low_cpu_mem_usage=low_cpu_mem_usage,
-                    trust_remote_code=trust_remote_code,
-                )
-            except (KeyError, ValueError) as exc2:
-                _re_raise_if_hy_v4_flash_missing(exc2, cfg)
-                raise
-        _re_raise_if_hy_v4_flash_missing(exc, cfg)
-        raise
-    except KeyError as exc:
-        _re_raise_if_hy_v4_flash_missing(exc, cfg)
-        raise
+        try:
+            return auto_cls.from_pretrained(
+                src,
+                dtype=dtype,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                trust_remote_code=trust_remote_code,
+            )
+        except ValueError as exc:
+            if auto_cls is not AutoModelForImageTextToText:
+                try:
+                    return AutoModelForImageTextToText.from_pretrained(
+                        src,
+                        dtype=dtype,
+                        low_cpu_mem_usage=low_cpu_mem_usage,
+                        trust_remote_code=trust_remote_code,
+                    )
+                except (KeyError, ValueError) as exc2:
+                    _re_raise_if_hy_v4_flash_missing(exc2, cfg)
+                    raise
+            _re_raise_if_hy_v4_flash_missing(exc, cfg)
+            raise
+        except KeyError as exc:
+            _re_raise_if_hy_v4_flash_missing(exc, cfg)
+            raise
+    finally:
+        restore()
 
 
 def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
@@ -262,7 +272,7 @@ def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
 
 def build_meta_model(src: Path, *, trust_remote_code: bool = False):
     """Instantiate the model architecture on ``meta`` device (zero weight RAM allocated)."""
-    _install_rope_compat()
+    _install_rope_aliases()
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
