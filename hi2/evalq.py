@@ -118,7 +118,9 @@ def evaluate(
     if os.environ.get("HI2_NGRAM_MMAP"):
         _shrink_ngram_embedding(log)
     model, first = _place(
-        load_hf_model(src, model_dtype=dtype, trust_remote_code=trust_remote_code).eval(),
+        load_hf_model(
+            src, model_dtype=dtype, trust_remote_code=trust_remote_code
+        ).eval(),
         devices,
     )
     _attach_mmap_ngram(model, log)
@@ -140,7 +142,9 @@ def evaluate(
         dense = Path(tmp) / "dense"
         export_dense(src, dst, dense)
         model, first = _place(
-            load_hf_model(dense, model_dtype=dtype, trust_remote_code=trust_remote_code).eval(),
+            load_hf_model(
+                dense, model_dtype=dtype, trust_remote_code=trust_remote_code
+            ).eval(),
             devices,
         )
         _attach_mmap_ngram(model, log)

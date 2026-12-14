@@ -19,9 +19,7 @@ def test_v62_registered():
 
 def test_v62_forced_code():
     w = torch.randn(32, 256)
-    tc = allocate_v6_codes_v62(
-        w, None, target_bpw=2.35, force_code_name="u24_tri_k2"
-    )
+    tc = allocate_v6_codes_v62(w, None, target_bpw=2.35, force_code_name="u24_tri_k2")
     assert tuple(tc.shape) == (2, 16)
     assert (tc == code_spec_v6("u24_tri_k2").code_id).all()
 

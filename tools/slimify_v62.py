@@ -17,7 +17,6 @@ import shutil
 import sys
 from pathlib import Path
 
-import torch
 from safetensors.torch import load_file, save_file
 
 from hi2.format_v6 import (
@@ -58,7 +57,9 @@ def _convert_shard(shard: Path) -> tuple[int, int]:
         bits += tensor_nbytes_v6(from_tensors_v6(new, base)) * 8
         weights += t.shape[0] * t.shape[1]
     shard.unlink()
-    save_file({k: v.contiguous() for k, v in d.items()}, str(shard), metadata={"format": "pt"})
+    save_file(
+        {k: v.contiguous() for k, v in d.items()}, str(shard), metadata={"format": "pt"}
+    )
     return bits, weights
 
 
@@ -79,7 +80,9 @@ def main() -> int:
         b, w = _convert_shard(shard)
         bits += b
         weights += w
-    print(f"{len(shards)} shard(s); avg wire bpw {bits / weights:.4f} over {weights} weights")
+    print(
+        f"{len(shards)} shard(s); avg wire bpw {bits / weights:.4f} over {weights} weights"
+    )
     return 0
 
 

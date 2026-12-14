@@ -428,8 +428,12 @@ def _add_quantize_args(
     qad_group.add_argument("--qad-val", type=int, default=8)
     qad_group.add_argument("--qad-lr-w", type=float, default=2e-3)
     qad_group.add_argument("--qad-lr-p", type=float, default=1e-3)
-    qad_group.add_argument("--qad-seq-len", type=int, default=None,
-        help="split QAD calibration windows into chunks of this length")
+    qad_group.add_argument(
+        "--qad-seq-len",
+        type=int,
+        default=None,
+        help="split QAD calibration windows into chunks of this length",
+    )
     qad_group.add_argument("--qad-lr-cb", type=float, default=5e-3)
     qad_group.add_argument(
         "--qad-train-norms", action=argparse.BooleanOptionalAction, default=False
@@ -1074,7 +1078,9 @@ def dispatch_command(a) -> dict:
         calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
         cache_dir = None if a.no_cache else (a.cache_dir or default_root())
         codebook = a.codebook or (
-            "u24_trellis" if a.format_version in ("6.1", "6.2", "6.3") else "gauss_lm_i8"
+            "u24_trellis"
+            if a.format_version in ("6.1", "6.2", "6.3")
+            else "gauss_lm_i8"
         )
         rc = RunConfig(
             src=a.src,

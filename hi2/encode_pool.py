@@ -11,19 +11,18 @@ inputs, only the device differs.
 from __future__ import annotations
 
 import dataclasses
-import torch.multiprocessing as mp
 from collections.abc import Iterable
 from typing import Any
 
 import torch
+import torch.multiprocessing as mp
 
 from .encode_v6 import allocate_v6_codes, allocate_v6_codes_v62, encode_matrix_v6
 from .format_v6 import (
     FORMAT_VERSION_V62,
     FORMAT_VERSION_V63,
-    HI2V6Tensor,
     TILE_H_V6,
-    TILE_W_V6,
+    HI2V6Tensor,
 )
 from .transform import rot_1d
 

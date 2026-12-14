@@ -566,14 +566,19 @@ def allocate_v6_codes_v62(
     # 7.0-8.0: plain8 uses a per-row scale convention that the u24 error
     # model does not describe, so mix it rate-first: allocate at the 7.0
     # anchors, then promote the highest-std strips to plain8.
-    _names = list(candidates) if candidates is not None else list(
-        plan_codec_names(float(target_bpw))
+    _names = (
+        list(candidates)
+        if candidates is not None
+        else list(plan_codec_names(float(target_bpw)))
     )
     _plain = tuple(n for n in _names if code_spec_v6(n).fam == 6)
     if float(target_bpw) > 7.0 and _plain:
         rest = tuple(n for n in _names if n not in _plain)
         base = allocate_v6_codes_v62(
-            w_hf, h_diag, target_bpw=7.0, profile=profile,
+            w_hf,
+            h_diag,
+            target_bpw=7.0,
+            profile=profile,
             use_sensitivity=use_sensitivity,
             candidates=rest if rest else ("u24_p3sum_f5",),
         )
@@ -581,7 +586,9 @@ def allocate_v6_codes_v62(
         n_up = int(round(frac * n_rt))
         if n_up:
             bid = code_spec_v6(_plain[0]).code_id
-            strip_std = w_hf.detach().float().std(dim=1).reshape(n_rt, TILE_H_V6).mean(dim=1)
+            strip_std = (
+                w_hf.detach().float().std(dim=1).reshape(n_rt, TILE_H_V6).mean(dim=1)
+            )
             order = torch.argsort(strip_std, descending=True)
             base = base.clone()
             base[order[:n_up], :] = bid
@@ -658,8 +665,10 @@ def allocate_v6_codes_v62(
 
     e_scale = (err.max() - err.min()).clamp_min(1e-12)
     b_scale = (bpw.max() - bpw.min()).clamp_min(1e-12)
-    lams = e_scale / b_scale * torch.logspace(
-        -3.0, 3.0, 129, device=dev, dtype=torch.float64
+    lams = (
+        e_scale
+        / b_scale
+        * torch.logspace(-3.0, 3.0, 129, device=dev, dtype=torch.float64)
     )
     best_score = float("inf")
     best_pick: torch.Tensor | None = None

@@ -612,8 +612,8 @@ def run_kl_qad_v6(
             for _p, _s in _snap:
                 _p.data.copy_(_s)
             log(
-                "qad_v6: step %d non-finite params %s, rolled back"
-                % (st, [_pname.get(id(p), "?") for p in _bad][:4])
+                f"qad_v6: step {st} non-finite params "
+                f"{[_pname.get(id(p), '?') for p in _bad][:4]}, rolled back"
             )
             opt.zero_grad(set_to_none=True)
             sched.step()

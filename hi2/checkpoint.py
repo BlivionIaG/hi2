@@ -510,7 +510,9 @@ def _portable_files(src: Path, assets_from: Path | None, shards: set[str]):
         str(qc_doc.get("format_version") or "") if isinstance(qc_doc, dict) else ""
     )
     report_name = (
-        "hi2v6_report.json" if fmt_ver in ("6.0", "6.1", "6.2", "6.3") else "hi2v5_report.json"
+        "hi2v6_report.json"
+        if fmt_ver in ("6.0", "6.1", "6.2", "6.3")
+        else "hi2v5_report.json"
     )
     reserved = {
         "config.json",

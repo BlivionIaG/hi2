@@ -31,10 +31,7 @@ from .checkpoint import (
 from .conformance_v5 import MANIFEST_FILENAME, verify_sha256_manifest
 from .conformance_v6 import write_sha256_manifest_v6
 from .encode_v6 import (
-    allocate_v6_codes,
-    allocate_v6_codes_v62,
     damping_for_name_v5,
-    encode_matrix_v6,
     resolve_role_rot_v6,
     transform_sigma_v5,
 )
@@ -87,7 +84,7 @@ from .streaming_common import (
     _copy_auxiliary_files,
     _load_token_windows,
 )
-from .transform import SEED_COL, SEED_ROW, rot_1d
+from .transform import SEED_COL, SEED_ROW
 
 _HARD_EXCLUDE_V6 = re.compile(
     r"(norm|\.mlp\.gate(\.weight)?$|router|indexer|conv1d"

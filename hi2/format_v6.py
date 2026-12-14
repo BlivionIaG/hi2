@@ -921,7 +921,9 @@ def to_tensors_v6(
             )
         out = {
             f"{base}.{TENSOR_PREFIX_V6}codes": t.codes.contiguous(),
-            f"{base}.{TENSOR_PREFIX_V6}tile_code_id": ids[:, 0].to(torch.uint8).contiguous(),
+            f"{base}.{TENSOR_PREFIX_V6}tile_code_id": ids[:, 0]
+            .to(torch.uint8)
+            .contiguous(),
             f"{base}.{TENSOR_PREFIX_V6}row_scale": t.row_scale.contiguous(),
         }
     else:
@@ -1162,33 +1164,37 @@ def expand_slim_layout_v6(
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """v6.3 per-strip code ids -> (per-tile ids, tile_off, n_kt); offsets derived."""
     if cid.ndim != 1 or cid.numel() != n_rt:
-        raise ValueError(f"v6.3 tile_code_id must be [n_rt={n_rt}], got {tuple(cid.shape)}")
+        raise ValueError(
+            f"v6.3 tile_code_id must be [n_rt={n_rt}], got {tuple(cid.shape)}"
+        )
     nws = [int(code_spec_v6(int(c)).n_words) for c in cid.tolist()]
     if any(n <= 0 for n in nws):
         raise ValueError("v6.3 unknown codec id")
     tot = sum(nws)
     if tot == 0 or codes_len % tot:
-        raise ValueError(f"v6.3 codes {codes_len} is not a multiple of {tot} words/strip-set")
+        raise ValueError(
+            f"v6.3 codes {codes_len} is not a multiple of {tot} words/strip-set"
+        )
     n_kt = codes_len // tot
     cid_t = cid.to(torch.uint8).repeat_interleave(n_kt)
     nw_t = torch.tensor(nws, dtype=torch.int64) * n_kt
     base = torch.cumsum(nw_t, 0) - nw_t
     kt = torch.arange(n_kt, dtype=torch.int64)
-    offs = (base[:, None] + kt[None, :] * torch.tensor(nws, dtype=torch.int64)[:, None]).reshape(-1)
+    offs = (
+        base[:, None] + kt[None, :] * torch.tensor(nws, dtype=torch.int64)[:, None]
+    ).reshape(-1)
     if offs.numel() != n_rt * n_kt or (offs < 0).any():
         raise ValueError("v6.3 derived tile offsets are invalid")
-    off = torch.cat([offs, torch.tensor([codes_len], dtype=torch.int64)]).to(torch.int32)
+    off = torch.cat([offs, torch.tensor([codes_len], dtype=torch.int64)]).to(
+        torch.int32
+    )
     return cid_t, off, n_kt
 
 
 def tensor_nbytes_v6(t: HI2V6Tensor) -> int:
     if getattr(t, "slim", False):
         n_rt = t.shape[0] // TILE_H_V6
-        total = (
-            t.codes.numel() * 4
-            + n_rt
-            + t.row_scale.numel() * 4
-        )
+        total = t.codes.numel() * 4 + n_rt + t.row_scale.numel() * 4
     else:
         total = sum(
             getattr(t, f).numel() * getattr(t, f).element_size() for f in FIELDS_V6
