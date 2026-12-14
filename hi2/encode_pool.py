@@ -75,14 +75,10 @@ def encode_one_v6(
         # --target-bpw is the model-wide WIRE budget, but the allocator picks
         # codec bits. Subtract the per-tensor wire overhead so the stored
         # average matches the request.
-        # v6.2: tile_off i32 + tile_code_id u8 per 256-weight tile.
-        # v6.3: one codec per 16-row strip, tile_off derived.
+        # v6.2 slim: one codec per 16-row strip, tile_off derived.
         _r, _k = w_rot.shape
-        if fmt_ver == FORMAT_VERSION_V63:
-            _overhead = 8.0 / (float(TILE_H_V6) * _k) + 32.0 / float(_k)
-        else:
-            _n_tiles = (_r // TILE_H_V6) * (_k // TILE_W_V6)
-            _overhead = (32.0 + 8.0) * _n_tiles / float(_r * _k) + 32.0 / float(_k)
+        # v6.2 writes the slim layout (tile_off derived, one id per strip).
+        _overhead = 8.0 / (float(TILE_H_V6) * _k) + 32.0 / float(_k)
         if blk_k:
             _overhead += 16.0 / float(blk_k)
         code_bpw = max(0.5, float(layer_bpw) - _overhead)

@@ -780,14 +780,17 @@ def quantize_and_export_v6(
             f"format_version must be in {SUPPORTED_V6_VERSIONS}, got {format_version!r}"
         )
     fmt_ver = str(format_version)
+    if fmt_ver == FORMAT_VERSION_V63:
+        # 6.3 was never released: its slim layout is an optional v6.2 layout.
+        fmt_ver = FORMAT_VERSION_V62
     bpw_rules = _parse_bpw_map(bpw_map)
     if rot_in not in SUPPORTED_ROT_IN_V6:
         raise ValueError(f"rot_in must be in {SUPPORTED_ROT_IN_V6}, got {rot_in}")
-    if fmt_ver in (FORMAT_VERSION_V61, FORMAT_VERSION_V62):
+    if fmt_ver == FORMAT_VERSION_V61:
         eff_blk_k = int(blk_k) if blk_k is not None else int(rot_in)
-    elif fmt_ver == FORMAT_VERSION_V63:
+    elif fmt_ver == FORMAT_VERSION_V62:
         # Low-bit default: codec bits beat block scales (~10x per the
-        # 2.35/2.5 study), so v6.3 drops blk_scale unless asked or high bpw.
+        # 2.35/2.5 study), so 6.2 drops blk_scale unless asked or high bpw.
         if blk_k is not None:
             eff_blk_k = int(blk_k)
         else:
@@ -1086,7 +1089,7 @@ def quantize_and_export_v6(
                         to_tensors_v6(
                             quant_by_ckpt[k_name],
                             k_name.removesuffix(".weight"),
-                            slim=(fmt_ver == FORMAT_VERSION_V63),
+                            slim=True,
                         )
                     )
                 else:

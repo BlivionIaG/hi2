@@ -572,3 +572,21 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
    - Conformance negative control: `hi2 verify-spec --format-version 6.1 --plant-fault blk_scale_byte`.
 2. **Per-Role & Per-Expert Mixed Recipe (`--moe-down-bpw`, `--expert-protect-frac`, `--expert-protect-bpw`):**
    - Allows higher bitrates on MoE `down_proj` (`w2`) than `gate_up_proj` (`w13`) and promotes the top sensitive/active experts per layer (ranked by calibration `H_rot` trace energy, or weight Frobenius energy when data-free) to higher bpw inside existing stacked `hi2v6` containers with zero wire-format change.
+
+---
+
+## 9. `HI2 v6.2` (`format_version: "6.2"`): Strip Rate Allocation + Optional Slim Container
+
+`v6.2` keeps every `v6.1` wire element and adds two things. There is **no `6.3` format**: the slim layout below was developed under that internal label and is part of `v6.2` (`6.3` is accepted by readers as an alias only).
+
+1. **Per-strip rate allocation (`tile_alloc: "error_v1"`).** Each 16-row strip gets one codec, uniform across `K`, chosen from the registered ladder by a Lagrangian sweep over the codecs encoded for real, then adjusted to the requested budget. `--target-bpw` is the **stored wire** bpw: the encoder subtracts the per-tensor metadata overhead before selecting codecs and never exceeds the request.
+2. **Optional slim container (writer default).** Instead of `hi2v6_tile_off` (`int32[n_tiles+1]`, +0.125 bpw) and per-tile `hi2v6_tile_code_id` (+0.031 bpw):
+   - `hi2v6_tile_off` is **absent**;
+   - `hi2v6_tile_code_id` is `uint8[n_rt]`, one codec per 16-row strip;
+   - `hi2v6_codes` stays strip-contiguous; per-tile ids and offsets are derived at load
+     (`n_kt = codes.numel() / sum(n_words(codec[strip]))`, offset = strip base + `kt * n_words`).
+   Readers MUST accept both layouts for `format_version: "6.2"` (tile_off present or absent); older full-layout checkpoints stay valid. Writers SHOULD emit the slim layout.
+3. **`blk_scale` stays optional; low-bit default is off.** At 2.35-2.5 bpw the 0.125 bpw block scale buys +0.10-0.15 dB while the same 0.125 bpw of codes buys ~+0.65 dB (`v62-study/docs/research/v62-lowbit-2p35bpw-2026-12-13.md`), so the encoder enables it only when asked (`--blk-k`) or at > 2.5 bpw.
+4. **Wire accounting at a 2.5 target (slim, blk off):** row_scale `0.0156` (K=2048) + strip ids `0.00024` -> ~`0.016` metadata, `2.484` code, `2.499` stored. At a 2.35 target: `2.349` stored. A full-layout 2.5 file with `blk_k=128` costs `2.794`.
+5. **Decode cost does not grow:** no per-tile offset table, no per-block scale multiply; each 16 weights still costs one `__umul24` + `v_perm_b32` (plus the outer row scale).
+
