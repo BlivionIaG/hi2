@@ -492,7 +492,7 @@ V62_RATE_ANCHORS: tuple[tuple[float, tuple[str, ...], tuple[str, ...]], ...] = (
     (5.00, ("u24_p3sum_f3",), ("u24_p4sum_f3",)),
     (5.25, ("u24_p3sum_f3_k5p25",), ("u24_p4sum_f3_k5p25",)),
     (6.00, ("u24_p3sum_f4",), ("u24_p4sum_f4",)),
-    (7.00, ("u24_p3sum_f5", "plain8"), ("u24_p4sum_f5",)),
+    (7.00, ("u24_p3sum_f5",), ("u24_p4sum_f5",)),
     (8.00, ("plain8",), ("plain8",)),
 )
 
@@ -513,15 +513,19 @@ def plan_codec_names(
     above = min((p for p in pts if p[0] >= t), default=pts[-1], key=lambda p: p[0])
     picked: list[tuple[float, tuple[str, ...], tuple[str, ...]]] = []
     seen: set[float] = set()
-    for point in [below, above, *sorted(pts, key=lambda p: abs(p[0] - t))]:
-        if point[0] in seen:
-            continue
-        if abs(point[0] - t) > window:
+    # The bracketing anchors are always included: a target between sparse
+    # high-rate anchors (e.g. 7.5 between 7.0 and 8.0) needs both endpoints.
+    for point in (below, above):
+        if point[0] not in seen:
+            picked.append(point)
+            seen.add(point[0])
+    for point in sorted(pts, key=lambda p: abs(p[0] - t)):
+        if len(picked) >= max_anchors:
+            break
+        if point[0] in seen or abs(point[0] - t) > window:
             continue
         picked.append(point)
         seen.add(point[0])
-        if len(picked) >= max_anchors:
-            break
     chosen: set[str] = set()
     for point in picked:
         chosen.update(point[1])
@@ -559,6 +563,29 @@ def allocate_v6_codes_v62(
     """
     r, k = w_hf.shape
     n_rt, n_kt = r // TILE_H_V6, k // TILE_W_V6
+    # 7.0-8.0: plain8 uses a per-row scale convention that the u24 error
+    # model does not describe, so mix it rate-first: allocate at the 7.0
+    # anchors, then promote the highest-std strips to plain8.
+    _names = list(candidates) if candidates is not None else list(
+        plan_codec_names(float(target_bpw))
+    )
+    _plain = tuple(n for n in _names if code_spec_v6(n).fam == 6)
+    if float(target_bpw) > 7.0 and _plain:
+        rest = tuple(n for n in _names if n not in _plain)
+        base = allocate_v6_codes_v62(
+            w_hf, h_diag, target_bpw=7.0, profile=profile,
+            use_sensitivity=use_sensitivity,
+            candidates=rest if rest else ("u24_p3sum_f5",),
+        )
+        frac = min(1.0, (float(target_bpw) - 7.0))
+        n_up = int(round(frac * n_rt))
+        if n_up:
+            bid = code_spec_v6(_plain[0]).code_id
+            strip_std = w_hf.detach().float().std(dim=1).reshape(n_rt, TILE_H_V6).mean(dim=1)
+            order = torch.argsort(strip_std, descending=True)
+            base = base.clone()
+            base[order[:n_up], :] = bid
+        return base
     if force_code_name is not None:
         cid = code_spec_v6(force_code_name).code_id
         return torch.full((n_rt, n_kt), cid, dtype=torch.uint8)
@@ -576,6 +603,8 @@ def allocate_v6_codes_v62(
     specs: list[V6CodeSpec] = []
     for name in names:
         spec = code_spec_v6(name)
+        # fam > 4 (plain) uses its own scale convention; plain8 is mixed
+        # rate-first in the 7.0-8.0 segment below, not error-selected here.
         if spec.fam <= 4 and spec.n_words > 0 and spec.code_id not in seen:
             seen.add(spec.code_id)
             specs.append(spec)
