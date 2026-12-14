@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -570,17 +571,35 @@ def run_kl_qad_v6(
             t_logits = (t_out.logits if hasattr(t_out, "logits") else t_out)[
                 :, :-1, :
             ].float()
-            t_logp = F.log_softmax(t_logits, dim=-1)
+            t_logp = F.log_softmax(t_logits, dim=-1).clamp(min=-100.0)
         s_out = student(inp, use_cache=False)
         s_logits = (s_out.logits if hasattr(s_out, "logits") else s_out)[
             :, :-1, :
         ].float()
-        s_logp = F.log_softmax(s_logits, dim=-1)
+        s_logp = F.log_softmax(s_logits, dim=-1).clamp(min=-100.0)
+        if st < 3 and os.environ.get("HI2_QAD_DEBUG") == "1":
+            log(
+                f"qad_dbg st={st} t_finite={bool(torch.isfinite(t_logits).all())} "
+                f"s_finite={bool(torch.isfinite(s_logits).all())} "
+                f"t_min={float(t_logits.min()):.3g}"
+            )
         loss = F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean") / max(
             s_logits.shape[1], 1
         )
         opt.zero_grad(set_to_none=True)
+        if not torch.isfinite(loss):
+            log(f"qad_v6: step {st} non-finite loss, skipped")
+            sched.step()
+            continue
         loss.backward()
+        bad = any(
+            p.grad is not None and not torch.isfinite(p.grad).all() for p in all_params
+        )
+        if bad:
+            log(f"qad_v6: step {st} non-finite grads, skipped")
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
         opt.step()
         for qm in q_modules.values():
