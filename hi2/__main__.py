@@ -104,6 +104,11 @@ def _add_quantize_args(
         help="model-wide target bits per weight (default: 3.5)",
     )
     common.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="allow the checkpoint's custom modeling code (e.g. LFM3-Omni)",
+    )
+    common.add_argument(
         "--bpw-map",
         default=None,
         help=(
@@ -586,6 +591,26 @@ def build_parser() -> argparse.ArgumentParser:
         "Examples: docs/usage.md and docs/qad.md."
     )
 
+    h4 = command(
+        "hi4", "HF checkpoint -> HI4 v0 checkpoint (int4 W4A4, v_dot8_i32_i4)"
+    )
+    h4.add_argument("src", type=Path)
+    h4.add_argument("dst", type=Path)
+    h4.add_argument("--include", default=None, help="regex: only these weights")
+    h4.add_argument("--exclude", default=None, help="regex: keep dense")
+    h4.add_argument("--calib", type=Path, default=None, help=".txt or text-field .jsonl")
+    h4.add_argument("--calib-seqs", type=int, default=128)
+    h4.add_argument("--seq-len", type=int, default=2048)
+    h4.add_argument("--allow-short-calib", action="store_true")
+    h4.add_argument("--device", default="cuda:0")
+    h4.add_argument(
+        "--dtype", choices=("auto", "bfloat16", "float16", "float32"), default="auto"
+    )
+    h4.add_argument("--trust-remote-code", action="store_true")
+    h4.add_argument("--damp", type=float, default=0.01)
+    h4.add_argument("--no-gptq", dest="gptq", action="store_false")
+    h4.add_argument("--no-qad", dest="qad", action="store_false")
+    h4.add_argument("--no-verify", dest="verify", action="store_false")
     v = command(
         "verify",
         "reload an HI2 checkpoint and compare (sampled numerical verification)",
@@ -1068,6 +1093,26 @@ def dispatch_command(a) -> dict:
             dtype=a.dtype,
             trust_remote_code=a.trust_remote_code,
         )
+    elif a.cmd == "hi4":
+        from .hi4_export import quantize_and_export_hi4
+
+        out = quantize_and_export_hi4(
+            a.src,
+            a.dst,
+            include=a.include,
+            exclude=a.exclude,
+            calib_path=a.calib,
+            calib_seqs=a.calib_seqs,
+            seq_len=a.seq_len,
+            allow_short_calib=a.allow_short_calib,
+            device=a.device,
+            model_dtype=a.dtype,
+            trust_remote_code=a.trust_remote_code,
+            damp=a.damp,
+            gptq=a.gptq,
+            qad=a.qad,
+            verify=a.verify,
+        )
     elif a.cmd == "quantize":
         from .cache import default_root
         from .checkpoint import DEFAULT_EXCLUDE
@@ -1090,6 +1135,7 @@ def dispatch_command(a) -> dict:
             format_version=a.format_version,
             mode=a.mode,
             model_dtype=a.model_dtype,
+            trust_remote_code=a.trust_remote_code,
             dense_dtype=a.dense_dtype,
             hardlink_untouched=a.hardlink_untouched,
             engram_quant=a.engram_quant,

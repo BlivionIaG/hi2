@@ -764,6 +764,7 @@ def quantize_and_export_v6(
     include: str | None = None,
     exclude: str | None = None,
     model_dtype: str = "auto",
+    trust_remote_code: bool = False,
     log=print,
 ) -> dict[str, Any]:
     """Quantize ``src`` in-memory into an HI2 v6.0 checkpoint at ``dst``."""
@@ -826,7 +827,7 @@ def quantize_and_export_v6(
         validate_calib_budget(
             calib_seqs * seq_len, is_moe=is_moe, allow_short_calib=allow_short_calib
         )
-        tok = load_tokenizer(src)
+        tok = load_tokenizer(src, trust_remote_code=trust_remote_code)
         calib_ids = _load_token_windows(Path(calib_path), tok, calib_seqs, seq_len)
 
     calibrated = calib_ids is not None
@@ -836,7 +837,9 @@ def quantize_and_export_v6(
             calib_tokens, is_moe=is_moe, allow_short_calib=allow_short_calib
         )
 
-    model = load_hf_model(src, model_dtype=model_dtype)
+    model = load_hf_model(
+        src, model_dtype=model_dtype, trust_remote_code=trust_remote_code
+    )
     model.eval()
     unfuse_experts(model)
 
@@ -1007,7 +1010,9 @@ def quantize_and_export_v6(
     manifest_qheal_path: Path | None = None
     trained_norms: dict[str, torch.Tensor] = {}
     if qad and calibrated and qad_steps > 0:
-        teacher = load_hf_model(src, model_dtype=model_dtype).to(dev)
+        teacher = load_hf_model(
+            src, model_dtype=model_dtype, trust_remote_code=trust_remote_code
+        ).to(dev)
         teacher.eval()
         q_wrapped: dict[str, QuantizedLinearV6QAD] = {}
         qad_sel = _parse_qad_layers(qad_layers) if qad_layers else None

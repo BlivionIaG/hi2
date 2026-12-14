@@ -97,6 +97,67 @@ def is_multimodal_config(cfg: dict[str, Any]) -> bool:
     )
 
 
+def _install_rope_compat() -> None:
+    """Alias custom rope types some checkpoints use (e.g. LFM3 axial) to default.
+
+    Transformers only ships a fixed ``ROPE_INIT_FUNCTIONS`` table; a custom
+    model written against an older table (or using its own axial rotary code)
+    still triggers ``_init_weights`` lookup and dies with KeyError. The custom
+    forward keeps its own math; the alias only lets weight initialization run.
+    """
+    try:
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    except Exception:
+        return
+    import torch
+
+    def _compat_rope_init(config, device=None, seq_len=None, **kwargs):
+        """Plain base RoPE for custom 1D/2D types absent from the table."""
+        dim = getattr(config, "head_dim", None) or (
+            config.hidden_size // config.num_attention_heads
+        )
+        base = float(getattr(config, "rope_theta", None) or 10_000.0)
+        partial = getattr(config, "partial_rotary_factor", None)
+        if partial is None and isinstance(getattr(config, "rope_parameters", None), dict):
+            for val in config.rope_parameters.values():
+                if isinstance(val, dict) and val.get("partial_rotary_factor"):
+                    partial = val["partial_rotary_factor"]
+                    break
+        n = max(1, int((dim // 2) * float(partial or 1.0)))
+        inv = 1.0 / (
+            base
+            ** (
+                torch.arange(0, 2 * n, 2, dtype=torch.float32, device=device)
+                / float(dim)
+            )
+        )
+        return inv, 1.0
+
+    for alias in ("axial", "default_2d", "2d"):
+        ROPE_INIT_FUNCTIONS.setdefault(alias, _compat_rope_init)
+
+    # Custom rotary modules compute their own per-layer-type buffers in
+    # __init__; the generic PreTrainedModel._init_weights rope branch tries to
+    # refill them from the model config and can mismatch (or KeyError) on
+    # multi-rotary checkpoints. Their buffers are non-persistent and correct,
+    # so skip rope modules in weight init and leave every other module intact.
+    try:
+        from transformers.modeling_utils import PreTrainedModel
+
+        orig = PreTrainedModel._init_weights
+        if not getattr(orig, "_hi2_rope_skip", False):
+
+            def _init_weights_no_rope(self, module):
+                if getattr(module, "inv_freq", None) is not None:
+                    return
+                return orig(self, module)
+
+            _init_weights_no_rope._hi2_rope_skip = True
+            PreTrainedModel._init_weights = _init_weights_no_rope
+    except Exception:
+        pass
+
+
 def load_tokenizer(src: Path | str, *, trust_remote_code: bool = False):
     """Load tokenizer without hanging on interactive ``auto_map`` confirmation prompts."""
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
@@ -145,6 +206,7 @@ def load_hf_model(
     trust_remote_code: bool = False,
 ):
     """Load an HF model in its native checkpoint dtype by default (never forced fp32)."""
+    _install_rope_compat()
     from transformers import AutoModelForImageTextToText
 
     src = Path(src)
@@ -194,6 +256,7 @@ def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):
 
 def build_meta_model(src: Path, *, trust_remote_code: bool = False):
     """Instantiate the model architecture on ``meta`` device (zero weight RAM allocated)."""
+    _install_rope_compat()
     from transformers import (
         AutoConfig,
         AutoModelForCausalLM,
