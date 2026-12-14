@@ -79,6 +79,7 @@ class RunConfig:
     rot_out: int = 1
     v6_profile: str = "fast"
     v62_candidates: str | None = None
+    encode_devices: str | None = None
     plain6_include: str | None = None
     tier6_include: str | None = None
     plain8_include: str | None = None
@@ -387,6 +388,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad_rfs_norm=resolved.qad_rfs_norm,
                     qad_layers=resolved.qad_layers,
                     v62_candidates=resolved.v62_candidates,
+                    encode_devices=resolved.encode_devices,
                     devices=resolved.devices,
                     workdir=resolved.workdir / "v5_work",
                     verify=resolved.verify,

@@ -199,6 +199,11 @@ def _add_quantize_args(
         help="v5.0 selective output rotation on w2/down_proj/o_proj only (never w13)",
     )
     common.add_argument(
+        "--encode-devices",
+        default=None,
+        help="comma list of cuda devices for a per-tensor encode pool (e.g. cuda:0,cuda:1)",
+    )
+    common.add_argument(
         "--v62-candidates",
         default=None,
         help="comma list of codec names for v6.2 rate allocation (default: built-in 6)",
@@ -1165,6 +1170,7 @@ def dispatch_command(a) -> dict:
             rot_out=a.rot_out,
             v6_profile=a.v6_profile,
             v62_candidates=a.v62_candidates,
+            encode_devices=a.encode_devices,
             plain6_include=a.plain6_include,
             tier6_include=a.tier6_include,
             plain8_include=a.plain8_include,
