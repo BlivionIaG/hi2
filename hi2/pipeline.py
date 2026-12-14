@@ -26,6 +26,7 @@ class RunConfig:
     format_version: str = FORMAT_VERSION_V61
     mode: str = "auto"
     model_dtype: str = "auto"
+    trust_remote_code: bool = False
     dense_dtype: str = "preserve"
     hardlink_untouched: bool = True
     engram_quant: str = "none"
@@ -229,7 +230,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     from .service import config_dict, output_paths, resolve_config
 
     resolved = resolve_config(rc, log=log)
-    if resolved.format_version == "6.1":
+    if resolved.format_version in ("6.1", "6.2"):
         from .format_v6 import code_spec_v6, select_v6_code_plan
 
         v6_plan = select_v6_code_plan(resolved.target_bpw, profile=resolved.v6_profile)
@@ -245,7 +246,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
-    if resolved.bpw_map:
+    if resolved.bpw_map or resolved.trust_remote_code:
         exec_mode = "inmemory"
     will_qad = bool(resolved.qad and calibrated)
     is_moe = bool(
@@ -311,7 +312,7 @@ def run(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
-    if resolved.bpw_map:
+    if resolved.bpw_map or resolved.trust_remote_code:
         exec_mode = "inmemory"
     identity = (
         resolved._identity
@@ -517,6 +518,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     include=resolved.include,
                     exclude=resolved.exclude,
                     model_dtype=resolved.model_dtype,
+                    trust_remote_code=resolved.trust_remote_code,
                     log=log,
                 )
         log(
