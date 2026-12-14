@@ -937,6 +937,14 @@ def quantize_and_export_v6(
                 blk_k=_blk,
                 device=str(dev),
             )
+            for _f in ("row_scale", "blk_scale", "cb3_a", "cb3_b"):
+                _v = getattr(qt, _f)
+                if (
+                    _v is not None
+                    and _v.is_floating_point()
+                    and not torch.isfinite(_v).all()
+                ):
+                    raise ValueError(f"{wname}: non-finite {_f} after encode")
             quant_by_ckpt[wname] = qt
             r, k = qt.shape
             tot_weights += r * k
@@ -946,6 +954,14 @@ def quantize_and_export_v6(
     if _jobs:
         _qts = encode_tensors(_jobs, devices=_enc_devs)
         for (_mname, _mod, wname, _forced), qt in zip(elig, _qts, strict=True):
+            for _f in ("row_scale", "blk_scale", "cb3_a", "cb3_b"):
+                _v = getattr(qt, _f)
+                if (
+                    _v is not None
+                    and _v.is_floating_point()
+                    and not torch.isfinite(_v).all()
+                ):
+                    raise ValueError(f"{wname}: non-finite {_f} after encode")
             quant_by_ckpt[wname] = qt
             r, k = qt.shape
             tot_weights += r * k
