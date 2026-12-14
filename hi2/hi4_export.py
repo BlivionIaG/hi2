@@ -48,7 +48,7 @@ def _eligible_modules(
 
     resolve = make_resolver(wmap)
     inc = re.compile(include) if include else None
-    exc = re.compile(exclude) if exclude else None
+    exc = re.compile(exclude) if exclude else re.compile(r"$^")
     out: list[tuple[str, torch.nn.Linear, str]] = []
     for mod_name, mod in model.named_modules():
         if not isinstance(mod, torch.nn.Linear):
