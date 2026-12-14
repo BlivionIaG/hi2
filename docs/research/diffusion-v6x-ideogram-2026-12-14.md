@@ -401,9 +401,9 @@ Reference images (image-to-image) contribute up to 20 480 tokens per sample. The
 ---
 
 > **Main-agent correction (2026-12-14), verified against `hi2-v6/hi2/format_v6.py`:**
-> - The metadata cut (0.169 → ~0.02 bpw) is **format `6.3`**, not 6.2: 6.3 stores
+> - The metadata cut (0.169 → ~0.02 bpw) is the **v6.2 slim container** (developed as internal label 6.3, merged into 6.2): it stores
 >   `tile_code_id` once per 16-row strip and derives `tile_off` at load. 6.2 stores
->   a per-tile `tile_off` (i32) and per-tile ids, i.e. 0.169 bpw.
+>   a per-tile `tile_off` (i32) and per-tile ids, i.e. 0.169 bpw; readers accept both layouts for 6.2.
 > - `u24_tri_k2p25` is **not** registered in `CODES_V6` today (the 2.25 point was a
 >   study-only spec; adding it needs a codec table row plus a HIP Viterbi mode). The
 >   registered ladder is 1.5, 2.0, 2.5, 2.75 (`u24_tri_f1_k2p75_d4`), 3.0+. A 2.35
@@ -659,7 +659,7 @@ The first **four experiments** are the must-have gates before any production dep
 | **Q3: Extension or new spec?** | **Extension of v6.x linear spec (`format_version: "6.2"`). One new optional wire (`hi2v6_step_cond`, 110 kB). All weight-side tensor classes reuse existing `hi2v6_*` containers unchanged.** | §3.5 / §3.6 / §6.1 / §6.2. AdaLN / `t_embedding` stay dense BF16; their activation range is carried by the optional `hi2v6_step_cond`. VAE and text encoder reuse existing paths. |
 | **Q4: W4A16 / W4A8 / W4A4** | **W4A8 is the default.** W4A16 is a degraded fallback. **W4A4 (Hi4) is a *speed* option gated on measured prefill win on this model.** | §4.6. |
 | **Q5: Calibration** | ≥ 2 M image-side tokens; 12-step `V4_6_TURBO_12` schedule, all `t` covered; ≥ 30 % image-conditional samples; closed-loop GPTQ + `RFS-Act` QAD (mandatory at ≤ 2.75 bpw). | §5.1–§5.5. |
-| **Q6: Format delta** | Bump `format_version` to `"6.3"` (slim metadata); optional `hi2v6_step_cond[t_idx, hidden_size]` float16 (110 kB). A native 2.25 codec is optional future work. | §6.1 / §6.2 / §6.5 / §6.6. |
+| **Q6: Format delta** | Stay on `format_version: "6.2"` (slim container); optional `hi2v6_step_cond[t_idx, hidden_size]` float16 (110 kB). A native 2.25 codec is optional future work. | §6.1 / §6.2 / §6.5 / §6.6. |
 | **Q7: Quality expectation** | At 2.50 bpw W4A8 + QAD: ≈1 FID gap to BF16 `[INFERENCE]`. At 4.25 bpw W4A8 + QAD: near-lossless (`< 0.5 FID [INFERENCE]`). At 4.258 bpw W4A4 + SVDQuant-style calibration: 1–3 FID gap (analogy from FLUX.1-dev / DiT-XL/2). | §7.1; FLUX.1-dev / DiT-XL/2 / LFM3-1.7B references. |
 | **Q8: Speed expectation (V620, `[INFERENCE]`)** | 2.50 bpw W4A8: ~3.3× BF16 prefill; 4.258 bpw W4A4: ~4× BF16 prefill (if Hi4 dot8 win holds). End-to-end 1024² T2I 12 steps: ~6 s on V620 (vs ~25 s BF16). | §7.2; v6 spec §5 dispatch, `hi4-v0.md` §12 1.68× dot rate. |
 
