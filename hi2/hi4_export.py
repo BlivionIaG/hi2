@@ -29,7 +29,14 @@ from .checkpoint import open_source, source_map, weight_map
 from .export_v6 import _collect_a8_rot_stats_in_memory, is_eligible_v6
 from .moe import unfuse_experts
 from .streaming_common import _copy_auxiliary_files, _load_token_windows
-from .hi4 import HI4_GROUP, HI4_ROT, HI4_VERSION, Hi4Tensor, quantize_matrix_hi4
+from .hi4 import (
+    HI4_GROUP,
+    HI4_GROUPS,
+    HI4_ROT,
+    HI4_VERSION,
+    Hi4Tensor,
+    quantize_matrix_hi4,
+)
 from .hi4 import to_tensors_hi4
 from .hi4 import dequantize_hi4
 from .model_loader import load_hf_model, load_tokenizer
@@ -94,10 +101,21 @@ def quantize_and_export_hi4(
     damp: float = 0.01,
     gptq: bool = True,
     qad: bool = True,
+    group: int = HI4_GROUP,
+    act_order: bool = True,
+    escape_rows_frac: float = 0.0,
+    escape_cols_frac: float = 0.0,
+    activation_qad: bool = True,
     verify: bool = True,
     log=print,
 ) -> dict[str, Any]:
     """Quantize ``src`` to an HI4 v0 checkpoint at ``dst``."""
+    if group not in HI4_GROUPS:
+        raise ValueError(f"group must be one of {HI4_GROUPS}, got {group}")
+    if escape_rows_frac < 0.0 or escape_rows_frac >= 1.0:
+        raise ValueError("escape_rows_frac must be in [0, 1)")
+    if escape_cols_frac < 0.0 or escape_cols_frac >= 1.0:
+        raise ValueError("escape_cols_frac must be in [0, 1)")
     t0 = time.time()
     src, dst = Path(src), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
@@ -146,14 +164,18 @@ def quantize_and_export_hi4(
     for _mname, mod, wname in elig:
         w = mod.weight.detach().to(dev, torch.float32)
         h = h_rot_map.get(wname)
+        r, k = w.shape
         quant[wname] = quantize_matrix_hi4(
             w,
             h,
-            group=HI4_GROUP,
+            group=group,
             gptq=bool(gptq and h is not None),
             lwc=True,
             qad=bool(qad),
             damp=damp,
+            act_order=bool(act_order and gptq and h is not None),
+            escape_rows=int(round(escape_rows_frac * r)),
+            escape_cols=int(round(escape_cols_frac * k)),
         )
         tot_weights += int(w.numel())
     del model
@@ -178,15 +200,28 @@ def quantize_and_export_hi4(
 
     _copy_auxiliary_files(src, dst)
     cfg = json.loads((src / "config.json").read_text())
+    qbytes = sum(
+        int(v.numel()) * int(v.element_size())
+        for t in quant.values()
+        for v in to_tensors_hi4(t, "x").values()
+    )
+    actual_bpw = 8.0 * qbytes / max(tot_weights, 1)
     cfg["quantization_config"] = {
         "quant_method": "hi4",
         "version": HI4_VERSION,
-        "group_size": HI4_GROUP,
-        "activation_quant": "per_token_sym_int4",
+        "group_size": group,
+        "activation_group_size": group,
+        "activation_quant": "per_token_asym_int4",
+        "activation_qad": bool(activation_qad),
         "rotation": "had",
         "gptq": bool(gptq and calibrated),
         "qad": bool(qad),
-        "target_bpw": 4.25 + 16.0 / HI4_GROUP + 32.0 / (HI4_ROT * 8.0),
+        "act_order_gptq": bool(act_order and gptq and calibrated),
+        "escapes": {
+            "row_frac": float(escape_rows_frac),
+            "col_frac": float(escape_cols_frac),
+        },
+        "bpw": round(actual_bpw, 4),
     }
     (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
@@ -196,6 +231,7 @@ def quantize_and_export_hi4(
         "quantized_layers": len(quant),
         "non_quant_tensors": non_quant,
         "weights": tot_weights,
+        "bpw": round(actual_bpw, 4),
         "elapsed_s": round(time.time() - t0, 1),
     }
     if verify and quant:

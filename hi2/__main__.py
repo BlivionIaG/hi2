@@ -603,8 +603,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     h4.add_argument("--trust-remote-code", action="store_true")
     h4.add_argument("--damp", type=float, default=0.01)
+    h4.add_argument(
+        "--group", type=int, choices=(16, 32), default=32,
+        help="stage-2 / activation group size (16 costs +0.25 bpw)",
+    )
     h4.add_argument("--no-gptq", dest="gptq", action="store_false")
     h4.add_argument("--no-qad", dest="qad", action="store_false")
+    h4.add_argument("--no-act-order", dest="act_order", action="store_false")
+    h4.add_argument(
+        "--escape-rows-frac", type=float, default=0.0,
+        help="fraction of output rows stored as A8 (int8) escapes",
+    )
+    h4.add_argument(
+        "--escape-cols-frac", type=float, default=0.0,
+        help="fraction of rotated input columns stored as A8 escapes",
+    )
+    h4.add_argument(
+        "--no-act-qad", dest="activation_qad", action="store_false",
+        help="disable the runtime per-group activation scale/zp QAD search",
+    )
     h4.add_argument("--no-verify", dest="verify", action="store_false")
     v = command(
         "verify",
@@ -1106,6 +1123,11 @@ def dispatch_command(a) -> dict:
             damp=a.damp,
             gptq=a.gptq,
             qad=a.qad,
+            group=a.group,
+            act_order=a.act_order,
+            escape_rows_frac=a.escape_rows_frac,
+            escape_cols_frac=a.escape_cols_frac,
+            activation_qad=a.activation_qad,
             verify=a.verify,
         )
     elif a.cmd == "quantize":
