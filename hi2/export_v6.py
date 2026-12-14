@@ -377,11 +377,9 @@ def validate_v6_checkpoint(
     except (OSError, SafetensorError) as exc:
         raise ValueError(f"{ckpt_dir}: unreadable index or shards: {exc}") from exc
     shards = set(wmap.values())
-    present = {
-        str(p.relative_to(ckpt_dir))
-        for p in ckpt_dir.rglob("*.safetensors")
-        if p.parent.name != "manifests"
-    }
+    # Only the indexed root shards count; multimodal checkpoints carry auxiliary
+    # component safetensors (e.g. audio_tokenizer/) that the index does not list.
+    present = {p.name for p in ckpt_dir.glob("*.safetensors")}
     if present != shards:
         raise ValueError(
             f"{ckpt_dir}: shard/index mismatch; missing={sorted(shards - present)}, unindexed={sorted(present - shards)}"
@@ -926,6 +924,13 @@ def quantize_and_export_v6(
             )
             _set_submodule_attr(model, mod_name, wrap)
             q_wrapped[wname] = wrap
+        # ``elig`` still holds the replaced nn.Linear objects (their fp16 weights).
+        # Drop them before QAD: teacher + student + caches otherwise exceed 30 GiB.
+        del elig
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
         model.to(dev)
         batches = [
             calib_ids[i : i + max(1, qad_batch)]  # type: ignore[index]
