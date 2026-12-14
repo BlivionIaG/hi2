@@ -733,6 +733,7 @@ def quantize_and_export_v6(
     qad_steps: int = 128,
     qad_batch: int = 2,
     qad_layers: str | None = None,
+    v62_candidates: str | None = None,
     qad_lr_p: float | None = None,
     qad_lr_cb: float = 1e-2,
     qad_manifest: bool = False,
@@ -884,6 +885,11 @@ def quantize_and_export_v6(
                 profile=profile,
                 use_sensitivity=use_sensitivity,
                 force_code_name=forced,
+                candidates=(
+                    tuple(x.strip() for x in v62_candidates.split(",") if x.strip())
+                    if v62_candidates
+                    else None
+                ),
             )
         else:
             tile_codes = allocate_v6_codes(

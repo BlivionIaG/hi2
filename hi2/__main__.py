@@ -195,6 +195,11 @@ def _add_quantize_args(
         help="v5.0 selective output rotation on w2/down_proj/o_proj only (never w13)",
     )
     common.add_argument(
+        "--v62-candidates",
+        default=None,
+        help="comma list of codec names for v6.2 rate allocation (default: built-in 6)",
+    )
+    common.add_argument(
         "--v6-profile",
         choices=("fast", "quality"),
         default="fast",
@@ -1114,6 +1119,7 @@ def dispatch_command(a) -> dict:
             rot_in=a.rot_in,
             rot_out=a.rot_out,
             v6_profile=a.v6_profile,
+            v62_candidates=a.v62_candidates,
             plain6_include=a.plain6_include,
             tier6_include=a.tier6_include,
             plain8_include=a.plain8_include,
