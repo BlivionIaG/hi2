@@ -387,7 +387,6 @@ def run(rc: RunConfig, log=print) -> dict:
                     qad_rfs_amp=resolved.qad_rfs_amp,
                     qad_rfs_norm=resolved.qad_rfs_norm,
                     qad_layers=resolved.qad_layers,
-                    v62_candidates=resolved.v62_candidates,
                     devices=resolved.devices,
                     workdir=resolved.workdir / "v5_work",
                     verify=resolved.verify,
