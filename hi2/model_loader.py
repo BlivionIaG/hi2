@@ -97,6 +97,88 @@ def is_multimodal_config(cfg: dict[str, Any]) -> bool:
     )
 
 
+def _install_rope_aliases():
+    """Temporarily alias custom rope types some checkpoints use (e.g. LFM3 axial).
+
+    Transformers only ships a fixed ``ROPE_INIT_FUNCTIONS`` table; a custom
+    model written against an older table (or using its own axial rotary code)
+    still triggers ``_init_weights`` lookup and dies with KeyError. The custom
+    forward keeps its own math; the alias only lets weight initialization run.
+    """
+    try:
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    except Exception:
+        return lambda: None
+    import torch
+
+    def _compat_rope_init(config, device=None, seq_len=None, **kwargs):
+        """Plain base RoPE for custom 1D/2D types absent from the table."""
+        dim = getattr(config, "head_dim", None) or (
+            config.hidden_size // config.num_attention_heads
+        )
+        base = float(getattr(config, "rope_theta", None) or 10_000.0)
+        partial = getattr(config, "partial_rotary_factor", None)
+        if partial is None and isinstance(
+            getattr(config, "rope_parameters", None), dict
+        ):
+            for val in config.rope_parameters.values():
+                if isinstance(val, dict) and val.get("partial_rotary_factor"):
+                    partial = val["partial_rotary_factor"]
+                    break
+        n = max(1, int((dim // 2) * float(partial or 1.0)))
+        inv = 1.0 / (
+            base
+            ** (
+                torch.arange(0, 2 * n, 2, dtype=torch.float32, device=device)
+                / float(dim)
+            )
+        )
+        return inv, 1.0
+
+    added = []
+    for alias in ("axial", "default_2d", "2d"):
+        if alias not in ROPE_INIT_FUNCTIONS:
+            ROPE_INIT_FUNCTIONS[alias] = _compat_rope_init
+            added.append(alias)
+
+    def undo():
+        for alias in added:
+            ROPE_INIT_FUNCTIONS.pop(alias, None)
+
+    return undo
+
+
+def _rope_skip_during_init():
+    """Patch ``_init_weights`` only for the duration of a checkpoint load."""
+
+    # Custom rotary modules compute their own per-layer-type buffers in
+    # __init__; the generic PreTrainedModel._init_weights rope branch tries to
+    # refill them from the model config and can mismatch (or KeyError) on
+    # multi-rotary checkpoints. Their buffers are non-persistent and correct,
+    # so skip rope modules in weight init and leave every other module intact.
+    try:
+        from transformers.modeling_utils import PreTrainedModel
+
+        orig = PreTrainedModel._init_weights
+        if not getattr(orig, "_hi2_rope_skip", False):
+
+            def _init_weights_no_rope(self, module):
+                # Only custom (non-transformers) rotary modules need the skip;
+                # standard backbones such as OLMoE must keep their init.
+                if getattr(module, "inv_freq", None) is not None and not type(
+                    module
+                ).__module__.startswith("transformers"):
+                    return None
+                return orig(self, module)
+
+            _init_weights_no_rope._hi2_rope_skip = True
+            PreTrainedModel._init_weights = _init_weights_no_rope
+            return lambda: setattr(PreTrainedModel, "_init_weights", orig)
+    except Exception:
+        pass
+    return lambda: None
+
+
 def load_tokenizer(src: Path | str, *, trust_remote_code: bool = False):
     """Load tokenizer without hanging on interactive ``auto_map`` confirmation prompts."""
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
@@ -145,36 +227,42 @@ def load_hf_model(
     trust_remote_code: bool = False,
 ):
     """Load an HF model in its native checkpoint dtype by default (never forced fp32)."""
+    undo_aliases = _install_rope_aliases()
     from transformers import AutoModelForImageTextToText
 
     src = Path(src)
     cfg = read_config_dict(src)
     dtype = resolve_torch_dtype(model_dtype)
     auto_cls = _auto_model_class(cfg)
+    restore = _rope_skip_during_init()
     try:
-        return auto_cls.from_pretrained(
-            src,
-            dtype=dtype,
-            low_cpu_mem_usage=low_cpu_mem_usage,
-            trust_remote_code=trust_remote_code,
-        )
-    except ValueError as exc:
-        if auto_cls is not AutoModelForImageTextToText:
-            try:
-                return AutoModelForImageTextToText.from_pretrained(
-                    src,
-                    dtype=dtype,
-                    low_cpu_mem_usage=low_cpu_mem_usage,
-                    trust_remote_code=trust_remote_code,
-                )
-            except (KeyError, ValueError) as exc2:
-                _re_raise_if_hy_v4_flash_missing(exc2, cfg)
-                raise
-        _re_raise_if_hy_v4_flash_missing(exc, cfg)
-        raise
-    except KeyError as exc:
-        _re_raise_if_hy_v4_flash_missing(exc, cfg)
-        raise
+        try:
+            return auto_cls.from_pretrained(
+                src,
+                dtype=dtype,
+                low_cpu_mem_usage=low_cpu_mem_usage,
+                trust_remote_code=trust_remote_code,
+            )
+        except ValueError as exc:
+            if auto_cls is not AutoModelForImageTextToText:
+                try:
+                    return AutoModelForImageTextToText.from_pretrained(
+                        src,
+                        dtype=dtype,
+                        low_cpu_mem_usage=low_cpu_mem_usage,
+                        trust_remote_code=trust_remote_code,
+                    )
+                except (KeyError, ValueError) as exc2:
+                    _re_raise_if_hy_v4_flash_missing(exc2, cfg)
+                    raise
+            _re_raise_if_hy_v4_flash_missing(exc, cfg)
+            raise
+        except KeyError as exc:
+            _re_raise_if_hy_v4_flash_missing(exc, cfg)
+            raise
+    finally:
+        restore()
+        undo_aliases()
 
 
 def _build_qwen4_exp_meta(raw_cfg: dict[str, Any]):

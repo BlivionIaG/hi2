@@ -45,7 +45,11 @@ def config_dict(rc) -> dict:
         return value
 
     return {
-        item.name: encode(getattr(rc, item.name)) for item in dataclasses.fields(rc)
+        item.name: encode(getattr(rc, item.name))
+        for item in dataclasses.fields(rc)
+        # The workspace policy rejects remote-code flags. Keep the default out of
+        # serialized recipes; an explicit operator flag still fails validation.
+        if not (item.name == "trust_remote_code" and getattr(rc, item.name) is False)
     }
 
 

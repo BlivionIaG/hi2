@@ -26,6 +26,7 @@ class RunConfig:
     format_version: str = FORMAT_VERSION_V61
     mode: str = "auto"
     model_dtype: str = "auto"
+    trust_remote_code: bool = False
     dense_dtype: str = "preserve"
     hardlink_untouched: bool = True
     engram_quant: str = "none"
@@ -248,7 +249,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
-    if resolved.bpw_map:
+    if resolved.bpw_map or resolved.trust_remote_code:
         exec_mode = "inmemory"
     will_qad = bool(resolved.qad and calibrated)
     is_moe = bool(
@@ -314,7 +315,7 @@ def run(rc: RunConfig, log=print) -> dict:
     exec_mode, moe_layout = resolve_execution_mode(
         resolved, resolved._checkpoint_info, resolved._input_facts
     )
-    if resolved.bpw_map:
+    if resolved.bpw_map or resolved.trust_remote_code:
         exec_mode = "inmemory"
     identity = (
         resolved._identity
@@ -524,6 +525,7 @@ def run(rc: RunConfig, log=print) -> dict:
                     include=resolved.include,
                     exclude=resolved.exclude,
                     model_dtype=resolved.model_dtype,
+                    trust_remote_code=resolved.trust_remote_code,
                     log=log,
                 )
         log(
