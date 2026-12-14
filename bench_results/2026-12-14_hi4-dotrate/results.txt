@@ -1,0 +1,11 @@
+box: par1-cs25 (AMD Radeon Pro V620, gfx1030, 36 CU, 2.57 GHz)
+gpu: HIP 1 (slot a2), quiet-a2 window
+
+dot instruction rate (4 indep chains, 1024x128, 20k iters):
+  dot8 (v_dot8_i32_i4): 4272.7 G instr/s, 34181.8 GMAC/s
+  dot4c (v_dot4c_i32_i8): 5095.1 G instr/s, 20380.4 GMAC/s
+  MAC ratio dot8/dot4 = 1.677x
+
+GEMV (M=1, one warp/row, g32 scales):
+  N=2048 K=2048: int4 0.009 ms 475.7 GMAC/s 238 GB/s | int8 0.021 ms 195.3 GMAC/s 195 GB/s | 2.44x
+  N=8192 K=8192: int4 0.600 ms 111.8 GMAC/s 56 GB/s | int8 1.320 ms 50.8 GMAC/s 51 GB/s | 2.20x
