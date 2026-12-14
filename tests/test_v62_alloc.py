@@ -40,3 +40,11 @@ def test_v62_alloc_lands_in_candidate_rate_band():
     assert 1.5 <= sum(bpws) / len(bpws) <= 2.5
     # one codec per 16-row strip, uniform across K
     assert torch.equal(tc, tc[:, :1].expand_as(tc))
+
+
+def test_bpw_map_first_match():
+    from hi2.export_v6 import _parse_bpw_map, _resolve_bpw
+
+    rules = _parse_bpw_map(r"model\.vision_tower=3.0,.*=2.5")
+    assert _resolve_bpw("model.vision_tower.blocks.0.weight", 4.0, rules) == 3.0
+    assert _resolve_bpw("model.language_model.layers.0.weight", 4.0, rules) == 2.5

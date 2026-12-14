@@ -103,6 +103,14 @@ def _add_quantize_args(
         help="model-wide target bits per weight (default: 3.5)",
     )
     common.add_argument(
+        "--bpw-map",
+        default=None,
+        help=(
+            "per-module target bpw overrides, 'regex=bpw[,regex=bpw]'; "
+            "first match wins; put specific rules first (v6.1/v6.2)"
+        ),
+    )
+    common.add_argument(
         "--format-version",
         choices=("5.0", "6.1", "6.2"),
         default="6.1",
@@ -1066,6 +1074,7 @@ def dispatch_command(a) -> dict:
             expert_min_tokens=a.expert_min_tokens,
             max_shard_mb=a.max_shard_mb,
             target_bpw=a.target_bpw,
+            bpw_map=a.bpw_map,
             codebook=codebook,
             bits=_parse_bits(a.bits),
             smooth=a.smooth,
