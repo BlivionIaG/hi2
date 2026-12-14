@@ -1175,6 +1175,11 @@ def quantize_and_export_v6(
     cfg_tmp.write_text(json.dumps(cfg, indent=2) + "\n")
     cfg_tmp.replace(dst / "config.json")
 
+    # The in-memory exporter writes the v6.2 slim container; account its
+    # wire bytes, not the encoder's expanded per-tile-offset view.
+    if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):
+        for _qt in quant_by_ckpt.values():
+            _qt.slim = True
     tot_qbytes = sum(tensor_nbytes_v6(qt) for qt in quant_by_ckpt.values())
     modeled_sum = sum(
         tensor_bpw_v6(qt) * (qt.shape[0] * qt.shape[1]) for qt in quant_by_ckpt.values()
