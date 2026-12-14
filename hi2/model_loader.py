@@ -150,7 +150,12 @@ def _install_rope_compat() -> None:
         if not getattr(orig, "_hi2_rope_skip", False):
 
             def _init_weights_no_rope(self, module):
-                if getattr(module, "inv_freq", None) is not None:
+                # Only custom (non-transformers) rotary modules need the skip;
+                # standard backbones such as OLMoE must keep their init.
+                if (
+                    getattr(module, "inv_freq", None) is not None
+                    and not type(module).__module__.startswith("transformers")
+                ):
                     return None
                 return orig(self, module)
 
