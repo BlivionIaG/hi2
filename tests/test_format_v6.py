@@ -373,3 +373,36 @@ def test_v61_blk128_rotout128_outer_svh_reconstruction() -> None:
     w_rec = dequantize_v6(qt)
     rel_l2 = float(((w_rec - w).pow(2).sum() / w.pow(2).sum()).sqrt().item())
     assert rel_l2 < 0.25, f"rot_out=128 blk_k=128 rel_l2={rel_l2:.4f} too large"
+
+
+def test_v63_slim_wire_roundtrip_and_bytes() -> None:
+    """v6.3: per-strip code ids, tile_off derived, wire bytes exclude tile_off."""
+    from hi2.format_v6 import (
+        TILE_H_V6,
+        TILE_W_V6,
+        HI2V6Tensor,
+        code_spec_v6,
+        from_tensors_v6,
+        tensor_nbytes_v6,
+        to_tensors_v6,
+    )
+
+    r, k = 32, 128
+    n_rt, n_kt = r // TILE_H_V6, k // TILE_W_V6
+    spec = code_spec_v6(2)  # u24_tri_k2p5
+    words = n_rt * n_kt * spec.n_words
+    t = HI2V6Tensor(
+        codes=torch.zeros(words, dtype=torch.int32),
+        tile_off=(torch.arange(n_rt * n_kt + 1, dtype=torch.int32) * spec.n_words),
+        tile_code_id=torch.full((n_rt * n_kt,), 2, dtype=torch.uint8),
+        row_scale=torch.ones(r, dtype=torch.float32),
+        shape=(r, k),
+    )
+    out = to_tensors_v6(t, "x", slim=True)
+    assert "x.hi2v6_tile_off" not in out
+    assert out["x.hi2v6_tile_code_id"].numel() == n_rt
+    back = from_tensors_v6(out, "x")
+    assert back.slim
+    assert back.tile_code_id.numel() == n_rt * n_kt
+    assert int(back.tile_off[-1]) == words
+    assert tensor_nbytes_v6(back) == words * 4 + n_rt + r * 4

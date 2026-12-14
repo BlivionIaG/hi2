@@ -18,7 +18,13 @@ from typing import Any
 import torch
 
 from .encode_v6 import allocate_v6_codes, allocate_v6_codes_v62, encode_matrix_v6
-from .format_v6 import FORMAT_VERSION_V62, HI2V6Tensor, TILE_H_V6, TILE_W_V6
+from .format_v6 import (
+    FORMAT_VERSION_V62,
+    FORMAT_VERSION_V63,
+    HI2V6Tensor,
+    TILE_H_V6,
+    TILE_W_V6,
+)
 from .transform import rot_1d
 
 _TENSOR_FIELDS = (
@@ -107,7 +113,7 @@ def encode_one_v6(
         outer_svh=outer_svh,
         use_gptaq=False,
         damp_frac=damp,
-        blk_k=blk_k,
+        blk_k=(int(blk_k) if blk_k else None),
     )
     return _to_cpu(qt)
 
