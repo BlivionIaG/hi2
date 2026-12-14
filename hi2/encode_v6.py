@@ -475,6 +475,60 @@ def allocate_v6_codes(
     return out
 
 
+# Measured rate anchors for the continuous 2.0-8.0 planner
+# (docs/format-spec-v6.md sections 2-3): fast = lowest decode cost, max = lowest
+# measured KL at that rate. Any intermediate bpw is a per-strip mix of anchors;
+# plain6/plain7 are dominated by the p-sum families and stay out of "max".
+V62_RATE_ANCHORS: tuple[tuple[float, tuple[str, ...], tuple[str, ...]], ...] = (
+    (2.00, ("u24_tri_k2",), ("u24_p3sum_k2",)),
+    (2.50, ("u24_tri_f1_k2p5_d6",), ("u24_tri_k2p5",)),
+    (2.75, ("u24_tri_f1_k2p75_d4",), ("u24_p3sum_k2p75",)),
+    (3.00, ("u24_tri_f1_k3_d3",), ("u24_p4sum_k3",)),
+    (3.25, ("u24_p4sum_k3p25",), ("u24_p3sum_k3p25",)),
+    (3.50, ("u24_ih4s_k3p5",), ("u24_ih4s_k3p5_d3",)),
+    (3.75, ("u24_p3sum_k3p75",), ("u24_p4sum_k3p25",)),
+    (4.00, ("u24_tri_f2_k4_d2",), ("u24_q2z_k4",)),
+    (4.25, ("u24_tri_f2_k4p25_d2",), ("u24_p4sum_k4p25",)),
+    (5.00, ("u24_p3sum_f3",), ("u24_p4sum_f3",)),
+    (5.25, ("u24_p3sum_f3_k5p25",), ("u24_p4sum_f3_k5p25",)),
+    (6.00, ("u24_p3sum_f4",), ("u24_p4sum_f4",)),
+    (7.00, ("u24_p3sum_f5", "plain8"), ("u24_p4sum_f5",)),
+    (8.00, ("plain8",), ("plain8",)),
+)
+
+
+def plan_codec_names(
+    target_bpw: float, *, window: float = 0.5, max_anchors: int = 4
+) -> tuple[str, ...]:
+    """Candidate codecs for a continuous code-bpw target in [2.0, 8.0].
+
+    Anchors are the measured wire points; any intermediate rate is reached by
+    per-strip mixing, so this only selects the nearest anchors (always the
+    nearest below and above) within ``window`` bpw, capped at ``max_anchors``
+    to bound encode cost.
+    """
+    t = float(target_bpw)
+    pts = sorted(V62_RATE_ANCHORS, key=lambda p: p[0])
+    below = max((p for p in pts if p[0] <= t), default=pts[0], key=lambda p: p[0])
+    above = min((p for p in pts if p[0] >= t), default=pts[-1], key=lambda p: p[0])
+    picked: list[tuple[float, tuple[str, ...], tuple[str, ...]]] = []
+    seen: set[float] = set()
+    for point in [below, above, *sorted(pts, key=lambda p: abs(p[0] - t))]:
+        if point[0] in seen:
+            continue
+        if abs(point[0] - t) > window:
+            continue
+        picked.append(point)
+        seen.add(point[0])
+        if len(picked) >= max_anchors:
+            break
+    chosen: set[str] = set()
+    for point in picked:
+        chosen.update(point[1])
+        chosen.update(point[2])
+    return tuple(sorted(chosen, key=lambda n: (code_spec_v6(n).bpw, n)))
+
+
 _V62_CANDIDATES = (
     "u24_tri_k1p5",
     "u24_tri_k2",
@@ -510,7 +564,11 @@ def allocate_v6_codes_v62(
         return torch.full((n_rt, n_kt), cid, dtype=torch.uint8)
 
     plan = select_v6_code_plan(float(target_bpw), profile=profile)
-    names = list(candidates or _V62_CANDIDATES)
+    names = (
+        list(candidates)
+        if candidates is not None
+        else list(plan_codec_names(float(target_bpw)))
+    )
     for name in (plan["low_code"], plan["high_code"]):
         if name not in names:
             names.append(name)
