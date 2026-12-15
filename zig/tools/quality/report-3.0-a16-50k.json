@@ -1,0 +1,22 @@
+{
+  "profile": "3.0-a16",
+  "target_bpw": 3.0,
+  "activation": "a16",
+  "tier": "production",
+  "thresholds": {
+    "max_ppl_ratio": 1.06,
+    "max_mean_kl": 0.08,
+    "min_top1_agree": 0.9
+  },
+  "ppl_base": 4.497030346229686,
+  "ppl_quant": 5.540082207773052,
+  "ppl_ratio": 1.2319423666815728,
+  "ppl_ratio_ci95": [1.219725515377074, 1.2453445390187041],
+  "mean_kl": 0.2705175965672891,
+  "mean_kl_ci95": [0.2611822713854785, 0.2801638389990355],
+  "top1_agree": 0.8163969399489992,
+  "n_tokens": 59999,
+  "bootstrap_samples": 1000,
+  "a8_simulation": false,
+  "pass": false
+}

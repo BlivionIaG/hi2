@@ -1,0 +1,142 @@
+# hix2
+
+Bare-metal Zig 0.17.1 inference engine for AMD RDNA2 and RDNA3 GPUs — no ROCm runtime required.
+
+Serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over OpenAI- and Anthropic-compatible HTTP/SSE APIs.
+
+## Highlights
+
+- **No ROCm runtime:** Talks directly to Linux `/dev/kfd`. Ships as a `17MB` static binary or `28.9MB` distroless container.
+- **Fast RDNA2/RDNA3 execution:** Ahead-of-time Wave32 kernels, persistent decode megakernels, AQL graph cache, and peer-to-peer `TP=1, 2, 4`.
+- **Multimodal & batching:** Linux `io_uring` server, RadixTree prefix caching, memory offload, and hardware VCN 3.0/4.0 JPEG/MJPEG decode.
+- **CPU backend:** Built-in x86_64 AVX2 / AVX-512 backend (`--backend cpu`) for GPU-free tests and benchmarks.
+
+## Supported Models & Hardware
+
+| Model | Modalities | GPU Serve | CPU Diagnostics |
+|---|---|---|---|
+| **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + MTP / DFlash2 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
+| **Vektor-1** | Text self-test | — | `test vektor1` |
+
+- **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
+- **RDNA3 (qualified):** `gfx1100`–`gfx1103` — verified on RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
+- **Observability:** Opt-in `--profile <step|phase|full>` + `/debug/profile` JSON telemetry and 13-probe zero-overhead eBPF KFD/vmscan watchdog (`0.00%` impact when `off`).
+- **Host OS:** Linux `x86_64` with `/dev/kfd`, `/dev/dri`, and `RLIMIT_MEMLOCK=unlimited`.
+- **Build deps:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain, Python 3.
+
+## Quick Start
+
+### Build from Source
+
+```bash
+zig build -Doptimize=ReleaseFast                 # auto-detect arch, or -Dgpu-arch=both
+zig build isa-audit && zig build cpu-isa-audit
+zig build test --summary all
+```
+
+### Serve & Query
+
+```bash
+# Direct from HuggingFace Hub (auto-packs .hix2pack)
+./zig-out/bin/hix2 serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpus 0
+
+# Or pre-pack locally
+./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
+./zig-out/bin/hix2 serve /tmp/model.hix2pack --gpus 0 --kv-cache int8 --port 8000
+```
+
+Subcommands: `serve`, `pack`, `test`, `bench`. CLI flags override env vars; see docs/MANUAL.md.
+
+## Architecture
+
+`hix2` is a zero-ROCm inference engine written in Zig `0.17.1` for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`) GPUs. It also includes an x86_64 AVX2 / AVX-512 CPU backend (`--backend cpu`) for GPU-free diagnostics and benchmarks.
+
+The engine removes Python, PyTorch, HIP-CLR, `rocBLAS`, `RCCL`, and Triton from the serving path. A single static binary talks directly to `/dev/kfd` and `/dev/dri`, runs tensor parallelism (`TP=1, 2, 4`) inside one OS process, and serves OpenAI- and Anthropic-compatible HTTP/SSE APIs.
+
+- **HTTP and SSE Ingress (`src/server/io_uring_http.zig`):** Runs a Linux `io_uring` loop handling up to 32 concurrent connections (`64 KiB` max headers, `64 MiB` max request body). Protocol handlers in `src/server/openai_anthropic.zig` expose `/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, and `/v1/messages`. Closing an SSE stream cancels the active request and frees its KV blocks.
+- **Scheduler and Prefix Cache:** Active engines manage continuous batching slots, track 16-token KV prefix blocks in `RadixTree`, and run GPU-side sampling (`hix2_sample_logits_f32` and `hix2_batched_softcap_argmax`).
+- **Optional eBPF Watchdog (`ebpf/kfd_watch.bpf.c`, `src/sched/ebpf_monitor.zig`):** Non-BTF eBPF probes monitor `mm_vmscan_direct_reclaim_begin`, `mm_compaction_begin`, `evict_process_queues_cpsch`, and `restore_process_queues_cpsch` via a BPF ring buffer while checking `RLIMIT_MEMLOCK` and `vm.compact_unevictable_allowed`.
+
+### Hardware Abstraction and Execution Backends
+
+`DeviceHAL` abstracts device execution behind a 27-entry `VTable` covering device discovery, VRAM/GTT allocation, DMA-BUF import, peer BAR mapping, HSACO loading, queue management, kernel/barrier/copy submission, signals, topology queries, and AQL graph capture/replay. Three backends implement this interface:
+
+| Backend | Source | Target | Purpose |
+|---|---|---|---|
+| **KFD AQL** (`--backend kfd`) | `src/hal/kfd_aql.zig` | Linux `/dev/kfd` + `/dev/dri` | Primary zero-ROCm GPU runtime |
+| **HIP Thin** (`--backend hip`) | `src/hal/hip_thin.zig` | `dlopen("libamdhip64.so")` | Native glibc parity and `rocprofv3` / `rocgdb` profiling |
+| **CPU SIMD** (`--backend cpu`) | `src/hal/cpu_hal.zig` | Host x86_64 CPU | GPU-free `test` and `bench` suites |
+
+`KfdAql` opens `/dev/kfd` and `/dev/dri/renderD*`, acquires GPU VMs, maps 64-byte AQL packet rings (`QUEUE_PACKETS = 65536`) and kernarg rings (`64 MiB`), and submits work by ringing 64-bit PCIe doorbells. It loads offline-compiled `.hsaco` ELF64 code objects through `src/hal/elf_hsaco.zig`. All H2D/D2D copies use GPU compute blit kernels (`hix2_blit_copy` and `hix2_blit_batch` in `kernels/hip/blit_copy.hip`) rather than hardware SDMA engines.
+
+`build.zig` compiles every HIP module in `kernels/hip/` offline through `clang --cuda-device-only` -> `llvm-mc` -> `ld.lld` into `.hsaco` code objects.
+
+- **Target selection (`-Dgpu-arch`):** Supports `auto` (detects host KFD topology, defaults to `gfx1030`), `both` (`gfx1030,gfx1100`), or any comma-separated list of `gfx1030`–`gfx1036` and `gfx1100`–`gfx1103`. Multi-arch builds install per-arch directories under `zig-out/hsaco/<arch>/`, and `DeviceHAL.loadHsacoFile` picks the matching directory at runtime.
+- **Wave32 silicon discipline:** RDNA2 kernels target `v_dot2_f32_f16`, `v_dot4_i32_i8`, `v_perm_b32`, DPP/permlane shuffles, and `slc`/`glc` cache hints. RDNA3 (`gfx11xx`) modules additionally use `v_wmma_f32_16x16x16_f16` and `v_wmma_i32_16x16x16_iu8` on prefill GEMM, attention, and ViT paths.
+- **Automated ISA audit (`zig build isa-audit`):** `kernels/check_isa.py` inspects every `.hsaco` symbol descriptor and disassembly to enforce per-kernel VGPR caps, required instructions, and zero occurrences of `flat_load_`, `flat_store_`, `v_movrel`, `s_atomic_`, and `buffer_wbinvl1`.
+
+### Single-Copy `.hix2pack` Format
+
+`src/loader/hix2pack.zig` stores repacked checkpoints in a deterministic binary archive:
+
+- **Header and alignment:** 104-byte header (`HIX2PACK` magic, version `1`, model metadata, TOC offset, payload offset, SHA-256 digest over TOC + payload), `4096 B`-aligned payload start, and `128 B`-aligned tensor entries.
+- **Single-copy MoE layout (`PACK_FLAG_SINGLE_COPY_MOE`):** Stores one quantized weight representation shared by both prefill and decode rather than duplicate prefill/decode copies.
+- **LFM3-Omni-2B text backbone (`src/model/lfm3/config.zig`):** 24 layers (13 short-conv `k=7`, 5 SWA `w=256`, 6 full attn), `H=2048`, 16Q/4KV, MLP `7680`, FP16, with `KvConvPager` conv state and the shared `lfm_block` kernels.
+
+```zig
+//! LFM3-Omni-2B text backbone constants (`model.language_model.*`).
+//! `ModelConfig.validateKernelSupport` pins hidden/layers/heads/head_dim for `.lfm3_omni`; the layer
+//! pattern below is the checkpoint's `layer_types` and is cross-checked against `full_attn_layer_mask`.
+const std = @import("std");
+const model_config = @import("../../loader/model_config.zig");
+
+pub const LayerKind = enum { conv, full_attn, sliding_attn };
+
+pub const Lfm3Config = struct {
+    pub const vocab_size: u32 = 128_000;
+    pub const hidden: u32 = 2048;
+    pub const layers: u32 = 24;
+    pub const inter: u32 = 7680;
+    pub const n_q: u32 = 16;
+    pub const n_kv: u32 = 4;
+    pub const head_dim: u32 = 128;
+    pub const conv_k: u32 = 7;
+    pub const sliding_window: u32 = 256;
+    pub const eps: f32 = 1e-5;
+    pub const full_theta: f32 = 1.0e6;
+    pub const full_rope_angles: u32 = 32; // partial_rotary_factor 0.5 * head_dim / 2
+    pub const sliding_theta: f32 = 1.0e4;
+    pub const sliding_rope_angles: u32 = 64;
+
+    pub const kinds: [layers]LayerKind = blk: {
+        var k: [layers]LayerKind = undefined;
+        for (&k, 0..) |*v, i| {
+            v.* = if (i % 2 == 1 or i == 0) .conv else if (i % 4 == 2) .full_attn else .sliding_attn;
+        }
+        break :blk k;
+    };
+
+    pub fn fullAttnMask() u64 {
+        var m: u64 = 0;
+        for (kinds, 0..) |k, i| if (k == .full_attn) {
+            m |= @as(u64, 1) << @intCast(i);
+        };
+        return m;
+    }
+};
+
+pub fn checkAgainst(mc: *const model_config.ModelConfig) !void {
+    if (mc.arch != .lfm3_omni) return error.WrongArch;
+    if (mc.full_attn_layer_mask != Lfm3Config.fullAttnMask()) return error.LayerPatternMismatch;
+}
+```
+
+### Tokenizer and Quantizer Notes
+
+The LFM3 tokenizer is a byte-level BPE loaded by `src/loader/tokenizer.zig` from `tokenizer.json`. `BpeTokenizer.encode(allocator, text, add_bos)` returns `[]u32` token ids; `decode` reverses it. The tokenizer config carries `<|startoftext|>`, `<|endoftext|>`, `<|pad|>`, and `<|im_start|>` as added special tokens, with `model.vocab` containing 124,893 base entries plus 140 added tokens.
+
+The native Zig quantizer (`tools/quantizer/`) encodes HI2 v6.2 checkpoints from safetensors weights. It supports `u24_tri` and related codecs, block scales, GPTQ Hessian propagation, QAD row-scale polish, sharded output, and a weight-SQNR verifier. The verifier decodes `hi2v6_codes`, `hi2v6_tile_code_id`, and `hi2v6_row_scale`, applies the 1D FWHT-128 input rotation, and reports per-tensor and overall SQNR in dB.
+
+A quality gate compares a base model against a quantized checkpoint on a held-out corpus. It measures perplexity ratio, mean logit KL divergence, top-1 token agreement, and greedy corruption probes. Weight SQNR remains a diagnostic signal, not an acceptance metric.

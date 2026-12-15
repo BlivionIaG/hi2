@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+bin="$root/zig/tools/quantizer/zig-out/bin/hi2-zig"
+[ -x "$bin" ] || { echo "hi2: build the Zig quantizer first (make zig)" >&2; exit 127; }
+exec "$bin" "$@"

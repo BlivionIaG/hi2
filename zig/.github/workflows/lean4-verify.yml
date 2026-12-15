@@ -1,0 +1,126 @@
+name: Lean 4 Formal Verification
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'formal/lean/**'
+      - 'kernels/hip/common/hix2_p2p_common.h'
+      - 'kernels/hip/common/hix2_mega_sync.h'
+      - 'kernels/hip/common/hix2_kir_*.h'
+      - 'kernels/hip/common/p2p_allreduce.hip'
+      - '.github/workflows/lean4-verify.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'formal/lean/**'
+      - 'kernels/hip/common/hix2_p2p_common.h'
+      - 'kernels/hip/common/hix2_mega_sync.h'
+      - 'kernels/hip/common/hix2_kir_*.h'
+      - 'kernels/hip/common/p2p_allreduce.hip'
+      - '.github/workflows/lean4-verify.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: lean4-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean4-proofs:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reject sorry, admit, and custom axioms
+        run: |
+          if grep -rnE '\b(sorry|admit)\b|^\s*(private\s+|protected\s+)?axiom\b' formal/lean/Hix2Formal.lean formal/lean/Hix2Formal/; then
+            echo "ERROR: Found sorry, admit, or custom axiom declaration in formal/lean/"
+            exit 1
+          fi
+
+      - name: Cache elan toolchain & Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/lean/.lake
+          key: lean4-${{ runner.os }}-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.toml', 'formal/lean/Hix2Formal.lean', 'formal/lean/Hix2Formal/**') }}
+          restore-keys: |
+            lean4-${{ runner.os }}-${{ hashFiles('formal/lean/lean-toolchain') }}-
+
+      - name: Install elan & pinned Lean toolchain
+        run: |
+          TOOLCHAIN="$(tr -d '[:space:]' < formal/lean/lean-toolchain)"
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          cd formal/lean
+          "$HOME/.elan/bin/lean" --version | tee /tmp/lean-version.txt
+          grep -q "4.36.0" /tmp/lean-version.txt
+
+      - name: Build Hix2Formal (zero-warning, zero-Mathlib)
+        run: |
+          cd formal/lean
+          lake build
+
+      - name: Verify #print axioms contains only standard Lean axioms
+        run: |
+          cd formal/lean
+          lake env lean --stdin <<'EOF' | tee /tmp/axioms.out
+          import Hix2Formal
+          #print axioms Hix2Formal.Wave32.push_pop_exec_restores
+          #print axioms Hix2Formal.Wave32.barrier_requires_full_uniform
+          #print axioms Hix2Formal.Wave32.fullAcquireInv_clean_and_drained
+          #print axioms Hix2Formal.Wave32.wait_alone_leaves_caches_dirty
+          #print axioms Hix2Formal.Wave32.release_acquire_forms_hb
+          #print axioms Hix2Formal.P2pRing.p2pBefore_forward_step
+          #print axioms Hix2Formal.P2pRing.stageAddr_disjoint
+          #print axioms Hix2Formal.P2pRing.announceOrder_peers_before_self
+          #print axioms Hix2Formal.P2pRing.ring_no_overwrite_unread_slot
+          #print axioms Hix2Formal.P2pRing.ring_announce_requires_vscnt_zero
+          #print axioms Hix2Formal.P2pRing.ring_reader_acquire_visibility
+          #print axioms Hix2Formal.P2pRing.ring_abort_blocks_new_round
+          #print axioms Hix2Formal.MegaSync.nextGen32_not_aborted
+          #print axioms Hix2Formal.MegaSync.withAbortBit_preserves_gen
+          #print axioms Hix2Formal.MegaSync.flat_unique_last_cta
+          #print axioms Hix2Formal.MegaSync.stripeGrpSz_sum_eq_nCtas
+          #print axioms Hix2Formal.MegaSync.stripeGrpSz_eq_exact_count
+          #print axioms Hix2Formal.MegaSync.striped_barrier_no_premature_release
+          #print axioms Hix2Formal.MegaSync.striped_barrier_progress
+          #print axioms Hix2Formal.MegaSync.mega_sync_cache_invalidation
+          #print axioms Hix2Formal.MegaSync.mega_abort_bounded_observation
+          #print axioms Hix2Formal.KirLds.storeOffSwz_bijective
+          #print axioms Hix2Formal.KirLds.storeOffSwz_bounds_and_aligned
+          #print axioms Hix2Formal.KirLds.fragOff_matches_storeOff
+          #print axioms Hix2Formal.KirLds.storeOff_row_bank_conflict_free
+          #print axioms Hix2Formal.KirLds.storeOff_col_bank_conflict_free
+          #print axioms Hix2Formal.KirLds.pingPongBase_disjoint
+          #print axioms Hix2Formal.KirLds.kirRunKLoop_nbuf2_race_free
+          EOF
+          python3 - <<'PY'
+          import re, sys
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          with open("/tmp/axioms.out") as f:
+              text = f.read()
+          if not text.strip():
+              sys.exit("Empty #print axioms output")
+          bad = []
+          for line in text.splitlines():
+              if "sorryAx" in line or "ofReduceBool" in line:
+                  bad.append(line)
+              m = re.search(r"depends on axioms: \[(.*)\]", line)
+              if m:
+                  used = {x.strip() for x in m.group(1).split(",") if x.strip()}
+                  extra = used - allowed
+                  if extra:
+                      bad.append(f"{line} -> disallowed axioms: {sorted(extra)}")
+          if bad:
+              print("Disallowed axioms detected:\n" + "\n".join(bad))
+              sys.exit(1)
+          print("All checked theorems use only standard Lean axioms (zero sorryAx, zero custom axioms).")
+          PY
