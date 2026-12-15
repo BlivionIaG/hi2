@@ -15,6 +15,23 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "metal_default", is_macos and metal_default);
     build_options.addOption(bool, "kfd_available", is_linux);
 
+    const kfd_cli_options = b.addOptions();
+    kfd_cli_options.addOption([]const u8, "gpu_arch", "gfx1030");
+    kfd_cli_options.addOption([]const []const u8, "gpu_arches", &.{"gfx1030"});
+    const kfd_cli_build_options = kfd_cli_options.createModule();
+    const empty_blit_cli = b.addWriteFiles().add("empty_kfd_blit.hsaco", "");
+    const kfd_hal = if (is_linux) b.createModule(.{
+        .root_source_file = b.path("../../src/hal/kfd_aql.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) else null;
+    if (kfd_hal) |kh| {
+        kh.addImport("build_options", kfd_cli_build_options);
+        kh.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit_cli });
+        kh.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit_cli });
+    }
+
     const v6 = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v6.zig"),
         .target = target,
@@ -131,6 +148,50 @@ pub fn build(b: *std.Build) void {
     port_hi4.addImport("kir_compute", kir_compute);
     port_hi4.addImport("safetensors_write", sfw);
     port_hi4.addImport("safetensors_shards", sf_shards);
+    const port_hi4_calib = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/hi4_calib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_hi4_calib.addImport("kfd_aql", kh);
+    port_hi4_calib.addImport("kir_compute", kir_compute);
+    port_hi4_calib.addImport("safetensors_write", sfw);
+    port_hi4_calib.addImport("safetensors_shards", sf_shards);
+    const port_hi4_act_qad = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/hi4_act_qad.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_hi4_act_qad.addImport("kir_compute", kir_compute);
+    port_hi4_act_qad.addImport("safetensors_write", sfw);
+    port_hi4_act_qad.addImport("safetensors_shards", sf_shards);
+    const port_qad_engine = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_lfm3_ops = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_lfm3_ops.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_eval = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_eval.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_run.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_lfm3_model = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_lfm3_model.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const port_qad_v6 = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_v6.zig"),
         .target = target,
@@ -144,6 +205,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const tokenizer_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/tokenizer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tokenizer_mod.addImport("util", util);
+    const lfm3_feed = b.createModule(.{
+        .root_source_file = b.path("../../src/model/lfm3/hi4_activation_feed.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    lfm3_feed.addImport("safetensors_portable", sfp);
+    lfm3_feed.addImport("tokenizer", tokenizer_mod);
     const port_moe_transform = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/moe_transform.zig"),
         .target = target,
@@ -155,28 +229,43 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    if (kfd_hal) |kh| port_pipeline.addImport("kfd_aql", kh);
     port_pipeline.addImport("kir_compute", kir_compute);
     port_pipeline.addImport("safetensors_write", sfw);
     port_pipeline.addImport("safetensors_shards", sf_shards);
+    port_pipeline.addImport("lfm3_activation_feed", lfm3_feed);
+    port_pipeline.addImport("qad_lfm3_model", port_qad_lfm3_model);
+    port_pipeline.addImport("qad_run", port_qad_run);
+    port_pipeline.addImport("qad_eval", port_qad_eval);
     const port_service = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/service.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    if (kfd_hal) |kh| port_service.addImport("kfd_aql", kh);
     port_service.addImport("kir_compute", kir_compute);
     port_service.addImport("safetensors_write", sfw);
     port_service.addImport("safetensors_shards", sf_shards);
+    port_service.addImport("lfm3_activation_feed", lfm3_feed);
+    port_service.addImport("qad_lfm3_model", port_qad_lfm3_model);
+    port_service.addImport("qad_run", port_qad_run);
+    port_service.addImport("qad_eval", port_qad_eval);
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    if (kfd_hal) |kh| port_mod.addImport("kfd_aql", kh);
     port_mod.addImport("hi2_v5", hi2_v5);
     port_mod.addImport("hi2_v6", v6);
     port_mod.addImport("safetensors_write", sfw);
     port_mod.addImport("safetensors_shards", sf_shards);
+    port_mod.addImport("lfm3_activation_feed", lfm3_feed);
+    port_mod.addImport("qad_lfm3_model", port_qad_lfm3_model);
+    port_mod.addImport("qad_run", port_qad_run);
+    port_mod.addImport("qad_eval", port_qad_eval);
     // The root executable also pulls hi2_v62, which owns
     // src/quantizer/kir_compute.zig through a relative import. Give the
     // aggregate port module an isolated copy so both can share one build.
@@ -194,8 +283,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = is_macos,
+        .link_libc = is_macos or is_linux,
     });
+    if (kfd_hal) |kh| root.addImport("kfd_aql", kh);
     root.addImport("hi2_v6", v6);
     root.addImport("hi2_v6_profiles", v6_profiles);
     root.addImport("hi2_v62", quant);
@@ -207,6 +297,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("safetensors_portable", sfp);
     root.addImport("safetensors_write", sfw);
     root.addImport("safetensors_shards", sf_shards);
+    root.addImport("lfm3_activation_feed", lfm3_feed);
     root.addImport("build_options", build_options.createModule());
     if (is_macos) {
         root.addCSourceFile(.{
@@ -265,8 +356,8 @@ pub fn build(b: *std.Build) void {
         \\grep -q '"id":1' "$tmp/responses.jsonl"
         \\grep -q '"protocolVersion"' "$tmp/responses.jsonl"
         \\tools_line=$(sed -n '2p' "$tmp/responses.jsonl")
-        \\test "$(printf '%s' "$tools_line" | grep -o '"name":"hi2_[a-z_]*"' | wc -l | tr -d ' ')" -eq 8
-        \\for t in hi2_inspect hi2_plan hi2_quantize hi2_evaluate hi2_status hi2_cancel hi2_validate hi2_portable; do
+        \\test "$(printf '%s' "$tools_line" | grep -o '"name":"hi2_[a-z_]*"' | wc -l | tr -d ' ')" -eq 9
+        \\for t in hi2_inspect hi2_plan hi2_quantize hi2_qad hi2_evaluate hi2_status hi2_cancel hi2_validate hi2_portable; do
         \\  printf '%s' "$tools_line" | grep -q "\"name\":\"$t\""
         \\done
         \\inspect_line=$(sed -n '3p' "$tmp/responses.jsonl")
@@ -324,8 +415,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_codecs_extra_tests).step);
     const port_qad_v6_tests = b.addTest(.{ .root_module = port_qad_v6 });
     test_step.dependOn(&b.addRunArtifact(port_qad_v6_tests).step);
+    const port_qad_engine_tests = b.addTest(.{ .root_module = port_qad_engine });
+    test_step.dependOn(&b.addRunArtifact(port_qad_engine_tests).step);
+    const port_qad_lfm3_ops_tests = b.addTest(.{ .root_module = port_qad_lfm3_ops });
+    test_step.dependOn(&b.addRunArtifact(port_qad_lfm3_ops_tests).step);
+    const port_qad_eval_tests = b.addTest(.{ .root_module = port_qad_eval });
+    test_step.dependOn(&b.addRunArtifact(port_qad_eval_tests).step);
+    const port_qad_run_tests = b.addTest(.{ .root_module = port_qad_run });
+    test_step.dependOn(&b.addRunArtifact(port_qad_run_tests).step);
+    const port_qad_lfm3_model_tests = b.addTest(.{ .root_module = port_qad_lfm3_model });
+    test_step.dependOn(&b.addRunArtifact(port_qad_lfm3_model_tests).step);
     const port_calib_tests = b.addTest(.{ .root_module = port_calib });
     test_step.dependOn(&b.addRunArtifact(port_calib_tests).step);
+    const lfm3_feed_tests = b.addTest(.{ .root_module = lfm3_feed });
+    test_step.dependOn(&b.addRunArtifact(lfm3_feed_tests).step);
     const port_moe_transform_tests = b.addTest(.{ .root_module = port_moe_transform });
     test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
     const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
@@ -337,6 +440,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_v5_tests).step);
     const port_hi4_tests = b.addTest(.{ .root_module = port_hi4 });
     test_step.dependOn(&b.addRunArtifact(port_hi4_tests).step);
+    const port_hi4_calib_tests = b.addTest(.{ .root_module = port_hi4_calib });
+    test_step.dependOn(&b.addRunArtifact(port_hi4_calib_tests).step);
+    const port_hi4_act_qad_tests = b.addTest(.{ .root_module = port_hi4_act_qad });
+    test_step.dependOn(&b.addRunArtifact(port_hi4_act_qad_tests).step);
     const port_mod_tests = b.addTest(.{ .root_module = port_mod });
     test_step.dependOn(&b.addRunArtifact(port_mod_tests).step);
 
@@ -345,21 +452,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_verify_tests.step);
 
     if (is_linux) {
-        const kfd_options = b.addOptions();
-        kfd_options.addOption([]const u8, "gpu_arch", "gfx1030");
-        kfd_options.addOption([]const []const u8, "gpu_arches", &.{"gfx1030"});
-        const kfd_build_options = kfd_options.createModule();
-        const empty_blit = b.addWriteFiles().add("empty_kfd_blit.hsaco", "");
-
-        const kfd_hal = b.createModule(.{
-            .root_source_file = b.path("../../src/hal/kfd_aql.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        kfd_hal.addImport("build_options", kfd_build_options);
-        kfd_hal.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
-        kfd_hal.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
+        const kh = kfd_hal.?;
 
         const kfd_backend_mod = b.createModule(.{
             .root_source_file = b.path("kfd_backend.zig"),
@@ -367,7 +460,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
-        kfd_backend_mod.addImport("kfd_aql", kfd_hal);
+        kfd_backend_mod.addImport("kfd_aql", kh);
 
         const kfd_encoder_mod = b.createModule(.{
             .root_source_file = b.path("kfd_encoder.zig"),

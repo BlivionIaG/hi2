@@ -26,6 +26,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codecs_extra = @import("codecs_extra.zig");
 const hi4 = @import("hi4.zig");
+const hi4_calib = @import("hi4_calib.zig");
+const hi4_act_qad = @import("hi4_act_qad.zig");
+const qad_model = @import("qad_lfm3_model.zig");
+const qad_run = @import("qad_run.zig");
+const qad_eval = @import("qad_eval.zig");
+const lfm3_feed = @import("lfm3_activation_feed");
+const sw = @import("safetensors_write");
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -3677,6 +3684,14 @@ pub const RunConfig = struct {
     row_table_include: ?[]const u8 = null,
     row_table_bits: i64 = 4,
     qad_manifest: bool = false,
+    qad_model: bool = false,
+    qad_lr_scale: ?f64 = null,
+    qad_steps_explicit: bool = false,
+    qad_lr_cb_explicit: bool = false,
+    seq_len_explicit: bool = false,
+    eval_seqs_explicit: bool = false,
+    target_bpw_explicit: bool = false,
+    seed: i64 = 0,
     blk_k: ?i64 = null,
     moe_down_bpw: ?f64 = null,
     expert_protect_frac: f64 = 0.0,
@@ -3787,6 +3802,14 @@ pub const RunConfig = struct {
             .row_table_include = if (self.row_table_include) |v| try a.dupe(u8, v) else null,
             .row_table_bits = self.row_table_bits,
             .qad_manifest = self.qad_manifest,
+            .qad_model = self.qad_model,
+            .qad_lr_scale = self.qad_lr_scale,
+            .qad_steps_explicit = self.qad_steps_explicit,
+            .qad_lr_cb_explicit = self.qad_lr_cb_explicit,
+            .seq_len_explicit = self.seq_len_explicit,
+            .eval_seqs_explicit = self.eval_seqs_explicit,
+            .target_bpw_explicit = self.target_bpw_explicit,
+            .seed = self.seed,
             .blk_k = self.blk_k,
             .moe_down_bpw = self.moe_down_bpw,
             .expert_protect_frac = self.expert_protect_frac,
@@ -3826,6 +3849,7 @@ fn isAllowedConfigField(key: []const u8) bool {
         "plain6_include", "tier6_include", "plain8_include", "row_table_quant",
         "row_table_include", "row_table_bits", "qad_manifest", "blk_k", "moe_down_bpw",
         "expert_protect_frac", "expert_protect_bpw",
+        "qad_model", "qad_lr_scale", "seed",
     };
     for (allowed) |field| {
         if (std.mem.eql(u8, key, field)) return true;
@@ -3930,7 +3954,8 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
         const norm = if (std.mem.eql(u8, raw, "6.3")) "6.2" else raw;
         if (!std.mem.eql(u8, norm, "5.0") and
             !std.mem.eql(u8, norm, "6.2") and
-            !std.mem.eql(u8, norm, FORMAT_VERSION_HI4))
+            !std.mem.eql(u8, norm, FORMAT_VERSION_HI4) and
+            !std.mem.eql(u8, norm, "qad"))
         {
             return error.UnsupportedFormatVersion;
         }
@@ -3982,7 +4007,10 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
             rc.shard_bytes = @intCast(iv);
         }
     }
-    if (src.get("target_bpw")) |v| rc.target_bpw = try cfgExpectFloat(v);
+    if (src.get("target_bpw")) |v| {
+        rc.target_bpw = try cfgExpectFloat(v);
+        rc.target_bpw_explicit = true;
+    }
     if (src.get("bpw_map")) |v| try configSetOptString(&rc, &rc.bpw_map, v);
     if (src.get("codebook")) |v| rc.codebook = try rc.dupe(try cfgExpectString(v));
     if (src.get("smooth")) |v| rc.smooth = try cfgExpectFloat(v);
@@ -4006,19 +4034,28 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
         } else return error.InvalidRecipeType;
     }
     if (src.get("calib_seqs")) |v| rc.calib_seqs = try cfgExpectInt(v);
-    if (src.get("seq_len")) |v| rc.seq_len = try cfgExpectInt(v);
+    if (src.get("seq_len")) |v| {
+        rc.seq_len = try cfgExpectInt(v);
+        rc.seq_len_explicit = true;
+    }
     if (src.get("allow_short_calib")) |v| rc.allow_short_calib = try cfgExpectBool(v);
     if (src.get("allow_nonproduction")) |v| rc.allow_nonproduction = try cfgExpectBool(v);
     if (src.get("qad")) |v| rc.qad = try cfgExpectBool(v);
     if (src.get("qad_mode")) |v| rc.qad_mode = try rc.dupe(try cfgExpectString(v));
     if (src.get("qad_layers")) |v| try configSetOptString(&rc, &rc.qad_layers, v);
     if (src.get("qad_cleanup_encoded")) |v| rc.qad_cleanup_encoded = try cfgExpectBool(v);
-    if (src.get("qad_steps")) |v| rc.qad_steps = try cfgExpectInt(v);
+    if (src.get("qad_steps")) |v| {
+        rc.qad_steps = try cfgExpectInt(v);
+        rc.qad_steps_explicit = true;
+    }
     if (src.get("qad_batch")) |v| rc.qad_batch = try cfgExpectInt(v);
     if (src.get("qad_val")) |v| rc.qad_val = try cfgExpectInt(v);
     if (src.get("qad_lr_w")) |v| rc.qad_lr_w = try cfgExpectFloat(v);
     if (src.get("qad_lr_p")) |v| rc.qad_lr_p = try cfgExpectFloat(v);
-    if (src.get("qad_lr_cb")) |v| rc.qad_lr_cb = try cfgExpectFloat(v);
+    if (src.get("qad_lr_cb")) |v| {
+        rc.qad_lr_cb = try cfgExpectFloat(v);
+        rc.qad_lr_cb_explicit = true;
+    }
     if (src.get("qad_train_norms")) |v| rc.qad_train_norms = try cfgExpectBool(v);
     if (src.get("qad_kl_layers")) |v| rc.qad_kl_layers = try cfgExpectInt(v);
     if (src.get("qad_surrogate")) |v| rc.qad_surrogate = try rc.dupe(try cfgExpectString(v));
@@ -4040,7 +4077,10 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
     }
     if (src.get("verify")) |v| rc.verify = try cfgExpectBool(v);
     if (src.get("eval_path")) |v| try configSetOptString(&rc, &rc.eval_path, v);
-    if (src.get("eval_seqs")) |v| rc.eval_seqs = try cfgExpectInt(v);
+    if (src.get("eval_seqs")) |v| {
+        rc.eval_seqs = try cfgExpectInt(v);
+        rc.eval_seqs_explicit = true;
+    }
     if (src.get("include")) |v| try configSetOptString(&rc, &rc.include, v);
     if (src.get("exclude")) |v| {
         if (v.* == .null) return error.InvalidRecipeType;
@@ -4061,6 +4101,14 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
     if (src.get("row_table_include")) |v| try configSetOptString(&rc, &rc.row_table_include, v);
     if (src.get("row_table_bits")) |v| rc.row_table_bits = try cfgExpectInt(v);
     if (src.get("qad_manifest")) |v| rc.qad_manifest = try cfgExpectBool(v);
+    if (src.get("qad_model")) |v| {
+        rc.qad_model = try cfgExpectBool(v);
+        if (rc.qad_model) rc.format_version = "qad";
+    }
+    if (src.get("qad_lr_scale")) |v| {
+        if (v.* == .null) rc.qad_lr_scale = null else rc.qad_lr_scale = try cfgExpectFloat(v);
+    }
+    if (src.get("seed")) |v| rc.seed = try cfgExpectInt(v);
     if (src.get("blk_k")) |v| {
         if (v.* == .null) rc.blk_k = null else rc.blk_k = try cfgExpectInt(v);
     }
@@ -4071,6 +4119,7 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
     if (src.get("expert_protect_bpw")) |v| {
         if (v.* == .null) rc.expert_protect_bpw = null else rc.expert_protect_bpw = try cfgExpectFloat(v);
     }
+    if (rc.qad_model) rc.format_version = "qad";
     return rc;
 }
 
@@ -4191,6 +4240,9 @@ pub fn configDict(rc: *const RunConfig, allocator: std.mem.Allocator) !JsonValue
     try putOptStr(allocator, &obj, "row_table_include", rc.row_table_include);
     try jsonObjectPut(allocator, &obj, "row_table_bits", .{ .integer = rc.row_table_bits });
     try jsonObjectPut(allocator, &obj, "qad_manifest", .{ .boolean = rc.qad_manifest });
+    if (rc.qad_model) try jsonObjectPut(allocator, &obj, "qad_model", .{ .boolean = true });
+    if (rc.qad_lr_scale) |v| try jsonObjectPut(allocator, &obj, "qad_lr_scale", .{ .float = v });
+    if (rc.seed != 0) try jsonObjectPut(allocator, &obj, "seed", .{ .integer = rc.seed });
     if (rc.blk_k) |v| {
         try jsonObjectPut(allocator, &obj, "blk_k", .{ .integer = v });
     } else try jsonObjectPut(allocator, &obj, "blk_k", .null);
@@ -4461,6 +4513,11 @@ fn hi4NamePredicate(re: ?*const Regex) ?hi4.NamePredicate {
     return .{ .ctx = @ptrCast(@constCast(ptr)), .func = &hi4RegexMatches };
 }
 
+fn hi4SkipNonLinearName(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "embed_tokens") != null or
+        std.mem.indexOf(u8, name, "lm_head") != null;
+}
+
 fn isEligibleHi4(
     name: []const u8,
     shape: []const usize,
@@ -4468,6 +4525,7 @@ fn isEligibleHi4(
     include_re: ?*const Regex,
     exclude_re: *const Regex,
 ) bool {
+    if (hi4SkipNonLinearName(name)) return false;
     const meta = hi4.TensorMeta{
         .name = name,
         .rank = shape.len,
@@ -4548,6 +4606,7 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
         std.mem.eql(u8, rc.format_version, "6.2") or
         std.mem.eql(u8, rc.format_version, "6.3");
     const is_hi4 = std.mem.eql(u8, rc.format_version, FORMAT_VERSION_HI4);
+    const is_qad = std.mem.eql(u8, rc.format_version, "qad");
 
     var plain6_re: ?Regex = null;
     defer if (plain6_re) |*r| r.deinit();
@@ -4599,6 +4658,15 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
             const meta = entry.value_ptr.*;
             const shape = meta.shape;
             const floating = meta.dtype.isModelFloatEligible();
+            if (is_qad) {
+                if (std.mem.endsWith(u8, name, ".hi2v6_codes")) {
+                    eligible += 1;
+                    if (shape.len > 0) {
+                        total_weights += @intCast(shape[0]);
+                    }
+                }
+                continue;
+            }
             if (is_hi4) {
                 if (isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
                     eligible += 1;
@@ -4621,7 +4689,14 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
         }
     }
     const total_logical = eligible + fused_logical_tensors;
-    if (total_logical == 0) return error.NoEligibleWeights;
+    if (total_logical == 0) return if (is_qad) error.NotQuantizedHi2V6Checkpoint else error.NoEligibleWeights;
+    if (is_qad) {
+        const calib_paths = rc.calib orelse return error.QadCalibrationRequired;
+        if (calib_paths.len == 0) return error.QadCalibrationRequired;
+        for (calib_paths) |p| {
+            if (!try pathIsFile(io, allocator, p)) return error.CalibrationFileNotFound;
+        }
+    }
 
     if (rc.calib) |paths| {
         for (paths) |p| {
@@ -5611,12 +5686,14 @@ pub fn resolveConfig(
     if (cfg.expert_min_tokens < 0) return error.InvalidConfig;
     if (cfg.max_shard_mb <= 0) return error.InvalidConfig;
 
+    if (cfg.qad_model) cfg.format_version = "qad";
     if (std.mem.eql(u8, cfg.format_version, "6.0") or std.mem.eql(u8, cfg.format_version, "6.1")) return error.UnsupportedLegacyFormat;
     if (std.mem.eql(u8, cfg.format_version, "6.3")) cfg.format_version = "6.2";
+    const is_qad = std.mem.eql(u8, cfg.format_version, "qad");
     const is_v6 = std.mem.eql(u8, cfg.format_version, "6.2");
     const is_v5 = std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_V5);
     const is_hi4 = std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_HI4);
-    if (!is_v6 and !is_v5 and !is_hi4) return error.UnsupportedFormatVersion;
+    if (!is_v6 and !is_v5 and !is_hi4 and !is_qad) return error.UnsupportedFormatVersion;
 
     if (is_v6) {
         if (std.mem.eql(u8, cfg.codebook, "gauss_lm") or std.mem.eql(u8, cfg.codebook, "gauss_lm_i8")) cfg.codebook = "u24_trellis";
@@ -5630,6 +5707,25 @@ pub fn resolveConfig(
         if (cfg.expert_protect_bpw) |v| {
             if (!(v >= 1.5 and v <= 8.0)) return error.InvalidConfig;
         }
+    } else if (is_qad) {
+        if (!(cfg.target_bpw >= 1.5 and cfg.target_bpw <= 8.0)) return error.InvalidConfig;
+        if (!cfg.qad) return error.QadRequiredForQadModel;
+        cfg.allow_short_calib = false;
+        if (!cfg.qad_steps_explicit and cfg.qad_steps == 200) cfg.qad_steps = 4;
+        if (!cfg.seq_len_explicit and cfg.seq_len == 2048) cfg.seq_len = 64;
+        if (!cfg.eval_seqs_explicit and cfg.eval_seqs == 8) cfg.eval_seqs = 1;
+        if (!cfg.target_bpw_explicit and cfg.target_bpw == 3.5) cfg.target_bpw = 2.75;
+        if (!cfg.qad_lr_cb_explicit and cfg.qad_lr_cb == 0.005) cfg.qad_lr_cb = 0.01;
+        if (cfg.qad_steps_explicit and cfg.qad_steps <= 0) return error.InvalidConfig;
+        if (cfg.qad_lr_scale) |lr| {
+            if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidConfig;
+        }
+        if (cfg.seed < 0) return error.InvalidConfig;
+        const calib_paths = cfg.calib orelse return error.QadCalibrationRequired;
+        if (calib_paths.len == 0) return error.QadCalibrationRequired;
+        for (calib_paths) |path| {
+            if (!hi4IsCorpusTextPath(path)) return error.QadCalibrationCorpusRequired;
+        }
     } else if (is_v5) {
         if (std.mem.eql(u8, cfg.codebook, "gauss_lm") or std.mem.eql(u8, cfg.codebook, "u24_trellis")) cfg.codebook = "gauss_lm_i8";
         if (!std.mem.eql(u8, cfg.codebook, "gauss_lm_i8")) return error.UnsupportedCodebook;
@@ -5640,7 +5736,6 @@ pub fn resolveConfig(
             return error.ConfigRequiresV62;
         }
     } else {
-        if (cfg.calib != null) return error.UnsupportedHi4Calibration;
         if (cfg.bits != null) return error.BitsNotAllowed;
         if (!std.mem.eql(u8, cfg.codebook, "u24_trellis")) return error.UnsupportedCodebook;
         if (!std.mem.eql(u8, cfg.v6_profile, "quality")) return error.InvalidProfile;
@@ -5655,6 +5750,11 @@ pub fn resolveConfig(
             return error.ConfigRequiresV62;
         }
         if (cfg.rot_in != 128 or cfg.rot_out != 1) return error.UnsupportedHi4Config;
+        const calib_paths = cfg.calib orelse return error.Hi4CalibrationRequired;
+        if (calib_paths.len == 0) return error.Hi4CalibrationRequired;
+        for (calib_paths) |path| {
+            if (!hi4IsCorpusTextPath(path)) return error.Hi4CalibrationCorpusRequired;
+        }
     }
     if (!(cfg.rot_in == 128 or cfg.rot_in == 256 or cfg.rot_in == 512)) return error.InvalidConfig;
     if (!(cfg.rot_out == 1 or cfg.rot_out == 128)) return error.InvalidConfig;
@@ -5758,7 +5858,7 @@ pub fn resolveConfig(
     var info_owned = true;
     errdefer if (info_owned) info.deinit();
 
-    if (calibrated) {
+    if (calibrated and !is_qad) {
         const is_moe = info.is_moe or facts.fused_expert_tensors > 0;
         const calib_tokens = std.math.mul(i64, cfg.calib_seqs, cfg.seq_len) catch return error.InvalidConfig;
         const qad_active = cfg.qad and cfg.qad_steps > 0;
@@ -5819,7 +5919,10 @@ pub fn planRun(
     var bits_list = std.ArrayList(i64).empty;
     defer bits_list.deinit(allocator);
     const is_v6 = std.mem.eql(u8, cfg.format_version, "6.2") or std.mem.eql(u8, cfg.format_version, "6.3");
-    if (is_v6) {
+    const is_qad = std.mem.eql(u8, cfg.format_version, "qad");
+    if (is_qad) {
+        // Full-model QAD refines an already quantized HI2 v6 checkpoint.
+    } else if (is_v6) {
         const plan = try selectV6CodePlan(cfg.v6_profile, cfg.target_bpw);
         var ids = [_]u8{ plan.low_id, plan.high_id };
         if (ids[0] > ids[1]) std.mem.swap(u8, &ids[0], &ids[1]);
@@ -6489,19 +6592,254 @@ fn quantEncodeTensor(
     return stats;
 }
 
-fn hi4ExportOptionsForConfig(cfg: *const RunConfig) hi4.ExportOptions {
+const Hi4LayerHessianStat = struct {
+    name: []const u8,
+    samples: usize,
+    cols: usize,
+    trace: f64,
+    mean_diag: f64,
+    frobenius: f64,
+};
+
+fn hi4PathEndsWith(path: []const u8, suffix: []const u8) bool {
+    if (path.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(path[path.len - suffix.len ..], suffix);
+}
+
+fn hi4IsCorpusTextPath(path: []const u8) bool {
+    return hi4PathEndsWith(path, ".txt") or
+        hi4PathEndsWith(path, ".jsonl") or
+        hi4PathEndsWith(path, ".json");
+}
+
+const Hi4PipelineCalibration = struct {
+    allocator: std.mem.Allocator,
+    corpus_hash: [64]u8,
+    token_count: usize = 0,
+    calibration_windows: usize = 0,
+
+    pub fn deinit(self: *Hi4PipelineCalibration) void {
+        self.* = undefined;
+    }
+};
+
+fn loadHi4PipelineCalibration(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const RunConfig,
+    collector: *lfm3_feed.ActivationCollector,
+) !Hi4PipelineCalibration {
+    const paths = cfg.calib orelse return error.Hi4CalibrationRequired;
+    if (paths.len == 0) return error.Hi4CalibrationRequired;
+    for (paths) |path| {
+        if (!hi4IsCorpusTextPath(path)) return error.Hi4CalibrationCorpusRequired;
+    }
+    if (cfg.calib_seqs <= 0 or cfg.seq_len <= 0) return error.InvalidConfig;
+    const n_seq = std.math.cast(usize, cfg.calib_seqs) orelse return error.InvalidConfig;
+    const seq_len = std.math.cast(usize, cfg.seq_len) orelse return error.InvalidConfig;
+    const max_tokens = std.math.mul(usize, n_seq, seq_len) catch return error.InvalidConfig;
+
+    var model = try lfm3_feed.loadCheckpointDir(allocator, io, cfg.src);
+    defer model.deinit();
+    var corpus = try lfm3_feed.tokenizeCorpusFiles(
+        allocator,
+        io,
+        model.tokenizer_path,
+        paths,
+        max_tokens,
+    );
+    defer corpus.deinit();
+    if (corpus.tokens.len == 0) return error.EmptyCalibrationCorpus;
+    if (corpus.tokens.len < max_tokens and !cfg.allow_short_calib) {
+        return error.CalibrationCorpusTooShort;
+    }
+    const windows = (corpus.tokens.len + seq_len - 1) / seq_len;
+    try model.runCalibration(collector, corpus.tokens, seq_len);
+    try collector.validate();
+    return .{
+        .allocator = allocator,
+        .corpus_hash = corpus.hash,
+        .token_count = corpus.tokens.len,
+        .calibration_windows = windows,
+    };
+}
+
+const Hi4PipelineCalibratedLayer = struct {
+    tensor: hi4.Hi4Tensor,
+    stat: Hi4LayerHessianStat,
+};
+
+fn quantizeHi4CalibratedLayer(
+    allocator: std.mem.Allocator,
+    tensor_allocator: std.mem.Allocator,
+    name: []const u8,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    collector: *const lfm3_feed.ActivationCollector,
+    do_qad: bool,
+    act_order: bool,
+    damp: f64,
+) !Hi4PipelineCalibratedLayer {
+    const summary = try collector.summary(name);
+    if (summary.cols != cols) return error.Hi4ActivationWidthMismatch;
+    const mean = try collector.meanHessianAlloc(allocator, name);
+    defer allocator.free(mean);
+    const trace = summary.trace;
+    const frob_sq = summary.frobenius * summary.frobenius;
+    if (!std.math.isFinite(trace) or !std.math.isFinite(frob_sq)) {
+        return error.InvalidCalibrationHessian;
+    }
+    const h_rot = try hi4_calib.rotateHessianF64(
+        allocator,
+        mean,
+        cols,
+        hi4.HI4_SEED_COL,
+        0,
+    );
+    defer allocator.free(h_rot);
+
+    const act = try collector.sample(name);
+    if (act.cols != cols) return error.Hi4ActivationWidthMismatch;
+    var act_q = try hi4_act_qad.quantizeActivationsHi4(
+        allocator,
+        act.data,
+        act.rows,
+        cols,
+        hi4.HI4_GROUP,
+        true,
+    );
+    defer act_q.deinit();
+
+    const qopts = hi4_calib.QuantizeOptions{
+        .group = hi4.HI4_GROUP,
+        .gptq = true,
+        .lwc = true,
+        .qad = do_qad,
+        .qad_refine_scales = do_qad,
+        .damp = damp,
+        .col_seed = hi4.HI4_SEED_COL,
+        .col_off = 0,
+        .act_order = act_order,
+        .escape_rows = 0,
+        .escape_cols = 0,
+    };
+    var tensor = try hi4_calib.quantizeMatrixWithHessian(
+        tensor_allocator,
+        data,
+        rows,
+        cols,
+        h_rot,
+        qopts,
+    );
+    errdefer tensor.deinit(tensor_allocator);
+    return .{
+        .tensor = tensor,
+        .stat = .{
+            .name = name,
+            .samples = summary.samples,
+            .cols = cols,
+            .trace = trace,
+            .mean_diag = summary.mean_diag,
+            .frobenius = summary.frobenius,
+        },
+    };
+}
+
+fn hi4ExportOptionsForConfig(
+    cfg: *const RunConfig,
+    corpus_hash: []const u8,
+) hi4_act_qad.ExportOptions {
     return .{
         .group = hi4.HI4_GROUP,
         .gptq = true,
         .qad = cfg.qad,
-        .act_order = true,
+        .act_order = cfg.act_order,
         .escape_rows_frac = 0.0,
         .escape_cols_frac = 0.0,
         .activation_qad = true,
-        .calibrated = false,
-        .damp = 0.01,
+        .activation_bits = .int4,
+        .activation_symmetric = false,
+        .calibrated = true,
+        .corpus_hash = corpus_hash,
+        .damp = cfg.damp,
         .verify = cfg.verify,
     };
+}
+
+fn hi4ActQadFields(
+    allocator: std.mem.Allocator,
+    fields: []const hi4.TensorField,
+) ![]hi4_act_qad.TensorField {
+    const out = try allocator.alloc(hi4_act_qad.TensorField, fields.len);
+    errdefer allocator.free(out);
+    for (fields, 0..) |field, i| {
+        const dtype = hi4_act_qad.FieldDType.fromSafetensorsName(
+            field.dtype.safetensorsName(),
+        ) catch return error.UnsupportedFieldDType;
+        out[i] = .{
+            .name = field.name,
+            .dtype = dtype,
+            .shape = field.shape,
+            .data = field.data,
+        };
+    }
+    return out;
+}
+
+fn hi4BoolText(value: bool) []const u8 {
+    return if (value) "true" else "false";
+}
+
+fn hi4SafetensorsMetadata(
+    corpus_hash: []const u8,
+    group_str: []const u8,
+    calibrated: bool,
+    gptq: bool,
+    act_order: bool,
+    qad: bool,
+    activation_qad: bool,
+) [9]hi4_act_qad.SafetensorsMetadataEntry {
+    return .{
+        .{ .key = "format", .value = "pt" },
+        .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
+        .{ .key = "calibrated", .value = hi4BoolText(calibrated) },
+        .{ .key = "gptq", .value = hi4BoolText(gptq) },
+        .{ .key = "act_order", .value = hi4BoolText(act_order) },
+        .{ .key = "qad", .value = hi4BoolText(qad) },
+        .{ .key = "activation_qad", .value = hi4BoolText(activation_qad) },
+        .{ .key = "corpus_hash", .value = corpus_hash },
+        .{ .key = "group_size", .value = group_str },
+    };
+}
+
+fn hi4HessianStatsJson(
+    allocator: std.mem.Allocator,
+    stats: []const Hi4LayerHessianStat,
+) !JsonValue {
+    const arr = try allocator.alloc(JsonValue, stats.len);
+    var built: usize = 0;
+    errdefer {
+        for (arr[0..built]) |*item| item.deinit(allocator);
+        allocator.free(arr);
+    }
+    for (stats) |stat| {
+        var obj = JsonObject.empty;
+        errdefer {
+            var tmp = JsonValue{ .object = obj };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPutString(allocator, &obj, "name", stat.name);
+        try jsonObjectPut(allocator, &obj, "samples", .{ .integer = @intCast(stat.samples) });
+        try jsonObjectPut(allocator, &obj, "cols", .{ .integer = @intCast(stat.cols) });
+        try jsonObjectPut(allocator, &obj, "trace", .{ .float = stat.trace });
+        try jsonObjectPut(allocator, &obj, "mean_diag", .{ .float = stat.mean_diag });
+        try jsonObjectPut(allocator, &obj, "frobenius", .{ .float = stat.frobenius });
+        try jsonObjectPut(allocator, &obj, "damped_cholesky", .{ .boolean = true });
+        arr[built] = .{ .object = obj };
+        built += 1;
+    }
+    return .{ .array = arr };
 }
 
 fn quantizeRunBackendHi4(
@@ -6517,7 +6855,9 @@ fn quantizeRunBackendHi4(
     const oa = out_arena.allocator();
     var all_fields = std.ArrayList(hi4.TensorField).empty;
     defer all_fields.deinit(oa);
-    var sqnr_samples = std.ArrayList(hi4.SqnrSample).empty;
+    var hessian_stats = std.ArrayList(Hi4LayerHessianStat).empty;
+    defer hessian_stats.deinit(oa);
+    var sqnr_samples = std.ArrayList(hi4_act_qad.SqnrSample).empty;
     defer sqnr_samples.deinit(allocator);
 
     var cp = try Checkpoint.open(allocator, io, cfg.src);
@@ -6546,7 +6886,21 @@ fn quantizeRunBackendHi4(
         }
     }.lt);
 
-    const export_opts = hi4ExportOptionsForConfig(cfg);
+    var collector = lfm3_feed.ActivationCollector.init(allocator);
+    defer collector.deinit();
+    for (names) |name| {
+        const shard = cp.weight_map.get(name) orelse continue;
+        const sf = try cp.getHandle(shard);
+        const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+        if (!isEligibleHi4(name, meta.shape, meta.dtype.isModelFloatEligible(), inc_ptr, &exclude_re)) continue;
+        if (meta.shape.len < 2) return error.InvalidTensorShape;
+        try collector.expectLayer(name, meta.shape[1]);
+    }
+    var calib = try loadHi4PipelineCalibration(allocator, io, cfg, &collector);
+    defer calib.deinit();
+
+    const export_opts = hi4ExportOptionsForConfig(cfg, calib.corpus_hash[0..]);
+    const act_order_applied = cfg.act_order and export_opts.gptq and export_opts.calibrated;
     var quantized_layers: usize = 0;
     var copied_tensors: usize = 0;
     var weights: u64 = 0;
@@ -6584,17 +6938,24 @@ fn quantizeRunBackendHi4(
         const data = try raw_tensor.toF32Alloc(allocator);
         defer allocator.free(data);
 
-        const qopts = try hi4.quantizeOptionsForExport(export_opts, false, rows, cols);
-        const tensor = try hi4.quantizeMatrixHi4(
+        const layer = try quantizeHi4CalibratedLayer(
+            allocator,
             oa,
-            try hi4.F32View.init(data, rows, cols),
-            null,
-            qopts,
+            name,
+            data,
+            rows,
+            cols,
+            &collector,
+            cfg.qad,
+            cfg.act_order,
+            cfg.damp,
         );
+        const tensor = layer.tensor;
+        try hessian_stats.append(oa, layer.stat);
         if (sqnr_samples.items.len < 4) {
             const decoded = try hi4.dequantizeHi4Unrotated(allocator, &tensor, true);
             defer allocator.free(decoded);
-            const db = try hi4.sqnrDb(data, decoded);
+            const db = try hi4_act_qad.sqnrDb(data, decoded);
             if (std.math.isFinite(db)) {
                 try sqnr_samples.append(allocator, .{
                     .name = name,
@@ -6613,8 +6974,8 @@ fn quantizeRunBackendHi4(
         if (progress) |p| {
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "quantized {s} [{d},{d}] (hi4, group={d})",
-                .{ name, rows, cols, qopts.group },
+                "quantized {s} [{d},{d}] (hi4 calibrated, group={d})",
+                .{ name, rows, cols, hi4.HI4_GROUP },
             );
             defer allocator.free(msg);
             p.log(allocator, msg);
@@ -6623,10 +6984,18 @@ fn quantizeRunBackendHi4(
     if (quantized_layers == 0) return error.NoEligibleWeights;
 
     const actual_bpw = hi4.actualBpw(qbytes, weights);
-    const metadata = [_]hi4.SafetensorsMetadataEntry{
-        .{ .key = "format", .value = "pt" },
-        .{ .key = "hi4_version", .value = hi4.HI4_VERSION },
-    };
+    const act_fields = try hi4ActQadFields(oa, all_fields.items);
+    var group_buf: [32]u8 = undefined;
+    const group_str = try std.fmt.bufPrint(&group_buf, "{d}", .{hi4.HI4_GROUP});
+    const metadata = hi4SafetensorsMetadata(
+        calib.corpus_hash[0..],
+        group_str,
+        export_opts.calibrated,
+        export_opts.gptq,
+        act_order_applied,
+        export_opts.qad,
+        export_opts.activation_qad,
+    );
     const dst = cfg.dst;
     const shard_budget: usize = if (cfg.shard_bytes) |sb| sb else blk: {
         const mb = std.math.cast(usize, cfg.max_shard_mb) orelse return error.InvalidConfig;
@@ -6645,11 +7014,11 @@ fn quantizeRunBackendHi4(
     if (use_sharded) {
         try std.Io.Dir.cwd().createDirPath(io, dst);
         shard_count = blk: {
-            var plan = try hi4.writeTensorFieldsSafetensorsSharded(
+            var plan = try hi4_act_qad.writeTensorFieldsSafetensorsSharded(
                 allocator,
                 io,
                 dst,
-                all_fields.items,
+                act_fields,
                 &metadata,
                 shard_budget,
             );
@@ -6659,10 +7028,17 @@ fn quantizeRunBackendHi4(
     } else {
         const st_path = try pathJoin(allocator, dst, "model.safetensors");
         defer allocator.free(st_path);
-        try hi4.writeTensorFieldsSafetensors(allocator, io, st_path, all_fields.items, &metadata);
+        try hi4_act_qad.writeTensorFieldsSafetensors(
+            allocator,
+            io,
+            st_path,
+            act_fields,
+            &metadata,
+        );
     }
 
-    const qcfg = try hi4.buildQuantizationConfig(export_opts, actual_bpw);
+    var qcfg = try hi4_act_qad.buildQuantizationConfig(export_opts, actual_bpw);
+    defer qcfg.deinit(allocator);
     const src_cfg_path = try pathJoin(allocator, cfg.src, "config.json");
     defer allocator.free(src_cfg_path);
     var src_cfg_bytes: []u8 = undefined;
@@ -6672,16 +7048,39 @@ fn quantizeRunBackendHi4(
         src_cfg_bytes = try allocator.dupe(u8, "{}");
     }
     defer allocator.free(src_cfg_bytes);
-    const merged_cfg = try hi4.applyQuantizationConfigToConfigJson(allocator, src_cfg_bytes, qcfg);
+    const merged_cfg_base = try hi4_act_qad.applyQuantizationConfigToConfigJson(
+        allocator,
+        src_cfg_bytes,
+        qcfg,
+    );
+    defer allocator.free(merged_cfg_base);
+    var merged_cfg_val = try parseJson(allocator, merged_cfg_base);
+    defer merged_cfg_val.deinit(allocator);
+    if (merged_cfg_val != .object) return error.InvalidConfigJson;
+    const qc_ptr = merged_cfg_val.object.getPtr("quantization_config") orelse
+        return error.InvalidConfigJson;
+    if (qc_ptr.* != .object) return error.InvalidConfigJson;
+    try jsonObjectPut(allocator, &qc_ptr.object, "act_order", .{ .boolean = act_order_applied });
+    try jsonObjectPut(
+        allocator,
+        &qc_ptr.object,
+        "hessian_stats",
+        try hi4HessianStatsJson(allocator, hessian_stats.items),
+    );
+    const merged_cfg = try jsonToPrettyAlloc(allocator, &merged_cfg_val);
     defer allocator.free(merged_cfg);
     const out_cfg_path = try pathJoin(allocator, dst, "config.json");
     defer allocator.free(out_cfg_path);
     try atomicWriteFile(io, out_cfg_path, merged_cfg);
 
     const elapsed_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - start_ns)) / 1_000_000_000.0;
-    const samples: ?[]const hi4.SqnrSample = if (sqnr_samples.items.len > 0) sqnr_samples.items else null;
-    var hi4_report = try hi4.buildExportReport(
+    const samples: ?[]const hi4_act_qad.SqnrSample = if (sqnr_samples.items.len > 0)
+        sqnr_samples.items
+    else
+        null;
+    var hi4_report = try hi4_act_qad.buildExportReportWithOptions(
         allocator,
+        export_opts,
         quantized_layers,
         copied_tensors,
         weights,
@@ -6690,27 +7089,706 @@ fn quantizeRunBackendHi4(
         samples,
     );
     defer hi4_report.deinit(allocator);
-    const report_json = try hi4.exportReportToJson(allocator, hi4_report);
-    defer allocator.free(report_json);
-    const report_path = try pathJoin(allocator, dst, hi4.HI4_REPORT_FILENAME);
-    defer allocator.free(report_path);
-    try atomicWriteFile(io, report_path, report_json);
-
-    var report_val = try parseJson(allocator, report_json);
+    const report_base = try hi4_act_qad.exportReportToJson(allocator, hi4_report);
+    defer allocator.free(report_base);
+    var report_val = try parseJson(allocator, report_base);
     errdefer report_val.deinit(allocator);
     if (report_val != .object) return error.InvalidBackendReport;
+    try jsonObjectPut(allocator, &report_val.object, "act_order", .{ .boolean = act_order_applied });
+    try jsonObjectPut(
+        allocator,
+        &report_val.object,
+        "hessian_stats",
+        try hi4HessianStatsJson(allocator, hessian_stats.items),
+    );
     try jsonObjectPut(allocator, &report_val.object, "actual_quant_bpw", .{ .float = actual_bpw });
     try jsonObjectPutString(allocator, &report_val.object, "format_version", FORMAT_VERSION_HI4);
+    const report_json = try jsonToPrettyAlloc(allocator, &report_val);
+    defer allocator.free(report_json);
+    const report_path = try pathJoin(allocator, dst, hi4_act_qad.HI4_REPORT_FILENAME);
+    defer allocator.free(report_path);
+    try atomicWriteFile(io, report_path, report_json);
     if (progress) |p| {
         const msg = try std.fmt.allocPrint(
             allocator,
-            "wrote {d} hi4 quantized tensors ({d} copied, {d} shards, {d:.3} bpw)",
+            "wrote {d} hi4 quantized tensors ({d} copied, {d} shards, {d:.3} bpw, calibrated)",
             .{ quantized_layers, copied_tensors, shard_count, actual_bpw },
         );
         defer allocator.free(msg);
         p.log(allocator, msg);
     }
     return report_val;
+}
+
+pub const QadModelOptions = struct {
+    src: []const u8,
+    dst: []const u8,
+    calib: []const []const u8,
+    steps: usize = 4,
+    seq_len: usize = 64,
+    eval_seqs: usize = 1,
+    target_bpw: f64 = 2.75,
+    lr_scale: ?f64 = null,
+    lr_cb: f64 = 0.01,
+    seed: u64 = 0,
+    bootstrap_samples: usize = qad_eval.DEFAULT_BOOTSTRAP_SAMPLES,
+    bootstrap_block_tokens: usize = qad_eval.DEFAULT_BOOTSTRAP_BLOCK_TOKENS,
+    bootstrap_seed: u64 = qad_eval.DEFAULT_BOOTSTRAP_SEED,
+    report_path: ?[]const u8 = null,
+};
+
+fn qadDeleteFile(io: std.Io, path: []const u8) void {
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+}
+
+fn qadCreateFileForWrite(io: std.Io, path: []const u8) !std.Io.File {
+    if (std.fs.path.isAbsolute(path)) {
+        return try std.Io.Dir.createFileAbsolute(io, path, .{ .read = true });
+    }
+    return try std.Io.Dir.cwd().createFile(io, path, .{ .read = true });
+}
+
+fn qadSortedWeightNames(allocator: std.mem.Allocator, cp: *Checkpoint) ![][]const u8 {
+    const names = try allocator.alloc([]const u8, cp.weight_map.count());
+    errdefer allocator.free(names);
+    var i: usize = 0;
+    var it = cp.weight_map.keyIterator();
+    while (it.next()) |k| {
+        names[i] = k.*;
+        i += 1;
+    }
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return names;
+}
+
+fn qadProjectionPrefixes(
+    arena_alloc: std.mem.Allocator,
+    cfg: qad_model.Lfm3ModelConfig,
+    expected_layers: usize,
+) ![]const []const u8 {
+    var list = std.ArrayList([]const u8).empty;
+    for (0..cfg.num_layers) |li| {
+        const kind = cfg.layer_kinds[li];
+        if (kind == .conv) {
+            try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.conv.in_proj", .{li}));
+            try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.conv.out_proj", .{li}));
+        } else {
+            const suffixes = [_][]const u8{
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.gate_proj",
+                "self_attn.o_proj",
+            };
+            for (suffixes) |suffix| {
+                try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.{s}", .{ li, suffix }));
+            }
+        }
+        try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.feed_forward.w1", .{li}));
+        try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.feed_forward.w3", .{li}));
+        try list.append(arena_alloc, try std.fmt.allocPrint(arena_alloc, "model.layers.{d}.feed_forward.w2", .{li}));
+    }
+    if (list.items.len != expected_layers) return error.ProjectionLayerCountMismatch;
+    return try list.toOwnedSlice(arena_alloc);
+}
+
+fn qadCollectBitstreamWords(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    checkpoint_dir: []const u8,
+    out: *std.ArrayList(u32),
+) !void {
+    var cp = try Checkpoint.open(allocator, io, checkpoint_dir);
+    defer cp.deinit();
+    const names = try qadSortedWeightNames(allocator, &cp);
+    defer allocator.free(names);
+    for (names) |name| {
+        if (!std.mem.endsWith(u8, name, ".hi2v6_codes")) continue;
+        const shard = cp.weight_map.get(name) orelse continue;
+        const sf = try cp.getHandle(shard);
+        const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+        if (meta.dtype != .i32 and meta.dtype != .u32) return error.InvalidHi2V6Codes;
+        const header_len = std.mem.readInt(u64, sf.bytes[0..8], .little);
+        const data_base = 8 + @as(usize, @intCast(header_len));
+        const start = data_base + meta.data_start;
+        const end = data_base + meta.data_end;
+        if (end > sf.bytes.len or start > end or (end - start) % 4 != 0) return error.InvalidSafetensors;
+        var off = start;
+        while (off < end) : (off += 4) {
+            try out.append(allocator, std.mem.readInt(u32, sf.bytes[off..][0..4], .little));
+        }
+    }
+}
+
+const QadExportStats = struct {
+    actual_quant_bpw: f64,
+    weights: u64,
+    quant_bytes: u64,
+};
+
+fn qadWriteExportedModel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    proj_names: []const []const u8,
+    exported: *const qad_run.ModelExport,
+) !QadExportStats {
+    var cp = try Checkpoint.open(allocator, io, src_dir);
+    defer cp.deinit();
+    const names = try qadSortedWeightNames(allocator, &cp);
+    defer allocator.free(names);
+    var pmap = std.StringHashMap(usize).init(allocator);
+    defer pmap.deinit();
+    for (proj_names, 0..) |prefix, idx| {
+        if (idx >= exported.layers.len) return error.ProjectionLayerCountMismatch;
+        try pmap.put(prefix, idx);
+    }
+    var fields = std.ArrayList(sw.Field).empty;
+    defer fields.deinit(allocator);
+    var quant_bytes: u64 = 0;
+    for (names) |name| {
+        const shard = cp.weight_map.get(name) orelse continue;
+        const sf = try cp.getHandle(shard);
+        const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+        const header_len = std.mem.readInt(u64, sf.bytes[0..8], .little);
+        const data_base = 8 + @as(usize, @intCast(header_len));
+        const start = data_base + meta.data_start;
+        const end = data_base + meta.data_end;
+        if (end > sf.bytes.len or start > end) return error.InvalidSafetensors;
+        if (std.mem.endsWith(u8, name, ".hi2v6_codes") or
+            std.mem.endsWith(u8, name, ".hi2v6_tile_code_id") or
+            std.mem.endsWith(u8, name, ".hi2v6_row_scale"))
+        {
+            quant_bytes += @intCast(end - start);
+        }
+        const row_scale_suffix = ".hi2v6_row_scale";
+        if (std.mem.endsWith(u8, name, row_scale_suffix)) {
+            const prefix = name[0 .. name.len - row_scale_suffix.len];
+            const idx = pmap.get(prefix) orelse return error.UnexpectedRowScaleTensor;
+            const layer = exported.layers[idx];
+            if (meta.dtype != .f32) return error.InvalidHi2V6RowScale;
+            if (meta.shape.len != 1 or meta.shape[0] != layer.rows) return error.InvalidHi2V6RowScale;
+            if (layer.effective_row_scale.len != layer.rows) return error.InvalidLayerShape;
+            try fields.append(allocator, .{
+                .name = name,
+                .dtype = "F32",
+                .shape = meta.shape,
+                .data = std.mem.sliceAsBytes(layer.effective_row_scale),
+            });
+        } else {
+            const dtype_name = if (meta.dtype == .u32 and std.mem.endsWith(u8, name, ".hi2v6_codes"))
+                "I32"
+            else
+                meta.dtype.name();
+            try fields.append(allocator, .{
+                .name = name,
+                .dtype = dtype_name,
+                .shape = meta.shape,
+                .data = sf.bytes[start..end],
+            });
+        }
+    }
+    const out_st = try pathJoin(allocator, dst_dir, "model.safetensors");
+    defer allocator.free(out_st);
+    try sw.write(allocator, io, out_st, fields.items);
+    var weights: u64 = 0;
+    for (exported.layers) |layer| {
+        const n = std.math.mul(u64, @intCast(layer.rows), @intCast(layer.cols)) catch return error.ShapeOverflow;
+        weights += n;
+    }
+    const actual_bpw: f64 = if (weights > 0)
+        @as(f64, @floatFromInt(quant_bytes)) * 8.0 / @as(f64, @floatFromInt(weights))
+    else
+        0.0;
+    return .{ .actual_quant_bpw = actual_bpw, .weights = weights, .quant_bytes = quant_bytes };
+}
+
+fn qadWriteManifest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dst_dir: []const u8,
+    proj_names: []const []const u8,
+    exported: *const qad_run.ModelExport,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fields = std.ArrayList(sw.Field).empty;
+    defer fields.deinit(allocator);
+    for (proj_names, 0..) |prefix, idx| {
+        if (idx >= exported.layers.len) return error.ProjectionLayerCountMismatch;
+        const layer = exported.layers[idx];
+        if (layer.lut) |lut| {
+            const shape = try a.alloc(usize, 1);
+            shape[0] = lut.len;
+            try fields.append(allocator, .{
+                .name = try std.fmt.allocPrint(a, "{s}.hi2v6_qad_lut", .{prefix}),
+                .dtype = "F32",
+                .shape = shape,
+                .data = std.mem.sliceAsBytes(lut),
+            });
+        }
+        const shape = try a.alloc(usize, 1);
+        shape[0] = layer.scale_mult.len;
+        try fields.append(allocator, .{
+            .name = try std.fmt.allocPrint(a, "{s}.hi2v6_qad_scale_mult", .{prefix}),
+            .dtype = "F32",
+            .shape = shape,
+            .data = std.mem.sliceAsBytes(layer.scale_mult),
+        });
+    }
+    if (fields.items.len == 0) return false;
+    const manifest_path = try pathJoin(allocator, dst_dir, "qad_manifest.safetensors");
+    defer allocator.free(manifest_path);
+    try sw.write(allocator, io, manifest_path, fields.items);
+    return true;
+}
+
+fn qadWriteUpdatedConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    steps: usize,
+    seq_len: usize,
+    calibration_tokens: usize,
+) !void {
+    const src_cfg_path = try pathJoin(allocator, src_dir, "config.json");
+    defer allocator.free(src_cfg_path);
+    var cfg_val = try readJsonFile(allocator, io, src_cfg_path, 4 * 1024 * 1024);
+    defer cfg_val.deinit(allocator);
+    if (cfg_val != .object) return error.InvalidModelConfig;
+    if (cfg_val.object.getPtr("quantization_config")) |q| {
+        if (q.* != .object) return error.InvalidModelConfig;
+    } else {
+        var qobj = JsonObject.empty;
+        errdefer {
+            var tmp = JsonValue{ .object = qobj };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPut(allocator, &cfg_val.object, "quantization_config", .{ .object = qobj });
+        qobj = JsonObject.empty;
+    }
+    const qcfg = cfg_val.object.getPtr("quantization_config").?;
+    try jsonObjectPut(allocator, &qcfg.object, "qad", .{ .boolean = true });
+    try jsonObjectPut(allocator, &qcfg.object, "qad_model", .{ .boolean = true });
+    try jsonObjectPut(allocator, &qcfg.object, "qad_steps", .{ .integer = @intCast(steps) });
+    try jsonObjectPut(allocator, &qcfg.object, "qad_seq_len", .{ .integer = @intCast(seq_len) });
+    try jsonObjectPut(allocator, &qcfg.object, "qad_calibration_tokens", .{ .integer = @intCast(calibration_tokens) });
+    try jsonObjectPutString(allocator, &qcfg.object, "qad_report", "qad_report.json");
+    try jsonObjectPutString(allocator, &qcfg.object, "qad_gate_report", "qad_gate.json");
+    const out_cfg_path = try pathJoin(allocator, dst_dir, "config.json");
+    defer allocator.free(out_cfg_path);
+    try atomicWriteJson(allocator, io, out_cfg_path, &cfg_val);
+}
+
+fn qadCopyTokenizer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+) !void {
+    const src_tok = try pathJoin(allocator, src_dir, "tokenizer.json");
+    defer allocator.free(src_tok);
+    if (!try pathIsFile(io, allocator, src_tok)) return error.MissingLfm3Tokenizer;
+    const bytes = try readFileAlloc(io, allocator, src_tok, 512 * 1024 * 1024);
+    defer allocator.free(bytes);
+    const dst_tok = try pathJoin(allocator, dst_dir, "tokenizer.json");
+    defer allocator.free(dst_tok);
+    try atomicWriteFile(io, dst_tok, bytes);
+}
+
+fn qadComputeLogSoftmaxRows(logits: []const f32, logp_out: []f32, rows: usize, vocab: usize) !void {
+    if (logits.len != rows * vocab or logp_out.len != rows * vocab) return error.InvalidCalibrationShape;
+    for (0..rows) |r| {
+        const row = logits[r * vocab ..][0..vocab];
+        const out_row = logp_out[r * vocab ..][0..vocab];
+        var max_v: f32 = row[0];
+        if (!std.math.isFinite(max_v)) return error.NonFiniteLogits;
+        for (row[1..]) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+            if (v > max_v) max_v = v;
+        }
+        const max_f: f64 = @floatCast(max_v);
+        var sum: f64 = 0.0;
+        for (row) |v| sum += @exp(@as(f64, @floatCast(v)) - max_f);
+        if (!(sum > 0.0) or !std.math.isFinite(sum)) return error.NonFiniteLogits;
+        const lse = max_f + @log(sum);
+        for (row, 0..) |v, c| {
+            out_row[c] = @floatCast(@as(f64, @floatCast(v)) - lse);
+        }
+    }
+}
+
+pub fn runQadModel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: *const QadModelOptions,
+    progress: ?*Progress,
+) !JsonValue {
+    if (opts.calib.len == 0) return error.QadCalibrationRequired;
+    if (opts.steps == 0) return error.QadStepsRequired;
+    if (opts.seq_len < 2) return error.InvalidQadSeqLen;
+    if (opts.eval_seqs == 0) return error.InvalidQadEvalSeqs;
+    if (!std.math.isFinite(opts.target_bpw) or opts.target_bpw < 1.5 or opts.target_bpw > 8.0) {
+        return error.InvalidConfig;
+    }
+    if (!std.math.isFinite(opts.lr_cb) or opts.lr_cb < 0.0) return error.InvalidConfig;
+    if (opts.lr_scale) |lr| {
+        if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidConfig;
+    }
+    if (opts.bootstrap_samples == 0) return error.InvalidBootstrapOptions;
+    for (opts.calib) |path| {
+        if (!hi4IsCorpusTextPath(path)) return error.QadCalibrationCorpusRequired;
+        if (!try pathIsFile(io, allocator, path)) return error.CalibrationFileNotFound;
+    }
+
+    var lfm = try qad_model.load(allocator, io, opts.src);
+    defer lfm.deinit();
+    if (lfm.kind != .hi2_v6) return error.NotQuantizedHi2V6Checkpoint;
+    const vocab = lfm.cfg.vocab_size;
+    if (vocab == 0) return error.InvalidModelConfig;
+    const expected_projs = blk: {
+        var n: usize = 0;
+        for (lfm.cfg.layer_kinds) |k| n += if (k == .conv) 5 else 8;
+        break :blk n;
+    };
+    if (lfm.model().layers.len != expected_projs) return error.LayerCountMismatch;
+
+    const tok_path = try pathJoin(allocator, opts.src, "tokenizer.json");
+    defer allocator.free(tok_path);
+    if (!try pathIsFile(io, allocator, tok_path)) return error.MissingLfm3Tokenizer;
+    var corpus = try lfm3_feed.tokenizeCorpusFiles(allocator, io, tok_path, opts.calib, 0);
+    defer corpus.deinit();
+
+    const min_tokens = qad_run.QAD_MIN_CALIB_TOKENS_DENSE;
+    if (corpus.tokens.len < min_tokens) return error.InsufficientCalibrationTokens;
+    const window_count = corpus.tokens.len / opts.seq_len;
+    if (window_count == 0) return error.InsufficientCalibrationTokens;
+    const total_window_tokens = std.math.mul(usize, window_count, opts.seq_len) catch return error.InsufficientCalibrationTokens;
+    if (total_window_tokens < min_tokens) return error.InsufficientCalibrationTokens;
+    const eval_windows = @min(opts.eval_seqs, window_count);
+    if (eval_windows == 0) return error.InsufficientCalibrationTokens;
+    const eval_start = window_count - eval_windows;
+    const eval_rows_per_window = opts.seq_len - 1;
+    const eval_rows = std.math.mul(usize, eval_windows, eval_rows_per_window) catch return error.InvalidCalibrationShape;
+    const eval_logit_count = std.math.mul(usize, eval_rows, vocab) catch return error.InvalidCalibrationShape;
+
+    try std.Io.Dir.cwd().createDirPath(io, opts.dst);
+    const logp_path = try pathJoin(allocator, opts.dst, ".qad_teacher_logp.tmp");
+    defer allocator.free(logp_path);
+    qadDeleteFile(io, logp_path);
+    const logp_count = std.math.mul(usize, total_window_tokens, vocab) catch return error.InvalidCalibrationShape;
+    const logp_bytes = std.math.mul(usize, logp_count, @sizeOf(f32)) catch return error.InvalidCalibrationShape;
+    const logp_file = try qadCreateFileForWrite(io, logp_path);
+    defer logp_file.close(io);
+    defer qadDeleteFile(io, logp_path);
+    try logp_file.setLength(io, @intCast(logp_bytes));
+    const mapped = try std.posix.mmap(
+        null,
+        logp_bytes,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        logp_file.handle,
+        0,
+    );
+    defer std.posix.munmap(mapped);
+    const teacher_logp: []f32 = @as([*]f32, @ptrCast(@alignCast(mapped.ptr)))[0..logp_count];
+
+    var selected = try allocator.alloc(bool, window_count);
+    defer allocator.free(selected);
+    @memset(selected, false);
+    for (0..opts.steps) |step_idx| {
+        const wi = qad_run.selectWindowIndex(step_idx, window_count, opts.seed);
+        selected[wi] = true;
+    }
+    var eval_sel = try allocator.alloc(bool, window_count);
+    defer allocator.free(eval_sel);
+    @memset(eval_sel, false);
+    for (eval_start..window_count) |wi| eval_sel[wi] = true;
+
+    const dense_logits = try allocator.alloc(f32, opts.seq_len * vocab);
+    defer allocator.free(dense_logits);
+    const qad_logits = try allocator.alloc(f32, opts.seq_len * vocab);
+    defer allocator.free(qad_logits);
+    const base_logits = try allocator.alloc(f32, eval_logit_count);
+    defer allocator.free(base_logits);
+    const off_logits = try allocator.alloc(f32, eval_logit_count);
+    defer allocator.free(off_logits);
+    const on_logits = try allocator.alloc(f32, eval_logit_count);
+    defer allocator.free(on_logits);
+    const targets = try allocator.alloc(u32, eval_rows);
+    defer allocator.free(targets);
+
+    var teacher_windows_computed: usize = 0;
+    var eval_windows_computed: usize = 0;
+    for (0..window_count) |wi| {
+        const need_dense = selected[wi] or eval_sel[wi];
+        if (!need_dense) continue;
+        const wtoks = corpus.tokens[wi * opts.seq_len ..][0..opts.seq_len];
+        try lfm.forwardDenseLogits(wtoks, dense_logits);
+        if (selected[wi]) {
+            const l_start = wi * opts.seq_len * vocab;
+            const l_len = opts.seq_len * vocab;
+            try qadComputeLogSoftmaxRows(dense_logits, teacher_logp[l_start..][0..l_len], opts.seq_len, vocab);
+            teacher_windows_computed += 1;
+        }
+        if (eval_sel[wi]) {
+            const eidx = wi - eval_start;
+            const row_base = eidx * eval_rows_per_window;
+            const copy_len = eval_rows_per_window * vocab;
+            @memcpy(base_logits[row_base * vocab ..][0..copy_len], dense_logits[0..copy_len]);
+            for (0..eval_rows_per_window) |r| targets[row_base + r] = wtoks[r + 1];
+            try lfm.forwardQadLogits(wtoks, qad_logits);
+            @memcpy(off_logits[row_base * vocab ..][0..copy_len], qad_logits[0..copy_len]);
+            eval_windows_computed += 1;
+        }
+    }
+    if (progress) |p| {
+        const msg = try std.fmt.allocPrint(allocator, "qad-model: tokenized {d} tokens, {d} windows (seq_len={d}), teacher windows={d}", .{ corpus.tokens.len, window_count, opts.seq_len, teacher_windows_computed });
+        defer allocator.free(msg);
+        p.log(allocator, msg);
+    }
+
+    const run_report_path = try pathJoin(allocator, opts.dst, "qad_run.json");
+    defer allocator.free(run_report_path);
+    const run_cfg = qad_run.RunConfig{
+        .target_bpw = opts.target_bpw,
+        .steps = opts.steps,
+        .lr_scale = opts.lr_scale,
+        .lr_cb = opts.lr_cb,
+        .seed = opts.seed,
+        .report_path = run_report_path,
+    };
+    const cal = qad_run.Calibration{
+        .tokens = corpus.tokens[0..total_window_tokens],
+        .teacher_logp = teacher_logp,
+        .vocab = vocab,
+        .seq_len = opts.seq_len,
+        .min_tokens = min_tokens,
+        .seed = 0,
+    };
+    var outcome = try qad_run.runQad(allocator, io, lfm.model(), lfm.engine(), cal, run_cfg, .{});
+    defer outcome.deinit();
+    if (!outcome.report.bitstream_preserved) return error.QadBitstreamNotPreserved;
+    if (outcome.report.completed_steps != opts.steps) return error.QadStepsIncomplete;
+    if (outcome.report.layer_count != expected_projs) return error.LayerCountMismatch;
+
+    for (0..eval_windows) |eidx| {
+        const wi = eval_start + eidx;
+        const wtoks = corpus.tokens[wi * opts.seq_len ..][0..opts.seq_len];
+        try lfm.forwardQadLogits(wtoks, qad_logits);
+        const copy_len = eval_rows_per_window * vocab;
+        const row_base = eidx * eval_rows_per_window;
+        @memcpy(on_logits[row_base * vocab ..][0..copy_len], qad_logits[0..copy_len]);
+    }
+
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    const proj_names = try qadProjectionPrefixes(name_arena.allocator(), lfm.cfg, outcome.model_export.layers.len);
+    for (proj_names, 0..) |_, idx| {
+        const le = outcome.model_export.layers[idx];
+        if (le.effective_row_scale.len != le.rows or le.scale_mult.len != le.rows) return error.InvalidLayerShape;
+    }
+
+    const export_stats = try qadWriteExportedModel(allocator, io, opts.src, opts.dst, proj_names, &outcome.model_export);
+    const manifest_written = try qadWriteManifest(allocator, io, opts.dst, proj_names, &outcome.model_export);
+    try qadWriteUpdatedConfig(allocator, io, opts.src, opts.dst, opts.steps, opts.seq_len, total_window_tokens);
+    try qadCopyTokenizer(allocator, io, opts.src, opts.dst);
+
+    var before_words = std.ArrayList(u32).empty;
+    defer before_words.deinit(allocator);
+    var after_words = std.ArrayList(u32).empty;
+    defer after_words.deinit(allocator);
+    try qadCollectBitstreamWords(allocator, io, opts.src, &before_words);
+    try qadCollectBitstreamWords(allocator, io, opts.dst, &after_words);
+    const bitstream = try qad_eval.verifyBitstreamInvariance(before_words.items, after_words.items);
+    if (!bitstream.invariant) return error.QadExportBitstreamChanged;
+
+    var reloaded = try qad_model.load(allocator, io, opts.dst);
+    defer reloaded.deinit();
+    if (reloaded.kind != .hi2_v6) return error.ExportedCheckpointNotHi2V6;
+    if (reloaded.model().layers.len != outcome.model_export.layers.len) return error.ExportedLayerCountMismatch;
+    for (outcome.model_export.layers, 0..) |le, idx| {
+        const rl = reloaded.model().layers[idx];
+        if (rl.rows != le.rows or rl.cols != le.cols) return error.ExportedLayerShapeMismatch;
+        for (rl.row_scale, le.effective_row_scale) |a, b| {
+            const diff = @abs(a - b);
+            if (diff > 1e-7 * @max(@as(f32, 1.0), @max(@abs(a), @abs(b)))) return error.ExportedRowScaleMismatch;
+        }
+        if (!std.mem.eql(i8, lfm.model().layers[idx].codes, rl.codes)) return error.ExportedCodeMismatch;
+    }
+    const probe_n = @min(total_window_tokens, @min(opts.seq_len, 4));
+    const probe_tokens = corpus.tokens[0..probe_n];
+    const probe_logits = try allocator.alloc(f32, probe_n * vocab);
+    defer allocator.free(probe_logits);
+    try reloaded.forwardQadLogits(probe_tokens, probe_logits);
+    if (!qad_run.isFiniteSlice(probe_logits)) return error.ExportedReloadNonFinite;
+
+    const layer_scores: []const qad_eval.LayerScore = &.{};
+    const gate_opts = qad_eval.GateOptions{
+        .bootstrap = .{
+            .samples = opts.bootstrap_samples,
+            .block_tokens = opts.bootstrap_block_tokens,
+            .seed = opts.bootstrap_seed,
+        },
+    };
+    var gate_report = try qad_eval.evaluateQadGate(
+        allocator,
+        base_logits,
+        off_logits,
+        on_logits,
+        .{ .rows = eval_rows, .vocab = vocab },
+        targets,
+        layer_scores,
+        bitstream,
+        gate_opts,
+    );
+    defer gate_report.deinit(allocator);
+
+    const gate_json = try qad_eval.renderGateReportJson(allocator, gate_report);
+    defer allocator.free(gate_json);
+    const gate_path = try pathJoin(allocator, opts.dst, "qad_gate.json");
+    defer allocator.free(gate_path);
+    try atomicWriteFile(io, gate_path, gate_json);
+    var gate_val = try parseJson(allocator, gate_json);
+    defer gate_val.deinit(allocator);
+    var run_val = try readJsonFile(allocator, io, run_report_path, 4 * 1024 * 1024);
+    defer run_val.deinit(allocator);
+
+    var report_val = JsonValue{ .object = JsonObject.empty };
+    errdefer report_val.deinit(allocator);
+    try jsonObjectPutString(allocator, &report_val.object, "schema", "hi2.qad_model.report.v1");
+    try jsonObjectPutString(allocator, &report_val.object, "format_version", "qad");
+    try jsonObjectPutString(allocator, &report_val.object, "model_type", "lfm3");
+    try jsonObjectPutString(allocator, &report_val.object, "checkpoint_kind", "hi2_v6");
+    try jsonObjectPutString(allocator, &report_val.object, "source_checkpoint", opts.src);
+    try jsonObjectPutString(allocator, &report_val.object, "output_checkpoint", opts.dst);
+    {
+        var git = gate_val.object.iterator();
+        while (git.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, "schema")) {
+                try jsonObjectPut(allocator, &report_val.object, "gate_schema", try cloneJson(allocator, entry.value_ptr));
+            } else {
+                try jsonObjectPut(allocator, &report_val.object, entry.key_ptr.*, try cloneJson(allocator, entry.value_ptr));
+            }
+        }
+    }
+    try jsonObjectPut(allocator, &report_val.object, "qad_run", try cloneJson(allocator, &run_val));
+    try jsonObjectPut(allocator, &report_val.object, "gate_report_file", try jsonString(allocator, "qad_gate.json"));
+    try jsonObjectPut(allocator, &report_val.object, "run_report_file", try jsonString(allocator, "qad_run.json"));
+    try jsonObjectPut(allocator, &report_val.object, "qad", .{ .boolean = true });
+    try jsonObjectPut(allocator, &report_val.object, "qad_model", .{ .boolean = true });
+    try jsonObjectPut(allocator, &report_val.object, "steps", .{ .integer = @intCast(opts.steps) });
+    try jsonObjectPut(allocator, &report_val.object, "completed_steps", .{ .integer = @intCast(outcome.report.completed_steps) });
+    try jsonObjectPut(allocator, &report_val.object, "layer_count", .{ .integer = @intCast(outcome.model_export.layers.len) });
+    try jsonObjectPut(allocator, &report_val.object, "calibration_tokens", .{ .integer = @intCast(total_window_tokens) });
+    try jsonObjectPut(allocator, &report_val.object, "calibration_windows", .{ .integer = @intCast(window_count) });
+    try jsonObjectPut(allocator, &report_val.object, "quantized_layers", .{ .integer = @intCast(outcome.model_export.layers.len) });
+    try jsonObjectPut(allocator, &report_val.object, "actual_quant_bpw", .{ .float = export_stats.actual_quant_bpw });
+    try jsonObjectPut(allocator, &report_val.object, "weights", .{ .integer = @intCast(export_stats.weights) });
+    try jsonObjectPut(allocator, &report_val.object, "qad_gate_passed", .{ .boolean = gate_report.passed });
+    try jsonObjectPut(allocator, &report_val.object, "bitstream_preserved", .{ .boolean = outcome.report.bitstream_preserved and bitstream.invariant });
+    {
+        var cal_obj = JsonObject.empty;
+        errdefer {
+            var tmp = JsonValue{ .object = cal_obj };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPut(allocator, &cal_obj, "files", .{ .integer = @intCast(corpus.file_count) });
+        try jsonObjectPutString(allocator, &cal_obj, "corpus_hash", &corpus.hash);
+        try jsonObjectPut(allocator, &cal_obj, "tokenized_tokens", .{ .integer = @intCast(corpus.tokens.len) });
+        try jsonObjectPut(allocator, &cal_obj, "window_tokens", .{ .integer = @intCast(total_window_tokens) });
+        try jsonObjectPut(allocator, &cal_obj, "windows", .{ .integer = @intCast(window_count) });
+        try jsonObjectPut(allocator, &cal_obj, "window_len", .{ .integer = @intCast(opts.seq_len) });
+        try jsonObjectPut(allocator, &cal_obj, "minimum_tokens", .{ .integer = @intCast(min_tokens) });
+        try jsonObjectPut(allocator, &cal_obj, "eval_windows", .{ .integer = @intCast(eval_windows) });
+        try jsonObjectPut(allocator, &cal_obj, "teacher_logp_windows_computed", .{ .integer = @intCast(teacher_windows_computed) });
+        const eval_arr = try allocator.alloc(JsonValue, eval_windows);
+        for (0..eval_windows) |i| eval_arr[i] = .{ .integer = @intCast(eval_start + i) };
+        try jsonObjectPut(allocator, &cal_obj, "eval_window_indices", .{ .array = eval_arr });
+        try jsonObjectPut(allocator, &report_val.object, "calibration", .{ .object = cal_obj });
+        cal_obj = JsonObject.empty;
+    }
+    {
+        var exp_obj = JsonObject.empty;
+        errdefer {
+            var tmp = JsonValue{ .object = exp_obj };
+            tmp.deinit(allocator);
+        }
+        try jsonObjectPutString(allocator, &exp_obj, "checkpoint_dir", opts.dst);
+        try jsonObjectPutString(allocator, &exp_obj, "model_file", "model.safetensors");
+        try jsonObjectPutString(allocator, &exp_obj, "config_file", "config.json");
+        try jsonObjectPutString(allocator, &exp_obj, "tokenizer_file", "tokenizer.json");
+        try jsonObjectPutString(allocator, &exp_obj, "manifest_file", if (manifest_written) "qad_manifest.safetensors" else "none");
+        try jsonObjectPut(allocator, &exp_obj, "manifest_written", .{ .boolean = manifest_written });
+        try jsonObjectPut(allocator, &exp_obj, "reloaded", .{ .boolean = true });
+        try jsonObjectPut(allocator, &exp_obj, "reloaded_layers", .{ .integer = @intCast(reloaded.model().layers.len) });
+        try jsonObjectPut(allocator, &exp_obj, "reloaded_forward_finite", .{ .boolean = true });
+        try jsonObjectPut(allocator, &exp_obj, "bitstream_words", .{ .integer = @intCast(bitstream.words) });
+        try jsonObjectPut(allocator, &exp_obj, "bitstream_checksum_before", .{ .integer = bitstream.checksum_before });
+        try jsonObjectPut(allocator, &exp_obj, "bitstream_checksum_after", .{ .integer = bitstream.checksum_after });
+        try jsonObjectPut(allocator, &exp_obj, "codes_preserved", .{ .boolean = true });
+        try jsonObjectPut(allocator, &exp_obj, "row_scales_updated", .{ .boolean = true });
+        try jsonObjectPut(allocator, &exp_obj, "lut_manifest_saved", .{ .boolean = manifest_written });
+        try jsonObjectPut(allocator, &report_val.object, "export", .{ .object = exp_obj });
+        exp_obj = JsonObject.empty;
+    }
+
+    const report_path = try pathJoin(allocator, opts.dst, "qad_report.json");
+    defer allocator.free(report_path);
+    try atomicWriteJson(allocator, io, report_path, &report_val);
+    if (opts.report_path) |rp| {
+        if (!std.mem.eql(u8, rp, report_path)) {
+            try atomicWriteJson(allocator, io, rp, &report_val);
+        }
+    }
+    if (progress) |p| {
+        const msg = try std.fmt.allocPrint(allocator, "qad-model: wrote {s} (layers={d}, steps={d}, gate_pass={})", .{ opts.dst, outcome.model_export.layers.len, opts.steps, gate_report.passed });
+        defer allocator.free(msg);
+        p.log(allocator, msg);
+    }
+    return report_val;
+}
+
+fn quantizeRunBackendQad(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    resolved: *const ResolvedConfig,
+    progress: ?*Progress,
+) !JsonValue {
+    const cfg = &resolved.config;
+    const calib_paths = cfg.calib orelse return error.QadCalibrationRequired;
+    if (calib_paths.len == 0) return error.QadCalibrationRequired;
+    const steps_i = if (cfg.qad_steps_explicit or cfg.qad_steps != 200) cfg.qad_steps else @as(i64, 4);
+    const seq_len_i = if (cfg.seq_len_explicit or cfg.seq_len != 2048) cfg.seq_len else @as(i64, 64);
+    const eval_seqs_i = if (cfg.eval_seqs_explicit or cfg.eval_seqs != 8) cfg.eval_seqs else @as(i64, 1);
+    const target_bpw = if (cfg.target_bpw_explicit or cfg.target_bpw != 3.5) cfg.target_bpw else 2.75;
+    const lr_cb = if (cfg.qad_lr_cb_explicit or cfg.qad_lr_cb != 0.005) cfg.qad_lr_cb else 0.01;
+    if (steps_i <= 0 or seq_len_i < 2 or eval_seqs_i <= 0) return error.InvalidConfig;
+    if (cfg.seed < 0) return error.InvalidConfig;
+    const opts = QadModelOptions{
+        .src = cfg.src,
+        .dst = cfg.dst,
+        .calib = calib_paths,
+        .steps = @intCast(steps_i),
+        .seq_len = @intCast(seq_len_i),
+        .eval_seqs = @intCast(eval_seqs_i),
+        .target_bpw = target_bpw,
+        .lr_scale = cfg.qad_lr_scale,
+        .lr_cb = lr_cb,
+        .seed = @intCast(cfg.seed),
+    };
+    return try runQadModel(allocator, io, &opts, progress);
 }
 
 fn quantizeRunBackendExecute(
@@ -6724,6 +7802,9 @@ fn quantizeRunBackendExecute(
     progress: ?*Progress,
 ) anyerror!JsonValue {
     const cfg = &resolved.config;
+    if (std.mem.eql(u8, cfg.format_version, "qad")) {
+        return quantizeRunBackendQad(allocator, io, resolved, progress);
+    }
     if (std.mem.eql(u8, cfg.format_version, FORMAT_VERSION_HI4)) {
         return quantizeRunBackendHi4(allocator, io, resolved, progress);
     }
@@ -10845,6 +11926,144 @@ test "quantizeRunBackend reports weight QAD metadata and preserves bpw" {
     }
 }
 
+fn testFixtureAddF32(
+    a: std.mem.Allocator,
+    fields: *std.ArrayList(sw.Field),
+    name: []const u8,
+    shape: []const usize,
+    seed: usize,
+    ones: bool,
+) !void {
+    var n: usize = 1;
+    for (shape) |d| n = try std.math.mul(usize, n, d);
+    const data = try a.alloc(f32, n);
+    for (data, 0..) |*v, i| {
+        if (ones) {
+            v.* = 1.0;
+        } else {
+            const raw: i64 = @intCast((i * 17 + seed * 13 + 3) % 31);
+            v.* = @as(f32, @floatFromInt(raw - 15)) / 24.0;
+        }
+    }
+    try fields.append(a, .{
+        .name = try a.dupe(u8, name),
+        .dtype = "F32",
+        .shape = try a.dupe(usize, shape),
+        .data = std.mem.sliceAsBytes(data),
+    });
+}
+
+fn testFixtureByteCodepoint(byte: u8) u21 {
+    var next_extra: u21 = 256;
+    for (0..256) |b| {
+        const direct = (b >= '!' and b <= '~') or
+            (b >= 0xA1 and b <= 0xAC) or
+            (b >= 0xAE and b <= 0xFF);
+        const cp: u21 = if (direct) @intCast(b) else blk: {
+            const v = next_extra;
+            next_extra += 1;
+            break :blk v;
+        };
+        if (b == byte) return cp;
+    }
+    unreachable;
+}
+
+fn testFixtureWriteByteTokenizer(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (0..256) |b| {
+        if (b != 0) try out.append(allocator, ',');
+        const cp = testFixtureByteCodepoint(@intCast(b));
+        var utf8: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &utf8) catch unreachable;
+        try out.append(allocator, '"');
+        if (n == 1 and (utf8[0] == '"' or utf8[0] == '\\')) try out.append(allocator, '\\');
+        try out.appendSlice(allocator, utf8[0..n]);
+        try out.append(allocator, '"');
+        try out.append(allocator, ':');
+        const id_str = try std.fmt.allocPrint(allocator, "{d}", .{b});
+        defer allocator.free(id_str);
+        try out.appendSlice(allocator, id_str);
+    }
+    try out.appendSlice(allocator, "},\"merges\":[]},\"added_tokens\":[]}");
+    try atomicWriteFile(io, path, out.items);
+}
+
+/// Writes a deterministic tiny LFM3 HF checkpoint directory (config.json,
+/// tokenizer.json, model.safetensors) used by quantizer integration tests.
+pub fn writeTestLfm3Checkpoint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    kinds: []const lfm3_feed.LayerKind,
+) !void {
+    const H: usize = 128;
+    const inter: usize = 256;
+    const vocab: usize = 256;
+    const hd: usize = 128;
+    const ksize: usize = 7;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fields = std.ArrayList(sw.Field).empty;
+    try testFixtureAddF32(a, &fields, "model.embed_tokens.weight", &.{ vocab, H }, 1, false);
+    try testFixtureAddF32(a, &fields, "model.embedding_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.norm.weight", &.{H}, 1, true);
+    for (kinds, 0..) |kind, li| {
+        const prefix = try std.fmt.allocPrint(a, "model.layers.{d}.", .{li});
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}operator_norm.weight", .{prefix}), &.{H}, 1, true);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}post_operator_norm.weight", .{prefix}), &.{H}, 1, true);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}ffn_norm.weight", .{prefix}), &.{H}, 1, true);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}post_ffn_norm.weight", .{prefix}), &.{H}, 1, true);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}feed_forward.w1.weight", .{prefix}), &.{ inter, H }, 2 + li, false);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}feed_forward.w3.weight", .{prefix}), &.{ inter, H }, 3 + li, false);
+        try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}feed_forward.w2.weight", .{prefix}), &.{ H, inter }, 4 + li, false);
+        switch (kind) {
+            .conv => {
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}conv.in_proj.weight", .{prefix}), &.{ 3 * H, H }, 5 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}conv.conv.weight", .{prefix}), &.{ H, 1, ksize }, 6 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}conv.out_proj.weight", .{prefix}), &.{ H, H }, 7 + li, false);
+            },
+            .full_attention, .sliding_attention => {
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.q_proj.weight", .{prefix}), &.{ H, H }, 8 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.k_proj.weight", .{prefix}), &.{ H, H }, 9 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.v_proj.weight", .{prefix}), &.{ H, H }, 10 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.gate_proj.weight", .{prefix}), &.{ 1, H }, 11 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.o_proj.weight", .{prefix}), &.{ H, H }, 12 + li, false);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.q_norm.weight", .{prefix}), &.{hd}, 1, true);
+                try testFixtureAddF32(a, &fields, try std.fmt.allocPrint(a, "{s}self_attn.k_norm.weight", .{prefix}), &.{hd}, 1, true);
+            },
+        }
+    }
+    const weights_path = try pathJoin(a, dir_path, "model.safetensors");
+    try sw.write(allocator, io, weights_path, fields.items);
+
+    var cfg = std.ArrayList(u8).empty;
+    try cfg.appendSlice(a, "{\"architectures\":[\"Lfm3ForCausalLM\"],\"model_type\":\"lfm3\",\"hidden_size\":128,\"intermediate_size\":256,\"head_dim\":128,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"num_hidden_layers\":");
+    const num_layers = try std.fmt.allocPrint(a, "{d}", .{kinds.len});
+    try cfg.appendSlice(a, num_layers);
+    try cfg.appendSlice(a, ",\"vocab_size\":256,\"conv_L_cache\":7,\"sliding_window\":256,\"norm_eps\":1e-05,\"use_sandwich_norm\":true,\"tie_word_embeddings\":true,\"rope_parameters\":{\"full_attention\":{\"partial_rotary_factor\":0.5,\"rope_theta\":1000000.0,\"rope_type\":\"default\"},\"sliding_attention\":{\"rope_theta\":10000.0,\"rope_type\":\"default\"}},\"layer_types\":[");
+    for (kinds, 0..) |kind, i| {
+        if (i != 0) try cfg.append(a, ',');
+        const name = switch (kind) {
+            .conv => "conv",
+            .full_attention => "full_attention",
+            .sliding_attention => "sliding_attention",
+        };
+        try cfg.append(a, '"');
+        try cfg.appendSlice(a, name);
+        try cfg.append(a, '"');
+    }
+    try cfg.appendSlice(a, "]}");
+    const cfg_path = try pathJoin(a, dir_path, "config.json");
+    try atomicWriteFile(io, cfg_path, cfg.items);
+    const tok_path = try pathJoin(a, dir_path, "tokenizer.json");
+    try testFixtureWriteByteTokenizer(allocator, io, tok_path);
+}
+
 fn testHi4AppendFieldsFromFile(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -10922,47 +12141,25 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     const model_dir = try pathJoin(alloc, root, "model");
     defer alloc.free(model_dir);
     try testEnsureDir(io, alloc, model_dir);
-    const rows: usize = 16;
+    const rows: usize = 128;
     const cols: usize = 128;
-    const vals = try testQuantToyValues(alloc, rows, cols);
-    defer alloc.free(vals);
-    const norm_vals = try alloc.alloc(f64, cols);
-    defer alloc.free(norm_vals);
-    for (0..cols) |i| {
-        norm_vals[i] = 0.25 + @as(f64, @floatFromInt(i % 5)) * 0.1;
-    }
-    const model_bytes = try testBuildSafetensors(alloc, &.{
-        .{
-            .name = "model.layers.0.self_attn.q_proj.weight",
-            .dtype = .f16,
-            .shape = &.{ rows, cols },
-            .values = vals,
-        },
-        .{
-            .name = "model.layers.0.input_layernorm.weight",
-            .dtype = .f32,
-            .shape = &.{cols},
-            .values = norm_vals,
-        },
-    });
-    defer alloc.free(model_bytes);
-    const src_st = try pathJoin(alloc, model_dir, "model.safetensors");
-    defer alloc.free(src_st);
-    try testWriteFile(io, src_st, model_bytes);
-    const src_cfg = try pathJoin(alloc, model_dir, "config.json");
-    defer alloc.free(src_cfg);
-    try testWriteFile(
-        io,
-        src_cfg,
-        "{\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"],\"num_hidden_layers\":1,\"hidden_size\":128}",
-    );
+    try writeTestLfm3Checkpoint(alloc, io, model_dir, &.{.full_attention});
+    const corpus_text = "hi4 pipeline calibration corpus for tiny lfm3 model\n";
+    const corpus_path = try pathJoin(alloc, root, "calib.txt");
+    defer alloc.free(corpus_path);
+    try testWriteFile(io, corpus_path, corpus_text);
+    var hash_ctx = std.crypto.hash.sha2.Sha256.init(.{});
+    hash_ctx.update(corpus_text);
+    var hash_digest: [32]u8 = undefined;
+    hash_ctx.final(&hash_digest);
+    const expected_hash = std.fmt.bytesToHex(hash_digest, .lower);
 
     const single_dst = try pathJoin(alloc, root, "single");
     defer alloc.free(single_dst);
     const single_recipe = try std.fmt.allocPrint(
         alloc,
-        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
-        .{ model_dir, single_dst },
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"calib\":[\"{s}\"],\"calib_seqs\":1,\"seq_len\":16,\"allow_short_calib\":true,\"devices\":[\"cpu\"],\"qad\":true,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
+        .{ model_dir, single_dst, corpus_path },
     );
     defer alloc.free(single_recipe);
     var single_doc = try parseJson(alloc, single_recipe);
@@ -10975,14 +12172,51 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualStrings("hi4", single_report.getString("quant_method").?);
     try std.testing.expectEqualStrings("hi4-v0", single_report.getString("version").?);
     try std.testing.expectEqualStrings("hi4", single_report.getString("format_version").?);
-    try std.testing.expectEqual(@as(i64, 1), single_report.getInteger("quantized_layers").?);
-    try std.testing.expectEqual(@as(i64, 1), single_report.getInteger("non_quant_tensors").?);
-    try std.testing.expectEqual(@as(i64, rows * cols), single_report.getInteger("weights").?);
+    try std.testing.expectEqual(@as(i64, 7), single_report.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(@as(i64, 10), single_report.getInteger("non_quant_tensors").?);
+    try std.testing.expectEqual(@as(i64, 10 * rows * cols), single_report.getInteger("weights").?);
     try std.testing.expect(single_report.getFloat("actual_quant_bpw").? > 0.0);
     try std.testing.expect(single_report.getFloat("bpw").? > 0.0);
     if (single_report.getFloat("sqnr_min_db")) |sqnr| {
         try std.testing.expect(std.math.isFinite(sqnr));
     }
+    try std.testing.expectEqual(true, single_report.getBool("calibrated").?);
+    try std.testing.expectEqual(true, single_report.getBool("gptq").?);
+    try std.testing.expectEqual(true, single_report.getBool("act_order").?);
+    try std.testing.expectEqual(true, single_report.getBool("qad").?);
+    try std.testing.expectEqual(true, single_report.getBool("activation_qad").?);
+    try std.testing.expectEqual(@as(i64, 32), single_report.getInteger("group_size").?);
+    try std.testing.expectEqualStrings(&expected_hash, single_report.getString("corpus_hash").?);
+    const report_stats = single_report.getArray("hessian_stats").?;
+    try std.testing.expectEqual(@as(usize, 7), report_stats.len);
+    var saw_q_stat = false;
+    for (report_stats) |stat| {
+        const stat_name = stat.getString("name").?;
+        try std.testing.expectEqual(@as(i64, 16), stat.getInteger("samples").?);
+        try std.testing.expect(stat.getFloat("trace").? > 0.0);
+        if (std.mem.eql(u8, stat_name, "model.layers.0.self_attn.q_proj.weight")) {
+            saw_q_stat = true;
+        }
+    }
+    try std.testing.expect(saw_q_stat);
+
+    const missing_dst = try pathJoin(alloc, root, "missing-hi4");
+    defer alloc.free(missing_dst);
+    const missing_recipe = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":true,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5}}}}",
+        .{ model_dir, missing_dst },
+    );
+    defer alloc.free(missing_recipe);
+    var missing_doc = try parseJson(alloc, missing_recipe);
+    defer missing_doc.deinit(alloc);
+    var missing_rc = try configFromDict(alloc, &missing_doc, null);
+    defer missing_rc.deinit();
+    try std.testing.expectError(
+        error.Hi4CalibrationRequired,
+        executeRun(alloc, io, &missing_rc, quantizeRunBackend(), null, .{}),
+    );
+    try std.testing.expect(!(try pathExists(io, alloc, missing_dst)));
 
     const manifest_path = try pathJoin(alloc, single_dst, "hi2_run.json");
     defer alloc.free(manifest_path);
@@ -10992,7 +12226,10 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualStrings("succeeded", manifest.getString("state").?);
     try std.testing.expectEqualStrings("hi4", manifest.get("config").?.getString("format_version").?);
     try std.testing.expectEqualStrings("hi4", manifest.get("result").?.getString("quant_method").?);
-    try std.testing.expectEqual(@as(i64, 1), manifest.get("result").?.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(@as(i64, 7), manifest.get("result").?.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(true, manifest.get("result").?.getBool("calibrated").?);
+    try std.testing.expectEqual(true, manifest.get("result").?.getBool("activation_qad").?);
+    try std.testing.expectEqualStrings(&expected_hash, manifest.get("result").?.getString("corpus_hash").?);
 
     const out_cfg_path = try pathJoin(alloc, single_dst, "config.json");
     defer alloc.free(out_cfg_path);
@@ -11000,7 +12237,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     defer alloc.free(out_cfg_bytes);
     var out_cfg = try parseJson(alloc, out_cfg_bytes);
     defer out_cfg.deinit(alloc);
-    try std.testing.expectEqualStrings("qwen3", out_cfg.getString("model_type").?);
+    try std.testing.expectEqualStrings("lfm3", out_cfg.getString("model_type").?);
     const qcfg = out_cfg.get("quantization_config").?;
     try std.testing.expectEqualStrings("hi4", qcfg.getString("quant_method").?);
     try std.testing.expectEqualStrings("hi4-v0", qcfg.getString("version").?);
@@ -11009,6 +12246,22 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualStrings("per_token_asym_int4", qcfg.getString("activation_quant").?);
     try std.testing.expectEqualStrings("had", qcfg.getString("rotation").?);
     try std.testing.expect(qcfg.getFloat("bpw").? > 0.0);
+    try std.testing.expectEqual(true, qcfg.getBool("calibrated").?);
+    try std.testing.expectEqual(true, qcfg.getBool("gptq").?);
+    try std.testing.expectEqual(true, qcfg.getBool("act_order").?);
+    try std.testing.expectEqual(true, qcfg.getBool("act_order_gptq").?);
+    try std.testing.expectEqual(true, qcfg.getBool("qad").?);
+    try std.testing.expectEqual(true, qcfg.getBool("activation_qad").?);
+    try std.testing.expectEqualStrings(&expected_hash, qcfg.getString("corpus_hash").?);
+    const qcfg_stats = qcfg.getArray("hessian_stats").?;
+    try std.testing.expectEqual(@as(usize, 7), qcfg_stats.len);
+    var saw_qcfg_stat = false;
+    for (qcfg_stats) |stat| {
+        if (std.mem.eql(u8, stat.getString("name").?, "model.layers.0.self_attn.q_proj.weight")) {
+            saw_qcfg_stat = true;
+        }
+    }
+    try std.testing.expect(saw_qcfg_stat);
 
     const report_path = try pathJoin(alloc, single_dst, hi4.HI4_REPORT_FILENAME);
     defer alloc.free(report_path);
@@ -11018,10 +12271,23 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     defer disk_report.deinit(alloc);
     try std.testing.expectEqualStrings(hi4.HI4_QUANT_METHOD, disk_report.quant_method);
     try std.testing.expectEqualStrings(hi4.HI4_VERSION, disk_report.version);
-    try std.testing.expectEqual(@as(usize, 1), disk_report.quantized_layers);
-    try std.testing.expectEqual(@as(usize, 1), disk_report.non_quant_tensors);
-    try std.testing.expectEqual(@as(u64, rows * cols), disk_report.weights);
+    try std.testing.expectEqual(@as(usize, 7), disk_report.quantized_layers);
+    try std.testing.expectEqual(@as(usize, 10), disk_report.non_quant_tensors);
+    try std.testing.expectEqual(@as(u64, 10 * rows * cols), disk_report.weights);
     try std.testing.expect(disk_report.bpw > 0.0);
+    try std.testing.expect(disk_report.calibrated);
+    try std.testing.expect(disk_report.gptq);
+    try std.testing.expect(disk_report.act_order);
+    try std.testing.expect(disk_report.qad);
+    try std.testing.expect(disk_report.activation_qad);
+    try std.testing.expectEqual(@as(usize, 32), disk_report.group_size);
+    try std.testing.expectEqualStrings(&expected_hash, disk_report.corpus_hash);
+    var disk_report_json = try parseJson(alloc, report_bytes);
+    defer disk_report_json.deinit(alloc);
+    try std.testing.expectEqual(
+        @as(usize, 7),
+        disk_report_json.getArray("hessian_stats").?.len,
+    );
 
     const single_st = try pathJoin(alloc, single_dst, "model.safetensors");
     defer alloc.free(single_st);
@@ -11046,7 +12312,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualSlices(usize, &.{ rows, cols / hi4.HI4_GROUP }, group_scale_field.shape);
     const rot_signs_field = testHi4FindField(single_fields.items, rot_signs_name) orelse return error.MissingHi4RotSigns;
     try std.testing.expectEqual(hi4.FieldDType.i8, rot_signs_field.dtype);
-    const norm_field = testHi4FindField(single_fields.items, "model.layers.0.input_layernorm.weight") orelse return error.MissingNormField;
+    const norm_field = testHi4FindField(single_fields.items, "model.layers.0.operator_norm.weight") orelse return error.MissingNormField;
     try std.testing.expectEqual(hi4.FieldDType.f32, norm_field.dtype);
     try std.testing.expectEqualSlices(usize, &.{cols}, norm_field.shape);
 
@@ -11061,18 +12327,18 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     defer alloc.free(shard_dst);
     const shard_recipe = try std.fmt.allocPrint(
         alloc,
-        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"devices\":[\"cpu\"],\"qad\":false,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5,\"shard_bytes\":1500}}}}",
-        .{ model_dir, shard_dst },
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"calib\":[\"{s}\"],\"calib_seqs\":1,\"seq_len\":16,\"allow_short_calib\":true,\"devices\":[\"cpu\"],\"qad\":true,\"verify\":false,\"allow_nonproduction\":true,\"target_bpw\":3.5,\"shard_bytes\":200000}}}}",
+        .{ model_dir, shard_dst, corpus_path },
     );
     defer alloc.free(shard_recipe);
     var shard_doc = try parseJson(alloc, shard_recipe);
     defer shard_doc.deinit(alloc);
     var shard_rc = try configFromDict(alloc, &shard_doc, null);
     defer shard_rc.deinit();
-    try std.testing.expectEqual(@as(?usize, 1500), shard_rc.shard_bytes);
+    try std.testing.expectEqual(@as(?usize, 200000), shard_rc.shard_bytes);
     var shard_report = try executeRun(alloc, io, &shard_rc, quantizeRunBackend(), null, .{});
     defer shard_report.deinit(alloc);
-    try std.testing.expectEqual(@as(i64, 1), shard_report.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(@as(i64, 7), shard_report.getInteger("quantized_layers").?);
     try std.testing.expectApproxEqAbs(
         single_report.getFloat("actual_quant_bpw").?,
         shard_report.getFloat("actual_quant_bpw").?,
@@ -11143,4 +12409,257 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     );
     defer bad_ver_doc.deinit(alloc);
     try std.testing.expectError(error.UnsupportedFormatVersion, configFromDict(alloc, &bad_ver_doc, null));
+
+    const raw_calib_path = try pathJoin(alloc, root, "raw_acts.f32");
+    defer alloc.free(raw_calib_path);
+    const raw_sample = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    try testWriteFile(io, raw_calib_path, std.mem.sliceAsBytes(&raw_sample));
+    const raw_dst = try pathJoin(alloc, root, "raw-hi4");
+    defer alloc.free(raw_dst);
+    const raw_recipe = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"hi4\",\"calib\":[\"{s}\"],\"allow_short_calib\":true,\"devices\":[\"cpu\"],\"qad\":true,\"allow_nonproduction\":true}}}}",
+        .{ model_dir, raw_dst, raw_calib_path },
+    );
+    defer alloc.free(raw_recipe);
+    var raw_doc = try parseJson(alloc, raw_recipe);
+    defer raw_doc.deinit(alloc);
+    var raw_rc = try configFromDict(alloc, &raw_doc, null);
+    defer raw_rc.deinit();
+    try std.testing.expectError(
+        error.Hi4CalibrationCorpusRequired,
+        executeRun(alloc, io, &raw_rc, quantizeRunBackend(), null, .{}),
+    );
+    try std.testing.expect(!(try pathExists(io, alloc, raw_dst)));
+}
+
+fn testFixtureAddHi2V6Proj(
+    a: std.mem.Allocator,
+    fields: *std.ArrayList(sw.Field),
+    prefix: []const u8,
+    rows: usize,
+    cols: usize,
+    seed: usize,
+) !void {
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    if (rows % 16 != 0 or cols % 16 != 0 or rows == 0 or cols == 0) return error.InvalidHi2V6Shape;
+    const n_tiles = n_rt * n_kt;
+    const n_words = n_tiles * 12;
+    const words = try a.alloc(u32, n_words);
+    for (words, 0..) |*w, i| {
+        const x: u32 = @intCast(i + 1 + seed * 131);
+        w.* = (x *% 2654435761) ^ (0x9e3779b9 +% @as(u32, @intCast(seed)));
+    }
+    const codes_shape = try a.alloc(usize, 1);
+    codes_shape[0] = n_words;
+    try fields.append(a, .{
+        .name = try std.fmt.allocPrint(a, "{s}.hi2v6_codes", .{prefix}),
+        .dtype = "I32",
+        .shape = codes_shape,
+        .data = std.mem.sliceAsBytes(words),
+    });
+    const ids = try a.alloc(u8, n_rt);
+    @memset(ids, 0);
+    const ids_shape = try a.alloc(usize, 1);
+    ids_shape[0] = n_rt;
+    try fields.append(a, .{
+        .name = try std.fmt.allocPrint(a, "{s}.hi2v6_tile_code_id", .{prefix}),
+        .dtype = "U8",
+        .shape = ids_shape,
+        .data = ids,
+    });
+    const rs = try a.alloc(f32, rows);
+    @memset(rs, 0.001);
+    const rs_shape = try a.alloc(usize, 1);
+    rs_shape[0] = rows;
+    try fields.append(a, .{
+        .name = try std.fmt.allocPrint(a, "{s}.hi2v6_row_scale", .{prefix}),
+        .dtype = "F32",
+        .shape = rs_shape,
+        .data = std.mem.sliceAsBytes(rs),
+    });
+}
+
+pub fn writeTestLfm3Hi2V6Checkpoint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+) !void {
+    try testEnsureDir(io, allocator, dir);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const H: usize = 128;
+    const vocab: usize = 256;
+    var fields = std.ArrayList(sw.Field).empty;
+    try testFixtureAddF32(a, &fields, "model.embed_tokens.weight", &.{ vocab, H }, 1, false);
+    try testFixtureAddF32(a, &fields, "model.embedding_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.operator_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.post_operator_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.ffn_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.post_ffn_norm.weight", &.{H}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.self_attn.q_norm.weight", &.{8}, 1, true);
+    try testFixtureAddF32(a, &fields, "model.layers.0.self_attn.k_norm.weight", &.{8}, 1, true);
+
+    const projs = [_]struct { name: []const u8, rows: usize, cols: usize }{
+        .{ .name = "model.layers.0.self_attn.q_proj", .rows = 128, .cols = 128 },
+        .{ .name = "model.layers.0.self_attn.k_proj", .rows = 32, .cols = 128 },
+        .{ .name = "model.layers.0.self_attn.v_proj", .rows = 32, .cols = 128 },
+        .{ .name = "model.layers.0.self_attn.gate_proj", .rows = 16, .cols = 128 },
+        .{ .name = "model.layers.0.self_attn.o_proj", .rows = 128, .cols = 128 },
+        .{ .name = "model.layers.0.feed_forward.w1", .rows = 256, .cols = 128 },
+        .{ .name = "model.layers.0.feed_forward.w3", .rows = 256, .cols = 128 },
+        .{ .name = "model.layers.0.feed_forward.w2", .rows = 128, .cols = 256 },
+    };
+    for (projs, 0..) |p, i| {
+        try testFixtureAddHi2V6Proj(a, &fields, p.name, p.rows, p.cols, i + 1);
+    }
+    const st_path = try pathJoin(a, dir, "model.safetensors");
+    try sw.write(allocator, io, st_path, fields.items);
+
+    const cfg_text =
+        "{\"architectures\":[\"Lfm3ForCausalLM\"],\"model_type\":\"lfm3\",\"hidden_size\":128,\"intermediate_size\":256," ++
+        "\"head_dim\":8,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"num_hidden_layers\":1,\"vocab_size\":256," ++
+        "\"conv_L_cache\":7,\"sliding_window\":64,\"norm_eps\":1e-05,\"use_sandwich_norm\":true,\"tie_word_embeddings\":true," ++
+        "\"rope_parameters\":{\"full_attention\":{\"partial_rotary_factor\":0.5,\"rope_theta\":1000000.0,\"rope_type\":\"default\"}," ++
+        "\"sliding_attention\":{\"rope_theta\":10000.0,\"rope_type\":\"default\"}},\"layer_types\":[\"full_attention\"]," ++
+        "\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\",\"outer_svh\":true,\"rot_in\":128," ++
+        "\"rot_out\":1,\"col_seed\":305419896,\"row_seed\":2654435769,\"activation_quant\":\"pertok_sym_int8\"," ++
+        "\"tile\":[16,16],\"qad\":false}}";
+    const cfg_path = try pathJoin(a, dir, "config.json");
+    try atomicWriteFile(io, cfg_path, cfg_text);
+    const tok_path = try pathJoin(a, dir, "tokenizer.json");
+    try testFixtureWriteByteTokenizer(allocator, io, tok_path);
+}
+
+test "qad-model runs tiny HI2 v6 checkpoint through full QAD and reloads export" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_dir = try pathJoin(alloc, root, "model");
+    defer alloc.free(model_dir);
+    const calib_path = try pathJoin(alloc, root, "calib.txt");
+    defer alloc.free(calib_path);
+    const out_dir = try pathJoin(alloc, root, "out");
+    defer alloc.free(out_dir);
+
+    try writeTestLfm3Hi2V6Checkpoint(alloc, io, model_dir);
+    const calib_text = try alloc.alloc(u8, qad_run.QAD_MIN_CALIB_TOKENS_DENSE);
+    defer alloc.free(calib_text);
+    @memset(calib_text, 'a');
+    try testWriteFile(io, calib_path, calib_text);
+
+    const calib_slice = [_][]const u8{calib_path};
+    const opts = QadModelOptions{
+        .src = model_dir,
+        .dst = out_dir,
+        .calib = &calib_slice,
+        .steps = 1,
+        .seq_len = 64,
+        .eval_seqs = 1,
+        .bootstrap_samples = 16,
+        .bootstrap_block_tokens = 8,
+    };
+    var report = try runQadModel(alloc, io, &opts, null);
+    defer report.deinit(alloc);
+    try std.testing.expectEqualStrings(qad_eval.GATE_SCHEMA, report.getString("gate_schema").?);
+    try std.testing.expectEqual(@as(i64, 8), report.getInteger("layer_count").?);
+    try std.testing.expectEqual(@as(i64, 8), report.getInteger("quantized_layers").?);
+    try std.testing.expect(report.getInteger("calibration_tokens").? >= @as(i64, qad_run.QAD_MIN_CALIB_TOKENS_DENSE));
+    try std.testing.expect(report.getBool("qad").?);
+    try std.testing.expect(report.getBool("bitstream_preserved").?);
+    try std.testing.expect(report.get("qad_off") != null);
+    try std.testing.expect(report.get("qad_on") != null);
+    try std.testing.expect(report.get("checks") != null);
+    try std.testing.expect(report.get("checks").?.getBool("bitstream_invariant").?);
+    try std.testing.expect(report.get("bitstream").?.getBool("invariant").?);
+    try std.testing.expect(report.get("export").?.getBool("reloaded").?);
+    try std.testing.expect(report.get("export").?.getBool("codes_preserved").?);
+    try std.testing.expect(report.get("export").?.getBool("row_scales_updated").?);
+    try std.testing.expect(report.get("qad_off").?.get("ppl_quant") != null);
+    try std.testing.expect(report.get("qad_off").?.get("mean_kl") != null);
+    try std.testing.expect(report.get("qad_on").?.get("ppl_quant") != null);
+    try std.testing.expect(report.get("qad_on").?.get("mean_kl") != null);
+    try std.testing.expect(report.get("qad_on").?.get("top1_agree") != null);
+
+    const report_path = try pathJoin(alloc, out_dir, "qad_report.json");
+    defer alloc.free(report_path);
+    const gate_path = try pathJoin(alloc, out_dir, "qad_gate.json");
+    defer alloc.free(gate_path);
+    const run_path = try pathJoin(alloc, out_dir, "qad_run.json");
+    defer alloc.free(run_path);
+    try std.testing.expect(try pathIsFile(io, alloc, report_path));
+    try std.testing.expect(try pathIsFile(io, alloc, gate_path));
+    try std.testing.expect(try pathIsFile(io, alloc, run_path));
+    const st_out = try pathJoin(alloc, out_dir, "model.safetensors");
+    defer alloc.free(st_out);
+    try std.testing.expect(try pathIsFile(io, alloc, st_out));
+
+    var reloaded = try qad_model.load(alloc, io, out_dir);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(qad_model.CheckpointKind.hi2_v6, reloaded.kind);
+    try std.testing.expectEqual(@as(usize, 8), reloaded.model().layers.len);
+    var probe: [4]u32 = .{ 97, 97, 97, 97 };
+    var logits: [4 * 256]f32 = undefined;
+    try reloaded.forwardQadLogits(&probe, &logits);
+    try std.testing.expect(qad_run.isFiniteSlice(&logits));
+
+    try std.testing.expectError(error.QadCalibrationRequired, runQadModel(alloc, io, &.{
+        .src = model_dir,
+        .dst = out_dir,
+        .calib = &.{},
+    }, null));
+    const missing_path = try pathJoin(alloc, root, "missing_calib.txt");
+    defer alloc.free(missing_path);
+    const missing_calib = [_][]const u8{missing_path};
+    try std.testing.expectError(error.CalibrationFileNotFound, runQadModel(alloc, io, &.{
+        .src = model_dir,
+        .dst = out_dir,
+        .calib = &missing_calib,
+        .steps = 1,
+        .seq_len = 64,
+        .eval_seqs = 1,
+        .bootstrap_samples = 4,
+        .bootstrap_block_tokens = 2,
+    }, null));
+    const short_path = try pathJoin(alloc, root, "short.txt");
+    defer alloc.free(short_path);
+    try testWriteFile(io, short_path, "too short");
+    const short_calib = [_][]const u8{short_path};
+    const short_out = try pathJoin(alloc, root, "short_out");
+    defer alloc.free(short_out);
+    try std.testing.expectError(error.InsufficientCalibrationTokens, runQadModel(alloc, io, &.{
+        .src = model_dir,
+        .dst = short_out,
+        .calib = &short_calib,
+        .steps = 1,
+        .seq_len = 64,
+        .eval_seqs = 1,
+        .bootstrap_samples = 4,
+        .bootstrap_block_tokens = 2,
+    }, null));
+
+    const pipeline_out = try pathJoin(alloc, root, "pipeline_out");
+    defer alloc.free(pipeline_out);
+    const recipe_text = try std.fmt.allocPrint(
+        alloc,
+        "{{\"schema_version\":1,\"config\":{{\"src\":\"{s}\",\"dst\":\"{s}\",\"format_version\":\"qad\",\"calib\":[\"{s}\"],\"qad_steps\":1,\"seq_len\":64,\"eval_seqs\":1,\"devices\":[\"cpu\"],\"qad\":true,\"verify\":false,\"allow_nonproduction\":true}}}}",
+        .{ model_dir, pipeline_out, calib_path },
+    );
+    defer alloc.free(recipe_text);
+    var recipe_doc = try parseJson(alloc, recipe_text);
+    defer recipe_doc.deinit(alloc);
+    var rc = try configFromDict(alloc, &recipe_doc, null);
+    defer rc.deinit();
+    var pipeline_report = try executeRun(alloc, io, &rc, quantizeRunBackend(), null, .{});
+    defer pipeline_report.deinit(alloc);
+    try std.testing.expectEqualStrings("qad", pipeline_report.getString("format_version").?);
+    try std.testing.expectEqual(@as(i64, 8), pipeline_report.getInteger("quantized_layers").?);
+    try std.testing.expect(pipeline_report.getInteger("calibration_tokens").? >= @as(i64, qad_run.QAD_MIN_CALIB_TOKENS_DENSE));
+    try std.testing.expect(pipeline_report.get("export") != null);
 }

@@ -141,6 +141,7 @@ pub const Tool = enum {
     hi2_inspect,
     hi2_plan,
     hi2_quantize,
+    hi2_qad,
     hi2_evaluate,
     hi2_status,
     hi2_cancel,
@@ -163,6 +164,7 @@ pub const Tool = enum {
             .hi2_inspect => "Inspect safetensors metadata only; artifact validation is a separate durable job.",
             .hi2_plan => "Validate and plan without quantizing or creating an output checkpoint.",
             .hi2_quantize => "Submit quantization and return immediately with a reconnectable job ID.",
+            .hi2_qad => "Submit full-model LFM3 QAD refinement on a quantized HI2 v6 checkpoint and return a job ID.",
             .hi2_evaluate => "Submit held-out dense numerical quality evaluation, not a native runtime benchmark.",
             .hi2_status => "Read compact durable status after reconnect; use resources to page evidence.",
             .hi2_cancel => "Request cooperative cancellation; cancelling does not mean the worker exited.",
@@ -178,7 +180,7 @@ pub const Tool = enum {
                 .{ .name = "kind", .required = false },
             },
             .hi2_plan => &[_]ArgSpec{.{ .name = "recipe", .required = true }},
-            .hi2_quantize => &[_]ArgSpec{
+            .hi2_quantize, .hi2_qad => &[_]ArgSpec{
                 .{ .name = "recipe", .required = true },
                 .{ .name = "idempotency_key", .required = true },
             },
@@ -210,6 +212,7 @@ pub const TOOLS = [_]Tool{
     .hi2_inspect,
     .hi2_plan,
     .hi2_quantize,
+    .hi2_qad,
     .hi2_evaluate,
     .hi2_status,
     .hi2_cancel,
@@ -775,7 +778,7 @@ fn artifactKindName(kind: []const u8) bool {
 
 fn artifactFilesFor(kind: []const u8) ?[]const []const u8 {
     if (std.mem.eql(u8, kind, "manifest")) return &.{ "hi2_run.json", "hi2_portable_manifest.json" };
-    if (std.mem.eql(u8, kind, "report")) return &.{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json", "hi2_report.json" };
+    if (std.mem.eql(u8, kind, "report")) return &.{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json", "qad_report.json", "hi2_report.json" };
     if (std.mem.eql(u8, kind, "quality")) return &.{"hi2_quality.json"};
     return null;
 }
@@ -1046,7 +1049,7 @@ pub fn inspectArtifact(
     defer allocator.free(path);
     var result = try inspectModel(allocator, io, path);
     errdefer result.deinit(allocator);
-    const reports = [_][]const u8{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json" };
+    const reports = [_][]const u8{ "hi2v6_report.json", "hi2v5_report.json", "hi4_report.json", "qad_report.json" };
     for (reports) |name| {
         const full = try pipeline.pathJoin(allocator, path, name);
         defer allocator.free(full);
@@ -1164,7 +1167,7 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
         } else if (std.mem.eql(u8, key, "workdir") or std.mem.eql(u8, key, "cache_dir")) {
             return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "format_version")) {
-            if (!isEnumString(value, &.{ "5.0", "6.1", "6.2", "6.3", "hi4" })) return error.InvalidRecipeInput;
+            if (!isEnumString(value, &.{ "5.0", "6.1", "6.2", "6.3", "hi4", "qad" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "codebook")) {
             if (!isEnumString(value, &.{ "u24_trellis", "gauss_lm_i8", "gauss_lm" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "v6_profile")) {
@@ -1211,6 +1214,7 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
             std.mem.eql(u8, key, "qad_lr_w") or
             std.mem.eql(u8, key, "qad_lr_p") or
             std.mem.eql(u8, key, "qad_lr_cb") or
+            std.mem.eql(u8, key, "qad_lr_scale") or
             std.mem.eql(u8, key, "qad_rfs_amp") or
             std.mem.eql(u8, key, "final_lr_p") or
             std.mem.eql(u8, key, "final_lr_cb") or
@@ -1239,7 +1243,8 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
             std.mem.eql(u8, key, "qad_steps") or
             std.mem.eql(u8, key, "qad_val") or
             std.mem.eql(u8, key, "qad_kl_layers") or
-            std.mem.eql(u8, key, "final_kl"))
+            std.mem.eql(u8, key, "final_kl") or
+            std.mem.eql(u8, key, "seed"))
         {
             const i = asStrictInt(value) orelse return error.InvalidRecipeInput;
             if (i < 0) return error.InvalidRecipeInput;
@@ -1253,6 +1258,7 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
             std.mem.eql(u8, key, "allow_short_calib") or
             std.mem.eql(u8, key, "allow_nonproduction") or
             std.mem.eql(u8, key, "qad") or
+            std.mem.eql(u8, key, "qad_model") or
             std.mem.eql(u8, key, "qad_cleanup_encoded") or
             std.mem.eql(u8, key, "qad_train_norms") or
             std.mem.eql(u8, key, "qad_rfs_norm") or
@@ -2119,6 +2125,7 @@ pub const McpServer = struct {
             .hi2_inspect => self.toolInspect(allocator, arguments),
             .hi2_plan => self.toolPlan(allocator, arguments),
             .hi2_quantize => self.toolQuantize(allocator, arguments),
+            .hi2_qad => self.toolQad(allocator, arguments),
             .hi2_evaluate => self.toolEvaluate(allocator, arguments),
             .hi2_status => self.toolStatus(allocator, arguments),
             .hi2_cancel => self.toolCancel(allocator, arguments),
@@ -2248,6 +2255,39 @@ pub const McpServer = struct {
         const recipe = obj.getPtr("recipe") orelse return error.InvalidToolArguments;
         const key = try requireIdempotencyKey(obj);
         var normalized = try validateRecipe(self.policy, allocator, recipe);
+        defer normalized.deinit(allocator);
+        var handle = try self.submitJob(allocator, "quantize", &normalized, key);
+        errdefer handle.deinit(allocator);
+        const job_id = handle.getString("job_id") orelse return error.InvalidJobRecord;
+        const state = handle.getString("state") orelse "";
+        if (std.mem.eql(u8, state, "queued") or
+            std.mem.eql(u8, state, "running") or
+            std.mem.eql(u8, state, "cancelling"))
+        {
+            try startQuantizeWorker(self.jobs, self.io, job_id);
+        }
+        return handle;
+    }
+
+    fn toolQad(self: *McpServer, allocator: std.mem.Allocator, arguments: *const JsonValue) !JsonValue {
+        const obj = try validateArgsObject(arguments, &.{ "recipe", "idempotency_key" });
+        const recipe = obj.getPtr("recipe") orelse return error.InvalidToolArguments;
+        const key = try requireIdempotencyKey(obj);
+        var recipe_copy = try pipeline.cloneJson(allocator, recipe);
+        defer recipe_copy.deinit(allocator);
+        if (recipe_copy != .object) return error.InvalidToolArguments;
+        const cfg = recipe_copy.object.getPtr("config") orelse return error.InvalidToolArguments;
+        if (cfg.* != .object) return error.InvalidToolArguments;
+        if (cfg.object.getPtr("format_version") == null) {
+            try pipeline.jsonObjectPutString(allocator, &cfg.object, "format_version", "qad");
+        } else {
+            const fv = cfg.object.getPtr("format_version").?;
+            const is_qad_fmt = if (fv.asString()) |s| std.mem.eql(u8, s, "qad") else false;
+            var is_qad_model = false;
+            if (cfg.object.getPtr("qad_model")) |qm| is_qad_model = qm.asBool() orelse false;
+            if (!is_qad_fmt and !is_qad_model) return error.InvalidRecipeInput;
+        }
+        var normalized = try validateRecipe(self.policy, allocator, &recipe_copy);
         defer normalized.deinit(allocator);
         var handle = try self.submitJob(allocator, "quantize", &normalized, key);
         errdefer handle.deinit(allocator);
@@ -3312,7 +3352,7 @@ test "mcp server resolves tools, plans, submits idempotent jobs, and cancels" {
     try std.testing.expectEqual(@as(usize, 1), enabled_server.enabledExtensions().len);
     try std.testing.expectEqualStrings(EXTENSION_ID, enabled_server.enabledExtensions()[0]);
     try std.testing.expect(enabled_server.taskExtension() != null);
-    try std.testing.expectEqual(@as(usize, 8), server.tools().len);
+    try std.testing.expectEqual(@as(usize, 9), server.tools().len);
     try std.testing.expectEqual(Tool.hi2_quantize, resolveTool("hi2_quantize").?);
     try std.testing.expect(resolveTool("no_such_tool") == null);
     try std.testing.expect(Tool.hi2_status.readonly());
@@ -4072,11 +4112,12 @@ test "json-rpc session serves initialize tools resources and jobs over stdio fra
         var doc = try pipeline.parseJson(alloc, line);
         defer doc.deinit(alloc);
         const tools = doc.get("result").?.get("tools").?.array;
-        try std.testing.expectEqual(@as(usize, 8), tools.len);
+        try std.testing.expectEqual(@as(usize, 9), tools.len);
         const expected = [_][]const u8{
             "hi2_inspect",
             "hi2_plan",
             "hi2_quantize",
+            "hi2_qad",
             "hi2_evaluate",
             "hi2_status",
             "hi2_cancel",

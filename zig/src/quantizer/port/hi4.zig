@@ -32,6 +32,7 @@ const std = @import("std");
 const kir = @import("kir_compute");
 const sw = @import("safetensors_write");
 const shards = @import("safetensors_shards");
+const hi4_act_qad = @import("hi4_act_qad.zig");
 
 pub const HI4_VERSION: []const u8 = "hi4-v0";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
@@ -2058,14 +2059,17 @@ pub const SafetensorsMetadataEntry = struct {
     value: []const u8,
 };
 
-fn toWriterFields(allocator: std.mem.Allocator, fields: []const TensorField) ![]sw.Field {
-    const out = try allocator.alloc(sw.Field, fields.len);
+fn toWriterFields(allocator: std.mem.Allocator, fields: []const TensorField) ![]hi4_act_qad.TensorField {
+    const out = try allocator.alloc(hi4_act_qad.TensorField, fields.len);
     errdefer allocator.free(out);
     for (fields, 0..) |*field, i| {
         try field.validateBytes();
+        const dtype = try hi4_act_qad.FieldDType.fromSafetensorsName(
+            field.dtype.safetensorsName(),
+        );
         out[i] = .{
             .name = field.name,
-            .dtype = field.dtype.safetensorsName(),
+            .dtype = dtype,
             .shape = field.shape,
             .data = field.data,
         };
@@ -2076,8 +2080,8 @@ fn toWriterFields(allocator: std.mem.Allocator, fields: []const TensorField) ![]
 fn toWriterMetadata(
     allocator: std.mem.Allocator,
     metadata: []const SafetensorsMetadataEntry,
-) ![]sw.MetadataEntry {
-    const out = try allocator.alloc(sw.MetadataEntry, metadata.len);
+) ![]hi4_act_qad.SafetensorsMetadataEntry {
+    const out = try allocator.alloc(hi4_act_qad.SafetensorsMetadataEntry, metadata.len);
     errdefer allocator.free(out);
     for (metadata, 0..) |entry, i| {
         out[i] = .{ .key = entry.key, .value = entry.value };
@@ -2085,9 +2089,9 @@ fn toWriterMetadata(
     return out;
 }
 
-/// Writes a set of tensor fields as a safetensors container through the shared
-/// writer, preserving the HI4 field dtypes (including F8_E4M3 group scales)
-/// and optional metadata.
+/// Writes a set of tensor fields as a safetensors container through the
+/// canonical `hi4_act_qad` writer, preserving the HI4 field dtypes (including
+/// F8_E4M3 group scales) and optional metadata.
 pub fn writeTensorFieldsSafetensors(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2099,12 +2103,18 @@ pub fn writeTensorFieldsSafetensors(
     defer allocator.free(writer_fields);
     const writer_metadata = try toWriterMetadata(allocator, metadata);
     defer allocator.free(writer_metadata);
-    try sw.writeWithMetadata(allocator, io, path, writer_fields, writer_metadata);
+    try hi4_act_qad.writeTensorFieldsSafetensors(
+        allocator,
+        io,
+        path,
+        writer_fields,
+        writer_metadata,
+    );
 }
 
 /// Writes a set of tensor fields as sharded safetensors files plus
-/// `model.safetensors.index.json` through the shared sharded writer. Returns
-/// the owned shard plan; call `deinit` on it.
+/// `model.safetensors.index.json` through the canonical `hi4_act_qad` writer.
+/// Returns the owned shard plan; call `deinit` on it.
 pub fn writeTensorFieldsSafetensorsSharded(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2117,14 +2127,29 @@ pub fn writeTensorFieldsSafetensorsSharded(
     defer allocator.free(writer_fields);
     const writer_metadata = try toWriterMetadata(allocator, metadata);
     defer allocator.free(writer_metadata);
-    return shards.writeShardsWithMetadata(
+    var act_plan = try hi4_act_qad.writeTensorFieldsSafetensorsSharded(
         allocator,
         io,
         out_dir,
         writer_fields,
-        budget_bytes,
         writer_metadata,
+        budget_bytes,
     );
+    defer act_plan.deinit();
+    const ranges = try allocator.alloc(shards.ShardRange, act_plan.shards.len);
+    errdefer allocator.free(ranges);
+    for (act_plan.shards, 0..) |range, i| {
+        ranges[i] = .{
+            .field_start = range.field_start,
+            .field_end = range.field_end,
+            .payload_bytes = range.payload_bytes,
+        };
+    }
+    return .{
+        .allocator = allocator,
+        .shards = ranges,
+        .total_bytes = act_plan.total_bytes,
+    };
 }
 
 fn appendTensorField(
@@ -2281,6 +2306,7 @@ pub const ExportOptions = struct {
     escape_cols_frac: f64 = 0.0,
     activation_qad: bool = true,
     calibrated: bool = false,
+    corpus_hash: []const u8 = "",
     damp: f64 = 0.01,
     verify: bool = true,
 };
@@ -2375,6 +2401,17 @@ pub const QuantizationConfig = struct {
     escapes_row_frac: f64 = 0.0,
     escapes_col_frac: f64 = 0.0,
     bpw: f64 = 0.0,
+    calibrated: bool = false,
+    corpus_hash: []const u8 = "",
+    owned_hash: ?[]u8 = null,
+
+    pub fn deinit(self: *QuantizationConfig, allocator: std.mem.Allocator) void {
+        if (self.owned_hash) |h| {
+            allocator.free(h);
+            self.owned_hash = null;
+        }
+        self.corpus_hash = "";
+    }
 };
 
 const EscapesJson = struct {
@@ -2395,6 +2432,8 @@ const QuantConfigJson = struct {
     act_order_gptq: bool,
     escapes: EscapesJson,
     bpw: f64,
+    calibrated: bool,
+    corpus_hash: []const u8,
 };
 
 fn toQuantConfigJson(cfg: QuantizationConfig) QuantConfigJson {
@@ -2411,6 +2450,8 @@ fn toQuantConfigJson(cfg: QuantizationConfig) QuantConfigJson {
         .act_order_gptq = cfg.act_order_gptq,
         .escapes = .{ .row_frac = cfg.escapes_row_frac, .col_frac = cfg.escapes_col_frac },
         .bpw = cfg.bpw,
+        .calibrated = cfg.calibrated,
+        .corpus_hash = cfg.corpus_hash,
     };
 }
 
@@ -2444,6 +2485,9 @@ pub fn buildQuantizationConfig(
         .escapes_row_frac = options.escape_rows_frac,
         .escapes_col_frac = options.escape_cols_frac,
         .bpw = roundToPlaces(actual_bpw, 4),
+        .calibrated = options.calibrated,
+        .corpus_hash = options.corpus_hash,
+        .owned_hash = null,
     };
 }
 
@@ -2529,6 +2573,13 @@ pub fn quantizationConfigFromJson(
     const row_frac = try jsonF64(try jsonField(escapes_obj, "row_frac"));
     const col_frac = try jsonF64(try jsonField(escapes_obj, "col_frac"));
     const bpw = try jsonF64(try jsonField(obj, "bpw"));
+    const calibrated = if (obj.get("calibrated")) |v| try jsonBool(v) else false;
+    const corpus_hash_raw = if (obj.get("corpus_hash")) |v| try jsonString(v) else "";
+    var owned_hash: ?[]u8 = null;
+    errdefer if (owned_hash) |h| allocator.free(h);
+    if (corpus_hash_raw.len > 0) {
+        owned_hash = try allocator.dupe(u8, corpus_hash_raw);
+    }
 
     return .{
         .quant_method = HI4_QUANT_METHOD,
@@ -2544,6 +2595,9 @@ pub fn quantizationConfigFromJson(
         .escapes_row_frac = row_frac,
         .escapes_col_frac = col_frac,
         .bpw = bpw,
+        .calibrated = calibrated,
+        .corpus_hash = if (owned_hash) |h| h else "",
+        .owned_hash = owned_hash,
     };
 }
 
@@ -2600,10 +2654,20 @@ pub const ExportReport = struct {
     elapsed_s: f64 = 0.0,
     sqnr_db: []SqnrEntry = &.{},
     sqnr_min_db: ?f64 = null,
+    calibrated: bool = false,
+    gptq: bool = false,
+    act_order: bool = false,
+    qad: bool = false,
+    activation_qad: bool = false,
+    group_size: usize = HI4_GROUP,
+    activation_group_size: usize = HI4_GROUP,
+    corpus_hash: []const u8 = "",
+    owned_hash: ?[]u8 = null,
 
     pub fn deinit(self: *ExportReport, allocator: std.mem.Allocator) void {
         for (self.sqnr_db) |entry| allocator.free(entry.name);
         if (self.sqnr_db.len != 0) allocator.free(self.sqnr_db);
+        if (self.owned_hash) |h| allocator.free(h);
         self.* = .{};
     }
 };
@@ -2622,6 +2686,42 @@ pub fn sqnrDb(x: []const f32, y: []const f32) !f64 {
     }
     const floor_den = @max(den, 1e-30);
     return 10.0 * std.math.log10(num / floor_den);
+}
+
+pub fn buildExportReportWithOptions(
+    allocator: std.mem.Allocator,
+    options: ExportOptions,
+    quantized_layers: usize,
+    non_quant_tensors: usize,
+    weights: u64,
+    qbytes: u64,
+    elapsed_s: f64,
+    sqnr_samples: ?[]const SqnrSample,
+) !ExportReport {
+    try validateExportOptions(options);
+    var report = try buildExportReport(
+        allocator,
+        quantized_layers,
+        non_quant_tensors,
+        weights,
+        qbytes,
+        elapsed_s,
+        sqnr_samples,
+    );
+    errdefer report.deinit(allocator);
+    report.calibrated = options.calibrated;
+    report.gptq = options.gptq and options.calibrated;
+    report.act_order = options.act_order and options.gptq and options.calibrated;
+    report.qad = options.qad;
+    report.activation_qad = options.activation_qad;
+    report.group_size = options.group;
+    report.activation_group_size = options.group;
+    if (options.corpus_hash.len > 0) {
+        const hash = try allocator.dupe(u8, options.corpus_hash);
+        report.corpus_hash = hash;
+        report.owned_hash = hash;
+    }
+    return report;
 }
 
 pub fn buildExportReport(
@@ -2696,6 +2796,22 @@ pub fn exportReportToJson(
     try w.write(report.bpw);
     try w.objectField("elapsed_s");
     try w.write(report.elapsed_s);
+    try w.objectField("calibrated");
+    try w.write(report.calibrated);
+    try w.objectField("gptq");
+    try w.write(report.gptq);
+    try w.objectField("act_order");
+    try w.write(report.act_order);
+    try w.objectField("qad");
+    try w.write(report.qad);
+    try w.objectField("activation_qad");
+    try w.write(report.activation_qad);
+    try w.objectField("group_size");
+    try w.write(report.group_size);
+    try w.objectField("activation_group_size");
+    try w.write(report.activation_group_size);
+    try w.objectField("corpus_hash");
+    try w.write(report.corpus_hash);
     if (report.sqnr_db.len > 0) {
         try w.objectField("sqnr_db");
         try w.beginObject();
@@ -2757,6 +2873,26 @@ pub fn exportReportFromJson(
         }
     }
     const entries = try list.toOwnedSlice(allocator);
+    errdefer {
+        for (entries) |entry| allocator.free(entry.name);
+        allocator.free(entries);
+    }
+    const calibrated = if (obj.get("calibrated")) |v| try jsonBool(v) else false;
+    const gptq = if (obj.get("gptq")) |v| try jsonBool(v) else false;
+    const act_order = if (obj.get("act_order")) |v| try jsonBool(v) else false;
+    const qad = if (obj.get("qad")) |v| try jsonBool(v) else false;
+    const activation_qad = if (obj.get("activation_qad")) |v| try jsonBool(v) else false;
+    const group_size = if (obj.get("group_size")) |v| try jsonUsize(v) else HI4_GROUP;
+    const activation_group_size = if (obj.get("activation_group_size")) |v|
+        try jsonUsize(v)
+    else
+        group_size;
+    const corpus_hash_raw = if (obj.get("corpus_hash")) |v| try jsonString(v) else "";
+    var owned_hash: ?[]u8 = null;
+    errdefer if (owned_hash) |h| allocator.free(h);
+    if (corpus_hash_raw.len > 0) {
+        owned_hash = try allocator.dupe(u8, corpus_hash_raw);
+    }
     return .{
         .quant_method = HI4_QUANT_METHOD,
         .version = HI4_VERSION,
@@ -2767,6 +2903,15 @@ pub fn exportReportFromJson(
         .elapsed_s = elapsed_s,
         .sqnr_db = entries,
         .sqnr_min_db = min_db,
+        .calibrated = calibrated,
+        .gptq = gptq,
+        .act_order = act_order,
+        .qad = qad,
+        .activation_qad = activation_qad,
+        .group_size = group_size,
+        .activation_group_size = activation_group_size,
+        .corpus_hash = if (owned_hash) |h| h else "",
+        .owned_hash = owned_hash,
     };
 }
 
