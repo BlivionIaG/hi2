@@ -1,0 +1,6 @@
+name = "Hix2Formal"
+version = "0.1.0"
+defaultTargets = ["Hix2Formal"]
+
+[[lean_lib]]
+name = "Hix2Formal"

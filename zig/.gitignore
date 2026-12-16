@@ -1,0 +1,14 @@
+zig-out/
+.zig-cache/
+build/
+*.hsaco
+*.o
+*.bpf.o
+.DS_Store
+specs/*.pdf
+specs/*.xml
+specs/*.html
+specs/*.zip
+
+.archify/
+__pycache__/

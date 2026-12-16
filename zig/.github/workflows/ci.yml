@@ -1,0 +1,212 @@
+name: CI (VGPR Probes, Host Tests, Multi-Arch ISA Audit)
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ROCM_BUILDER_IMAGE: ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      kernels: ${{ steps.filter.outputs.kernels }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect kernel/ABI/build changes
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "kernels=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "${base}...${head}")"
+          echo "Changed files:"
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(kernels/|abi/|tools/kir/|build\.zig|build\.zig\.zon|\.github/workflows/ci\.yml)'; then
+            echo "kernels=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "kernels=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  vgpr-and-host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-host-${{ runner.os }}-rocm10.2.0-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig') }}
+          restore-keys: |
+            zig-host-${{ runner.os }}-rocm10.2.0-zig0.17.1-
+
+      - name: Pull ROCm builder image
+        run: docker pull "${{ env.ROCM_BUILDER_IMAGE }}"
+
+      - name: Verify VGPR/occupancy calculations across all RDNA 2 & RDNA 3 GPUs
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" \
+            python3 kernels/test_check_isa.py --llvm-bin /opt/rocm/llvm/bin --rocm-path /opt/rocm
+
+      - name: Run Zig host unit tests
+        run: |
+          mkdir -p "$HOME/.cache/zig" .zig-cache
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache -v "$HOME/.cache/zig:/tmp/zig-cache" -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build test -Dgpu-arch=both --summary all
+
+  isa-audit-core:
+    needs: changes
+    if: needs.changes.outputs.kernels == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu_arch:
+          - gfx1030
+          - gfx1100
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-isa-${{ runner.os }}-${{ matrix.gpu_arch }}-rocm10.2.0-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'abi/**', 'kernels/**', 'tools/kir/**') }}
+          restore-keys: |
+            zig-isa-${{ runner.os }}-${{ matrix.gpu_arch }}-rocm10.2.0-zig0.17.1-
+
+      - name: Run offline ISA audit (${{ matrix.gpu_arch }})
+        run: |
+          mkdir -p "$HOME/.cache/zig" .zig-cache
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
+            -v "$HOME/.cache/zig:/tmp/zig-cache" \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build isa-audit \
+              -Dgpu-arch="${{ matrix.gpu_arch }}" \
+              -Drocm-path=/opt/rocm \
+              -Dllvm-bin=/opt/rocm/llvm/bin
+
+  static-binary-and-cpu-smoke:
+    runs-on: ubuntu-24.04
+    env:
+      GPU_ARCH: ${{ github.event_name == 'pull_request' && 'gfx1030' || 'both' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-static-${{ runner.os }}-${{ env.GPU_ARCH }}-rocm10.2.0-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'abi/**', 'kernels/**', 'src/**/*.zig', 'ebpf/**') }}
+          restore-keys: |
+            zig-static-${{ runner.os }}-${{ env.GPU_ARCH }}-rocm10.2.0-zig0.17.1-
+            zig-isa-${{ runner.os }}-${{ env.GPU_ARCH }}-rocm10.2.0-zig0.17.1-
+
+      - name: Build static binary & run CPU ISA/smoke verification (${{ env.GPU_ARCH }})
+        run: |
+          mkdir -p "$HOME/.cache/zig" .zig-cache
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
+            -e GPU_ARCH="${GPU_ARCH}" \
+            -v "$HOME/.cache/zig:/tmp/zig-cache" \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" bash -c '
+              set -e
+              zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Drocm-path=/opt/rocm \
+                -Dllvm-bin=/opt/rocm/llvm/bin \
+                -Dbpf-clang=/usr/bin/clang
+              /opt/rocm/llvm/bin/llvm-readelf -h zig-out/bin/hix2 | grep -E "Class:|Machine:|Type:"
+              ! ldd zig-out/bin/hix2 2>&1 | grep -qE "amdhip|hsa-runtime|rocblas|rocm"
+              zig build cpu-isa-audit \
+                -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Drocm-path=/opt/rocm \
+                -Dllvm-bin=/opt/rocm/llvm/bin \
+                -Dbpf-clang=/usr/bin/clang
+              python3 tools/check_cpu_isa.py --llvm-objdump /opt/rocm/llvm/bin/llvm-objdump --bin zig-out/bin/hix2
+              ./zig-out/bin/hix2 test smoke vektor1 lfm3 --backend cpu --cpu-isa scalar --cpu-threads 4
+              ./zig-out/bin/hix2 test smoke vektor1 lfm3 --backend cpu --cpu-isa avx2 --cpu-threads 4
+              if grep -qw avx512dq /proc/cpuinfo && grep -qw avx512vl /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo; then
+                ./zig-out/bin/hix2 test smoke vektor1 lfm3 --backend cpu --cpu-isa avx512 --cpu-threads 4
+              else
+                set +e
+                ./zig-out/bin/hix2 test smoke --backend cpu --cpu-isa avx512
+                rc=$?
+                set -e
+                test "$rc" -eq 1
+              fi
+            '
+
+  isa-audit-extra:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu_arch:
+          - gfx1033
+          - gfx1102
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Zig cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-isa-${{ runner.os }}-${{ matrix.gpu_arch }}-rocm10.2.0-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon', 'abi/**', 'kernels/**', 'tools/kir/**') }}
+          restore-keys: |
+            zig-isa-${{ runner.os }}-${{ matrix.gpu_arch }}-rocm10.2.0-zig0.17.1-
+
+      - name: Run offline ISA audit (${{ matrix.gpu_arch }})
+        run: |
+          mkdir -p "$HOME/.cache/zig" .zig-cache
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
+            -v "$HOME/.cache/zig:/tmp/zig-cache" \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" \
+            zig build isa-audit \
+              -Dgpu-arch="${{ matrix.gpu_arch }}" \
+              -Drocm-path=/opt/rocm \
+              -Dllvm-bin=/opt/rocm/llvm/bin
