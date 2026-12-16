@@ -37,11 +37,15 @@ older notes.
    now streams one codec per tensor and emits every used codec in `requires`;
    the parallel merge still assumes a uniform actual bpw and must be updated
    before a 543 GB production claim.
-6. **QAD is mandatory at every width.** A production checkpoint runs
+6. **QAD is mandatory at every width and uses real calibration text.**
+   A production checkpoint runs
    `qad-dsv41` over every quantized matrix; there is no PTQ-only exception for
    `>= 3.0` bpw. High-codec layers use the low-LR (`<= 1e-4`)
    `scale_mult + norm` heal; low-codec layers use the full `5e-4` pass.
-   `--qad 0` is only the PTQ stage before that pass.
+   `--qad 0` is only the PTQ stage before that pass. QAD calibration must be
+   real tokenized text, never generated tokens or synthetic activations;
+   the current DSV4.1 corpus is `~/models/dsv41-calib/corpus.txt` (10.8 MB,
+   36,718 lines, above the 524,288-token MoE floor).
 7. **No fabricated production claim.** A run is qualified only after the
    verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
    runner, and the report. Partial worker logs are not a receipt.
