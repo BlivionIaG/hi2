@@ -114,19 +114,20 @@ def _expected_output_names(classification, source_names):
 def _check_worker_qcfg(qcfg, group, label):
     if not isinstance(qcfg, dict):
         fail("%s config.json has no quantization_config object" % (label,))
+    mixed = isinstance(qcfg.get("bpw_map"), str) and bool(qcfg["bpw_map"].strip())
     if qcfg.get("quant_method") != "hi2":
         fail("%s quant_method=%r, expected 'hi2'" % (label, qcfg.get("quant_method")))
     if qcfg.get("format_version") != EXPECTED_FORMAT_VERSION:
         fail("%s format_version=%r, expected %r"
              % (label, qcfg.get("format_version"), EXPECTED_FORMAT_VERSION))
-    if qcfg.get("low_code") != EXPECTED_LOW_CODE:
+    if not mixed and qcfg.get("low_code") != EXPECTED_LOW_CODE:
         fail("%s low_code=%r, expected %r"
              % (label, qcfg.get("low_code"), EXPECTED_LOW_CODE))
     high_code = qcfg.get("high_code")
     if not isinstance(high_code, str):
         fail("%s high_code must be a string" % (label,))
     high_frac = _as_float(qcfg.get("high_frac"), "%s high_frac" % (label,))
-    if abs(high_frac) > 1e-9:
+    if not mixed and abs(high_frac) > 1e-9:
         fail("%s high_frac=%r, expected 0.0" % (label, high_frac))
     target_bpw = _as_float(qcfg.get("target_bpw"), "%s target_bpw" % (label,))
     if abs(target_bpw - EXPECTED_TARGET_BPW) > 1e-9:
@@ -151,9 +152,11 @@ def _check_worker_qcfg(qcfg, group, label):
         fail("%s weights=%r, expected %d"
              % (label, qcfg.get("weights"), group["quantized_weights"]))
     actual_bpw = _as_float(qcfg.get("actual_encoded_bpw"), "%s actual_encoded_bpw" % (label,))
-    if abs(actual_bpw - group["estimated_actual_bpw"]) > 1e-5:
+    if not mixed and abs(actual_bpw - group["estimated_actual_bpw"]) > 1e-5:
         fail("%s actual_encoded_bpw=%.9f, expected %.9f"
              % (label, actual_bpw, group["estimated_actual_bpw"]))
+    if mixed and not (1.5 <= actual_bpw <= 8.0):
+        fail("%s actual_encoded_bpw=%.9f outside 1.5..8.0" % (label, actual_bpw))
     if "output_bytes_written" not in qcfg:
         fail("%s config.json is missing output_bytes_written" % (label,))
     if _as_int(qcfg.get("output_bytes_written"), "%s output_bytes_written" % (label,)) != group["estimated_output_bytes"]:
@@ -292,6 +295,7 @@ def verify_output(output_arg, body_source_arg):
     qcfg = out_cfg.get("quantization_config")
     if not isinstance(qcfg, dict):
         fail("output config.json has no quantization_config object")
+    mixed = isinstance(qcfg.get("bpw_map"), str) and bool(qcfg["bpw_map"].strip())
     if qcfg.get("quant_method") != "hi2":
         fail("output quant_method=%r, expected 'hi2'" % (qcfg.get("quant_method"),))
     if qcfg.get("format_version") != EXPECTED_FORMAT_VERSION:
@@ -299,17 +303,17 @@ def verify_output(output_arg, body_source_arg):
              % (qcfg.get("format_version"), EXPECTED_FORMAT_VERSION))
     if qcfg.get("qad") is not False:
         fail("PTQ output quantization_config.qad must be false")
-    if qcfg.get("low_code") != EXPECTED_LOW_CODE:
+    if not mixed and qcfg.get("low_code") != EXPECTED_LOW_CODE:
         fail("output low_code=%r, expected %r"
              % (qcfg.get("low_code"), EXPECTED_LOW_CODE))
-    if qcfg.get("high_code") != EXPECTED_HIGH_CODE:
+    if not mixed and qcfg.get("high_code") != EXPECTED_HIGH_CODE:
         fail("output high_code=%r, expected %r"
              % (qcfg.get("high_code"), EXPECTED_HIGH_CODE))
     target_bpw = _as_float(qcfg.get("target_bpw"), "output target_bpw")
     if abs(target_bpw - EXPECTED_TARGET_BPW) > 1e-9:
         fail("output target_bpw=%r, expected %.2f" % (target_bpw, EXPECTED_TARGET_BPW))
     high_frac = _as_float(qcfg.get("high_frac"), "output high_frac")
-    if abs(high_frac) > 1e-9:
+    if not mixed and abs(high_frac) > 1e-9:
         fail("output high_frac=%r, expected 0.0" % (high_frac,))
     if "blk_k" in qcfg and qcfg.get("blk_k") not in (None, 0):
         fail("output blk_k=%r, expected 0 at 2.75 bpw" % (qcfg.get("blk_k"),))
@@ -328,13 +332,15 @@ def verify_output(output_arg, body_source_arg):
         fail("output weights=%r, expected %d"
              % (qcfg.get("weights"), classification["total_quant_weights"]))
     actual_bpw = _as_float(qcfg.get("actual_encoded_bpw"), "output actual_encoded_bpw")
-    if abs(actual_bpw - classification["estimated_actual_bpw"]) > 1e-5:
+    if not mixed and abs(actual_bpw - classification["estimated_actual_bpw"]) > 1e-5:
         fail("output actual_encoded_bpw=%.9f, expected %.9f"
              % (actual_bpw, classification["estimated_actual_bpw"]))
+    if mixed and not (1.5 <= actual_bpw <= 8.0):
+        fail("output actual_encoded_bpw=%.9f outside 1.5..8.0" % (actual_bpw,))
     high_frac_value = _as_float(
         qcfg.get("encoded_high_fraction"), "output encoded_high_fraction"
     )
-    if abs(high_frac_value - classification["estimated_encoded_high_fraction"]) > 1e-5:
+    if not mixed and abs(high_frac_value - classification["estimated_encoded_high_fraction"]) > 1e-5:
         fail("output encoded_high_fraction=%.9f, expected %.9f"
              % (high_frac_value, classification["estimated_encoded_high_fraction"]))
     if "output_bytes_written" in qcfg and qcfg["output_bytes_written"] != classification["estimated_output_bytes"]:
@@ -540,11 +546,24 @@ def _print_verified(summary):
 
 def _merged_quant_config(worker_infos, source_inspect, classification):
     first = copy.deepcopy(worker_infos[0]["qcfg"])
+    mixed = isinstance(first.get("bpw_map"), str) and bool(first["bpw_map"].strip())
     total_q = classification["quantized_tensors"]
     total_weights = classification["total_quant_weights"]
     total_output = classification["estimated_output_bytes"]
     actual_bpw = classification["estimated_actual_bpw"]
     high_frac = classification["estimated_encoded_high_fraction"]
+    if mixed:
+        weighted = 0.0
+        weighted_bytes = 0
+        for info in worker_infos:
+            w = _as_int(info["qcfg"].get("weights"), "worker weights")
+            b = _as_float(info["qcfg"].get("actual_encoded_bpw"), "worker actual_encoded_bpw")
+            weighted += w * b
+            weighted_bytes += w
+        if weighted_bytes <= 0:
+            fail("mixed map workers report zero quantized weights")
+        actual_bpw = weighted / weighted_bytes
+        high_frac = 0.0
 
     aggregate_fields = (
         "source_bytes_read",
@@ -569,9 +588,10 @@ def _merged_quant_config(worker_infos, source_inspect, classification):
     qcfg = first
     qcfg["quant_method"] = "hi2"
     qcfg["format_version"] = EXPECTED_FORMAT_VERSION
-    qcfg["low_code"] = EXPECTED_LOW_CODE
-    qcfg["high_code"] = EXPECTED_HIGH_CODE
-    qcfg["high_frac"] = 0.0
+    if not mixed:
+        qcfg["low_code"] = EXPECTED_LOW_CODE
+        qcfg["high_code"] = EXPECTED_HIGH_CODE
+        qcfg["high_frac"] = 0.0
     qcfg["target_bpw"] = EXPECTED_TARGET_BPW
     qcfg["actual_encoded_bpw"] = round(actual_bpw, 9)
     qcfg["actual_bpw"] = round(actual_bpw, 9)
@@ -584,7 +604,15 @@ def _merged_quant_config(worker_infos, source_inspect, classification):
     qcfg["exclude_tensors"] = EXPECTED_EXCLUDE
     if "text_only" in qcfg:
         qcfg["text_only"] = False
-    qcfg["requires"] = [EXPECTED_LOW_CODE, EXPECTED_HIGH_CODE]
+    if mixed:
+        union = []
+        for info in worker_infos:
+            for code in info["qcfg"].get("requires", []):
+                if isinstance(code, str) and code not in union:
+                    union.append(code)
+        qcfg["requires"] = union
+    else:
+        qcfg["requires"] = [EXPECTED_LOW_CODE, EXPECTED_HIGH_CODE]
     for field, total in sums.items():
         qcfg[field] = total
     qcfg["output_bytes_written"] = total_output

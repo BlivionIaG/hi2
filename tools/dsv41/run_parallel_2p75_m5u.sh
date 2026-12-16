@@ -31,6 +31,7 @@ OUTPUT="$HOME/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-parallel"
 QUANTIZER="$REPO_ROOT/zig/tools/quantizer/zig-out/bin/hi2-zig"
 PYTHON="${PYTHON:-python3}"
 SHARD_BYTES="8589934592" # 8 GiB tensor payload budget per output shard
+BPW_MAP=""
 WORKERS=4
 MODE="symlink"
 VERIFY_ONLY=0
@@ -60,6 +61,7 @@ Defaults (real M5U snapshot and ~/models destinations):
   --output       $HOME/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-parallel
   --quantizer    $REPO_ROOT/zig/tools/quantizer/zig-out/bin/hi2-zig
   --shard-bytes  $SHARD_BYTES
+  --bpw-map      ${BPW_MAP:-(none; uniform target)}
   --workers      $WORKERS
   --mode         symlink
 
@@ -70,6 +72,7 @@ Options:
   --quantizer PATH      hi2-zig binary (build with: cd zig/tools/quantizer && zig build)
   --python PATH         Python 3.9+ interpreter (default: $PYTHON)
   --shard-bytes N       per-shard tensor payload budget in bytes (default 8 GiB)
+  --bpw-map PATH        streaming per-tensor width map from expert_distribution.py
   --workers N           parallel quantize-model processes / shard groups (default: $WORKERS)
   --groups N            alias for --workers
   --mode symlink|copy   body source materialization mode when building from --snapshot
@@ -146,6 +149,15 @@ while [ "$#" -gt 0 ]; do
       ;;
     --shard-bytes=*)
       SHARD_BYTES="${1#*=}"
+      shift
+      ;;
+    --bpw-map|--expert-plan)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      BPW_MAP="$2"
+      shift 2
+      ;;
+    --bpw-map=*|--expert-plan=*)
+      BPW_MAP="${1#*=}"
       shift
       ;;
     --workers|--groups|--jobs)
@@ -463,7 +475,8 @@ while [ "$i" -lt "$WORKERS" ]; do
       "$group_dir" "$group_dir/config.json" \
       "$out_dir" "$out_dir/config.json" \
       --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
-      --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\.'
+      --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\\.' \
+      ${BPW_MAP:+--bpw-map "$BPW_MAP"}
   ) >"$log" 2>&1 &
   PIDS[$i]=$!
   i=$((i + 1))
