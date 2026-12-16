@@ -342,6 +342,7 @@ pub fn build(b: *std.Build) void {
     port_mod.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_mod.addImport("qad_run", port_qad_run);
     port_mod.addImport("qad_eval", port_qad_eval);
+    port_mod.addImport("tokenizer", tokenizer_mod);
     // The root executable also pulls hi2_v62, which owns
     // src/quantizer/kir_compute.zig through a relative import. Give the
     // aggregate port module an isolated copy so both can share one build.

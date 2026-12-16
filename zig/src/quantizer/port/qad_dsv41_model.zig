@@ -1681,6 +1681,24 @@ fn loadLayerMhc(
     };
 }
 
+/// Result of a full token forward that also captures each decoder layer's
+/// attention-seam input hidden states.
+pub const ForwardCapture = struct {
+    allocator: Allocator,
+    /// One `[tokens, hidden_size]` buffer per decoder layer capturing the
+    /// collapsed residual entering that layer's attention seam.
+    layer_inputs: [][]f32,
+    /// Final normalized hidden states `[tokens, hidden_size]`.
+    final_hidden: []f32,
+
+    pub fn deinit(self: *ForwardCapture) void {
+        for (self.layer_inputs) |buf| self.allocator.free(buf);
+        self.allocator.free(self.layer_inputs);
+        self.allocator.free(self.final_hidden);
+        self.* = undefined;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -2408,6 +2426,124 @@ pub const Model = struct {
         return normed;
     }
 
+    /// Capture variant of `forwardOwnedStreams`: identical math and final
+    /// normalized output, plus each layer's attention-seam input hidden state.
+    fn forwardOwnedStreamsCapture(
+        self: *const Model,
+        allocator: Allocator,
+        residual_owned: []f32,
+        tokens: usize,
+    ) !ForwardCapture {
+        const H = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        if (tokens == 0 or residual_owned.len != tokens * hc * H) return error.InvalidShape;
+        var residual = residual_owned;
+        var prev_pre: ?[]f32 = null;
+        errdefer {
+            allocator.free(residual);
+            if (prev_pre) |p| allocator.free(p);
+        }
+
+        const layer_inputs = try allocator.alloc([]f32, self.layers.len);
+        var captured: usize = 0;
+        errdefer {
+            for (layer_inputs[0..captured]) |buf| allocator.free(buf);
+            allocator.free(layer_inputs);
+        }
+
+        for (0..self.layers.len) |li| {
+            const layer = &self.layers[li];
+            const mhc = &self.mhc[li];
+
+            // Attention seam: gates come from the current residual; the
+            // sublayer input uses the previous seam's pre-mix (or stream 0).
+            {
+                var gates = try self.computeSeamGates(
+                    allocator,
+                    residual,
+                    mhc.attn_fn,
+                    mhc.attn_scale,
+                    mhc.attn_base,
+                    tokens,
+                );
+                defer gates.deinit(allocator);
+                const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+                layer_inputs[li] = layer_in;
+                captured = li + 1;
+                const attn_delta = try forwardAttentionSublayer(layer, allocator, layer_in, tokens);
+                defer allocator.free(attn_delta);
+                const next_res = try postStreams(
+                    allocator,
+                    attn_delta,
+                    residual,
+                    gates.post_mix,
+                    gates.comb_mix,
+                    tokens,
+                    hc,
+                    H,
+                );
+                allocator.free(residual);
+                residual = next_res;
+                const next_pre = try allocator.dupe(f32, gates.pre_mix);
+                if (prev_pre) |p| allocator.free(p);
+                prev_pre = next_pre;
+            }
+
+            // FFN seam.
+            {
+                var gates = try self.computeSeamGates(
+                    allocator,
+                    residual,
+                    mhc.ffn_fn,
+                    mhc.ffn_scale,
+                    mhc.ffn_base,
+                    tokens,
+                );
+                defer gates.deinit(allocator);
+                const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+                defer allocator.free(layer_in);
+                const ffn_delta = try forwardFfnSublayer(layer, allocator, layer_in, tokens);
+                defer allocator.free(ffn_delta);
+                const next_res = try postStreams(
+                    allocator,
+                    ffn_delta,
+                    residual,
+                    gates.post_mix,
+                    gates.comb_mix,
+                    tokens,
+                    hc,
+                    H,
+                );
+                allocator.free(residual);
+                residual = next_res;
+                const next_pre = try allocator.dupe(f32, gates.pre_mix);
+                if (prev_pre) |p| allocator.free(p);
+                prev_pre = next_pre;
+            }
+        }
+
+        const hidden = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+        errdefer allocator.free(hidden);
+        allocator.free(residual);
+        residual = &.{};
+        if (prev_pre) |p| allocator.free(p);
+        prev_pre = null;
+        const normed = try Model.rmsNormRows(
+            allocator,
+            hidden,
+            self.final_norm,
+            tokens,
+            H,
+            self.cfg.rms_norm_eps,
+        );
+        allocator.free(hidden);
+        return .{
+            .allocator = allocator,
+            .layer_inputs = layer_inputs,
+            .final_hidden = normed,
+        };
+    }
+
     /// Embed token ids into `[tokens, hidden_size]`.
     pub fn embedTokens(self: *const Model, allocator: Allocator, token_ids: []const u32) ![]f32 {
         if (token_ids.len == 0) return error.InvalidShape;
@@ -2594,6 +2730,27 @@ pub const Model = struct {
             for (self.layers, 0..) |*layer, i| layer.cfg.position_offset = saved[i];
         }
         return self.forwardTokens(allocator, token_ids);
+    }
+
+    /// Full token forward that captures each decoder layer's attention-seam
+    /// input hidden states alongside the final normalized hidden states.
+    /// Mirrors `forwardTokens` exactly (positions start at 0).
+    pub fn forwardTokensCapture(
+        self: *const Model,
+        allocator: Allocator,
+        token_ids: []const u32,
+    ) !ForwardCapture {
+        if (token_ids.len == 0) return error.InvalidShape;
+        const H = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const streams = try allocator.alloc(f32, token_ids.len * hc * H);
+        errdefer allocator.free(streams);
+        for (token_ids, 0..) |id, t| {
+            if (id >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
+            const row = self.embed_weight[@as(usize, id) * H ..][0..H];
+            for (0..hc) |h| @memcpy(streams[(t * hc + h) * H ..][0..H], row);
+        }
+        return self.forwardOwnedStreamsCapture(allocator, streams, token_ids.len);
     }
 
     /// Full model forward from token ids through the LM head -> logits
@@ -4114,4 +4271,37 @@ test "dsv41 qad model preserves init options and rejects unsupported tensors" {
         });
         try testing.expectError(error.MissingSparseProductionTensor, Model.init(allocator, io, dir, .{}));
     }
+}
+
+test "dsv41 qad model forward capture matches forwardTokens and records layer inputs" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const src_dir = try std.fs.path.join(allocator, &.{ path_buf[0..tmp_len], "src_capture" });
+    defer allocator.free(src_dir);
+    try testBuildCheckpoint(allocator, io, src_dir, 2, .{});
+
+    var model = try Model.init(allocator, io, src_dir, .{});
+    defer model.deinit();
+
+    const ids = [_]u32{ 0, 1, 7 };
+    const hidden = try model.forwardTokens(allocator, &ids);
+    defer allocator.free(hidden);
+    var cap = try model.forwardTokensCapture(allocator, &ids);
+    defer cap.deinit();
+
+    try testing.expectEqual(model.layers.len, cap.layer_inputs.len);
+    try testing.expectEqualSlices(f32, hidden, cap.final_hidden);
+    const emb = try model.embedTokens(allocator, &ids);
+    defer allocator.free(emb);
+    try testing.expectEqualSlices(f32, emb, cap.layer_inputs[0]);
+    for (cap.layer_inputs, 0..) |inp, li| {
+        try testing.expectEqual(ids.len * model.cfg.hidden_size, inp.len);
+        for (inp) |v| try testing.expect(std.math.isFinite(v));
+        if (li > 0) try testing.expect(!std.mem.eql(f32, cap.layer_inputs[li - 1], inp));
+    }
+    try testing.expectError(error.InvalidShape, model.forwardTokensCapture(allocator, &.{}));
 }

@@ -3728,6 +3728,13 @@ pub fn main(init: std.process.Init) !void {
         try runQadModelCli(alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "qad-dsv41")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try port.qad_dsv41_run.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "quantize-tensor")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -3976,7 +3983,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|qad-model|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|qad-model|qad-dsv41|encode-row|mcp> ...\n",
         .{},
     );
 }
