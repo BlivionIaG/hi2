@@ -80,11 +80,12 @@ unweighted mean is only the storage budget.
 
 ## Current integration status
 
-The allocator emits a `bpw_map` and a structured plan. The current
-`quantize-model` `bpw_map` path is in-memory; it is suitable for an ablation on
-a single layer or a small model, not for the 543 GB body. Production wiring
-needs a streaming per-tensor plan so the 46,080 expert matrices can be encoded
-independently.
+The allocator emits a `bpw_map` and a structured plan. `quantize-model
+--bpw-map FILE` now streams one codec per tensor (one expert matrix per entry)
+and emits the union of used codecs in `requires`. The parallel merge still
+assumes a uniform actual bpw, so a 543 GB sharded run needs the merge estimator
+updated to read the per-group `bpw_map` before it can claim the distribution was
+applied end to end.
 
 Until that wiring lands, do not claim that a `2.75` body checkpoint used the
 discovered distribution. The default ladder and solver are defined here so

@@ -755,6 +755,7 @@ const QuantCli = struct {
     target_bpw_set: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
+    bpw_map_file: ?[]const u8 = null,
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
     codec: ?[]const u8 = null,
@@ -777,6 +778,24 @@ const ModelCodecPlan = struct {
     high_code: []const u8,
     high_frac: f64,
 };
+
+fn bpwMapCid(map: ?[]const u8, name: []const u8) !?u8 {
+    const raw = map orelse return null;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.mem.eql(u8, key, name)) continue;
+        const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        const bpw = std.fmt.parseFloat(f64, value) catch return error.InvalidBpwMap;
+        if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
+        if (profiles.codecIdForBpwExact(bpw) catch null) |cid| return cid;
+        return profiles.nearestCodecForBpwX100(@intFromFloat(@round(bpw * 100.0))).code_id;
+    }
+    return null;
+}
 
 fn selectModelCodecPlan(target_bpw: f64) !ModelCodecPlan {
     if (profiles.codecIdForBpwExact(target_bpw)) |cid| {
@@ -811,6 +830,7 @@ const QuantOptions = struct {
     calib: ?[]const u8 = null,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
+    bpw_map: ?[]const u8 = null,
     codec_id: u8 = 2,
     codec_plan: ?ModelCodecPlan = null,
     shard_bytes: ?usize = null,
@@ -894,6 +914,19 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         {
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.hessian_accumulate = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--bpw-map") or
+            std.mem.eql(u8, a, "--bpw_map") or
+            std.mem.eql(u8, a, "--expert-plan"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForBpwMapOption;
+            i += 1;
+            cli.bpw_map_file = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--bpw-map=") or
+            std.mem.startsWith(u8, a, "--bpw_map=") or
+            std.mem.startsWith(u8, a, "--expert-plan="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.bpw_map_file = a[eq + 1 ..];
         } else if (std.mem.eql(u8, a, "--eight-bit-roles") or
             std.mem.eql(u8, a, "--eight_bit_roles"))
         {
@@ -1048,6 +1081,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     if (optional.len > 4) return error.TooManyPositionalArgumentsForQuantizerCli;
     var opts = QuantOptions{
         .allow_nonproduction = cli.allow_nonproduction,
+        .bpw_map = cli.bpw_map_file,
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
         .hessian_accumulate = cli.hessian_accumulate,
@@ -2958,6 +2992,7 @@ const V62ConfigInfo = struct {
     target_bpw: f64,
     actual_encoded_bpw: f64,
     encoded_high_fraction: f64,
+    bpw_map: ?[]const u8 = null,
     quantized_tensors: usize,
     total_weights: u64,
     qad: bool,
@@ -2997,15 +3032,36 @@ fn buildV62QuantConfig(a: std.mem.Allocator, info: V62ConfigInfo) !std.json.Valu
     try tile_arr.append(.{ .integer = 16 });
     try tile_arr.append(.{ .integer = 16 });
     try qcfg.put(a, "tile", .{ .array = tile_arr });
-    var req_arr = std.json.Array.init(a);
-    try req_arr.append(.{ .string = info.low_code });
-    if (!std.mem.eql(u8, info.low_code, info.high_code)) {
-        try req_arr.append(.{ .string = info.high_code });
+    var req_names = std.ArrayList([]const u8).empty;
+    try req_names.append(a, info.low_code);
+    if (!std.mem.eql(u8, info.low_code, info.high_code)) try req_names.append(a, info.high_code);
+    if (info.bpw_map) |map| {
+        var lines = std.mem.splitScalar(u8, map, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const bpw = std.fmt.parseFloat(f64, std.mem.trim(u8, line[eq + 1 ..], " \t")) catch continue;
+            const cid = (profiles.codecIdForBpwExact(bpw) catch null) orelse
+                profiles.nearestCodecForBpwX100(@intFromFloat(@round(bpw * 100.0))).code_id;
+            const spec = profiles.codecById(cid) catch continue;
+            var seen = false;
+            for (req_names.items) |existing| {
+                if (std.mem.eql(u8, existing, spec.name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try req_names.append(a, spec.name);
+        }
     }
+    var req_arr = std.json.Array.init(a);
+    for (req_names.items) |req_name| try req_arr.append(.{ .string = req_name });
     try qcfg.put(a, "requires", .{ .array = req_arr });
     try qcfg.put(a, "low_code", .{ .string = info.low_code });
     try qcfg.put(a, "high_code", .{ .string = info.high_code });
     try qcfg.put(a, "high_frac", try jsonFloatNumber(a, info.high_frac));
+    if (info.bpw_map) |map| try qcfg.put(a, "bpw_map", .{ .string = map });
     try qcfg.put(a, "target_bpw", try jsonFloatNumber(a, info.target_bpw));
     try qcfg.put(a, "actual_encoded_bpw", try jsonFloatNumber(a, info.actual_encoded_bpw));
     try qcfg.put(a, "actual_bpw", try jsonFloatNumber(a, info.actual_encoded_bpw));
@@ -3104,6 +3160,7 @@ const QuantModelBuildCtx = struct {
     low_cid: u8,
     high_cid: u8,
     high_frac: f64,
+    bpw_map: ?[]const u8 = null,
     eight_cid: ?u8 = null,
     eight_bit_roles: bool = false,
     codec_ctx: q.CodecContext,
@@ -3128,7 +3185,8 @@ const QuantModelBuildCtx = struct {
     fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
         const n_rt = rows / 16;
         const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
-        const mixed_plan = role_cid == null and
+        const mapped_cid: ?u8 = if (role_cid == null) try bpwMapCid(self.bpw_map, name) else null;
+        const mixed_plan = role_cid == null and mapped_cid == null and
             self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
         var strip_ids_owned: ?[]u8 = null;
         defer if (strip_ids_owned) |s| self.alloc.free(s);
@@ -3165,7 +3223,8 @@ const QuantModelBuildCtx = struct {
             }
             if (uniform) single_cid = ids[0];
         } else {
-            single_cid = role_cid orelse if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
+            single_cid = mapped_cid orelse role_cid orelse
+                if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
         }
 
         var enc_owned = true;
@@ -3455,12 +3514,19 @@ fn quantizeModelV62(
         shape_ptrs.deinit(allocator);
     }
 
+    var bpw_map_data: ?[]u8 = null;
+    defer if (bpw_map_data) |m| allocator.free(m);
+    if (opts.bpw_map) |map_path| {
+        bpw_map_data = try std.Io.Dir.cwd().readFileAlloc(io, map_path, allocator, .limited(64 * 1024 * 1024));
+    }
+
     var ctx = QuantModelBuildCtx{
         .alloc = allocator,
         .io = io,
         .low_cid = low_id,
         .high_cid = high_id,
         .high_frac = high_frac,
+        .bpw_map = if (bpw_map_data) |m| m else null,
         .eight_cid = eight_spec.code_id,
         .eight_bit_roles = opts.eight_bit_roles,
         .codec_ctx = batches.codecContext(low_id, high_id),
@@ -3534,6 +3600,7 @@ fn quantizeModelV62(
         .target_bpw = opts.target_bpw,
         .actual_encoded_bpw = actual_encoded_bpw,
         .encoded_high_fraction = encoded_high_fraction,
+        .bpw_map = if (bpw_map_data) |m| m else null,
         .quantized_tensors = ctx.nq,
         .total_weights = ctx.total_quant_weights,
         .qad = do_qad,

@@ -33,9 +33,10 @@ older notes.
    `2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0` at a 2.75 mean; 3.5 is included,
    6/8 are opt-in. The allocator is `tools/dsv41/expert_distribution.py`;
    it must constrain **routing-weighted bpw** separately from mean bpw.
-   Do not call a uniform 2.75 encode the default. The current `bpw_map`
-   path is in-memory only; streaming per-expert wiring is required before a
-   543 GB production claim.
+   Do not call a uniform 2.75 encode the default. `quantize-model --bpw-map`
+   now streams one codec per tensor and emits every used codec in `requires`;
+   the parallel merge still assumes a uniform actual bpw and must be updated
+   before a 543 GB production claim.
 6. **No fabricated production claim.** A run is qualified only after the
    verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
    runner, and the report. Partial worker logs are not a receipt.

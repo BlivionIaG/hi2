@@ -6547,7 +6547,7 @@ pub fn planRun(
 
     const mode_sel = resolveExecutionMode(cfg, &resolved.checkpoint_info, resolved.input_facts);
     var exec_mode = mode_sel.mode;
-    if (cfg.bpw_map != null or cfg.trust_remote_code) exec_mode = "inmemory";
+    if (cfg.trust_remote_code) exec_mode = "inmemory";
     const moe_layout = mode_sel.moe_layout;
     const will_qad = cfg.qad and calibrated and cfg.qad_steps > 0;
     const is_moe = resolved.checkpoint_info.is_moe or resolved.input_facts.fused_expert_tensors > 0;
@@ -6720,6 +6720,21 @@ fn quantSqnrDb(sumsq: f64, sumerr: f64) ?f64 {
     if (sumerr <= 0.0) return null;
     if (!std.math.isFinite(sumerr)) return null;
     return 10.0 * std.math.log10(sumsq / sumerr);
+}
+
+fn codecForName(map: ?[]const u8, name: []const u8, default: codecs_extra.Codec) !codecs_extra.Codec {
+    const raw = map orelse return default;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        const key = std.mem.trim(u8, entry[0..eq], " \t\r\n");
+        if (!std.mem.eql(u8, key, name)) continue;
+        const val = std.mem.trim(u8, entry[eq + 1 ..], " \t\r\n");
+        const bpw = std.fmt.parseFloat(f64, val) catch return error.InvalidBpwMap;
+        if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
+        return quantSelectCodec(bpw);
+    }
+    return default;
 }
 
 fn quantSelectCodec(target_bpw: f64) codecs_extra.Codec {
@@ -8524,6 +8539,9 @@ fn quantizeRunBackendExecute(
     const oa = out_arena.allocator();
     var out_fields = std.ArrayList(QuantOutTensor).empty;
     defer out_fields.deinit(oa);
+    var used_codecs = std.StringHashMap(void).init(allocator);
+    defer used_codecs.deinit();
+    try used_codecs.put(codec.name, {});
 
     var cp = try Checkpoint.open(allocator, io, cfg.src);
     defer cp.deinit();
@@ -8641,6 +8659,8 @@ fn quantizeRunBackendExecute(
                 {
                     return error.InvalidSourceMatrixShape;
                 }
+                const codec_t = try codecForName(cfg.bpw_map, name, codec);
+                try used_codecs.put(codec_t.name, {});
                 const stats = try quantEncodeMatrixData(
                     allocator,
                     oa,
@@ -8649,7 +8669,7 @@ fn quantizeRunBackendExecute(
                     decoded.rows,
                     decoded.cols,
                     decoded.data,
-                    codec,
+                    codec_t,
                     blk_k,
                     cfg.qad,
                 );
@@ -8672,12 +8692,12 @@ fn quantizeRunBackendExecute(
                     const msg = try std.fmt.allocPrint(
                         allocator,
                         "quantized {s} [{d},{d}] codec={s} (cid={d})",
-                        .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+                        .{ name, stats.rows, stats.cols, codec_t.name, codec_t.code_id },
                     );
                     defer allocator.free(msg);
                     p.log(allocator, msg);
                 }
-                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec, name, stats);
+                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec_t, name, stats);
                 try consumed.put(name, {});
                 try consumed.put(scale.name, {});
             } else if (sourceFieldFloating(field)) {
@@ -8688,6 +8708,8 @@ fn quantizeRunBackendExecute(
                 defer allocator.free(weight_data);
                 const f32_data = try sourceFieldToF32(allocator, field, weight_data);
                 defer allocator.free(f32_data);
+                const codec_t = try codecForName(cfg.bpw_map, name, codec);
+                try used_codecs.put(codec_t.name, {});
                 const stats = try quantEncodeMatrixData(
                     allocator,
                     oa,
@@ -8696,7 +8718,7 @@ fn quantizeRunBackendExecute(
                     field.shape[0],
                     field.shape[1],
                     f32_data,
-                    codec,
+                    codec_t,
                     blk_k,
                     cfg.qad,
                 );
@@ -8719,12 +8741,12 @@ fn quantizeRunBackendExecute(
                     const msg = try std.fmt.allocPrint(
                         allocator,
                         "quantized {s} [{d},{d}] codec={s} (cid={d})",
-                        .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+                        .{ name, stats.rows, stats.cols, codec_t.name, codec_t.code_id },
                     );
                     defer allocator.free(msg);
                     p.log(allocator, msg);
                 }
-                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec, name, stats);
+                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec_t, name, stats);
                 try consumed.put(name, {});
             }
         }
@@ -8776,18 +8798,20 @@ fn quantizeRunBackendExecute(
             {
                 return error.InvalidSourceMatrixShape;
             }
-            const stats = try quantEncodeMatrixData(
-                allocator,
-                oa,
-                &out_fields,
-                matrix.name,
-                matrix.rows,
-                matrix.cols,
-                decoded.data,
-                codec,
-                blk_k,
-                cfg.qad,
-            );
+                const codec_t = try codecForName(cfg.bpw_map, matrix.name, codec);
+                try used_codecs.put(codec_t.name, {});
+                const stats = try quantEncodeMatrixData(
+                    allocator,
+                    oa,
+                    &out_fields,
+                    matrix.name,
+                    matrix.rows,
+                    matrix.cols,
+                    decoded.data,
+                    codec_t,
+                    blk_k,
+                    cfg.qad,
+                );
             quantized_layers += 1;
             total_weights += stats.weights;
             total_quant_bytes += stats.bytes;
@@ -8807,7 +8831,7 @@ fn quantizeRunBackendExecute(
                 const msg = try std.fmt.allocPrint(
                     allocator,
                     "quantized {s} [{d},{d}] codec={s} (cid={d})",
-                    .{ matrix.name, stats.rows, stats.cols, codec.name, codec.code_id },
+                    .{ matrix.name, stats.rows, stats.cols, codec_t.name, codec_t.code_id },
                 );
                 defer allocator.free(msg);
                 p.log(allocator, msg);
@@ -8820,7 +8844,7 @@ fn quantizeRunBackendExecute(
             try jsonObjectPutString(allocator, &item, "name", matrix.name);
             try jsonObjectPut(allocator, &item, "rows", .{ .integer = @intCast(stats.rows) });
             try jsonObjectPut(allocator, &item, "cols", .{ .integer = @intCast(stats.cols) });
-            try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec.code_id) });
+            try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec_t.code_id) });
             try jsonObjectPut(allocator, &item, "weights", .{ .integer = @intCast(stats.weights) });
             if (quantSqnrDb(stats.sumsq, stats.sumerr)) |q| {
                 try jsonObjectPut(allocator, &item, "sqnr_db", .{ .float = q });
@@ -8894,7 +8918,9 @@ fn quantizeRunBackendExecute(
             copied_tensors += 1;
             continue;
         }
-        const stats = try quantEncodeTensor(allocator, oa, &out_fields, sf, name, codec, blk_k, cfg.qad);
+        const codec_t = try codecForName(cfg.bpw_map, name, codec);
+        try used_codecs.put(codec_t.name, {});
+        const stats = try quantEncodeTensor(allocator, oa, &out_fields, sf, name, codec_t, blk_k, cfg.qad);
         quantized_layers += 1;
         total_weights += stats.weights;
         total_quant_bytes += stats.bytes;
@@ -8914,7 +8940,7 @@ fn quantizeRunBackendExecute(
             const msg = try std.fmt.allocPrint(
                 allocator,
                 "quantized {s} [{d},{d}] codec={s} (cid={d})",
-                .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+                .{ name, stats.rows, stats.cols, codec_t.name, codec_t.code_id },
             );
             defer allocator.free(msg);
             p.log(allocator, msg);
@@ -8927,7 +8953,7 @@ fn quantizeRunBackendExecute(
         try jsonObjectPutString(allocator, &item, "name", name);
         try jsonObjectPut(allocator, &item, "rows", .{ .integer = @intCast(stats.rows) });
         try jsonObjectPut(allocator, &item, "cols", .{ .integer = @intCast(stats.cols) });
-        try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec.code_id) });
+        try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec_t.code_id) });
         try jsonObjectPut(allocator, &item, "weights", .{ .integer = @intCast(stats.weights) });
         if (quantSqnrDb(stats.sumsq, stats.sumerr)) |q| {
             try jsonObjectPut(allocator, &item, "sqnr_db", .{ .float = q });
@@ -9033,8 +9059,12 @@ fn quantizeRunBackendExecute(
     tile_arr[0] = .{ .integer = 16 };
     tile_arr[1] = .{ .integer = 16 };
     try jsonObjectPut(allocator, &qcfg, "tile", .{ .array = tile_arr });
-    const req_arr = try allocator.alloc(JsonValue, 1);
-    req_arr[0] = try jsonString(allocator, codec.name);
+    const req_arr = try allocator.alloc(JsonValue, used_codecs.count());
+    var req_it = used_codecs.keyIterator();
+    var req_i: usize = 0;
+    while (req_it.next()) |req_name| : (req_i += 1) {
+        req_arr[req_i] = try jsonString(allocator, req_name.*);
+    }
     try jsonObjectPut(allocator, &qcfg, "requires", .{ .array = req_arr });
     try jsonObjectPut(allocator, &qcfg, "target_bpw", .{ .float = cfg.target_bpw });
     try jsonObjectPutString(allocator, &qcfg, "rounding", "nearest");
@@ -9144,7 +9174,7 @@ pub fn executeRun(
     const cfg = &resolved.config;
     const mode_sel = resolveExecutionMode(cfg, &resolved.checkpoint_info, resolved.input_facts);
     var exec_mode = mode_sel.mode;
-    if (cfg.bpw_map != null or cfg.trust_remote_code) exec_mode = "inmemory";
+    if (cfg.trust_remote_code) exec_mode = "inmemory";
     const moe_layout = mode_sel.moe_layout;
 
     var local_identity: ?JsonValue = null;
@@ -12046,7 +12076,7 @@ test "resolve config validates settings and missing model and calibration inputs
         rc.bpw_map = "model.layers.0.self_attn.q_proj.weight=4";
         var plan = try planRun(alloc, io, &rc, .{});
         defer plan.deinit(alloc);
-        try std.testing.expectEqualStrings("inmemory", plan.getString("execution_mode").?);
+        try std.testing.expectEqualStrings("in_memory", plan.getString("execution_mode").?);
     }
     // Invalid settings.
     {
