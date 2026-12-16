@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../../src/quantizer/hi2_v62.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     quant.addImport("hi2_v6", v6);
     const v6_profiles = b.createModule(.{
