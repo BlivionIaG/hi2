@@ -37,7 +37,7 @@ flowchart LR
 - `quantize-model --qad 1` is **only** `qadRefineRowScalesForCodec`, a
   closed-form row-scale polish. It is a PTQ finalizer, not layer-wise QAD.
 - Production order: PTQ (`--qad 0 --allow-nonproduction`) then `qad-dsv41`.
-- A QAD result requires a report and the output manifest; no final checkpoint
+- A QAD result requires the layer-wise `--report` JSON; no final checkpoint
   is accepted from `--qad 1`.
 - Calibration floor: 524,288 MoE tokens; dense floor 262,144.
 
