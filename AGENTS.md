@@ -44,8 +44,10 @@ older notes.
    `scale_mult + norm` heal; low-codec layers use the full `5e-4` pass.
    `--qad 0` is only the PTQ stage before that pass. QAD calibration must be
    real tokenized text, never generated tokens or synthetic activations;
-   the current DSV4.1 corpus is `~/models/dsv41-calib/corpus.txt` (10.8 MB,
-   36,718 lines, above the 524,288-token MoE floor).
+   the DSV4.1 corpus is `~/models/dsv41-calib/corpus-curated-real.txt`
+   (36.2 MB, 627,463 lines; real local text/source plus the original real
+   corpus, above the 524,288-token MoE floor). The provenance manifest is
+   `corpus-curated-real.manifest.txt`; do not substitute generated text.
 7. **No fabricated production claim.** A run is qualified only after the
    verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
    runner, and the report. Partial worker logs are not a receipt.
