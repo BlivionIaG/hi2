@@ -442,7 +442,7 @@ if [ "$MEM_BYTES" -gt 0 ]; then
 fi
 
 # Step 4: run N quantize-model workers concurrently into group staging dirs.
-export HI2_METAL=1
+export HI2_METAL="${HI2_METAL:-1}"
 export HI2_METAL_MSL="$MSL_275"
 export HI2_METAL_PREPROCESS_MSL="$MSL_PREPROCESS"
 
