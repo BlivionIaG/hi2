@@ -219,7 +219,10 @@ pub const Config = struct {
         if (q_rows % 16 != 0) return error.InvalidConfig;
         const kv_b_rows = self.num_heads * (self.qk_nope_head_dim + self.v_head_dim);
         if (kv_b_rows % 16 != 0) return error.InvalidConfig;
-        const kv_a_rows = self.kv_lora_rank + self.qk_rope_head_dim;
+        // DeepSeek-V4.1 sparse MLA projects the full normalized latent
+        // (`kv_a_proj` width == head_dim); the legacy dense V3-style path
+        // keeps the separate non-normalized `k_rope` rows.
+        const kv_a_rows = if (self.usesSparseMla()) self.qkDim() else self.kv_lora_rank + self.qk_rope_head_dim;
         if (kv_a_rows % 16 != 0) return error.InvalidConfig;
         if (self.moe_intermediate_size == 0) return error.InvalidConfig;
         if (self.num_shared_experts != 1) return error.UnsupportedSharedExperts;
@@ -401,11 +404,15 @@ pub fn initProductionParams(allocator: Allocator, cfg: Config, seed: u32) !Produ
         errdefer sp.deinit(allocator);
         sp.sink = try allocSyntheticMatrix(allocator, sh.num_heads, seed +% 0x601, 0.2);
         if (cfg.compress_ratio > 0) {
-            var cp = CompressorParams{};
-            errdefer cp.deinit(allocator);
-            cp.wkv = try allocSyntheticMatrix(allocator, sh_qk * sh.hidden, seed +% 0x602, 0.08);
+        var cp = CompressorParams{};
+        errdefer cp.deinit(allocator);
+        cp.wkv = try allocSyntheticMatrix(allocator, sh_qk * sh.hidden, seed +% 0x602, 0.08);
+        // Ratio-1 compressors pool single tokens and carry no gate in the
+        // DeepSeek-V4.1 checkpoint (`has_gate = compress_ratio > 1`).
+        if (cfg.compress_ratio > 1) {
             cp.wgate = try allocSyntheticMatrix(allocator, sh_qk * sh.hidden, seed +% 0x603, 0.08);
-            const norm = try allocator.alloc(f32, sh_qk);
+        }
+        const norm = try allocator.alloc(f32, sh_qk);
             for (norm) |*v| v.* = 1.0;
             cp.norm = norm;
             sp.compressor = cp;
@@ -489,7 +496,7 @@ const Shape = struct {
             .qk_dim = qk_dim,
             .v_dim = cfg.v_head_dim,
             .q_proj_rows = cfg.num_heads * qk_dim,
-            .kv_a_rows = cfg.kv_lora_rank + qk_rope,
+            .kv_a_rows = if (cfg.usesSparseMla()) qk_dim else cfg.kv_lora_rank + qk_rope,
             .kv_b_rows = cfg.num_heads * (qk_nope + cfg.v_head_dim),
             .num_heads = cfg.num_heads,
             .num_kv_heads = cfg.num_kv_heads,
@@ -1489,6 +1496,9 @@ pub const SparseAttentionCache = struct {
     compressor: ?ops.CompressorForward = null,
     compressor_rope: ?ops.RopeCache = null,
     sparse: ?ops.SparseMlaForward = null,
+    /// Inverse output RoPE applied after the sparse backends that return
+    /// still-rotated heads (`_o_proj` contract in vLLM DSV4.1).
+    attn_out_rope: ?ops.RopeCache = null,
     compress_groups: usize = 0,
     compress_ratio: usize = 0,
     topk: usize = 0,
@@ -1499,6 +1509,7 @@ pub const SparseAttentionCache = struct {
         if (self.compressor) |*c| c.deinit();
         if (self.compressor_rope) |*c| c.deinit();
         if (self.sparse) |*s| s.deinit();
+        if (self.attn_out_rope) |*c| c.deinit();
         self.* = undefined;
     }
 };
@@ -1596,6 +1607,10 @@ pub const MhcLayerCache = struct {
     attn_post: ?ops.MhcPostForward = null,
     ffn_pre: ?ops.MhcPreForward = null,
     ffn_post: ?ops.MhcPostForward = null,
+    /// Collapse of `attn_post` streams with `attn_pre.pre_mix` (the FFN
+    /// input in the DSV4.1 delayed mHC seam).
+    ffn_input_collapse: ?ops.MhcCollapseForward = null,
+    /// Final stream collapse of `ffn_post` with `ffn_pre.pre_mix`.
     collapse: ?ops.MhcCollapseForward = null,
 
     pub fn deinit(self: *MhcLayerCache) void {
@@ -1603,6 +1618,7 @@ pub const MhcLayerCache = struct {
         if (self.attn_post) |*v| v.deinit();
         if (self.ffn_pre) |*v| v.deinit();
         if (self.ffn_post) |*v| v.deinit();
+        if (self.ffn_input_collapse) |*v| v.deinit();
         if (self.collapse) |*v| v.deinit();
         self.* = undefined;
     }
@@ -1635,6 +1651,22 @@ pub const ForwardResult = struct {
     }
 };
 
+/// Scale `indexer.weights_proj` by `head_dim^-0.5 * num_heads^-0.5`, the
+/// factor vLLM folds into the lightning-indexer per-head weights.
+fn scaledIndexerWeightsProj(
+    allocator: Allocator,
+    weights_proj: []const f32,
+    num_heads: usize,
+    head_dim: usize,
+) ![]f32 {
+    if (weights_proj.len == 0 or num_heads == 0 or head_dim == 0) return error.InvalidShape;
+    const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(num_heads * head_dim))));
+    const out = try allocator.alloc(f32, weights_proj.len);
+    errdefer allocator.free(out);
+    for (weights_proj, out) |w, *dst| dst.* = w * scale;
+    return out;
+}
+
 fn validateSparseParams(cfg: Config, prod_opt: ?ProductionParams) !SparseParams {
     if (!cfg.usesSparseMla()) return error.InvalidConfig;
     const prod = prod_opt orelse return error.MissingProductionParams;
@@ -1643,7 +1675,11 @@ fn validateSparseParams(cfg: Config, prod_opt: ?ProductionParams) !SparseParams 
     if (sp.sink.len != cfg.num_heads) return error.InvalidProductionParams;
     if (cfg.compress_ratio > 0) {
         const comp = sp.compressor orelse return error.MissingProductionParams;
-        if (comp.wkv.len != D * cfg.hidden_size or comp.wgate.len != D * cfg.hidden_size or
+        const gate_ok = if (cfg.compress_ratio == 1)
+            (comp.wgate.len == 0 or comp.wgate.len == D * cfg.hidden_size)
+        else
+            comp.wgate.len == D * cfg.hidden_size;
+        if (comp.wkv.len != D * cfg.hidden_size or !gate_ok or
             comp.norm.len != D) return error.InvalidProductionParams;
         if (cfg.indexer_topk > 0) {
             const ix = sp.indexer orelse return error.MissingProductionParams;
@@ -1655,6 +1691,65 @@ fn validateSparseParams(cfg: Config, prod_opt: ?ProductionParams) !SparseParams 
         }
     }
     return sp;
+}
+
+/// Accumulate the residual gradient contribution of `mhcPreForward`'s
+/// `pre_mix` output (used by the delayed DSV4.1 seam: `attn_pre` collapses
+/// the FFN input, `ffn_pre` collapses the final layer output). The ops
+/// `mhcPreBackward` only differentiates `layer_input = pre_mix * residual`,
+/// so the extra collapse consumer is folded here with the same pre-gate math.
+fn addMhcPreMixGrad(
+    allocator: Allocator,
+    cache: *const ops.MhcPreCache,
+    grad_pre_mix: []const f32,
+    grad_residual: []f32,
+) !void {
+    const opts = cache.opts;
+    const T = opts.tokens;
+    const hc = opts.hc_mult;
+    const D = opts.hidden_size;
+    const n = hc * D;
+    if (grad_pre_mix.len != T * hc or grad_residual.len != T * n) return error.InvalidShape;
+    const dx = try allocator.alloc(f64, n);
+    defer allocator.free(dx);
+    const n_f: f64 = @floatFromInt(n);
+    const rms_eps: f64 = @floatCast(opts.rms_eps);
+    const s0: f64 = @floatCast(cache.hc_scale[0]);
+    for (0..T) |t| {
+        const x = cache.residual[t * n ..][0..n];
+        var sq: f64 = 0.0;
+        for (x) |v| {
+            const vf: f64 = @floatCast(v);
+            sq += vf * vf;
+        }
+        const inv_rms = 1.0 / @sqrt(sq / n_f + rms_eps);
+        @memset(dx, 0.0);
+        var d_inv_rms: f64 = 0.0;
+        for (0..hc) |h| {
+            const gp: f64 = @floatCast(grad_pre_mix[t * hc + h]);
+            if (gp == 0.0) continue;
+            const frow = cache.fn_mat[h * n ..][0..n];
+            var raw_dot: f64 = 0.0;
+            for (x, frow) |xv, fv| {
+                raw_dot += @as(f64, @floatCast(xv)) * @as(f64, @floatCast(fv));
+            }
+            const mix = raw_dot * inv_rms * s0 + @as(f64, @floatCast(cache.hc_base[h]));
+            const sig = 1.0 / (1.0 + @exp(-mix));
+            const dm = gp * sig * (1.0 - sig);
+            const draw = dm * s0 * inv_rms;
+            for (0..n) |k| {
+                dx[k] += draw * @as(f64, @floatCast(frow[k]));
+            }
+            d_inv_rms += dm * s0 * raw_dot;
+        }
+        const inv_coeff = -d_inv_rms * inv_rms * inv_rms * inv_rms / n_f;
+        for (0..n) |k| {
+            const xf: f64 = @floatCast(x[k]);
+            grad_residual[t * n + k] = @floatCast(
+                @as(f64, @floatCast(grad_residual[t * n + k])) + dx[k] + inv_coeff * xf,
+            );
+        }
+    }
 }
 
 fn validateMhcParams(cfg: Config, prod_opt: ?ProductionParams) !MhcParams {
@@ -1956,30 +2051,57 @@ pub const Layer = struct {
         cache.q_b = try self.q_b.forwardGrad(allocator, q_b_padded, tokens);
         const q_b_out = cache.q_b.?.out;
 
-        // Shared latent KV path: kv_a -> latent RMSNorm + shared k_rope.
+        // Shared latent KV path.
+        // Sparse V4.1 MLA: kv_a projects the full head_dim latent, kv_norm
+        // normalizes all of it, and partial RoPE rotates its tail. Dense
+        // legacy MLA keeps the pre-norm latent + separate shared k_rope.
         cache.kv_a = try self.kv_a.forwardGrad(allocator, norm_padded, tokens);
         const kv_a_out = cache.kv_a.?.out;
-        const latent = try allocator.alloc(f32, tokens * sh.kv_lora);
-        defer allocator.free(latent);
-        const k_rope_in = try allocator.alloc(f32, tokens * sh.qk_rope);
-        defer allocator.free(k_rope_in);
-        for (0..tokens) |t| {
-            const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
-            @memcpy(latent[t * sh.kv_lora ..][0..sh.kv_lora], row[0..sh.kv_lora]);
-            @memcpy(k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.kv_lora..][0..sh.qk_rope]);
+        const latent: []f32 = if (cfg.usesSparseMla()) &.{} else try allocator.alloc(f32, tokens * sh.kv_lora);
+        defer if (latent.len > 0) allocator.free(latent);
+        const k_rope_in: []f32 = if (cfg.usesSparseMla()) &.{} else try allocator.alloc(f32, tokens * sh.qk_rope);
+        defer if (k_rope_in.len > 0) allocator.free(k_rope_in);
+        var kv_norm_out_opt: ?[]f32 = null;
+        defer if (kv_norm_out_opt) |s| allocator.free(s);
+        if (cfg.usesSparseMla()) {
+            const D = sh.qk_dim;
+            if (sh.kv_lora != D or sh.kv_a_rows < D) return error.UnsupportedSparseMlaShape;
+            const kv_in = try allocator.alloc(f32, tokens * D);
+            defer allocator.free(kv_in);
+            for (0..tokens) |t| {
+                const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+                @memcpy(kv_in[t * D ..][0..D], row[0..D]);
+            }
+            var kv_norm_cache: RmsNormCache = undefined;
+            kv_norm_out_opt = try rmsNormForward(
+                allocator,
+                kv_in,
+                self.kv_norm,
+                tokens,
+                D,
+                cfg.rms_norm_eps,
+                &kv_norm_cache,
+            );
+            cache.kv_norm = kv_norm_cache;
+        } else {
+            for (0..tokens) |t| {
+                const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+                @memcpy(latent[t * sh.kv_lora ..][0..sh.kv_lora], row[0..sh.kv_lora]);
+                @memcpy(k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.kv_lora..][0..sh.qk_rope]);
+            }
+            var kv_norm_cache: RmsNormCache = undefined;
+            kv_norm_out_opt = try rmsNormForward(
+                allocator,
+                latent,
+                self.kv_norm,
+                tokens,
+                sh.kv_lora,
+                cfg.rms_norm_eps,
+                &kv_norm_cache,
+            );
+            cache.kv_norm = kv_norm_cache;
         }
-        var kv_norm_cache: RmsNormCache = undefined;
-        const kv_norm_out = try rmsNormForward(
-            allocator,
-            latent,
-            self.kv_norm,
-            tokens,
-            sh.kv_lora,
-            cfg.rms_norm_eps,
-            &kv_norm_cache,
-        );
-        cache.kv_norm = kv_norm_cache;
-        defer allocator.free(kv_norm_out);
+        const kv_norm_out = kv_norm_out_opt.?;
 
         var attn_values: []const f32 = undefined;
         var owned_attn_values: ?[]f32 = null;
@@ -1992,7 +2114,6 @@ pub const Layer = struct {
                 q_norm_out,
                 q_b_out,
                 kv_norm_out,
-                k_rope_in,
                 tokens,
             );
         } else {
@@ -2125,7 +2246,6 @@ pub const Layer = struct {
         q_norm_out: []const f32,
         q_b_out: []const f32,
         kv_norm_out: []const f32,
-        k_rope_in: []const f32,
         tokens: usize,
     ) ![]const f32 {
         const cfg = self.cfg;
@@ -2140,22 +2260,12 @@ pub const Layer = struct {
         if (norm_x.len != tokens * H) return error.InvalidShape;
         if (q_norm_out.len != tokens * sh.q_lora) return error.InvalidShape;
         if (q_b_out.len != tokens * sh.q_proj_rows) return error.InvalidShape;
-        if (kv_norm_out.len != tokens * sh.kv_lora) return error.InvalidShape;
-        if (k_rope_in.len != tokens * sh.qk_rope) return error.InvalidShape;
+        if (kv_norm_out.len != tokens * D) return error.InvalidShape;
         const sp = try validateSparseParams(cfg, self.production);
 
         const q_raw = try allocator.dupe(f32, q_b_out);
         defer allocator.free(q_raw);
         if (q_raw.len != tokens * sh.num_heads * D) return error.InvalidShape;
-        const kv_pre = try allocator.alloc(f32, tokens * D);
-        defer allocator.free(kv_pre);
-        for (0..tokens) |t| {
-            const src_lat = kv_norm_out[t * sh.kv_lora ..][0..sh.kv_lora];
-            const src_rope = k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope];
-            const dst = kv_pre[t * D ..][0..D];
-            @memcpy(dst[0..sh.qk_nope], src_lat[0..sh.qk_nope]);
-            @memcpy(dst[sh.qk_nope..][0..sh.qk_rope], src_rope);
-        }
 
         const positions = try sparse_mla.buildPositions(allocator, tokens, cfg.position_offset, 1);
         defer allocator.free(positions);
@@ -2172,7 +2282,7 @@ pub const Layer = struct {
         errdefer if (q_rope_cache) |*c| c.deinit();
         defer allocator.free(q_rf.out);
 
-        const kv_rf = try ops.ropeForward(allocator, kv_pre, .{
+        const kv_rf = try ops.ropeForward(allocator, kv_norm_out, .{
             .n_heads = 1,
             .head_dim = D,
             .rope_dim = sh.qk_rope,
@@ -2212,16 +2322,22 @@ pub const Layer = struct {
                     H,
                 );
                 defer allocator.free(kv_proj);
-                const gate_proj = try sparse_mla.denseLinearForward(
-                    allocator,
-                    norm_x[0 .. visible * H],
-                    comp.wgate,
-                    visible,
-                    D,
-                    H,
-                );
-                defer allocator.free(gate_proj);
-                const cf = try ops.compressorForward(allocator, kv_proj, gate_proj, comp.norm, .{
+                // Ratio 1 pools single tokens and carries no gate projection
+                // in the DeepSeek-V4.1 checkpoint (`has_gate = compress_ratio > 1`).
+                var gate_proj_opt: ?[]f32 = null;
+                defer if (gate_proj_opt) |s| allocator.free(s);
+                if (ratio > 1) {
+                    gate_proj_opt = try sparse_mla.denseLinearForward(
+                        allocator,
+                        norm_x[0 .. visible * H],
+                        comp.wgate,
+                        visible,
+                        D,
+                        H,
+                    );
+                }
+                const gate_arg: ?[]const f32 = if (gate_proj_opt) |s| s else null;
+                const cf = try ops.compressorForward(allocator, kv_proj, gate_arg, comp.norm, .{
                     .groups = G,
                     .ratio = ratio,
                     .head_dim = D,
@@ -2243,6 +2359,13 @@ pub const Layer = struct {
                 if (cfg.indexer_topk > 0) {
                     const ix = sp.indexer orelse return error.MissingProductionParams;
                     topk = cfg.indexer_topk;
+                    const scaled_wp = try scaledIndexerWeightsProj(
+                        allocator,
+                        ix.weights_proj,
+                        cfg.indexer_num_heads,
+                        cfg.indexer_head_dim,
+                    );
+                    defer allocator.free(scaled_wp);
                     topk_indices = try sparse_mla.indexerSelect(
                         allocator,
                         q_norm_out,
@@ -2250,7 +2373,7 @@ pub const Layer = struct {
                         comp_fwd.?.out,
                         ix.wq,
                         ix.wk,
-                        ix.weights_proj,
+                        scaled_wp,
                         ix.k_norm,
                         .{
                             .tokens = tokens,
@@ -2277,7 +2400,7 @@ pub const Layer = struct {
             }
         }
         const topk_slice: []const i32 = if (topk_indices) |s| s else &.{};
-        const smf = try ops.sparseMlaForward(
+        var smf = try ops.sparseMlaForward(
             allocator,
             q_rf.out,
             kv_rf.out,
@@ -2295,6 +2418,20 @@ pub const Layer = struct {
                 .scale = sdpaScaleFor(D),
             },
         );
+        errdefer smf.deinit();
+        // bf16 sparse backends return still-rotated heads; the DSV4.1 layer
+        // applies the inverse output RoPE before wo_a/wo_b.
+        const inv_out = try ops.inverseRopeForward(allocator, smf.out, .{
+            .n_heads = sh.num_heads,
+            .head_dim = D,
+            .rope_dim = sh.qk_rope,
+            .positions = positions,
+            .scaling = scaling,
+        });
+        var attn_out_rope_cache: ?ops.RopeCache = inv_out.cache;
+        errdefer if (attn_out_rope_cache) |*c| c.deinit();
+        allocator.free(smf.out);
+        smf.out = inv_out.out;
         var sc = SparseAttentionCache{ .allocator = allocator };
         sc.q_rope = q_rope_cache;
         q_rope_cache = null;
@@ -2306,6 +2443,8 @@ pub const Layer = struct {
         }
         sc.compressor_rope = comp_rope_cache;
         comp_rope_cache = null;
+        sc.attn_out_rope = attn_out_rope_cache;
+        attn_out_rope_cache = null;
         sc.sparse = smf;
         sc.compress_groups = ext_rows;
         sc.compress_ratio = ratio;
@@ -2463,9 +2602,14 @@ pub const Layer = struct {
 
         if (cfg.usesSparseMla()) {
             const sc = if (cache.sparse) |*s| s else return error.MissingForwardCache;
-            if (sc.sparse == null or sc.q_rope == null or sc.kv_rope == null) return error.MissingForwardCache;
+            if (sc.sparse == null or sc.q_rope == null or sc.kv_rope == null or sc.attn_out_rope == null) {
+                return error.MissingForwardCache;
+            }
             const D = sh.qk_dim;
-            var sm_bw = try ops.sparseMlaBackward(allocator, &sc.sparse.?.cache, grad_attn_flat);
+            if (sh.kv_lora != D or sh.kv_a_rows < D) return error.UnsupportedSparseMlaShape;
+            var out_rope_bw = try ops.ropeBackward(allocator, &sc.attn_out_rope.?, grad_attn_flat);
+            defer out_rope_bw.deinit();
+            var sm_bw = try ops.sparseMlaBackward(allocator, &sc.sparse.?.cache, out_rope_bw.grad_x);
             defer sm_bw.deinit();
 
             // Query path: inverse RoPE -> q_b -> q_norm -> q_a.
@@ -2500,26 +2644,15 @@ pub const Layer = struct {
                 var kv_bw = try ops.ropeBackward(allocator, &sc.kv_rope.?, sm_bw.grad_kv_swa);
                 defer kv_bw.deinit();
                 if (kv_bw.grad_x.len != tokens * D) return error.InvalidShape;
-                const grad_latent = try allocator.alloc(f32, tokens * sh.kv_lora);
-                defer allocator.free(grad_latent);
-                @memset(grad_latent, 0.0);
-                const grad_k_rope = try allocator.alloc(f32, tokens * sh.qk_rope);
-                defer allocator.free(grad_k_rope);
-                for (0..tokens) |t| {
-                    const row = kv_bw.grad_x[t * D ..][0..D];
-                    const lat = grad_latent[t * sh.kv_lora ..][0..sh.kv_lora];
-                    @memcpy(lat[0..sh.qk_nope], row[0..sh.qk_nope]);
-                    @memcpy(grad_k_rope[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.qk_nope..][0..sh.qk_rope]);
-                }
                 const grad_kv_latent = try allocator.alloc(f32, tokens * sh.kv_lora);
                 defer allocator.free(grad_kv_latent);
-                try rmsNormBackward(&cache.kv_norm.?, grad_latent, grad_kv_latent);
+                try rmsNormBackward(&cache.kv_norm.?, kv_bw.grad_x, grad_kv_latent);
                 const grad_kv_a_out = try allocator.alloc(f32, tokens * sh.kv_a_rows);
                 defer allocator.free(grad_kv_a_out);
+                @memset(grad_kv_a_out, 0.0);
                 for (0..tokens) |t| {
                     const row = grad_kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
                     @memcpy(row[0..sh.kv_lora], grad_kv_latent[t * sh.kv_lora ..][0..sh.kv_lora]);
-                    @memcpy(row[sh.kv_lora..][0..sh.qk_rope], grad_k_rope[t * sh.qk_rope ..][0..sh.qk_rope]);
                 }
                 const grad_kv_a_x = try allocator.alloc(f32, tokens * self.kv_a.cols);
                 defer allocator.free(grad_kv_a_x);
@@ -2551,11 +2684,18 @@ pub const Layer = struct {
                             0.0;
                         if (gkv == 0.0 and gg == 0.0) continue;
                         const wkv = comp.wkv[d * H ..][0..H];
-                        const wgate = comp.wgate[d * H ..][0..H];
-                        for (0..H) |h| {
-                            gx[h] = @floatCast(@as(f64, @floatCast(gx[h])) +
-                                gkv * @as(f64, @floatCast(wkv[h])) +
-                                gg * @as(f64, @floatCast(wgate[h])));
+                        if (gg == 0.0) {
+                            for (0..H) |h| {
+                                gx[h] = @floatCast(@as(f64, @floatCast(gx[h])) +
+                                    gkv * @as(f64, @floatCast(wkv[h])));
+                            }
+                        } else {
+                            const wgate = comp.wgate[d * H ..][0..H];
+                            for (0..H) |h| {
+                                gx[h] = @floatCast(@as(f64, @floatCast(gx[h])) +
+                                    gkv * @as(f64, @floatCast(wkv[h])) +
+                                    gg * @as(f64, @floatCast(wgate[h])));
+                            }
                         }
                     }
                 }
@@ -2838,6 +2978,10 @@ pub const Layer = struct {
                 .hc_mult = hc,
                 .hidden_size = H,
             };
+            // First layer in the DSV4.1 delayed mHC contract: attention
+            // reads copy 0 of the broadcast embedding directly, while this
+            // pre block supplies attn post/comb and the pre_mix that collapses
+            // the residual after attention into the FFN input.
             const attn_pre = try ops.mhcPreForward(
                 allocator,
                 initial,
@@ -2847,7 +2991,7 @@ pub const Layer = struct {
                 pre_opts,
             );
             mhc.attn_pre = attn_pre;
-            cache.attn = try self.forwardAttentionGrad(allocator, mhc.attn_pre.?.layer_input, tokens);
+            cache.attn = try self.forwardAttentionGrad(allocator, x, tokens);
             const attn_post = try ops.mhcPostForward(
                 allocator,
                 cache.attn.?.out,
@@ -2866,7 +3010,18 @@ pub const Layer = struct {
                 pre_opts,
             );
             mhc.ffn_pre = ffn_pre;
-            cache.ffn = try self.forwardFfnGrad(allocator, mhc.ffn_pre.?.layer_input, tokens);
+            const ffn_input_coll = try ops.mhcCollapseForward(
+                allocator,
+                mhc.attn_post.?.out,
+                mhc.attn_pre.?.cache.pre_mix,
+                .{
+                    .tokens = tokens,
+                    .hc_mult = hc,
+                    .hidden_size = H,
+                },
+            );
+            mhc.ffn_input_collapse = ffn_input_coll;
+            cache.ffn = try self.forwardFfnGrad(allocator, mhc.ffn_input_collapse.?.out, tokens);
             const ffn_post = try ops.mhcPostForward(
                 allocator,
                 cache.ffn.?.out,
@@ -2876,15 +3031,16 @@ pub const Layer = struct {
                 post_opts,
             );
             mhc.ffn_post = ffn_post;
-            const pre_collapse = try allocator.alloc(f32, tokens * hc);
-            defer allocator.free(pre_collapse);
-            const inv_hc: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(hc)));
-            for (pre_collapse) |*v| v.* = inv_hc;
-            const coll = try ops.mhcCollapseForward(allocator, mhc.ffn_post.?.out, pre_collapse, .{
-                .tokens = tokens,
-                .hc_mult = hc,
-                .hidden_size = H,
-            });
+            const coll = try ops.mhcCollapseForward(
+                allocator,
+                mhc.ffn_post.?.out,
+                mhc.ffn_pre.?.cache.pre_mix,
+                .{
+                    .tokens = tokens,
+                    .hc_mult = hc,
+                    .hidden_size = H,
+                },
+            );
             mhc.collapse = coll;
             const out = try allocator.dupe(f32, mhc.collapse.?.out);
             cache.mhc = mhc;
@@ -2935,9 +3091,15 @@ pub const Layer = struct {
         if (cfg.usesMhc()) {
             const mhc = if (cache.mhc) |*m| m else return error.MissingForwardCache;
             if (mhc.attn_pre == null or mhc.attn_post == null or mhc.ffn_pre == null or
-                mhc.ffn_post == null or mhc.collapse == null) return error.MissingForwardCache;
+                mhc.ffn_post == null or mhc.ffn_input_collapse == null or mhc.collapse == null)
+            {
+                return error.MissingForwardCache;
+            }
             const hc = cfg.hc_mult;
             const n = hc * H;
+            const zeros = try allocator.alloc(f32, tokens * H);
+            defer allocator.free(zeros);
+            @memset(zeros, 0.0);
 
             var cg = try ops.mhcCollapseBackward(allocator, &mhc.collapse.?.cache, grad_out);
             defer cg.deinit();
@@ -2946,16 +3108,23 @@ pub const Layer = struct {
             const grad_ffn_in = try allocator.alloc(f32, tokens * H);
             defer allocator.free(grad_ffn_in);
             try self.backwardFfn(&cache.ffn.?, grads, fpost_bw.grad_x, grad_ffn_in);
+            var ffn_in_bw = try ops.mhcCollapseBackward(allocator, &mhc.ffn_input_collapse.?.cache, grad_ffn_in);
+            defer ffn_in_bw.deinit();
             var fpre_bw = try ops.mhcPreBackward(allocator, &mhc.ffn_pre.?.cache, .{
                 .grad_post = fpost_bw.grad_post,
                 .grad_comb = fpost_bw.grad_comb,
-                .grad_layer_input = grad_ffn_in,
+                .grad_layer_input = zeros,
             });
             defer fpre_bw.deinit();
+            try addMhcPreMixGrad(allocator, &mhc.ffn_pre.?.cache, cg.grad_pre_mix, fpre_bw.grad_residual);
 
             const grad_res1 = try allocator.alloc(f32, tokens * n);
             defer allocator.free(grad_res1);
-            for (0..tokens * n) |i| grad_res1[i] = fpost_bw.grad_residual[i] + fpre_bw.grad_residual[i];
+            for (0..tokens * n) |i| {
+                grad_res1[i] = fpost_bw.grad_residual[i] +
+                    ffn_in_bw.grad_residual[i] +
+                    fpre_bw.grad_residual[i];
+            }
 
             var apost_bw = try ops.mhcPostBackward(allocator, &mhc.attn_post.?.cache, grad_res1);
             defer apost_bw.deinit();
@@ -2965,13 +3134,14 @@ pub const Layer = struct {
             var apre_bw = try ops.mhcPreBackward(allocator, &mhc.attn_pre.?.cache, .{
                 .grad_post = apost_bw.grad_post,
                 .grad_comb = apost_bw.grad_comb,
-                .grad_layer_input = grad_attn_in,
+                .grad_layer_input = zeros,
             });
             defer apre_bw.deinit();
+            try addMhcPreMixGrad(allocator, &mhc.attn_pre.?.cache, ffn_in_bw.grad_pre_mix, apre_bw.grad_residual);
 
             for (0..tokens) |t| {
                 for (0..H) |d| {
-                    var acc: f64 = 0.0;
+                    var acc: f64 = @floatCast(grad_attn_in[t * H + d]);
                     for (0..hc) |h| {
                         const idx = (t * hc + h) * H + d;
                         acc += @as(f64, @floatCast(apost_bw.grad_residual[idx])) +
@@ -3350,7 +3520,9 @@ pub const TeacherLayer = struct {
                 pre_opts,
             );
             defer attn_pre.deinit();
-            const attn_out = try self.forwardAttention(allocator, attn_pre.layer_input, tokens);
+            // First layer of the delayed mHC contract: attention reads the
+            // broadcast embedding's copy 0 directly (`pre_mix=None`).
+            const attn_out = try self.forwardAttention(allocator, x, tokens);
             defer allocator.free(attn_out);
             var attn_post = try ops.mhcPostForward(
                 allocator,
@@ -3370,7 +3542,14 @@ pub const TeacherLayer = struct {
                 pre_opts,
             );
             defer ffn_pre.deinit();
-            const ffn_out = try self.forwardFfn(allocator, ffn_pre.layer_input, tokens);
+            var ffn_input_coll = try ops.mhcCollapseForward(
+                allocator,
+                attn_post.out,
+                attn_pre.cache.pre_mix,
+                .{ .tokens = tokens, .hc_mult = hc, .hidden_size = H },
+            );
+            defer ffn_input_coll.deinit();
+            const ffn_out = try self.forwardFfn(allocator, ffn_input_coll.out, tokens);
             defer allocator.free(ffn_out);
             var ffn_post = try ops.mhcPostForward(
                 allocator,
@@ -3381,15 +3560,12 @@ pub const TeacherLayer = struct {
                 post_opts,
             );
             defer ffn_post.deinit();
-            const pre_collapse = try allocator.alloc(f32, tokens * hc);
-            defer allocator.free(pre_collapse);
-            const inv_hc: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(hc)));
-            for (pre_collapse) |*v| v.* = inv_hc;
-            var coll = try ops.mhcCollapseForward(allocator, ffn_post.out, pre_collapse, .{
-                .tokens = tokens,
-                .hc_mult = hc,
-                .hidden_size = H,
-            });
+            var coll = try ops.mhcCollapseForward(
+                allocator,
+                ffn_post.out,
+                ffn_pre.cache.pre_mix,
+                .{ .tokens = tokens, .hc_mult = hc, .hidden_size = H },
+            );
             defer coll.deinit();
             return allocator.dupe(f32, coll.out);
         }
@@ -3478,18 +3654,6 @@ pub const TeacherLayer = struct {
         const kv_a_out = try allocator.alloc(f32, tokens * sh.kv_a_rows);
         defer allocator.free(kv_a_out);
         try self.kv_a.forward(allocator, norm_padded, tokens, kv_a_out);
-        const latent = try allocator.alloc(f32, tokens * sh.kv_lora);
-        defer allocator.free(latent);
-        const k_rope_in = try allocator.alloc(f32, tokens * sh.qk_rope);
-        defer allocator.free(k_rope_in);
-        for (0..tokens) |t| {
-            const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
-            @memcpy(latent[t * sh.kv_lora ..][0..sh.kv_lora], row[0..sh.kv_lora]);
-            @memcpy(k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.kv_lora..][0..sh.qk_rope]);
-        }
-        const kv_norm_out = try allocator.alloc(f32, tokens * sh.kv_lora);
-        defer allocator.free(kv_norm_out);
-        rmsNormRows(kv_norm_out, latent, self.kv_norm, tokens, sh.kv_lora, cfg.rms_norm_eps, null);
 
         if (cfg.usesSparseMla()) {
             const D = sh.qk_dim;
@@ -3499,17 +3663,17 @@ pub const TeacherLayer = struct {
                 return error.UnsupportedSparseMlaShape;
             }
             const sp = try validateSparseParams(cfg, self.production);
+            const kv_in = try allocator.alloc(f32, tokens * D);
+            defer allocator.free(kv_in);
+            for (0..tokens) |t| {
+                const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+                @memcpy(kv_in[t * D ..][0..D], row[0..D]);
+            }
+            const kv_norm_out = try allocator.alloc(f32, tokens * D);
+            defer allocator.free(kv_norm_out);
+            rmsNormRows(kv_norm_out, kv_in, self.kv_norm, tokens, D, cfg.rms_norm_eps, null);
             const q_raw = try allocator.dupe(f32, q_b_out);
             defer allocator.free(q_raw);
-            const kv_pre = try allocator.alloc(f32, tokens * D);
-            defer allocator.free(kv_pre);
-            for (0..tokens) |t| {
-                const src_lat = kv_norm_out[t * sh.kv_lora ..][0..sh.kv_lora];
-                const src_rope = k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope];
-                const dst = kv_pre[t * D ..][0..D];
-                @memcpy(dst[0..sh.qk_nope], src_lat[0..sh.qk_nope]);
-                @memcpy(dst[sh.qk_nope..][0..sh.qk_rope], src_rope);
-            }
             const positions = try sparse_mla.buildPositions(allocator, tokens, cfg.position_offset, 1);
             defer allocator.free(positions);
             const scaling = try cfg.ropeScaling();
@@ -3521,7 +3685,7 @@ pub const TeacherLayer = struct {
                 .scaling = scaling,
             });
             defer q_rf.deinit();
-            var kv_rf = try ops.ropeForward(allocator, kv_pre, .{
+            var kv_rf = try ops.ropeForward(allocator, kv_norm_out, .{
                 .n_heads = 1,
                 .head_dim = D,
                 .rope_dim = sh.qk_rope,
@@ -3556,16 +3720,20 @@ pub const TeacherLayer = struct {
                         H,
                     );
                     defer allocator.free(kv_proj);
-                    const gate_proj = try sparse_mla.denseLinearForward(
-                        allocator,
-                        norm_x[0 .. visible * H],
-                        comp.wgate,
-                        visible,
-                        D,
-                        H,
-                    );
-                    defer allocator.free(gate_proj);
-                    comp_fwd = try ops.compressorForward(allocator, kv_proj, gate_proj, comp.norm, .{
+                    var gate_proj_opt: ?[]f32 = null;
+                    defer if (gate_proj_opt) |s| allocator.free(s);
+                    if (ratio > 1) {
+                        gate_proj_opt = try sparse_mla.denseLinearForward(
+                            allocator,
+                            norm_x[0 .. visible * H],
+                            comp.wgate,
+                            visible,
+                            D,
+                            H,
+                        );
+                    }
+                    const gate_arg: ?[]const f32 = if (gate_proj_opt) |s| s else null;
+                    comp_fwd = try ops.compressorForward(allocator, kv_proj, gate_arg, comp.norm, .{
                         .groups = G,
                         .ratio = ratio,
                         .head_dim = D,
@@ -3584,6 +3752,13 @@ pub const TeacherLayer = struct {
                     if (cfg.indexer_topk > 0) {
                         const ix = sp.indexer orelse return error.MissingProductionParams;
                         topk = cfg.indexer_topk;
+                        const scaled_wp = try scaledIndexerWeightsProj(
+                            allocator,
+                            ix.weights_proj,
+                            cfg.indexer_num_heads,
+                            cfg.indexer_head_dim,
+                        );
+                        defer allocator.free(scaled_wp);
                         topk_indices = try sparse_mla.indexerSelect(
                             allocator,
                             q_norm_out,
@@ -3591,7 +3766,7 @@ pub const TeacherLayer = struct {
                             comp_fwd.?.out,
                             ix.wq,
                             ix.wk,
-                            ix.weights_proj,
+                            scaled_wp,
                             ix.k_norm,
                             .{
                                 .tokens = tokens,
@@ -3637,8 +3812,29 @@ pub const TeacherLayer = struct {
                 },
             );
             defer smf.deinit();
-            return try self.forwardOutputProjection(allocator, smf.out, tokens);
+            var inv_out = try ops.inverseRopeForward(allocator, smf.out, .{
+                .n_heads = sh.num_heads,
+                .head_dim = D,
+                .rope_dim = sh.qk_rope,
+                .positions = positions,
+                .scaling = scaling,
+            });
+            defer inv_out.deinit();
+            return try self.forwardOutputProjection(allocator, inv_out.out, tokens);
         }
+
+        const latent = try allocator.alloc(f32, tokens * sh.kv_lora);
+        defer allocator.free(latent);
+        const k_rope_in = try allocator.alloc(f32, tokens * sh.qk_rope);
+        defer allocator.free(k_rope_in);
+        for (0..tokens) |t| {
+            const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+            @memcpy(latent[t * sh.kv_lora ..][0..sh.kv_lora], row[0..sh.kv_lora]);
+            @memcpy(k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.kv_lora..][0..sh.qk_rope]);
+        }
+        const kv_norm_out = try allocator.alloc(f32, tokens * sh.kv_lora);
+        defer allocator.free(kv_norm_out);
+        rmsNormRows(kv_norm_out, latent, self.kv_norm, tokens, sh.kv_lora, cfg.rms_norm_eps, null);
 
         const kv_b_padded = try padRows(allocator, kv_norm_out, tokens, sh.kv_lora, self.kv_b.cols);
         defer allocator.free(kv_b_padded);
@@ -4120,6 +4316,158 @@ test "dsv41 qad layer production sparse mHC attention routed shared backward qad
     try testing.expect(saw_expert_grad);
     try testing.expect(saw_shared_grad);
     try testing.expect(saw_hidden_grad);
+}
+
+test "dsv41 sparse ratio1 compressor has no gate and backward stays finite" {
+    const allocator = testing.allocator;
+    const cfg = Config{
+        .hidden_size = 64,
+        .num_heads = 4,
+        .num_kv_heads = 1,
+        .qk_nope_head_dim = 16,
+        .qk_rope_head_dim = 16,
+        .v_head_dim = 32,
+        .q_lora_rank = 32,
+        .kv_lora_rank = 32,
+        .o_lora_rank = 32,
+        .o_groups = 2,
+        .moe_intermediate_size = 64,
+        .shared_intermediate_size = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .sliding_window = 4,
+        .sparse_mla = true,
+        .compress_ratio = 1,
+        .indexer_num_heads = 2,
+        .indexer_head_dim = 32,
+        .indexer_rope_dim = 16,
+        .indexer_topk = 2,
+    };
+    try cfg.validate();
+    var layer = try Layer.initSynthetic(allocator, cfg, 0x5151);
+    defer layer.deinit();
+    const comp = layer.production.?.sparse.?.compressor orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), comp.wgate.len);
+    try testing.expect(comp.wkv.len == cfg.qkDim() * cfg.hidden_size);
+
+    const tokens: usize = 4;
+    const x = try fillSyntheticInput(allocator, tokens, cfg.hidden_size, 0x9911);
+    defer allocator.free(x);
+    const attn = try layer.forwardAttentionNoGrad(allocator, x, tokens);
+    defer allocator.free(attn);
+    try testing.expect(qad.isFiniteSlice(attn));
+    var teacher = try layer.makeTeacher(allocator);
+    defer teacher.deinit();
+    const target = try teacher.forward(allocator, x, tokens);
+    defer allocator.free(target);
+    for (layer.kv_a.scale_mult) |*v| v.* = 0.92;
+    for (layer.shared_gate.scale_mult) |*v| v.* = 1.07;
+
+    var grads = try LayerGrads.init(allocator, &layer, tokens);
+    defer grads.deinit();
+    grads.zero();
+    var fwd = try layer.forwardGrad(allocator, x, tokens);
+    defer fwd.deinit();
+    const loss = try layer.lossAndBackward(allocator, &fwd, target, &grads);
+    try testing.expect(std.math.isFinite(loss));
+    try testing.expect(qad.isFiniteSlice(grads.grad_hidden));
+    try testing.expect(qad.isFiniteSlice(grads.kv_a.scale_mult));
+    try testing.expect(qad.isFiniteSlice(grads.shared_down.scale_mult));
+    try testing.expect(anyNonZero(grads.grad_hidden));
+    try testing.expect(anyNonZero(grads.kv_a.scale_mult));
+}
+
+test "dsv41 mhc delayed pre_mix collapse gradient matches finite difference" {
+    const allocator = testing.allocator;
+    const T = 2;
+    const hc = 2;
+    const D = 4;
+    const n = hc * D;
+    const mix = (2 + hc) * hc;
+    var residual: [T * n]f32 = undefined;
+    var other: [T * n]f32 = undefined;
+    for (0..T * n) |i| {
+        const fi: f32 = @floatFromInt(i);
+        residual[i] = @sin(fi * 0.37 + 0.2) * 0.8;
+        other[i] = @cos(fi * 0.23 + 0.1) * 0.6;
+    }
+    var fn_mat: [mix * n]f32 = undefined;
+    for (&fn_mat, 0..) |*v, i| {
+        const m: i32 = @intCast((i * 7 + 3) % 11);
+        v.* = @as(f32, @floatFromInt(m - 5)) * 0.03;
+    }
+    var base: [mix]f32 = undefined;
+    for (&base, 0..) |*v, i| {
+        const m: i32 = @intCast((i * 5 + 2) % 7);
+        v.* = @as(f32, @floatFromInt(m - 3)) * 0.05;
+    }
+    const scale = [3]f32{ 0.6, 0.45, 0.35 };
+    var weights: [T * D]f32 = undefined;
+    for (&weights, 0..) |*v, i| {
+        const m: i32 = @intCast((i * 3 + 1) % 5);
+        v.* = @as(f32, @floatFromInt(m - 2)) * 0.1 + 0.3;
+    }
+    const pre_opts = ops.MhcPreOptions{
+        .tokens = T,
+        .hc_mult = hc,
+        .hidden_size = D,
+        .rms_eps = 1e-6,
+        .pre_eps = 1e-6,
+        .sinkhorn_eps = 1e-6,
+        .post_mult = 2.0,
+        .sinkhorn_iters = 3,
+    };
+    var pre = try ops.mhcPreForward(allocator, &residual, &fn_mat, &scale, &base, pre_opts);
+    defer pre.deinit();
+    var coll = try ops.mhcCollapseForward(allocator, &other, pre.cache.pre_mix, .{
+        .tokens = T,
+        .hc_mult = hc,
+        .hidden_size = D,
+    });
+    defer coll.deinit();
+    var cg = try ops.mhcCollapseBackward(allocator, &coll.cache, &weights);
+    defer cg.deinit();
+    var zero_post: [T * hc]f32 = @splat(0.0);
+    var zero_comb: [T * hc * hc]f32 = @splat(0.0);
+    var zero_li: [T * D]f32 = @splat(0.0);
+    var pb = try ops.mhcPreBackward(allocator, &pre.cache, .{
+        .grad_post = &zero_post,
+        .grad_comb = &zero_comb,
+        .grad_layer_input = &zero_li,
+    });
+    defer pb.deinit();
+    try addMhcPreMixGrad(allocator, &pre.cache, cg.grad_pre_mix, pb.grad_residual);
+
+    const eps: f32 = 1e-2;
+    for (0..T * n) |idx| {
+        const orig = residual[idx];
+        residual[idx] = orig + eps;
+        var pp = try ops.mhcPreForward(allocator, &residual, &fn_mat, &scale, &base, pre_opts);
+        defer pp.deinit();
+        var cp = try ops.mhcCollapseForward(allocator, &other, pp.cache.pre_mix, .{
+            .tokens = T,
+            .hc_mult = hc,
+            .hidden_size = D,
+        });
+        defer cp.deinit();
+        var lp: f64 = 0.0;
+        for (weights, cp.out) |w, v| lp += @as(f64, w) * @as(f64, v);
+
+        residual[idx] = orig - eps;
+        var pm = try ops.mhcPreForward(allocator, &residual, &fn_mat, &scale, &base, pre_opts);
+        defer pm.deinit();
+        var cm = try ops.mhcCollapseForward(allocator, &other, pm.cache.pre_mix, .{
+            .tokens = T,
+            .hc_mult = hc,
+            .hidden_size = D,
+        });
+        defer cm.deinit();
+        var lm: f64 = 0.0;
+        for (weights, cm.out) |w, v| lm += @as(f64, w) * @as(f64, v);
+        residual[idx] = orig;
+        const fd: f32 = @floatCast((lp - lm) / @as(f64, 2.0 * eps));
+        try testing.expectApproxEqAbs(fd, pb.grad_residual[idx], 3e-3);
+    }
 }
 
 test "dsv41 qad layer rejects unsupported roles shapes and missing production" {

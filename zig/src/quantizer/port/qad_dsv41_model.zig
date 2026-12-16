@@ -1359,7 +1359,7 @@ fn buildLayerShape(cfg: ds_layer.Config) @TypeOf(@as(ds_layer.Layer, undefined).
         .qk_dim = qk_dim,
         .v_dim = cfg.v_head_dim,
         .q_proj_rows = cfg.num_heads * qk_dim,
-        .kv_a_rows = cfg.kv_lora_rank + qk_rope,
+        .kv_a_rows = if (cfg.usesSparseMla()) qk_dim else cfg.kv_lora_rank + qk_rope,
         .kv_b_rows = cfg.num_heads * (qk_nope + cfg.v_head_dim),
         .num_heads = cfg.num_heads,
         .num_kv_heads = cfg.num_kv_heads,
@@ -1814,7 +1814,6 @@ pub const Model = struct {
             for (0..built) |i| layers[i].deinit();
             allocator.free(layers);
         }
-        const shape = buildLayerShape(layer_cfg);
 
         var exports_list = std.ArrayList(ExportEntry).empty;
         errdefer exports_list.deinit(allocator);
@@ -1842,6 +1841,10 @@ pub const Model = struct {
                 try layer_cfg_li.validate();
                 p.production = try loadLayerSparseProduction(allocator, la, &sf, sl, layer_cfg_li, qmeta);
             }
+            // DeepSeek-V4.1 sparse MLA projects the normalized head_dim
+            // latent (`kv_a_rows == qkDim`); the legacy dense path keeps
+            // `kv_lora_rank + qk_rope`.
+            const shape = buildLayerShape(layer_cfg_li);
 
             p.input_norm = try loadDenseF32Exact(allocator, &sf, sl.input_norm orelse return error.MissingTensor, &.{shape.hidden});
             p.post_norm = try loadDenseF32Exact(allocator, &sf, sl.post_norm orelse return error.MissingTensor, &.{shape.hidden});
@@ -2828,6 +2831,7 @@ pub const Model = struct {
         }
 
         const layer = &self.layers[layer_index];
+        const selection = layerParamSelection(layer);
         const grads = try allocator.create(ds_layer.LayerGrads);
         errdefer allocator.destroy(grads);
         grads.* = try ds_layer.LayerGrads.init(allocator, layer, tokens_per_sequence);
@@ -2844,28 +2848,39 @@ pub const Model = struct {
             fn call(
                 alloc: Allocator,
                 list: *std.ArrayList(layerwise.Param),
-                prefix: []const u8,
+                param_prefix: []const u8,
+                select_prefix: []const u8,
                 qm: *qad.QadLinear,
                 pg: anytype,
                 expose_cb3: bool,
+                freeze_attn_norms: bool,
             ) !void {
                 var b: [256]u8 = undefined;
-                const scale_name = try std.fmt.bufPrint(&b, "{s}.scale_mult", .{prefix});
-                try appendNamedParam(alloc, list, scale_name, .scale, qm.scale_mult, pg.scale_mult, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
+                var sb: [160]u8 = undefined;
+                const module_plain8 = qadLinearAllPlain8(qm);
+                const scale_name = try std.fmt.bufPrint(&b, "{s}.scale_mult", .{param_prefix});
+                const scale_sel = try std.fmt.bufPrint(&sb, "{s}.scale_mult", .{select_prefix});
+                if (layerwise.selectParamGroup(scale_sel, 1, module_plain8, freeze_attn_norms)) |group| {
+                    try appendNamedParam(alloc, list, scale_name, group, qm.scale_mult, pg.scale_mult, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
+                }
                 if (!expose_cb3) return;
                 if (qm.idx6_u8 == null or qm.cb3_a_pos == null or qm.cb3_b_pos == null or
                     qm.a_lo == null or qm.a_hi == null or qm.b_lo == null or qm.b_hi == null)
                 {
                     return;
                 }
-                const a_name = try std.fmt.bufPrint(&b, "{s}.cb3_a_pos", .{prefix});
+                const a_name = try std.fmt.bufPrint(&b, "{s}.cb3_a_pos", .{param_prefix});
+                const a_sel = try std.fmt.bufPrint(&sb, "{s}.cb3_a_pos", .{select_prefix});
+                if (layerwise.selectParamGroup(a_sel, 1, false, freeze_attn_norms) != .lut) return;
                 const a_ptr: *[4]f32 = &qm.cb3_a_pos.?;
                 const a_lo_ptr: *[4]f32 = &qm.a_lo.?;
                 const a_hi_ptr: *[4]f32 = &qm.a_hi.?;
                 const grad_a: *[4]f32 = &pg.cb3_a;
                 try appendNamedParam(alloc, list, a_name, .lut, a_ptr[0..], grad_a[0..], null, null, a_lo_ptr[0..], a_hi_ptr[0..]);
 
-                const b_name = try std.fmt.bufPrint(&b, "{s}.cb3_b_pos", .{prefix});
+                const b_name = try std.fmt.bufPrint(&b, "{s}.cb3_b_pos", .{param_prefix});
+                const b_sel = try std.fmt.bufPrint(&sb, "{s}.cb3_b_pos", .{select_prefix});
+                if (layerwise.selectParamGroup(b_sel, 1, false, freeze_attn_norms) != .lut) return;
                 const b_ptr: *[4]f32 = &qm.cb3_b_pos.?;
                 const b_lo_ptr: *[4]f32 = &qm.b_lo.?;
                 const b_hi_ptr: *[4]f32 = &qm.b_hi.?;
@@ -2876,47 +2891,47 @@ pub const Model = struct {
 
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.q_a", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.q_a, &grads.q_a, self.cb3_source.contains(&layer.q_a));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.q_a", &layer.q_a, &grads.q_a, self.cb3_source.contains(&layer.q_a), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.q_b", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.q_b, &grads.q_b, self.cb3_source.contains(&layer.q_b));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.q_b", &layer.q_b, &grads.q_b, self.cb3_source.contains(&layer.q_b), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.kv_a", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.kv_a, &grads.kv_a, self.cb3_source.contains(&layer.kv_a));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.kv_a", &layer.kv_a, &grads.kv_a, self.cb3_source.contains(&layer.kv_a), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.kv_b", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.kv_b, &grads.kv_b, self.cb3_source.contains(&layer.kv_b));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.kv_b", &layer.kv_b, &grads.kv_b, self.cb3_source.contains(&layer.kv_b), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.o_b", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.o_b, &grads.o_b, self.cb3_source.contains(&layer.o_b));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.o_b", &layer.o_b, &grads.o_b, self.cb3_source.contains(&layer.o_b), selection.freeze_attn_norms);
         }
         for (layer.o_a, 0..) |*qm, g| {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.o_a.{d}", .{ layer_index, g });
-            try maybeAppendLinear(allocator, &params_list, prefix, qm, &grads.o_a[g], self.cb3_source.contains(qm));
+            try maybeAppendLinear(allocator, &params_list, prefix, "self_attn.o_a", qm, &grads.o_a[g], self.cb3_source.contains(qm), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.shared_gate", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.shared_gate, &grads.shared_gate, self.cb3_source.contains(&layer.shared_gate));
+            try maybeAppendLinear(allocator, &params_list, prefix, "mlp.shared_gate", &layer.shared_gate, &grads.shared_gate, self.cb3_source.contains(&layer.shared_gate), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.shared_up", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.shared_up, &grads.shared_up, self.cb3_source.contains(&layer.shared_up));
+            try maybeAppendLinear(allocator, &params_list, prefix, "mlp.shared_up", &layer.shared_up, &grads.shared_up, self.cb3_source.contains(&layer.shared_up), selection.freeze_attn_norms);
         }
         {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.shared_down", .{layer_index});
-            try maybeAppendLinear(allocator, &params_list, prefix, &layer.shared_down, &grads.shared_down, self.cb3_source.contains(&layer.shared_down));
+            try maybeAppendLinear(allocator, &params_list, prefix, "mlp.shared_down", &layer.shared_down, &grads.shared_down, self.cb3_source.contains(&layer.shared_down), selection.freeze_attn_norms);
         }
-        {
+        if (layerwise.selectParamGroup("mlp.experts.scale_mult_gu", 1, layer.batched.all_plain8_gu, selection.freeze_attn_norms)) |group| {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.experts.scale_mult_gu", .{layer_index});
-            try appendNamedParam(allocator, &params_list, prefix, .scale, layer.batched.scale_mult_gu, grads.expert_scale_mult_gu, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
+            try appendNamedParam(allocator, &params_list, prefix, group, layer.batched.scale_mult_gu, grads.expert_scale_mult_gu, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
         }
-        {
+        if (layerwise.selectParamGroup("mlp.experts.scale_mult_dn", 1, layer.batched.all_plain8_dn, selection.freeze_attn_norms)) |group| {
             const prefix = try std.fmt.bufPrint(&nbuf, "layer.{d}.experts.scale_mult_dn", .{layer_index});
-            try appendNamedParam(allocator, &params_list, prefix, .scale, layer.batched.scale_mult_dn, grads.expert_scale_mult_dn, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
+            try appendNamedParam(allocator, &params_list, prefix, group, layer.batched.scale_mult_dn, grads.expert_scale_mult_dn, qad.QAD_SCALE_MIN, qad.QAD_SCALE_MAX, null, null);
         }
 
         const params = try params_list.toOwnedSlice(allocator);
@@ -3220,6 +3235,47 @@ fn appendNamedParam(
         .min_values = min_values,
         .max_values = max_values,
     });
+}
+
+fn qadLinearAllPlain8(qm: *const qad.QadLinear) bool {
+    if (qm.tile_code_id.len == 0) return false;
+    for (qm.tile_code_id) |cid| {
+        if (cid != hi2_v6.PLAIN8_CODE_ID) return false;
+    }
+    return true;
+}
+
+const LayerParamSelection = struct {
+    attn_has_trainable: bool,
+    freeze_attn_norms: bool,
+};
+
+/// Production-style wrapped-module scope and attention norm-freeze decision:
+/// `streaming_v6.py` freezes attention-side norms when no attention projection
+/// has a trainable (non-plain8) parameter.
+fn layerParamSelection(layer: *const ds_layer.Layer) LayerParamSelection {
+    var attn_has_trainable = false;
+    const attn_modules = [_]struct { name: []const u8, qm: *const qad.QadLinear }{
+        .{ .name = "self_attn.q_a", .qm = &layer.q_a },
+        .{ .name = "self_attn.q_b", .qm = &layer.q_b },
+        .{ .name = "self_attn.kv_a", .qm = &layer.kv_a },
+        .{ .name = "self_attn.kv_b", .qm = &layer.kv_b },
+        .{ .name = "self_attn.o_b", .qm = &layer.o_b },
+    };
+    for (attn_modules) |m| {
+        if (layerwise.moduleHasTrainableAttention(m.name, qadLinearAllPlain8(m.qm))) {
+            attn_has_trainable = true;
+        }
+    }
+    for (layer.o_a) |*qm| {
+        if (layerwise.moduleHasTrainableAttention("self_attn.o_a", qadLinearAllPlain8(qm))) {
+            attn_has_trainable = true;
+        }
+    }
+    return .{
+        .attn_has_trainable = attn_has_trainable,
+        .freeze_attn_norms = layerwise.attentionNormsFrozen(true, attn_has_trainable),
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -3618,6 +3674,7 @@ const FixtureVariant = struct {
     production_sparse: bool = false,
     production_sparse_raw: bool = false,
     sparse_missing_sink: bool = false,
+    plain8_attention: bool = false,
 };
 
 fn testBuildCheckpoint(
@@ -3692,7 +3749,7 @@ fn testBuildCheckpoint(
         const projections = [_]struct { suffix: []const u8, rows: usize, cols: usize, p3: bool, cb3: bool }{
             .{ .suffix = "attn.wq_a", .rows = dims.q_lora, .cols = dims.hidden, .p3 = false, .cb3 = false },
             .{ .suffix = "attn.wq_b", .rows = dims.num_heads * qk_dim, .cols = dims.q_lora, .p3 = true, .cb3 = true },
-            .{ .suffix = "attn.wkv", .rows = dims.kv_lora + dims.qk_rope, .cols = dims.hidden, .p3 = false, .cb3 = false },
+            .{ .suffix = "attn.wkv", .rows = if (variant.production_sparse) qk_dim else dims.kv_lora + dims.qk_rope, .cols = dims.hidden, .p3 = false, .cb3 = false },
             .{ .suffix = "attn.wkv_b", .rows = dims.num_heads * (dims.qk_nope + dims.v_dim), .cols = dims.kv_lora, .p3 = false, .cb3 = false },
             .{ .suffix = "attn.wo_a", .rows = dims.o_lora, .cols = group_in, .p3 = false, .cb3 = false },
             .{ .suffix = "attn.wo_b", .rows = dims.hidden, .cols = dims.o_lora, .p3 = true, .cb3 = true },
@@ -3702,13 +3759,16 @@ fn testBuildCheckpoint(
         };
         for (projections, 0..) |pj, pi| {
             const base = try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, pj.suffix });
+            const is_attention_proj = std.mem.startsWith(u8, pj.suffix, "attn.");
+            const use_p3 = pj.p3 and !(variant.plain8_attention and is_attention_proj);
+            const use_cb3 = pj.cb3 and !(variant.plain8_attention and is_attention_proj);
             if (variant.omit_base) |omit| {
                 if (std.mem.eql(u8, omit, base)) continue;
             }
             if (variant.omit_row_scale_for) |omit| {
                 if (std.mem.eql(u8, omit, base)) {
                     // Write the codes/tile metadata by hand without row_scale.
-                    try testAddQadTensor(a, &list, base, pj.rows, pj.cols, pj.p3, pj.cb3, @intCast(li * 1000 + pi * 37 + 11), true, false);
+                    try testAddQadTensor(a, &list, base, pj.rows, pj.cols, use_p3, use_cb3, @intCast(li * 1000 + pi * 37 + 11), true, false);
                     // Remove the just-added row_scale tensor.
                     var remove_idx: ?usize = null;
                     for (list.items, 0..) |t, ti| {
@@ -3718,7 +3778,7 @@ fn testBuildCheckpoint(
                     continue;
                 }
             }
-            try testAddQadTensor(a, &list, base, pj.rows, pj.cols, pj.p3, pj.cb3, @intCast(li * 1000 + pi * 37 + 11), pi % 2 == 0, pi % 3 == 0);
+            try testAddQadTensor(a, &list, base, pj.rows, pj.cols, use_p3, use_cb3, @intCast(li * 1000 + pi * 37 + 11), pi % 2 == 0, pi % 3 == 0);
         }
         for (0..dims.num_experts) |e| {
             try testAddQadTensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.experts.{d}.w1", .{ prefix, e }), dims.moe_inter, dims.hidden, false, false, @intCast(li * 1000 + e * 17 + 101), true, false);
@@ -3786,6 +3846,104 @@ fn testBuildCheckpoint(
     }
     const st_path = try std.fs.path.join(a, &.{ dir, "model.safetensors" });
     try safetensors_write.writeWithMetadata(allocator, io, st_path, out_fields, &.{.{ .key = "source", .value = "qad_dsv41_model_test" }});
+}
+
+fn testHasLayerParam(params: []const layerwise.Param, name: []const u8) bool {
+    for (params) |p| {
+        if (std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
+}
+
+test "dsv41 qad model qadLayer applies plain8/attention selection and loop config" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_root = path_buf[0..tmp_len];
+
+    const tokens = 2;
+    const hidden = 128;
+    const hidden_batch = try allocator.alloc(f32, tokens * hidden);
+    defer allocator.free(hidden_batch);
+    for (hidden_batch, 0..) |*v, i| {
+        const f: f32 = @floatFromInt(i % 17);
+        v.* = (f - 8.0) * 0.01;
+    }
+
+    // Baseline fixture: q_b/o_b are p3sum (trainable), q_a/kv_a/wo_a plain8.
+    {
+        const src_dir = try std.fs.path.join(allocator, &.{ tmp_root, "sel_base" });
+        defer allocator.free(src_dir);
+        try testBuildCheckpoint(allocator, io, src_dir, 2, .{});
+        var model = try Model.init(allocator, io, src_dir, .{});
+        defer model.deinit();
+        const sel = layerParamSelection(&model.layers[0]);
+        try testing.expect(sel.attn_has_trainable);
+        try testing.expect(!sel.freeze_attn_norms);
+
+        var ql = try model.qadLayer(allocator, 0, hidden_batch, tokens, .{
+            .layerwise = .{
+                .steps = 200,
+                .val = 8,
+                .lr_scale = 0.01,
+                .lr_lut = 0.01,
+                .target_bpw = 3.0,
+            },
+        });
+        defer ql.deinit();
+        try testing.expectEqual(@as(usize, 200), ql.layerwise_cfg.steps);
+        try testing.expectEqual(@as(usize, 4), ql.layerwise_cfg.batch);
+        try testing.expectEqual(@as(usize, 1), ql.layerwise_cfg.accum);
+        try testing.expectEqual(@as(usize, 8), ql.layerwise_cfg.val);
+
+        try testing.expect(testHasLayerParam(ql.params, "layer.0.q_b.scale_mult"));
+        try testing.expect(testHasLayerParam(ql.params, "layer.0.q_b.cb3_a_pos"));
+        try testing.expect(testHasLayerParam(ql.params, "layer.0.o_b.scale_mult"));
+        try testing.expect(testHasLayerParam(ql.params, "layer.0.shared_down.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.q_a.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.kv_a.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.kv_b.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.o_a.0.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.experts.scale_mult_gu"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.experts.scale_mult_dn"));
+        for (ql.params) |p| try testing.expect(std.mem.indexOf(u8, p.name, "norm") == null);
+    }
+
+    // All-attention-plain8 fixture: attention norm freeze is active and no
+    // attention QAD parameter is appended; only non-attention shared_down
+    // remains trainable.
+    {
+        const src_dir = try std.fs.path.join(allocator, &.{ tmp_root, "sel_plain8_attn" });
+        defer allocator.free(src_dir);
+        try testBuildCheckpoint(allocator, io, src_dir, 2, .{ .plain8_attention = true });
+        var model = try Model.init(allocator, io, src_dir, .{});
+        defer model.deinit();
+        const sel = layerParamSelection(&model.layers[0]);
+        try testing.expect(!sel.attn_has_trainable);
+        try testing.expect(sel.freeze_attn_norms);
+
+        var ql = try model.qadLayer(allocator, 0, hidden_batch, tokens, .{
+            .layerwise = .{
+                .steps = 200,
+                .val = 8,
+                .lr_scale = 0.01,
+                .lr_lut = 0.01,
+                .target_bpw = 3.0,
+            },
+        });
+        defer ql.deinit();
+        try testing.expectEqual(@as(usize, 1), ql.params.len);
+        try testing.expectEqualStrings(
+            "layer.0.shared_down.scale_mult",
+            ql.params[0].name,
+        );
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.q_b.scale_mult"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.q_b.cb3_a_pos"));
+        try testing.expect(!testHasLayerParam(ql.params, "layer.0.o_b.scale_mult"));
+    }
 }
 
 test "dsv41 qad model init forward one layerwise step and export roundtrip" {
@@ -3947,11 +4105,12 @@ test "dsv41 qad model init forward one layerwise step and export roundtrip" {
     try testing.expectEqual(@as(usize, 0), report.skipped_steps);
     try testing.expect(report.checksum != report.initial_checksum);
 
-    // Capture in-memory trained state before export.
-    const trained_q_a = try allocator.dupe(f32, model.layers[0].q_a.scale_mult);
-    defer allocator.free(trained_q_a);
+    // Plain8 q_a scale is frozen; non-plain8 q_b scale trains.
+    for (model.layers[0].q_a.scale_mult) |v| try testing.expectEqual(@as(f32, 1.0), v);
+    const trained_q_b = try allocator.dupe(f32, model.layers[0].q_b.scale_mult);
+    defer allocator.free(trained_q_b);
     var any_changed = false;
-    for (trained_q_a) |v| {
+    for (trained_q_b) |v| {
         if (v != 1.0) any_changed = true;
     }
     try testing.expect(any_changed);
@@ -3999,20 +4158,23 @@ test "dsv41 qad model init forward one layerwise step and export roundtrip" {
         try testing.expect(source_sf.get(tm.name) != null);
     }
 
-    // Layer 0 q_a row scale was folded; layer 1 stayed byte-identical.
-    const qa_base = "layers.0.attn.wq_a";
-    const rs_name = try std.fmt.allocPrint(allocator, "{s}.hi2v6_row_scale", .{qa_base});
+    // Fixed plain8 q_a row scale is byte-identical; trainable q_b row scale
+    // was folded in layer 0, while layer 1 stayed byte-identical.
+    const qa_rs_name = "layers.0.attn.wq_a.hi2v6_row_scale";
+    try testing.expectEqualSlices(u8, source_sf.data(source_sf.get(qa_rs_name).?), out_sf.data(out_sf.get(qa_rs_name).?));
+    const qb_base = "layers.0.attn.wq_b";
+    const rs_name = try std.fmt.allocPrint(allocator, "{s}.hi2v6_row_scale", .{qb_base});
     defer allocator.free(rs_name);
     const src_rs_meta = source_sf.get(rs_name).?;
     const out_rs_meta = out_sf.get(rs_name).?;
     try testing.expect(!std.mem.eql(u8, source_sf.data(src_rs_meta), out_sf.data(out_rs_meta)));
     const out_raw = out_sf.data(out_rs_meta);
-    for (0..model.cfg.hidden_size) |r| {
+    for (0..model.layers[0].q_b.rows) |r| {
         const got: f32 = @bitCast(std.mem.readInt(u32, out_raw[r * 4 ..][0..4], .little));
-        const expect: f32 = model.layers[0].q_a.row_scale[r] * model.layers[0].q_a.scale_mult[r];
+        const expect: f32 = model.layers[0].q_b.row_scale[r] * model.layers[0].q_b.scale_mult[r];
         try testing.expectEqual(@as(u32, @bitCast(expect)), @as(u32, @bitCast(got)));
     }
-    const layer1_rs_name = "layers.1.attn.wq_a.hi2v6_row_scale";
+    const layer1_rs_name = "layers.1.attn.wq_b.hi2v6_row_scale";
     try testing.expectEqualSlices(u8, source_sf.data(source_sf.get(layer1_rs_name).?), out_sf.data(out_sf.get(layer1_rs_name).?));
 
     // CB3 fields match the live trained tables and are unchanged in shape/name.
@@ -4029,10 +4191,10 @@ test "dsv41 qad model init forward one layerwise step and export roundtrip" {
     // Reload the exported checkpoint and verify folded row scales.
     var reloaded = try Model.init(allocator, io, out_dir, .{});
     defer reloaded.deinit();
-    for (0..model.cfg.hidden_size) |r| {
-        const want = model.layers[0].q_a.row_scale[r] * model.layers[0].q_a.scale_mult[r];
-        try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(reloaded.layers[0].q_a.row_scale[r])));
-        try testing.expectEqual(@as(f32, 1.0), reloaded.layers[0].q_a.scale_mult[r]);
+    for (0..model.layers[0].q_b.rows) |r| {
+        const want = model.layers[0].q_b.row_scale[r] * model.layers[0].q_b.scale_mult[r];
+        try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(reloaded.layers[0].q_b.row_scale[r])));
+        try testing.expectEqual(@as(f32, 1.0), reloaded.layers[0].q_b.scale_mult[r]);
     }
     const ry = try reloaded.forward(allocator, x, tokens);
     defer allocator.free(ry);
@@ -4072,6 +4234,10 @@ test "dsv41 qad model loads sparse production raw and qad and exports frozen fie
         defer model.deinit();
         try testing.expectEqual(@as(usize, 2), model.layers.len);
         try testing.expect(model.layers[0].cfg.sparse_mla);
+        try testing.expectEqual(model.layers[0].cfg.qkDim(), model.layers[0].shape.kv_a_rows);
+        try testing.expectEqual(@as(usize, 128), model.layers[0].kv_a.rows);
+        try testing.expectEqual(model.layers[1].cfg.qkDim(), model.layers[1].shape.kv_a_rows);
+        try testing.expectEqual(@as(usize, 128), model.layers[1].kv_a.rows);
         try testing.expectEqual(@as(u32, 0), model.layers[0].cfg.compress_ratio);
         try testing.expectEqual(@as(usize, 0), model.layers[0].cfg.indexer_topk);
         const sp0 = model.layers[0].production.?.sparse orelse return error.TestUnexpectedResult;

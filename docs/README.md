@@ -38,6 +38,7 @@ they do not replace current help or guarantee installation compatibility.
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints (`hi2/inkling_source.py`) used via `checkpoint.source_map` / `open_source` |
 | [qad.md](qad.md) | Quantization-aware distillation (QAD), keep-best gating, and final logit-KL behavior |
+| [dsv41-expert-distribution.md](dsv41-expert-distribution.md) | Routing/sensitivity-driven per-expert MoE widths, the default 2.0-5.0 ladder, and the 2.75 budget solver |
 | [speed.md](speed.md) | Cache identities, GPU/CPU behavior, and encoding cost |
 | [results.md](results.md) | Model/corpus-specific numerical, task and runtime results |
 | [design-notes.md](design-notes.md) | Rotation and comparisons with GGUF/EXL3 |

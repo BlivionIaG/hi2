@@ -2169,7 +2169,9 @@ pub fn runQadRefinement(
             res.skipped_grad += 1;
             continue;
         }
-        _ = clipSelectedGradNorm(named, &selected, cfg.clip_norm);
+        if (cfg.clip_norm > 0.0) {
+            _ = clipSelectedGradNorm(named, &selected, cfg.clip_norm);
+        }
         // Snapshot all selected params before opt.step.
         var snap_pos: usize = 0;
         for (0..selected.allCount()) |k| {
@@ -3465,6 +3467,15 @@ test "rfs act known vector plus zero constant outlier rows" {
     try rfsActPertokBackward(&x, &g, &back);
     for (x, g, back) |xv, gv, bv| try expectClose(bv, xv * gv, 1e-6);
 
+    // rfs_a = 0 is the STE default branch: g = in_range, which is 1 for
+    // every finite row because dx = amax / 127; forward q matches RFS-Act.
+    var q_ste: [32]f32 = undefined;
+    var g_ste: [32]f32 = undefined;
+    try rfsActPertokForward(&x, 4, 8, 0.0, &q_ste, &g_ste);
+    try expectSliceClose(&q_ste, &q, 1e-6);
+    for (g_ste) |v| try expectClose(v, 1.0, 0.0);
+    try testing.expectEqual(QAD_RFS_A, (QadInitOptions{}).rfs_a);
+
     var q_ng: [32]f32 = undefined;
     var dx_ng: [4]f32 = undefined;
     try quantizeActivationPertokNoGrad(&x, 4, 8, &q_ng, &dx_ng);
@@ -3921,6 +3932,21 @@ test "qad linear p3sum lut forward backward clamp and updated tensor" {
     try testing.expectEqualSlices(u32, tb.codes, upd.codes);
     try testing.expectEqualSlices(i8, &.{ -38, -20, -10, -7, 7, 10, 20, 38 }, &upd.cb3_a.?);
     try testing.expectEqualSlices(i8, &.{ -17, -11, -5, -1, 1, 5, 11, 17 }, &upd.cb3_b.?);
+
+    // tune_cb3=false keeps the frozen-decoded weight path (no LUT params).
+    var qm_frozen = try QadLinear.init(allocator, tb.view(rows, cols), .{
+        .rfs_a = QAD_RFS_A,
+        .tune_cb3 = false,
+        .precache_weight_f32 = false,
+    });
+    defer qm_frozen.deinit();
+    try testing.expect(qm_frozen.idx6_u8 == null);
+    try testing.expect(qm_frozen.cb3_a_pos == null);
+    try testing.expect(qm_frozen.cb3_b_pos == null);
+    try testing.expect(qm_frozen.q_i8 != null);
+    const out_frozen = try qm_frozen.forwardNoGrad(allocator, x_in, tokens);
+    defer allocator.free(out_frozen);
+    try testing.expect(isFiniteSlice(out_frozen));
 }
 
 test "qad linear nax gemm parity 64x128x64" {
@@ -4212,6 +4238,19 @@ test "run qad refinement loop selection, skips, clamp, bitstream invariance" {
         .train_norms = false,
     });
     try expectClose(qm.scale_mult[0], 0.5, 0.0);
+
+    // clip_norm = 0 disables clipping instead of multiplying gradients by 0.
+    qm.scale_mult[0] = 1.0;
+    var noclip_ctx = RunTestCtx{};
+    _ = try runQadRefinement(allocator, &named, &mods, 1, runTestEval, &noclip_ctx, .{
+        .target_bpw = 2.5,
+        .steps = 1,
+        .lr_scale = 5e-4,
+        .lr_cb = 0.0,
+        .train_norms = false,
+        .clip_norm = 0.0,
+    });
+    try testing.expect(qm.scale_mult[0] < 1.0 and qm.scale_mult[0] > 0.9);
 
     // Empty inputs return ran = false.
     const empty = try runQadRefinement(allocator, &named, &mods, 0, runTestEval, &clamp_ctx, .{ .steps = 4 });
