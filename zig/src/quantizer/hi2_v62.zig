@@ -9,8 +9,10 @@
 //! the bytes it writes are checked by the same code that serves them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const v6 = @import("hi2_v6");
 const kir_compute = @import("kir_compute.zig");
+const qad_refine_metal = @import("port/qad_refine_metal.zig");
 
 const MAX_BEAM = 128;
 const MAX_CAND = 4 * MAX_BEAM;
@@ -1292,6 +1294,37 @@ pub fn qadRefineRowScales(
     if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
     if (rows != enc.row_scale.len or cols % 16 != 0 or rows % 16 != 0) return error.InvalidMatrixShape;
     const n_kt = cols / 16;
+
+    // Metal fast path: decode every tile once, then run the signed FWHT-128
+    // and least-squares row dot/reduction on the GPU. Policy or device
+    // failures fall through to the deterministic CPU reference loop below.
+    if (cols % 128 == 0 and rows != 0 and cols != 0) {
+        if (std.math.mul(usize, rows, cols)) |total| {
+            const n_rt = rows / 16;
+            const n_words: usize = spec.n_words;
+            const n_tiles = std.math.mul(usize, n_rt, n_kt) catch 0;
+            const needed_words = std.math.mul(usize, n_tiles, n_words) catch 0;
+            if (data.len == total and needed_words != 0 and
+                enc.codes.len >= needed_words and qad_refine_metal.shouldTry(cols))
+            {
+                const q_all = try allocator.alloc(i8, total);
+                defer allocator.free(q_all);
+                var q_tile: [256]i8 = undefined;
+                for (0..n_rt) |rt| {
+                    for (0..n_kt) |kt| {
+                        const words = enc.codes[(rt * n_kt + kt) * n_words ..][0..n_words];
+                        try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
+                        for (0..16) |rr| {
+                            const dst = q_all[(rt * 16 + rr) * cols + kt * 16 ..][0..16];
+                            @memcpy(dst, q_tile[rr * 16 ..][0..16]);
+                        }
+                    }
+                }
+                if (qad_refine_metal.refineRowScales(data, q_all, rows, cols, enc.row_scale)) return;
+            }
+        } else |_| {}
+    }
+
     const row_buf = try allocator.alloc(f32, cols);
     defer allocator.free(row_buf);
     var q_tile: [256]i8 = undefined;
@@ -2605,6 +2638,102 @@ test "u24_tri f1 gptq and qad scalar paths work without batch" {
     }
     try std.testing.expect(std.math.isFinite(err_after));
     try std.testing.expect(err_after <= err_before + 1e-6 * @max(err_before, 1.0));
+}
+
+const QadRefineTestEnv = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+};
+
+fn cloneMatrixEncodedForTest(allocator: std.mem.Allocator, src: *const MatrixEncoded) !MatrixEncoded {
+    const codes = try allocator.dupe(u32, src.codes);
+    errdefer allocator.free(codes);
+    const ids = try allocator.dupe(u8, src.tile_code_id);
+    errdefer allocator.free(ids);
+    const scales = try allocator.dupe(f32, src.row_scale);
+    errdefer allocator.free(scales);
+    const blk = if (src.blk_scale) |bs| try allocator.dupe(f16, bs) else null;
+    return .{
+        .codes = codes,
+        .tile_code_id = ids,
+        .row_scale = scales,
+        .blk_scale = blk,
+        .blk_k = src.blk_k,
+    };
+}
+
+test "qadRefineRowScales Metal fast path matches CPU scales on u24_tri and 8-bit codecs" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (!qad_refine_metal.metalAvailable()) {
+        std.debug.print("SKIP qadRefineRowScales Metal parity: Metal unavailable on this host\n", .{});
+        return;
+    }
+    const allocator = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const env_name: [*:0]const u8 = "HI2_QAD_NAX";
+    const orig_env: ?[:0]u8 = if (QadRefineTestEnv.getenv(env_name)) |raw| blk: {
+        const span = std.mem.span(raw);
+        const copy = try allocator.allocSentinel(u8, span.len, 0);
+        @memcpy(copy[0..span.len], span);
+        break :blk copy;
+    } else null;
+    defer {
+        if (orig_env) |value| {
+            _ = QadRefineTestEnv.setenv(env_name, value.ptr, 1);
+            allocator.free(value);
+        } else {
+            _ = QadRefineTestEnv.unsetenv(env_name);
+        }
+    }
+    try std.testing.expectEqual(@as(c_int, 0), QadRefineTestEnv.setenv(env_name, "1", 1));
+    if (!qad_refine_metal.policyAllows(cols)) {
+        std.debug.print("SKIP qadRefineRowScales Metal parity: backend override disables Metal\n", .{});
+        return;
+    }
+    var data: [rows * cols]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(57);
+    const rand = prng.random();
+    for (&data) |*x| x.* = rand.floatNorm(f32);
+
+    for ([_]u8{ 5, 15, 23 }) |cid| {
+        var enc = try encodeMatrixBlkWith(allocator, cid, rows, cols, &data, 0, null);
+        defer enc.deinit(allocator);
+        const codes_before = try allocator.dupe(u32, enc.codes);
+        defer allocator.free(codes_before);
+        const ids_before = try allocator.dupe(u8, enc.tile_code_id);
+        defer allocator.free(ids_before);
+
+        var cpu = try cloneMatrixEncodedForTest(allocator, &enc);
+        defer cpu.deinit(allocator);
+        var metal = try cloneMatrixEncodedForTest(allocator, &enc);
+        defer metal.deinit(allocator);
+
+        try std.testing.expectEqual(@as(c_int, 0), QadRefineTestEnv.setenv(env_name, "0", 1));
+        const cpu_calls_before = qad_refine_metal.refineCalls();
+        try qadRefineRowScales(allocator, cid, rows, cols, &data, &cpu);
+        try std.testing.expectEqual(cpu_calls_before, qad_refine_metal.refineCalls());
+
+        const metal_calls_before = qad_refine_metal.refineCalls();
+        try std.testing.expectEqual(@as(c_int, 0), QadRefineTestEnv.setenv(env_name, "1", 1));
+        try qadRefineRowScales(allocator, cid, rows, cols, &data, &metal);
+        try std.testing.expectEqual(metal_calls_before + 1, qad_refine_metal.refineCalls());
+
+        try std.testing.expectEqualSlices(u32, codes_before, cpu.codes);
+        try std.testing.expectEqualSlices(u8, ids_before, cpu.tile_code_id);
+        try std.testing.expectEqualSlices(u32, codes_before, metal.codes);
+        try std.testing.expectEqualSlices(u8, ids_before, metal.tile_code_id);
+        for (cpu.row_scale, metal.row_scale) |expected, actual| {
+            try std.testing.expect(std.math.isFinite(expected));
+            try std.testing.expect(std.math.isFinite(actual));
+            try std.testing.expect(actual > 0.0);
+            const e: f64 = @floatCast(expected);
+            const a: f64 = @floatCast(actual);
+            const denom = @max(@abs(e), 1e-12);
+            try std.testing.expect(@abs(a - e) / denom <= 1e-6);
+        }
+    }
 }
 
 fn legacyRot1dForTest(row: []f32, col_off: u32) void {

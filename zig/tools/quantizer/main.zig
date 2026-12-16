@@ -761,6 +761,7 @@ const QuantCli = struct {
     format: QuantFormat = .v6_2,
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
+    eight_bit_roles: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -817,6 +818,7 @@ const QuantOptions = struct {
     format: QuantFormat = .v6_2,
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
+    eight_bit_roles: bool = false,
 };
 
 fn parseQadToken(s: []const u8) !bool {
@@ -892,6 +894,15 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         {
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.hessian_accumulate = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--eight-bit-roles") or
+            std.mem.eql(u8, a, "--eight_bit_roles"))
+        {
+            cli.eight_bit_roles = true;
+        } else if (std.mem.startsWith(u8, a, "--eight-bit-roles=") or
+            std.mem.startsWith(u8, a, "--eight_bit_roles="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.eight_bit_roles = try parseQadToken(a[eq + 1 ..]);
         } else if (std.mem.eql(u8, a, "--calib") or
             std.mem.eql(u8, a, "--calibration"))
         {
@@ -1044,6 +1055,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .format = cli.format,
         .text_only = cli.text_only,
         .exclude_tensors = cli.exclude_tensors,
+        .eight_bit_roles = cli.eight_bit_roles,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -2917,6 +2929,10 @@ fn cliMXSkipName(name: []const u8) bool {
     return std.mem.indexOf(u8, name, "embed_tokens") != null or
         std.mem.indexOf(u8, name, "lm_head") != null or
         std.mem.indexOf(u8, name, "norm") != null or
+        std.mem.startsWith(u8, name, "embed.") or
+        std.mem.startsWith(u8, name, "head.") or
+        std.mem.startsWith(u8, name, "hc_") or
+        std.mem.startsWith(u8, name, "image_") or
         std.mem.indexOf(u8, name, "engram") != null or
         std.mem.indexOf(u8, name, "vision.") != null or
         std.mem.indexOf(u8, name, "vit.") != null or
@@ -3089,6 +3105,7 @@ const QuantModelBuildCtx = struct {
     high_cid: u8,
     high_frac: f64,
     eight_cid: ?u8 = null,
+    eight_bit_roles: bool = false,
     codec_ctx: q.CodecContext,
     blk_k: u32,
     do_qad: bool,
@@ -3110,7 +3127,7 @@ const QuantModelBuildCtx = struct {
 
     fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
         const n_rt = rows / 16;
-        const role_cid: ?u8 = if (isEightBitRole(name)) self.eight_cid else null;
+        const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
         const mixed_plan = role_cid == null and
             self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
         var strip_ids_owned: ?[]u8 = null;
@@ -3189,7 +3206,7 @@ const QuantModelBuildCtx = struct {
                     cols,
                     data,
                     self.hess_hinv.*.?,
-                    self.codec_ctx.batchFor(cid),
+                    if (role_cid != null) null else self.codec_ctx.batchFor(cid),
                 );
             }
             break :blk try encodeMatrixBlkForCodec(
@@ -3199,7 +3216,7 @@ const QuantModelBuildCtx = struct {
                 cols,
                 data,
                 self.blk_k,
-                self.codec_ctx.batchFor(cid),
+                if (role_cid != null) null else self.codec_ctx.batchFor(cid),
             );
         } else blk: {
             if (self.hess_bytes != null) return error.MixedCodePlanUnsupportedWithHessian;
@@ -3375,11 +3392,11 @@ fn quantizeModelV62(
 ) !void {
     const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
     const low_id: u8 = if (opts.codec_plan) |p| p.low_id else opts.codec_id;
-    // Plain8 is a separate per-tensor lane for attention/MLA/compressor/shared.
-    // Keeping it as the high batch lets the Metal/preprocess batcher resolve it
-    // without changing the expert low/high plan or its high fraction.
+    // Plain8 is a separate CPU lane for attention/MLA/compressor/shared. The
+    // high batch must stay the plan's high codec so a 2.8 target still mixes
+    // cid5/cid6 by weight.
     const eight_spec = try profiles.codecByName("plain8");
-    const high_id: u8 = eight_spec.code_id;
+    const high_id: u8 = if (opts.codec_plan) |p| p.high_id else low_id;
     const high_frac: f64 = if (opts.codec_plan) |p| p.high_frac else 0.0;
     if (!std.math.isFinite(high_frac) or high_frac < 0.0 or high_frac > 1.0)
         return error.InvalidCodecPlan;
@@ -3445,6 +3462,7 @@ fn quantizeModelV62(
         .high_cid = high_id,
         .high_frac = high_frac,
         .eight_cid = eight_spec.code_id,
+        .eight_bit_roles = opts.eight_bit_roles,
         .codec_ctx = batches.codecContext(low_id, high_id),
         .blk_k = blk_k,
         .do_qad = do_qad,

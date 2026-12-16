@@ -7,23 +7,29 @@
 //!   `quantization_config` (rotation tile, seeds, optional block scales);
 //! - read PTQ HI2 v6 tensors (`*.hi2v6_codes`, `.hi2v6_row_scale`,
 //!   `.hi2v6_tile_code_id`, optional `.hi2v6_tile_off`, `.hi2v6_cb3_a/b`,
-//!   `.hi2v6_blk_scale`) and dense norms/router weights from a single
-//!   `model.safetensors` file using the same portable mmap layout as
-//!   `qad_lfm3_model.zig`;
+//!   `.hi2v6_blk_scale`), embedding/lm-head/final-norm and dense
+//!   norm/router/mHC seam weights from a single `model.safetensors` file
+//!   using the same portable mmap layout as `qad_lfm3_model.zig`;
 //! - map tensor names with `qad_dsv41_tensor_map.classify`; unknown,
-//!   unsupported, duplicate or missing QAD tensors are hard errors;
+//!   unsupported, duplicate or missing QAD/model tensors are hard errors;
 //! - construct one `qad_dsv41_layer.Layer` per decoder layer with
 //!   `qad_v6.QadLinear` / `BatchedExpertsV6` weights, preserving the caller's
 //!   `QadInitOptions`;
-//! - run the decoder layer stack (`forward`), train one layer through
-//!   `qad_layerwise.runLayer` (`qadLayer`), and export updated QAD row scales
-//!   / codebooks while copying every other tensor byte-for-byte (`exportQad`).
+//! - run the model forward (`forward`, `forwardTokens`, `forwardLogits`) with
+//!   delayed mHC residual seams (`hc_attn_*` before attention and `hc_ffn_*`
+//!   before FFN), per-layer YaRN rotary scaling, final RMSNorm and the LM head;
+//! - load sparse-MLA compressor/indexer production tensors (raw dense or
+//!   QAD-encoded weights plus dense sink/norm tensors) into each layer's
+//!   `ProductionParams`, enabling sparse attention on layers whose checkpoint
+//!   carries those tensors;
+//! - train one layer through `qad_layerwise.runLayer` (`qadLayer`) and export
+//!   updated QAD row scales / codebooks while copying every other tensor
+//!   byte-for-byte (`exportQad`, including frozen sparse QAD fields).
 //!
-//! Not covered by `qad_dsv41_layer`: embeddings/lm head, mHC residuals,
-//! compressor/indexer sparse MLA, YaRN RoPE scaling, engram/PLE and vision.
-//! Those tensors are never interpreted here; dense non-QAD tensors are
-//! preserved verbatim on export, while QAD tensors for unsupported roles are
-//! rejected.
+//! Not covered: learned `hc_head` tensors, engram/PLE computation and vision.
+//! Recognized unsupported roles return explicit errors; engram/PLE and vision
+//! tensors are non-QAD opaque pass-through material preserved verbatim on
+//! export.
 //!
 //! Module gate (qad_v6 imports hi2_v6 / kir_compute / safetensors_write):
 //! zig test --dep hi2_v6 --dep kir_compute --dep safetensors_write \
@@ -39,6 +45,7 @@ const qad = @import("qad_v6.zig");
 const ds_cfg = @import("qad_dsv41_config.zig");
 const tensor_map = @import("qad_dsv41_tensor_map.zig");
 const ds_layer = @import("qad_dsv41_layer.zig");
+const ds_ops = @import("qad_dsv41_ops.zig");
 const layerwise = @import("qad_layerwise.zig");
 
 const TILE_H: usize = hi2_v6.TILE_H_V6;
@@ -835,6 +842,15 @@ const ExpertSlots = struct {
     down: ?QadSlot = null,
 };
 
+const SparseWeightSlot = struct {
+    qad: ?QadSlot = null,
+    dense: ?[]const u8 = null,
+
+    fn has(self: SparseWeightSlot) bool {
+        return self.qad != null or self.dense != null;
+    }
+};
+
 const LayerSlots = struct {
     q_a: ?QadSlot = null,
     q_b: ?QadSlot = null,
@@ -847,12 +863,35 @@ const LayerSlots = struct {
     shared_down: ?QadSlot = null,
     experts: []ExpertSlots = &.{},
 
+    /// Sparse-MLA production tensors. Compressor/indexer projections may be
+    /// either QAD-encoded or raw dense; sink/norms are raw dense.
+    compressor_wkv: SparseWeightSlot = .{},
+    compressor_wgate: SparseWeightSlot = .{},
+    indexer_wq_b: SparseWeightSlot = .{},
+    indexer_wk: SparseWeightSlot = .{},
+    indexer_weights_proj: SparseWeightSlot = .{},
+    attn_sink: ?[]const u8 = null,
+    compressor_norm: ?[]const u8 = null,
+    indexer_k_norm: ?[]const u8 = null,
+
     input_norm: ?[]const u8 = null,
     post_norm: ?[]const u8 = null,
     q_norm: ?[]const u8 = null,
     kv_norm: ?[]const u8 = null,
     router_gate: ?[]const u8 = null,
     router_bias: ?[]const u8 = null,
+    hc_attn_fn: ?[]const u8 = null,
+    hc_attn_base: ?[]const u8 = null,
+    hc_attn_scale: ?[]const u8 = null,
+    hc_ffn_fn: ?[]const u8 = null,
+    hc_ffn_base: ?[]const u8 = null,
+    hc_ffn_scale: ?[]const u8 = null,
+};
+
+const ModelDenseSlots = struct {
+    embedding: ?[]const u8 = null,
+    lm_head: ?[]const u8 = null,
+    final_norm: ?[]const u8 = null,
 };
 
 fn setQadSlot(dst: *?QadSlot, slot: QadSlot) !void {
@@ -865,10 +904,45 @@ fn setDenseSlot(dst: *?[]const u8, name: []const u8) !void {
     dst.* = name;
 }
 
+fn setSparseQadSlot(dst: *SparseWeightSlot, slot: QadSlot) !void {
+    if (dst.qad != null) return error.DuplicateTensorForRole;
+    dst.qad = slot;
+}
+
+fn setSparseDenseSlot(dst: *SparseWeightSlot, name: []const u8) !void {
+    if (dst.dense != null) return error.DuplicateTensorForRole;
+    dst.dense = name;
+}
+
 fn isDenseAllowedRole(role: tensor_map.Role) bool {
     return switch (role) {
-        .input_norm, .post_attention_norm, .q_a_norm, .kv_a_norm, .router_gate, .router_bias => true,
+        .input_norm,
+        .post_attention_norm,
+        .q_a_norm,
+        .kv_a_norm,
+        .router_gate,
+        .router_bias,
+        .hc_attn_fn,
+        .hc_attn_base,
+        .hc_attn_scale,
+        .hc_ffn_fn,
+        .hc_ffn_base,
+        .hc_ffn_scale,
+        => true,
         else => false,
+    };
+}
+
+/// Error returned when a checkpoint carries a tensor for a recognized role
+/// the model runner still cannot execute.
+fn unsupportedRoleError(role: tensor_map.Role) anyerror {
+    return switch (role) {
+        .compressor => error.UnsupportedCompressorTensor,
+        .indexer => error.UnsupportedIndexerTensor,
+        .hc_head => error.UnsupportedHcHeadTensor,
+        .o_proj => error.UnsupportedOProjTensor,
+        .shared_expert_gate_up, .routed_expert_gate_up => error.UnsupportedFusedGateUpTensor,
+        else => error.UnsupportedQadRole,
     };
 }
 
@@ -888,14 +962,43 @@ fn assignQadSlot(
     has_cb3: bool,
 ) !void {
     if (info.role == .unknown) return error.UnsupportedQadTensorRole;
-    if (info.role == .o_proj) return error.UnsupportedOProjTensor;
-    if (info.role == .shared_expert_gate_up or info.role == .routed_expert_gate_up) {
-        return error.UnsupportedFusedGateUpTensor;
+    if (info.role == .compressor or info.role == .indexer or info.role == .attn_sink) {
+        const li = info.layer orelse return error.InvalidTensorLayerIndex;
+        if (li >= slots.len) return error.LayerIndexOutOfRange;
+        if (li >= cfg.num_hidden_layers) return error.LayerIndexOutOfRange;
+        const sparse_slot = QadSlot{ .base = base, .has_cb3 = has_cb3 };
+        switch (info.role) {
+            .compressor => switch (info.sparse) {
+                .compressor_wkv => try setSparseQadSlot(&slots[li].compressor_wkv, sparse_slot),
+                .compressor_wgate => try setSparseQadSlot(&slots[li].compressor_wgate, sparse_slot),
+                .compressor_norm => return error.UnsupportedQadCompressorNormTensor,
+                else => return error.UnsupportedCompressorTensor,
+            },
+            .indexer => switch (info.sparse) {
+                .indexer_wq_b => try setSparseQadSlot(&slots[li].indexer_wq_b, sparse_slot),
+                .indexer_wk => try setSparseQadSlot(&slots[li].indexer_wk, sparse_slot),
+                .indexer_weights_proj => try setSparseQadSlot(&slots[li].indexer_weights_proj, sparse_slot),
+                .indexer_k_norm => return error.UnsupportedQadIndexerNormTensor,
+                else => return error.UnsupportedIndexerTensor,
+            },
+            .attn_sink => return error.UnsupportedQadSinkTensor,
+            else => unreachable,
+        }
+        return;
     }
-    if (info.role == .embedding or info.role == .lm_head or info.role == .engram or info.role == .vision) {
-        return error.UnsupportedQadRole;
+    if (info.role == .hc_head or
+        info.role == .o_proj or
+        info.role == .shared_expert_gate_up or
+        info.role == .routed_expert_gate_up or
+        info.role == .final_norm or
+        info.role == .embedding or
+        info.role == .lm_head or
+        info.role == .engram or
+        info.role == .vision or
+        isDenseAllowedRole(info.role))
+    {
+        return unsupportedRoleError(info.role);
     }
-    if (isDenseAllowedRole(info.role)) return error.UnsupportedQadRole;
     if (!isQadLinearRole(info.role)) return error.UnsupportedQadRole;
 
     const li = info.layer orelse return error.InvalidTensorLayerIndex;
@@ -948,20 +1051,53 @@ fn assignQadSlot(
 
 fn assignDenseSlot(
     slots: []LayerSlots,
+    model_slots: *ModelDenseSlots,
     info: tensor_map.TensorInfo,
     name: []const u8,
 ) !void {
+    if (info.role == .attn_sink or info.role == .compressor or info.role == .indexer) {
+        const li = info.layer orelse return;
+        if (li >= slots.len) return;
+        const sl = &slots[li];
+        switch (info.role) {
+            .attn_sink => try setDenseSlot(&sl.attn_sink, name),
+            .compressor => switch (info.sparse) {
+                .compressor_wkv => try setSparseDenseSlot(&sl.compressor_wkv, name),
+                .compressor_wgate => try setSparseDenseSlot(&sl.compressor_wgate, name),
+                .compressor_norm => try setDenseSlot(&sl.compressor_norm, name),
+                .compressor_unknown => return error.UnsupportedCompressorTensor,
+                else => return error.UnsupportedCompressorTensor,
+            },
+            .indexer => switch (info.sparse) {
+                .indexer_wq_b => try setSparseDenseSlot(&sl.indexer_wq_b, name),
+                .indexer_wk => try setSparseDenseSlot(&sl.indexer_wk, name),
+                .indexer_weights_proj => try setSparseDenseSlot(&sl.indexer_weights_proj, name),
+                .indexer_k_norm => try setDenseSlot(&sl.indexer_k_norm, name),
+                .indexer_unknown => return error.UnsupportedIndexerTensor,
+                else => return error.UnsupportedIndexerTensor,
+            },
+            else => unreachable,
+        }
+        return;
+    }
     if (!isDenseAllowedRole(info.role)) {
         if (isQadLinearRole(info.role)) return error.UnsupportedDenseQadTensor;
         return switch (info.role) {
-            .o_proj => error.UnsupportedOProjTensor,
-            .shared_expert_gate_up, .routed_expert_gate_up => error.UnsupportedFusedGateUpTensor,
+            .embedding => setDenseSlot(&model_slots.embedding, name),
+            .lm_head => setDenseSlot(&model_slots.lm_head, name),
+            .final_norm => setDenseSlot(&model_slots.final_norm, name),
+            .hc_head, .o_proj, .shared_expert_gate_up, .routed_expert_gate_up => {
+                return unsupportedRoleError(info.role);
+            },
+            // Non-QAD engram/PLE and vision tensors are preserved verbatim on
+            // export but not interpreted by the text model runner.
+            .engram, .vision, .unknown => {},
             else => {},
         };
     }
-    // Norm/router tensors outside the configured decoder stack (for example
-    // MTP/auxiliary blocks) stay opaque pass-through tensors. Required
-    // per-layer norms/router weights are still enforced by Model.init.
+    // Norm/router/mHC tensors outside the configured decoder stack (for
+    // example MTP/auxiliary blocks) stay opaque pass-through tensors.
+    // Required per-layer tensors are still enforced by Model.init.
     const li = info.layer orelse return;
     if (li >= slots.len) return;
     switch (info.role) {
@@ -971,6 +1107,12 @@ fn assignDenseSlot(
         .kv_a_norm => try setDenseSlot(&slots[li].kv_norm, name),
         .router_gate => try setDenseSlot(&slots[li].router_gate, name),
         .router_bias => try setDenseSlot(&slots[li].router_bias, name),
+        .hc_attn_fn => try setDenseSlot(&slots[li].hc_attn_fn, name),
+        .hc_attn_base => try setDenseSlot(&slots[li].hc_attn_base, name),
+        .hc_attn_scale => try setDenseSlot(&slots[li].hc_attn_scale, name),
+        .hc_ffn_fn => try setDenseSlot(&slots[li].hc_ffn_fn, name),
+        .hc_ffn_base => try setDenseSlot(&slots[li].hc_ffn_base, name),
+        .hc_ffn_scale => try setDenseSlot(&slots[li].hc_ffn_scale, name),
         else => unreachable,
     }
 }
@@ -979,7 +1121,8 @@ fn assignDenseSlot(
 // Layer construction
 // ---------------------------------------------------------------------------
 
-fn buildLayerConfig(cfg: *const ds_cfg.Config, qmeta: QuantMeta) !ds_layer.Config {
+fn buildLayerConfigAt(cfg: *const ds_cfg.Config, qmeta: QuantMeta, layer_index: usize) !ds_layer.Config {
+    const layer_info = cfg.layer(layer_index);
     const lc = ds_layer.Config{
         .hidden_size = cfg.hidden_size,
         .num_heads = cfg.num_attention_heads,
@@ -1010,9 +1153,178 @@ fn buildLayerConfig(cfg: *const ds_cfg.Config, qmeta: QuantMeta) !ds_layer.Confi
         .rot_in = qmeta.rot_in,
         .col_seed = qmeta.col_seed,
         .row_seed = qmeta.row_seed,
+        .kind = if (layer_info.kind == .moe) .moe else .dense,
+        .sparse_mla = false,
+        .compress_ratio = layer_info.compress_ratio,
+        .indexer_num_heads = if (cfg.index_n_heads > 0) cfg.index_n_heads else 4,
+        .indexer_head_dim = if (cfg.index_head_dim > 0) cfg.index_head_dim else 128,
+        .indexer_rope_dim = if (cfg.qk_rope_head_dim > 0) cfg.qk_rope_head_dim else 64,
+        .indexer_topk = cfg.index_topk,
+        // mHC is applied at the model level around the attention and FFN
+        // substeps; the layer itself stays single-stream.
+        .hc_mult = 1,
+        .hc_sinkhorn_iters = cfg.hc_sinkhorn_iters,
+        .hc_eps = cfg.hc_eps,
+        .hc_post_alpha = cfg.hc_post_alpha,
+        .hc_rms_eps = cfg.rms_norm_eps,
+        .compress_rope_theta = cfg.compress_rope_theta,
+        .rope_main_factor = cfg.rope_main_factor,
+        .rope_main_beta_fast = cfg.rope_main_beta_fast,
+        .rope_main_beta_slow = cfg.rope_main_beta_slow,
+        .rope_main_original_max_position_embeddings = cfg.rope_main_original_max_position_embeddings,
+        .rope_compress_factor = cfg.rope_compress_factor,
+        .rope_compress_beta_fast = cfg.rope_compress_beta_fast,
+        .rope_compress_beta_slow = cfg.rope_compress_beta_slow,
+        .rope_compress_original_max_position_embeddings = cfg.rope_compress_original_max_position_embeddings,
+        .rope_magnitude = cfg.rope_magnitude,
     };
     try lc.validate();
     return lc;
+}
+
+fn buildLayerConfig(cfg: *const ds_cfg.Config, qmeta: QuantMeta) !ds_layer.Config {
+    return buildLayerConfigAt(cfg, qmeta, 0);
+}
+
+fn collectFrozenQadSlots(
+    allocator: Allocator,
+    map: *std.StringHashMap(void),
+    slots: []const LayerSlots,
+) !void {
+    for (slots) |*sl| {
+        const qslots = [_]?QadSlot{
+            sl.compressor_wkv.qad,
+            sl.compressor_wgate.qad,
+            sl.indexer_wq_b.qad,
+            sl.indexer_wk.qad,
+            sl.indexer_weights_proj.qad,
+        };
+        for (qslots) |qopt| {
+            const q = qopt orelse continue;
+            if (map.contains(q.base)) continue;
+            const key = try allocator.dupe(u8, q.base);
+            errdefer allocator.free(key);
+            try map.put(key, {});
+        }
+    }
+}
+
+fn deinitFrozenQadMap(allocator: Allocator, map: *std.StringHashMap(void)) void {
+    var it = map.keyIterator();
+    while (it.next()) |k| allocator.free(k.*);
+    map.deinit();
+}
+
+fn sparseWeightView(data: *const QadViewData, rows: usize, cols: usize, qmeta: QuantMeta) qad.V6TensorView {
+    return .{
+        .rows = rows,
+        .cols = cols,
+        .codes = data.codes,
+        .tile_off = data.tile_off,
+        .tile_code_id = data.tile_ids,
+        .row_scale = data.row_scale,
+        .rot_in = qmeta.rot_in,
+        .rot_out = qmeta.rot_out,
+        .outer_svh = qmeta.outer_svh,
+        .col_seed = qmeta.col_seed,
+        .row_seed = qmeta.row_seed,
+        .col_off = qmeta.col_off,
+        .row_off = qmeta.row_off,
+        .cb3_a = data.cb3_a,
+        .cb3_b = data.cb3_b,
+        .blk_scale = data.blk_scale,
+        .blk_k = qmeta.blk_k,
+    };
+}
+
+/// Materialize a sparse-MLA compressor/indexer weight as a dense f32 matrix.
+/// Supports both raw dense checkpoint tensors and QAD-encoded PTQ weights.
+/// The QAD path decodes the rotated integer matrix, applies its block scales
+/// in rotated coordinates, inverts the input rotation, and folds the row
+/// scale into the dense rows.
+fn loadSparseWeightF32(
+    allocator: Allocator,
+    arena: Allocator,
+    sf: *const SafetensorsFile,
+    slot: *const SparseWeightSlot,
+    rows: usize,
+    cols: usize,
+    qmeta: QuantMeta,
+) ![]f32 {
+    if (slot.qad != null and slot.dense != null) return error.DuplicateTensorForRole;
+    if (slot.qad) |qslot| {
+        if (qmeta.rot_out != 1) return error.UnsupportedSparseQadOutputRotation;
+        const data = try loadQadViewData(arena, sf, qslot.base, rows, cols, qmeta);
+        const view = sparseWeightView(&data, rows, cols, qmeta);
+        const q_i8 = try qad.unpackI8StoredV6(arena, view);
+        const out = try allocator.alloc(f32, rows * cols);
+        errdefer allocator.free(out);
+        const n_blk = if (qmeta.blk_k > 0) cols / qmeta.blk_k else 0;
+        for (0..rows) |r| {
+            for (0..cols) |c| {
+                var v: f32 = @floatFromInt(q_i8[r * cols + c]);
+                if (data.blk_scale) |bs| {
+                    if (n_blk == 0 or c / qmeta.blk_k >= n_blk) return error.InvalidHi2V6BlkScaleShape;
+                    v *= @floatCast(bs[r * n_blk + c / qmeta.blk_k]);
+                }
+                out[r * cols + c] = v;
+            }
+        }
+        try qad.rotActivationBackwardInPlace(out, rows, cols, qmeta.col_seed, qmeta.col_off, @intCast(qmeta.rot_in));
+        for (0..rows) |r| {
+            const rs = data.row_scale[r];
+            if (!std.math.isFinite(rs)) return error.InvalidHi2V6RowScale;
+            for (0..cols) |c| out[r * cols + c] *= rs;
+        }
+        return out;
+    }
+    if (slot.dense) |name| {
+        return loadDenseF32Exact(allocator, sf, name, &.{ rows, cols });
+    }
+    return error.MissingSparseProductionTensor;
+}
+
+fn loadLayerSparseProduction(
+    allocator: Allocator,
+    arena: Allocator,
+    sf: *const SafetensorsFile,
+    sl: *const LayerSlots,
+    layer_cfg: ds_layer.Config,
+    qmeta: QuantMeta,
+) !ds_layer.ProductionParams {
+    const D = layer_cfg.qkDim();
+    const H = layer_cfg.hidden_size;
+    var sp = ds_layer.SparseParams{};
+    errdefer sp.deinit(allocator);
+
+    const sink_name = sl.attn_sink orelse return error.MissingSparseProductionTensor;
+    sp.sink = try loadDenseF32Exact(allocator, sf, sink_name, &.{layer_cfg.num_heads});
+
+    if (layer_cfg.compress_ratio > 0) {
+        var cp = ds_layer.CompressorParams{};
+        errdefer cp.deinit(allocator);
+        cp.wkv = try loadSparseWeightF32(allocator, arena, sf, &sl.compressor_wkv, D, H, qmeta);
+        cp.wgate = try loadSparseWeightF32(allocator, arena, sf, &sl.compressor_wgate, D, H, qmeta);
+        const norm_name = sl.compressor_norm orelse return error.MissingSparseProductionTensor;
+        cp.norm = try loadDenseF32Exact(allocator, sf, norm_name, &.{D});
+        sp.compressor = cp;
+        cp = .{};
+    }
+
+    if (layer_cfg.indexer_topk > 0) {
+        const ih = layer_cfg.indexer_num_heads;
+        const id = layer_cfg.indexer_head_dim;
+        var ix = ds_layer.IndexerParams{};
+        errdefer ix.deinit(allocator);
+        ix.wq = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wq_b, ih * id, layer_cfg.q_lora_rank, qmeta);
+        ix.wk = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wk, id, D, qmeta);
+        ix.weights_proj = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_weights_proj, ih, H, qmeta);
+        const kn_name = sl.indexer_k_norm orelse return error.MissingSparseProductionTensor;
+        ix.k_norm = try loadDenseF32Exact(allocator, sf, kn_name, &.{id});
+        sp.indexer = ix;
+        ix = .{};
+    }
+    return .{ .sparse = sp };
 }
 
 fn buildLayerShape(cfg: ds_layer.Config) @TypeOf(@as(ds_layer.Layer, undefined).shape) {
@@ -1077,8 +1389,10 @@ const LayerInProgress = struct {
     expert_qads: ?[]qad.QadLinear = null,
     expert_built: usize = 0,
     batched: ?qad.BatchedExpertsV6 = null,
+    production: ?ds_layer.ProductionParams = null,
 
     fn deinit(self: *LayerInProgress) void {
+        if (self.production) |*prod| prod.deinit(self.allocator);
         if (self.batched) |*b| b.deinit();
         if (self.expert_qads) |arr| {
             for (0..self.expert_built) |k| arr[k].deinit();
@@ -1131,6 +1445,7 @@ const LayerInProgress = struct {
             .shared_down = self.shared_down.?,
             .expert_qads = self.expert_qads.?,
             .batched = self.batched.?,
+            .production = self.production,
         };
         self.input_norm = null;
         self.post_norm = null;
@@ -1151,6 +1466,7 @@ const LayerInProgress = struct {
         self.expert_qads = null;
         self.expert_built = 0;
         self.batched = null;
+        self.production = null;
         return out;
     }
 };
@@ -1284,6 +1600,87 @@ fn entryUpdatedRowScale(
     return out;
 }
 
+/// Per-layer mHC seam weights (`hc_attn_*` and `hc_ffn_*`) loaded as dense
+/// f32 tensors; these are frozen and never rewritten on export.
+pub const LayerMhc = struct {
+    allocator: Allocator,
+    attn_fn: []f32, // [mix_hc, hc_mult * hidden]
+    attn_scale: []f32, // [3]
+    attn_base: []f32, // [mix_hc]
+    ffn_fn: []f32, // [mix_hc, hc_mult * hidden]
+    ffn_scale: []f32, // [3]
+    ffn_base: []f32, // [mix_hc]
+
+    pub fn deinit(self: *LayerMhc) void {
+        self.allocator.free(self.attn_fn);
+        self.allocator.free(self.attn_scale);
+        self.allocator.free(self.attn_base);
+        self.allocator.free(self.ffn_fn);
+        self.allocator.free(self.ffn_scale);
+        self.allocator.free(self.ffn_base);
+        self.* = undefined;
+    }
+};
+
+fn loadLayerMhc(
+    allocator: Allocator,
+    sf: *const SafetensorsFile,
+    sl: *const LayerSlots,
+    mix_hc: usize,
+    hc_dim: usize,
+) !LayerMhc {
+    const attn_fn = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_attn_fn orelse return error.MissingTensor,
+        &.{ mix_hc, hc_dim },
+    );
+    errdefer allocator.free(attn_fn);
+    const attn_scale = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_attn_scale orelse return error.MissingTensor,
+        &.{3},
+    );
+    errdefer allocator.free(attn_scale);
+    const attn_base = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_attn_base orelse return error.MissingTensor,
+        &.{mix_hc},
+    );
+    errdefer allocator.free(attn_base);
+    const ffn_fn = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_ffn_fn orelse return error.MissingTensor,
+        &.{ mix_hc, hc_dim },
+    );
+    errdefer allocator.free(ffn_fn);
+    const ffn_scale = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_ffn_scale orelse return error.MissingTensor,
+        &.{3},
+    );
+    errdefer allocator.free(ffn_scale);
+    const ffn_base = try loadDenseF32Exact(
+        allocator,
+        sf,
+        sl.hc_ffn_base orelse return error.MissingTensor,
+        &.{mix_hc},
+    );
+    return .{
+        .allocator = allocator,
+        .attn_fn = attn_fn,
+        .attn_scale = attn_scale,
+        .attn_base = attn_base,
+        .ffn_fn = ffn_fn,
+        .ffn_scale = ffn_scale,
+        .ffn_base = ffn_base,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -1298,7 +1695,12 @@ pub const Model = struct {
     layers: []ds_layer.Layer,
     exports: []ExportEntry,
     export_map: std.StringHashMap(usize),
+    frozen_qad: std.StringHashMap(void),
     cb3_source: std.AutoHashMap(*const qad.QadLinear, void),
+    embed_weight: []f32,
+    lm_head_weight: ?[]f32,
+    final_norm: []f32,
+    mhc: []LayerMhc,
 
     pub fn init(
         allocator: Allocator,
@@ -1343,6 +1745,7 @@ pub const Model = struct {
 
         const slots = try ia.alloc(LayerSlots, cfg.num_hidden_layers);
         for (slots) |*s| s.* = .{};
+        var model_slots = ModelDenseSlots{};
 
         var presence_map = std.StringHashMap(QadPresence).init(ia);
         defer presence_map.deinit();
@@ -1380,16 +1783,12 @@ pub const Model = struct {
         for (sf.tensors) |*tm| {
             if (try qadFieldName(tm.name) != null) continue;
             const info = tensor_map.classify(tm.name);
-            if (isDenseAllowedRole(info.role)) {
-                try assignDenseSlot(slots, info, tm.name);
-            } else if (isQadLinearRole(info.role)) {
-                return error.UnsupportedDenseQadTensor;
-            } else switch (info.role) {
-                .o_proj => return error.UnsupportedOProjTensor,
-                .shared_expert_gate_up, .routed_expert_gate_up => return error.UnsupportedFusedGateUpTensor,
-                else => {},
-            }
+            try assignDenseSlot(slots, &model_slots, info, tm.name);
         }
+
+        var frozen_qad = std.StringHashMap(void).init(allocator);
+        errdefer deinitFrozenQadMap(allocator, &frozen_qad);
+        try collectFrozenQadSlots(allocator, &frozen_qad, slots);
 
         const layers = try allocator.alloc(ds_layer.Layer, cfg.num_hidden_layers);
         var built: usize = 0;
@@ -1411,6 +1810,20 @@ pub const Model = struct {
 
             var p = LayerInProgress{ .allocator = allocator };
             errdefer p.deinit();
+
+            var layer_cfg_li = try buildLayerConfigAt(&cfg, qmeta, li);
+            const has_compressor = sl.compressor_wkv.has() or sl.compressor_wgate.has() or sl.compressor_norm != null;
+            const has_indexer = sl.indexer_wq_b.has() or sl.indexer_wk.has() or
+                sl.indexer_weights_proj.has() or sl.indexer_k_norm != null;
+            const has_sparse = sl.attn_sink != null or has_compressor or has_indexer;
+            if (has_sparse) {
+                layer_cfg_li.sparse_mla = true;
+                layer_cfg_li.indexer_topk = if (has_indexer) cfg.index_topk else 0;
+                if (has_indexer and cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
+                if (has_compressor and layer_cfg_li.compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
+                try layer_cfg_li.validate();
+                p.production = try loadLayerSparseProduction(allocator, la, &sf, sl, layer_cfg_li, qmeta);
+            }
 
             p.input_norm = try loadDenseF32Exact(allocator, &sf, sl.input_norm orelse return error.MissingTensor, &.{shape.hidden});
             p.post_norm = try loadDenseF32Exact(allocator, &sf, sl.post_norm orelse return error.MissingTensor, &.{shape.hidden});
@@ -1510,7 +1923,7 @@ pub const Model = struct {
                 );
             }
 
-            layers[li] = p.moveInto(layer_cfg, shape);
+            layers[li] = p.moveInto(layer_cfg_li, shape);
             built = li + 1;
 
             // Register export entries for this layer.
@@ -1546,6 +1959,43 @@ pub const Model = struct {
             }
         }
 
+        const hidden = cfg.hidden_size;
+        const vocab = cfg.vocab_size;
+        const embed_weight = try loadDenseF32Exact(
+            allocator,
+            &sf,
+            model_slots.embedding orelse return error.MissingTensor,
+            &.{ vocab, hidden },
+        );
+        errdefer allocator.free(embed_weight);
+        var lm_head_weight: ?[]f32 = null;
+        if (model_slots.lm_head) |lm_name| {
+            lm_head_weight = try loadDenseF32Exact(allocator, &sf, lm_name, &.{ vocab, hidden });
+        } else if (!cfg.tie_word_embeddings) {
+            return error.MissingTensor;
+        }
+        errdefer if (lm_head_weight) |lm| allocator.free(lm);
+        const final_norm = try loadDenseF32Exact(
+            allocator,
+            &sf,
+            model_slots.final_norm orelse return error.MissingTensor,
+            &.{hidden},
+        );
+        errdefer allocator.free(final_norm);
+
+        const mhc = try allocator.alloc(LayerMhc, cfg.num_hidden_layers);
+        var mhc_built: usize = 0;
+        errdefer {
+            for (0..mhc_built) |i| mhc[i].deinit();
+            allocator.free(mhc);
+        }
+        const mix_hc = cfg.mixHc();
+        const hc_dim = cfg.hcDim();
+        for (0..cfg.num_hidden_layers) |li| {
+            mhc[li] = try loadLayerMhc(allocator, &sf, &slots[li], mix_hc, hc_dim);
+            mhc_built = li + 1;
+        }
+
         return Model{
             .allocator = allocator,
             .cfg = cfg,
@@ -1556,7 +2006,12 @@ pub const Model = struct {
             .layers = layers,
             .exports = exports,
             .export_map = export_map,
+            .frozen_qad = frozen_qad,
             .cb3_source = cb3_source,
+            .embed_weight = embed_weight,
+            .lm_head_weight = lm_head_weight,
+            .final_norm = final_norm,
+            .mhc = mhc,
         };
     }
 
@@ -1569,24 +2024,599 @@ pub const Model = struct {
         self.allocator.free(self.layers);
         self.allocator.free(self.exports);
         self.export_map.deinit();
+        deinitFrozenQadMap(self.allocator, &self.frozen_qad);
         self.cb3_source.deinit();
+        for (self.mhc) |*m| m.deinit();
+        self.allocator.free(self.mhc);
+        self.allocator.free(self.final_norm);
+        if (self.lm_head_weight) |lm| self.allocator.free(lm);
+        self.allocator.free(self.embed_weight);
         self.sf.deinit();
         self.cfg.deinit();
         self.allocator.free(self.config_bytes);
         self.* = undefined;
     }
 
-    /// Run every decoder layer on hidden states `[tokens, hidden_size]`.
-    pub fn forward(self: *const Model, allocator: Allocator, x: []const f32, tokens: usize) ![]f32 {
-        if (tokens == 0 or x.len != tokens * self.cfg.hidden_size) return error.InvalidShape;
-        var cur = try allocator.dupe(f32, x);
-        errdefer allocator.free(cur);
-        for (self.layers) |*layer| {
-            const next = try layer.forwardNoGrad(allocator, cur, tokens);
-            allocator.free(cur);
-            cur = next;
+    const SeamGates = struct {
+        post_mix: []f32,
+        comb_mix: []f32,
+        pre_mix: []f32,
+
+        fn deinit(self: *SeamGates, allocator: Allocator) void {
+            allocator.free(self.post_mix);
+            allocator.free(self.comb_mix);
+            allocator.free(self.pre_mix);
+            self.* = undefined;
         }
-        return cur;
+    };
+
+    fn sigmoidF64(x: f64) f64 {
+        if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
+        const e = @exp(x);
+        return e / (1.0 + e);
+    }
+
+    fn sinkhornForward(
+        comb_logits: []const f64,
+        out: []f64,
+        hc: usize,
+        iters: usize,
+        eps: f64,
+        sums: []f64,
+    ) void {
+        for (0..hc) |r| {
+            var max_v: f64 = -std.math.inf(f64);
+            for (0..hc) |c| max_v = @max(max_v, comb_logits[r * hc + c]);
+            var sum_e: f64 = 0.0;
+            for (0..hc) |c| {
+                const e = @exp(comb_logits[r * hc + c] - max_v);
+                out[r * hc + c] = e;
+                sum_e += e;
+            }
+            const inv = 1.0 / sum_e;
+            for (0..hc) |c| out[r * hc + c] = out[r * hc + c] * inv + eps;
+        }
+        for (0..hc) |c| {
+            var s: f64 = 0.0;
+            for (0..hc) |r| s += out[r * hc + c];
+            sums[c] = s + eps;
+        }
+        for (0..hc) |r| {
+            for (0..hc) |c| out[r * hc + c] /= sums[c];
+        }
+        for (1..iters) |_| {
+            for (0..hc) |r| {
+                var s: f64 = 0.0;
+                for (0..hc) |c| s += out[r * hc + c];
+                sums[r] = s + eps;
+            }
+            for (0..hc) |r| {
+                for (0..hc) |c| out[r * hc + c] /= sums[r];
+            }
+            for (0..hc) |c| {
+                var s: f64 = 0.0;
+                for (0..hc) |r| s += out[r * hc + c];
+                sums[c] = s + eps;
+            }
+            for (0..hc) |r| {
+                for (0..hc) |c| out[r * hc + c] /= sums[c];
+            }
+        }
+    }
+
+    /// Compute the per-token pre/post/comb mHC gates for one seam without
+    /// keeping a backward cache or materializing the collapsed input.
+    fn computeSeamGates(
+        self: *const Model,
+        allocator: Allocator,
+        residual: []const f32,
+        fn_mat: []const f32,
+        hc_scale: []const f32,
+        hc_base: []const f32,
+        tokens: usize,
+    ) !SeamGates {
+        const cfg = &self.cfg;
+        const T = tokens;
+        const hc = cfg.hc_mult;
+        const H = cfg.hidden_size;
+        if (T == 0 or hc == 0 or H == 0) return error.InvalidShape;
+        const n = hc * H;
+        const mix = 2 * hc + hc * hc;
+        const mat = hc * hc;
+        if (residual.len != T * n) return error.InvalidShape;
+        if (fn_mat.len != mix * n) return error.InvalidShape;
+        if (hc_scale.len != 3 or hc_base.len != mix) return error.InvalidShape;
+
+        const post_mix = try allocator.alloc(f32, T * hc);
+        errdefer allocator.free(post_mix);
+        const comb_mix = try allocator.alloc(f32, T * mat);
+        errdefer allocator.free(comb_mix);
+        const pre_mix = try allocator.alloc(f32, T * hc);
+        errdefer allocator.free(pre_mix);
+        const mixes = try allocator.alloc(f64, mix);
+        defer allocator.free(mixes);
+        const comb_logits = try allocator.alloc(f64, mat);
+        defer allocator.free(comb_logits);
+        const comb_scratch = try allocator.alloc(f64, mat);
+        defer allocator.free(comb_scratch);
+        const sums = try allocator.alloc(f64, hc);
+        defer allocator.free(sums);
+
+        const eps_f: f64 = @floatCast(cfg.hc_eps);
+        const n_f: f64 = @floatFromInt(n);
+        const rms_eps: f64 = @floatCast(cfg.rms_norm_eps);
+        const pre_eps: f64 = @floatCast(cfg.hc_eps);
+        const post_mult: f64 = @floatCast(cfg.hc_post_alpha);
+        const s0: f64 = @floatCast(hc_scale[0]);
+        const s1: f64 = @floatCast(hc_scale[1]);
+        const s2: f64 = @floatCast(hc_scale[2]);
+
+        for (0..T) |t| {
+            const x = residual[t * n ..][0..n];
+            var sq: f64 = 0.0;
+            for (x) |v| {
+                const vf: f64 = @floatCast(v);
+                sq += vf * vf;
+            }
+            const inv_rms = 1.0 / @sqrt(sq / n_f + rms_eps);
+            for (0..mix) |m| {
+                const frow = fn_mat[m * n ..][0..n];
+                var dot: f64 = 0.0;
+                for (x, frow) |xv, fv| dot += @as(f64, @floatCast(xv)) * @as(f64, @floatCast(fv));
+                const scale_g = if (m < hc) s0 else if (m < 2 * hc) s1 else s2;
+                mixes[m] = dot * inv_rms * scale_g + @as(f64, @floatCast(hc_base[m]));
+            }
+            for (0..hc) |h| {
+                pre_mix[t * hc + h] = @floatCast(Model.sigmoidF64(mixes[h]) + pre_eps);
+                post_mix[t * hc + h] = @floatCast(Model.sigmoidF64(mixes[hc + h]) * post_mult);
+            }
+            for (0..mat) |idx| comb_logits[idx] = mixes[2 * hc + idx];
+            Model.sinkhornForward(
+                comb_logits,
+                comb_scratch,
+                hc,
+                cfg.hc_sinkhorn_iters,
+                eps_f,
+                sums,
+            );
+            for (0..mat) |idx| comb_mix[t * mat + idx] = @floatCast(comb_scratch[idx]);
+        }
+        return .{ .post_mix = post_mix, .comb_mix = comb_mix, .pre_mix = pre_mix };
+    }
+
+    fn collapseStreams(
+        allocator: Allocator,
+        residual: []const f32,
+        pre_mix: ?[]const f32,
+        tokens: usize,
+        hc: usize,
+        hidden: usize,
+    ) ![]f32 {
+        if (tokens == 0 or hc == 0 or hidden == 0) return error.InvalidShape;
+        if (residual.len != tokens * hc * hidden) return error.InvalidShape;
+        const out = try allocator.alloc(f32, tokens * hidden);
+        errdefer allocator.free(out);
+        if (pre_mix) |pm| {
+            if (pm.len != tokens * hc) return error.InvalidShape;
+            for (0..tokens) |t| {
+                for (0..hidden) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..hc) |h| {
+                        acc += @as(f64, pm[t * hc + h]) * @as(f64, residual[(t * hc + h) * hidden + d]);
+                    }
+                    out[t * hidden + d] = @floatCast(acc);
+                }
+            }
+        } else {
+            // Delayed mHC: the first sublayer input is residual stream 0.
+            for (0..tokens) |t| {
+                @memcpy(
+                    out[t * hidden ..][0..hidden],
+                    residual[(t * hc) * hidden ..][0..hidden],
+                );
+            }
+        }
+        return out;
+    }
+
+    fn postStreams(
+        allocator: Allocator,
+        x: []const f32,
+        residual: []const f32,
+        post_mix: []const f32,
+        comb_mix: []const f32,
+        tokens: usize,
+        hc: usize,
+        hidden: usize,
+    ) ![]f32 {
+        if (tokens == 0 or hc == 0 or hidden == 0) return error.InvalidShape;
+        if (x.len != tokens * hidden) return error.InvalidShape;
+        if (residual.len != tokens * hc * hidden) return error.InvalidShape;
+        if (post_mix.len != tokens * hc) return error.InvalidShape;
+        if (comb_mix.len != tokens * hc * hc) return error.InvalidShape;
+        const out = try allocator.alloc(f32, tokens * hc * hidden);
+        errdefer allocator.free(out);
+        for (0..tokens) |t| {
+            for (0..hc) |j| {
+                const post_v: f64 = @floatCast(post_mix[t * hc + j]);
+                for (0..hidden) |d| {
+                    var acc: f64 = post_v * @as(f64, x[t * hidden + d]);
+                    for (0..hc) |i| {
+                        acc += @as(f64, comb_mix[(t * hc + i) * hc + j]) *
+                            @as(f64, residual[(t * hc + i) * hidden + d]);
+                    }
+                    out[(t * hc + j) * hidden + d] = @floatCast(acc);
+                }
+            }
+        }
+        return out;
+    }
+
+    fn rmsNormRows(
+        allocator: Allocator,
+        x: []const f32,
+        weight: []const f32,
+        tokens: usize,
+        hidden: usize,
+        eps: f32,
+    ) ![]f32 {
+        if (tokens == 0 or hidden == 0 or x.len != tokens * hidden or weight.len != hidden) {
+            return error.InvalidShape;
+        }
+        const out = try allocator.alloc(f32, tokens * hidden);
+        errdefer allocator.free(out);
+        const hidden_f: f64 = @floatFromInt(hidden);
+        const eps_f: f64 = @floatCast(eps);
+        for (0..tokens) |t| {
+            const row = x[t * hidden ..][0..hidden];
+            var sq: f64 = 0.0;
+            for (row) |v| {
+                const vf: f64 = @floatCast(v);
+                sq += vf * vf;
+            }
+            const inv = 1.0 / @sqrt(sq / hidden_f + eps_f);
+            for (0..hidden) |d| {
+                out[t * hidden + d] = @floatCast(@as(f64, row[d]) * inv * @as(f64, weight[d]));
+            }
+        }
+        return out;
+    }
+
+    fn forwardAttentionSublayer(
+        layer: *const ds_layer.Layer,
+        allocator: Allocator,
+        x: []const f32,
+        tokens: usize,
+    ) ![]f32 {
+        return layer.forwardAttentionNoGrad(allocator, x, tokens);
+    }
+
+    fn forwardFfnSublayer(
+        layer: *const ds_layer.Layer,
+        allocator: Allocator,
+        x: []const f32,
+        tokens: usize,
+    ) ![]f32 {
+        return layer.forwardFfnNoGrad(allocator, x, tokens);
+    }
+
+    /// Run the decoder stack over owned HC residual streams `[T, hc, H]`.
+    /// Applies delayed mHC at the attention and FFN seams separately, then
+    /// collapses the final stream with the last FFN pre-mix and applies the
+    /// final RMSNorm.
+    fn forwardOwnedStreams(
+        self: *const Model,
+        allocator: Allocator,
+        residual_owned: []f32,
+        tokens: usize,
+    ) ![]f32 {
+        const H = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        if (tokens == 0 or residual_owned.len != tokens * hc * H) return error.InvalidShape;
+        var residual = residual_owned;
+        var prev_pre: ?[]f32 = null;
+        errdefer {
+            allocator.free(residual);
+            if (prev_pre) |p| allocator.free(p);
+        }
+
+        for (0..self.layers.len) |li| {
+            const layer = &self.layers[li];
+            const mhc = &self.mhc[li];
+
+            // Attention seam: gates come from the current residual; the
+            // sublayer input uses the previous seam's pre-mix (or stream 0).
+            {
+                var gates = try self.computeSeamGates(
+                    allocator,
+                    residual,
+                    mhc.attn_fn,
+                    mhc.attn_scale,
+                    mhc.attn_base,
+                    tokens,
+                );
+                defer gates.deinit(allocator);
+                const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+                defer allocator.free(layer_in);
+                const attn_delta = try forwardAttentionSublayer(layer, allocator, layer_in, tokens);
+                defer allocator.free(attn_delta);
+                const next_res = try postStreams(
+                    allocator,
+                    attn_delta,
+                    residual,
+                    gates.post_mix,
+                    gates.comb_mix,
+                    tokens,
+                    hc,
+                    H,
+                );
+                allocator.free(residual);
+                residual = next_res;
+                const next_pre = try allocator.dupe(f32, gates.pre_mix);
+                if (prev_pre) |p| allocator.free(p);
+                prev_pre = next_pre;
+            }
+
+            // FFN seam.
+            {
+                var gates = try self.computeSeamGates(
+                    allocator,
+                    residual,
+                    mhc.ffn_fn,
+                    mhc.ffn_scale,
+                    mhc.ffn_base,
+                    tokens,
+                );
+                defer gates.deinit(allocator);
+                const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+                defer allocator.free(layer_in);
+                const ffn_delta = try forwardFfnSublayer(layer, allocator, layer_in, tokens);
+                defer allocator.free(ffn_delta);
+                const next_res = try postStreams(
+                    allocator,
+                    ffn_delta,
+                    residual,
+                    gates.post_mix,
+                    gates.comb_mix,
+                    tokens,
+                    hc,
+                    H,
+                );
+                allocator.free(residual);
+                residual = next_res;
+                const next_pre = try allocator.dupe(f32, gates.pre_mix);
+                if (prev_pre) |p| allocator.free(p);
+                prev_pre = next_pre;
+            }
+        }
+
+        const hidden = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
+        errdefer allocator.free(hidden);
+        allocator.free(residual);
+        residual = &.{};
+        if (prev_pre) |p| allocator.free(p);
+        prev_pre = null;
+        const normed = try Model.rmsNormRows(
+            allocator,
+            hidden,
+            self.final_norm,
+            tokens,
+            H,
+            self.cfg.rms_norm_eps,
+        );
+        allocator.free(hidden);
+        return normed;
+    }
+
+    /// Embed token ids into `[tokens, hidden_size]`.
+    pub fn embedTokens(self: *const Model, allocator: Allocator, token_ids: []const u32) ![]f32 {
+        if (token_ids.len == 0) return error.InvalidShape;
+        const H = self.cfg.hidden_size;
+        const out = try allocator.alloc(f32, token_ids.len * H);
+        errdefer allocator.free(out);
+        for (token_ids, 0..) |id, t| {
+            if (id >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
+            @memcpy(
+                out[t * H ..][0..H],
+                self.embed_weight[@as(usize, id) * H ..][0..H],
+            );
+        }
+        return out;
+    }
+
+    /// Apply the final RMSNorm to hidden states `[tokens, hidden_size]`.
+    pub fn applyFinalNorm(
+        self: *const Model,
+        allocator: Allocator,
+        hidden: []const f32,
+        tokens: usize,
+    ) ![]f32 {
+        return Model.rmsNormRows(
+            allocator,
+            hidden,
+            self.final_norm,
+            tokens,
+            self.cfg.hidden_size,
+            self.cfg.rms_norm_eps,
+        );
+    }
+
+    /// Project normalized hidden states through the LM head -> logits
+    /// `[tokens, vocab_size]`. Tied checkpoints reuse the embedding matrix.
+    pub fn lmHeadLogits(
+        self: *const Model,
+        allocator: Allocator,
+        hidden: []const f32,
+        tokens: usize,
+    ) ![]f32 {
+        const H = self.cfg.hidden_size;
+        const V = self.cfg.vocab_size;
+        if (tokens == 0 or hidden.len != tokens * H) return error.InvalidShape;
+        const weight = self.lm_head_weight orelse self.embed_weight;
+        const out = try allocator.alloc(f32, tokens * V);
+        errdefer allocator.free(out);
+        for (0..tokens) |t| {
+            const row = hidden[t * H ..][0..H];
+            for (0..V) |v| {
+                const wrow = weight[v * H ..][0..H];
+                var acc: f64 = 0.0;
+                for (row, wrow) |a, b| acc += @as(f64, a) * @as(f64, b);
+                out[t * V + v] = @floatCast(acc);
+            }
+        }
+        return out;
+    }
+
+    /// RoPE/YaRN scaling for one decoder layer (plain SWA vs compressed KV).
+    pub fn ropeScalingForLayer(
+        self: *const Model,
+        layer_index: usize,
+    ) !ds_ops.RopeScaling {
+        if (layer_index >= self.cfg.num_hidden_layers) return error.LayerIndexOutOfRange;
+        const p = self.cfg.ropeParams(layer_index);
+        return .{
+            .theta = p.theta,
+            .factor = p.factor,
+            .beta_fast = p.beta_fast,
+            .beta_slow = p.beta_slow,
+            .original_max_position_embeddings = p.original_max_position_embeddings,
+            .magnitude = p.magnitude,
+        };
+    }
+
+    /// Build `RopeOptions` for a layer's YaRN/rotary configuration.
+    pub fn ropeOptionsForLayer(
+        self: *const Model,
+        layer_index: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        positions: []const u32,
+        inverse: bool,
+    ) !ds_ops.RopeOptions {
+        return .{
+            .n_heads = n_heads,
+            .head_dim = head_dim,
+            .rope_dim = rope_dim,
+            .positions = positions,
+            .inverse = inverse,
+            .scaling = try self.ropeScalingForLayer(layer_index),
+        };
+    }
+
+    /// Apply a layer's YaRN rotary embedding to `x` `[T, n_heads, head_dim]`
+    /// (interleaved partial RoPE over the trailing `rope_dim`).
+    pub fn applyLayerRotary(
+        self: *const Model,
+        allocator: Allocator,
+        layer_index: usize,
+        x: []const f32,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        positions: []const u32,
+        inverse: bool,
+    ) !ds_ops.RopeForward {
+        const opts = try self.ropeOptionsForLayer(
+            layer_index,
+            n_heads,
+            head_dim,
+            rope_dim,
+            positions,
+            inverse,
+        );
+        return ds_ops.ropeForward(allocator, x, opts);
+    }
+
+    /// Full model forward over hidden states `[tokens, hidden_size]`:
+    /// expands into HC streams, runs every decoder layer with mHC seams,
+    /// collapses and applies the final RMSNorm.
+    pub fn forward(self: *const Model, allocator: Allocator, x: []const f32, tokens: usize) ![]f32 {
+        const H = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        if (tokens == 0 or x.len != tokens * H) return error.InvalidShape;
+        const streams = try allocator.alloc(f32, tokens * hc * H);
+        errdefer allocator.free(streams);
+        for (0..tokens) |t| {
+            for (0..hc) |h| {
+                @memcpy(
+                    streams[(t * hc + h) * H ..][0..H],
+                    x[t * H ..][0..H],
+                );
+            }
+        }
+        return Model.forwardOwnedStreams(self, allocator, streams, tokens);
+    }
+
+    /// Full model forward from token ids (positions `0..tokens-1`), returning
+    /// the normalized final hidden states `[tokens, hidden_size]`.
+    pub fn forwardTokens(
+        self: *const Model,
+        allocator: Allocator,
+        token_ids: []const u32,
+    ) ![]f32 {
+        if (token_ids.len == 0) return error.InvalidShape;
+        const H = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const streams = try allocator.alloc(f32, token_ids.len * hc * H);
+        errdefer allocator.free(streams);
+        for (token_ids, 0..) |id, t| {
+            if (id >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
+            const row = self.embed_weight[@as(usize, id) * H ..][0..H];
+            for (0..hc) |h| @memcpy(streams[(t * hc + h) * H ..][0..H], row);
+        }
+        return Model.forwardOwnedStreams(self, allocator, streams, token_ids.len);
+    }
+
+    /// Full model forward with explicit token positions. The layer
+    /// implementation uses a contiguous RoPE position range, so positions
+    /// must be `start..start+tokens`; non-contiguous schedules error
+    /// explicitly instead of silently using wrong rotary phases.
+    pub fn forwardTokensAt(
+        self: *const Model,
+        allocator: Allocator,
+        token_ids: []const u32,
+        positions: []const u32,
+    ) ![]f32 {
+        if (token_ids.len != positions.len or token_ids.len == 0) return error.InvalidShape;
+        for (positions, 0..) |p, i| {
+            const expect = positions[0] + @as(u32, @intCast(i));
+            if (p != expect) return error.UnsupportedRotaryPositions;
+        }
+        if (positions[0] == 0) return self.forwardTokens(allocator, token_ids);
+        const saved = try allocator.alloc(u32, self.layers.len);
+        defer allocator.free(saved);
+        for (self.layers, 0..) |*layer, i| {
+            saved[i] = layer.cfg.position_offset;
+            layer.cfg.position_offset = positions[0];
+        }
+        defer {
+            for (self.layers, 0..) |*layer, i| layer.cfg.position_offset = saved[i];
+        }
+        return self.forwardTokens(allocator, token_ids);
+    }
+
+    /// Full model forward from token ids through the LM head -> logits
+    /// `[tokens, vocab_size]`.
+    pub fn forwardLogits(
+        self: *const Model,
+        allocator: Allocator,
+        token_ids: []const u32,
+    ) ![]f32 {
+        const hidden = try self.forwardTokens(allocator, token_ids);
+        defer allocator.free(hidden);
+        return self.lmHeadLogits(allocator, hidden, token_ids.len);
+    }
+
+    pub fn forwardLogitsAt(
+        self: *const Model,
+        allocator: Allocator,
+        token_ids: []const u32,
+        positions: []const u32,
+    ) ![]f32 {
+        const hidden = try self.forwardTokensAt(allocator, token_ids, positions);
+        defer allocator.free(hidden);
+        return self.lmHeadLogits(allocator, hidden, token_ids.len);
     }
 
     pub fn forwardLayer(
@@ -1783,7 +2813,18 @@ pub const Model = struct {
             const name = tm.name;
             if (std.mem.endsWith(u8, name, SUF_ROW_SCALE)) {
                 const base = name[0 .. name.len - SUF_ROW_SCALE.len];
-                const idx = self.export_map.get(base) orelse return error.MissingQadExportEntry;
+                const idx = self.export_map.get(base) orelse {
+                    if (self.frozen_qad.contains(base)) {
+                        try fields.append(arena, .{
+                            .name = name,
+                            .dtype = tm.dtype_name,
+                            .shape = tm.shapeSlice(),
+                            .data = self.sf.data(tm),
+                        });
+                        continue;
+                    }
+                    return error.MissingQadExportEntry;
+                };
                 const entry = &self.exports[idx];
                 const rs = try entryUpdatedRowScale(arena, self, entry, gbuf[0..]);
                 if (tm.ndim != 1 or tm.shape[0] != rs.len) return error.UnexpectedTensorShape;
@@ -1803,7 +2844,18 @@ pub const Model = struct {
             if (std.mem.endsWith(u8, name, SUF_CB3_A) or std.mem.endsWith(u8, name, SUF_CB3_B)) {
                 const suf_len = if (std.mem.endsWith(u8, name, SUF_CB3_A)) SUF_CB3_A.len else SUF_CB3_B.len;
                 const base = name[0 .. name.len - suf_len];
-                const idx = self.export_map.get(base) orelse return error.MissingQadExportEntry;
+                const idx = self.export_map.get(base) orelse {
+                    if (self.frozen_qad.contains(base)) {
+                        try fields.append(arena, .{
+                            .name = name,
+                            .dtype = tm.dtype_name,
+                            .shape = tm.shapeSlice(),
+                            .data = self.sf.data(tm),
+                        });
+                        continue;
+                    }
+                    return error.MissingQadExportEntry;
+                };
                 const entry = &self.exports[idx];
                 if (!entry.has_cb3) return error.UnexpectedHi2V6Cb3Field;
                 const cb_opt = try entryCb3(self, entry, gbuf[0..]);
@@ -2170,6 +3222,9 @@ const TestFixtureDims = struct {
     qk_nope: usize = 32,
     qk_rope: usize = 16,
     v_dim: usize = 64,
+    index_n_heads: usize = 4,
+    index_head_dim: usize = 128,
+    index_topk: usize = 0,
 };
 
 fn testConfigJson(arena: Allocator, dims: TestFixtureDims, num_layers: usize) ![]const u8 {
@@ -2198,12 +3253,25 @@ fn testConfigJson(arena: Allocator, dims: TestFixtureDims, num_layers: usize) ![
         \\    "v_head_dim": {d},
         \\    "sliding_window": 128,
         \\    "rope_theta": 10000.0,
+        \\    "compress_rope_theta": 160000.0,
+        \\    "hc_mult": 4,
+        \\    "hc_sinkhorn_iters": 20,
+        \\    "hc_eps": 0.000001,
+        \\    "rope_scaling": {{
+        \\      "main": {{"factor": 1.0, "beta_fast": 32.0, "beta_slow": 1.0,
+        \\               "original_max_position_embeddings": 1048576}},
+        \\      "compress": {{"factor": 16.0, "beta_fast": 32.0, "beta_slow": 1.0,
+        \\                   "original_max_position_embeddings": 65536}}
+        \\    }},
         \\    "rms_norm_eps": 0.00001,
         \\    "swiglu_limit": 10.0,
         \\    "routed_scaling_factor": 1.5,
         \\    "scoring_func": "sqrtsoftplus",
         \\    "norm_topk_prob": true,
-        \\    "compress_ratios": [{d}, {d}]
+        \\    "index_topk": {d},
+        \\    "index_n_heads": {d},
+        \\    "index_head_dim": {d},
+        \\    "compress_ratios": [0, {d}]
         \\  }},
         \\  "quantization_config": {{
         \\    "quant_method": "hi2",
@@ -2232,7 +3300,9 @@ fn testConfigJson(arena: Allocator, dims: TestFixtureDims, num_layers: usize) ![
         dims.qk_nope,
         dims.qk_rope,
         dims.v_dim,
-        num_layers,
+        dims.index_topk,
+        dims.index_n_heads,
+        dims.index_head_dim,
         num_layers,
     });
 }
@@ -2381,7 +3451,16 @@ fn testAddF32Tensor(a: Allocator, list: *std.ArrayList(TestTensor), name: []cons
 const FixtureVariant = struct {
     omit_base: ?[]const u8 = null,
     omit_row_scale_for: ?[]const u8 = null,
+    omit_final_norm: bool = false,
+    omit_mhc: ?[]const u8 = null,
     extra_o_proj_qad: bool = false,
+    extra_compressor_qad: bool = false,
+    extra_indexer_qad: bool = false,
+    extra_hc_head: bool = false,
+    dims: TestFixtureDims = .{},
+    production_sparse: bool = false,
+    production_sparse_raw: bool = false,
+    sparse_missing_sink: bool = false,
 };
 
 fn testBuildCheckpoint(
@@ -2391,7 +3470,7 @@ fn testBuildCheckpoint(
     num_layers: usize,
     variant: FixtureVariant,
 ) !void {
-    const dims = TestFixtureDims{};
+    const dims = variant.dims;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2405,7 +3484,12 @@ fn testBuildCheckpoint(
     // Non-QAD dense tensors.
     const embed_shape = [_]usize{ 64, dims.hidden };
     const embed_bytes = try a.alloc(u8, embed_shape[0] * embed_shape[1] * 2);
-    for (embed_bytes, 0..) |*b, i| b.* = @intCast(testMix32(@intCast(i + 3)) & 0xFF);
+    for (0..embed_shape[0] * embed_shape[1]) |i| {
+        const v = (@as(f32, @floatFromInt(testMix32(@intCast(i + 3)) % 2000)) / 1000.0 - 1.0) * 0.05;
+        const bits: u32 = @bitCast(v);
+        const bf: u16 = @intCast(bits >> 16);
+        std.mem.writeInt(u16, embed_bytes[i * 2 ..][0..2], bf, .little);
+    }
     try list.append(a, .{
         .name = "model.embed_tokens.weight",
         .dtype = "BF16",
@@ -2414,9 +3498,30 @@ fn testBuildCheckpoint(
     });
     try testAddF32Tensor(a, &list, "lm_head.weight", &.{ 64, dims.hidden }, 0.01);
     try testAddF32Tensor(a, &list, "opaque.extra.weight", &.{ 4, 4 }, 0.25);
+    if (!variant.omit_final_norm) {
+        try testAddF32Tensor(a, &list, "model.norm.weight", &.{dims.hidden}, 1.0);
+    }
 
+    const hc_mult: usize = 4;
+    const mix_hc = (2 + hc_mult) * hc_mult;
+    const hc_dim = hc_mult * dims.hidden;
     for (0..num_layers) |li| {
         const prefix = try std.fmt.allocPrint(a, "layers.{d}", .{li});
+        const mhc_names = [_]struct { suffix: []const u8, shape: []const usize, fill: f32 }{
+            .{ .suffix = "hc_attn_fn", .shape = &.{ mix_hc, hc_dim }, .fill = 0.0 },
+            .{ .suffix = "hc_attn_scale", .shape = &.{3}, .fill = 1.0 },
+            .{ .suffix = "hc_attn_base", .shape = &.{mix_hc}, .fill = 0.0 },
+            .{ .suffix = "hc_ffn_fn", .shape = &.{ mix_hc, hc_dim }, .fill = 0.0 },
+            .{ .suffix = "hc_ffn_scale", .shape = &.{3}, .fill = 1.0 },
+            .{ .suffix = "hc_ffn_base", .shape = &.{mix_hc}, .fill = 0.0 },
+        };
+        for (mhc_names) |m| {
+            const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, m.suffix });
+            if (variant.omit_mhc) |omit| {
+                if (std.mem.eql(u8, omit, name)) continue;
+            }
+            try testAddF32Tensor(a, &list, name, m.shape, m.fill);
+        }
         try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
         try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
         try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.q_norm.weight", .{prefix}), &.{dims.q_lora}, 1.0);
@@ -2475,6 +3580,40 @@ fn testBuildCheckpoint(
         const base = "layers.0.attn.o_proj";
         try testAddQadTensor(a, &list, base, 16, 128, false, false, 999, false, false);
     }
+    if (variant.extra_compressor_qad) {
+        try testAddQadTensor(a, &list, "layers.0.attn.compressor.fused_wkv_wgate", 16, 128, false, false, 998, false, false);
+    }
+    if (variant.extra_indexer_qad) {
+        try testAddQadTensor(a, &list, "layers.0.attn.indexer.unknown_proj", 16, 128, false, false, 997, false, false);
+    }
+    if (variant.extra_hc_head) {
+        try testAddF32Tensor(a, &list, "layers.0.hc_head_fn", &.{ hc_mult, hc_dim }, 0.0);
+    }
+    if (variant.production_sparse) {
+        if (num_layers < 2) return error.InvalidTestFixture;
+        const qk_dim = dims.qk_nope + dims.qk_rope;
+        const ih = dims.index_n_heads;
+        const id = dims.index_head_dim;
+        try testAddF32Tensor(a, &list, "layers.0.attn.attn_sink", &.{dims.num_heads}, 0.25);
+        if (!variant.sparse_missing_sink) {
+            try testAddF32Tensor(a, &list, "layers.1.attn.attn_sink", &.{dims.num_heads}, 0.25);
+        }
+        try testAddF32Tensor(a, &list, "layers.1.attn.compressor.norm.weight", &.{qk_dim}, 1.0);
+        try testAddF32Tensor(a, &list, "layers.1.attn.indexer.k_norm.weight", &.{id}, 1.0);
+        if (variant.production_sparse_raw) {
+            try testAddF32Tensor(a, &list, "layers.1.attn.compressor.wkv.weight", &.{ qk_dim, dims.hidden }, 0.02);
+            try testAddF32Tensor(a, &list, "layers.1.attn.compressor.wgate.weight", &.{ qk_dim, dims.hidden }, 0.02);
+            try testAddF32Tensor(a, &list, "layers.1.attn.indexer.wq_b.weight", &.{ ih * id, dims.q_lora }, 0.02);
+            try testAddF32Tensor(a, &list, "layers.1.attn.indexer.wk.weight", &.{ id, qk_dim }, 0.02);
+            try testAddF32Tensor(a, &list, "layers.1.attn.indexer.weights_proj.weight", &.{ ih, dims.hidden }, 0.02);
+        } else {
+            try testAddQadTensor(a, &list, "layers.1.attn.compressor.wkv", qk_dim, dims.hidden, false, false, 211, false, false);
+            try testAddQadTensor(a, &list, "layers.1.attn.compressor.wgate", qk_dim, dims.hidden, false, false, 212, false, false);
+            try testAddQadTensor(a, &list, "layers.1.attn.indexer.wq_b", ih * id, dims.q_lora, false, false, 213, false, false);
+            try testAddQadTensor(a, &list, "layers.1.attn.indexer.wk", id, qk_dim, false, false, 214, false, false);
+            try testAddQadTensor(a, &list, "layers.1.attn.indexer.weights_proj", ih, dims.hidden, false, false, 215, false, false);
+        }
+    }
 
     // Opaque pass-through tensor with an unsupported dtype: must survive untouched.
     // (Uses the raw header dtype; reader treats unknown dtypes as opaque.)
@@ -2523,6 +3662,103 @@ test "dsv41 qad model init forward one layerwise step and export roundtrip" {
     const y = try model.forward(allocator, x, tokens);
     defer allocator.free(y);
     for (y) |v| try testing.expect(std.math.isFinite(v));
+
+    // Embedding/LM-head and full token-level forward with mHC seams.
+    {
+        const ids = [_]u32{ 0, 1, 7 };
+        const emb = try model.embedTokens(allocator, &ids);
+        defer allocator.free(emb);
+        try testing.expectEqual(@as(usize, ids.len * model.cfg.hidden_size), emb.len);
+        for (emb) |v| try testing.expect(std.math.isFinite(v));
+        const hidden = try model.forwardTokens(allocator, &ids);
+        defer allocator.free(hidden);
+        try testing.expectEqual(@as(usize, ids.len * model.cfg.hidden_size), hidden.len);
+        for (hidden) |v| try testing.expect(std.math.isFinite(v));
+        const logits = try model.forwardLogits(allocator, &ids);
+        defer allocator.free(logits);
+        try testing.expectEqual(@as(usize, ids.len * model.cfg.vocab_size), logits.len);
+        for (logits) |v| try testing.expect(std.math.isFinite(v));
+        const logits2 = try model.lmHeadLogits(allocator, hidden, ids.len);
+        defer allocator.free(logits2);
+        try testing.expectEqualSlices(f32, logits, logits2);
+        try testing.expectError(error.TokenIdOutOfRange, model.embedTokens(allocator, &.{@intCast(model.cfg.vocab_size)}));
+
+        // Both mHC seam weight sets must influence the forward.
+        const mix_hc = model.cfg.mixHc();
+        const hc_dim = model.cfg.hcDim();
+        try testing.expectEqual(mix_hc, model.mhc[0].attn_base.len);
+        try testing.expectEqual(mix_hc * hc_dim, model.mhc[0].attn_fn.len);
+        const orig_attn_scale = model.mhc[0].attn_scale[0];
+        model.mhc[0].attn_scale[0] = orig_attn_scale + 4.0;
+        const attn_changed = try model.forwardTokens(allocator, &ids);
+        defer allocator.free(attn_changed);
+        model.mhc[0].attn_scale[0] = orig_attn_scale;
+        var attn_differs = false;
+        for (hidden, attn_changed) |a, b| {
+            if (@abs(a - b) > 1e-6) attn_differs = true;
+        }
+        try testing.expect(attn_differs);
+
+        const orig_ffn_scale = model.mhc[0].ffn_scale[0];
+        model.mhc[0].ffn_scale[0] = orig_ffn_scale + 4.0;
+        const ffn_changed = try model.forwardTokens(allocator, &ids);
+        defer allocator.free(ffn_changed);
+        model.mhc[0].ffn_scale[0] = orig_ffn_scale;
+        var ffn_differs = false;
+        for (hidden, ffn_changed) |a, b| {
+            if (@abs(a - b) > 1e-6) ffn_differs = true;
+        }
+        try testing.expect(ffn_differs);
+
+        // Explicit contiguous positions are accepted (RoPE is translation
+        // invariant for a full uncached forward), while arbitrary schedules
+        // are rejected rather than silently mis-rotated.
+        const pos0 = [_]u32{ 0, 1, 2 };
+        const pos2 = [_]u32{ 2, 3, 4 };
+        const shifted = try model.forwardTokensAt(allocator, &ids, &pos2);
+        defer allocator.free(shifted);
+        try testing.expectEqual(hidden.len, shifted.len);
+        for (shifted) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expectEqual(@as(u32, 0), model.layers[0].cfg.position_offset);
+        try testing.expectError(
+            error.UnsupportedRotaryPositions,
+            model.forwardTokensAt(allocator, &ids, &[_]u32{ 0, 2, 1 }),
+        );
+        const same0 = try model.forwardTokensAt(allocator, &ids, &pos0);
+        defer allocator.free(same0);
+        try testing.expectEqualSlices(f32, hidden, same0);
+    }
+
+    // Per-layer Config carries compress_ratio and YaRN parameters.
+    {
+        try testing.expectEqual(@as(u32, 0), model.layers[0].cfg.compress_ratio);
+        try testing.expectEqual(@as(u32, 2), model.layers[1].cfg.compress_ratio);
+        const layer0_scaling = try model.layers[0].cfg.ropeScaling();
+        try testing.expectEqual(@as(f32, 1.0), layer0_scaling.factor);
+        const layer1_scaling = try model.layers[1].cfg.ropeScaling();
+        try testing.expectEqual(@as(f32, 16.0), layer1_scaling.factor);
+        try testing.expectEqual(@as(f32, 160000.0), layer1_scaling.theta);
+    }
+
+    // YaRN selection: layer 0 is SWA/plain, layer 1 is compressed (ratio 2).
+    {
+        const plain = try model.ropeScalingForLayer(0);
+        try testing.expectEqual(@as(f32, 10000.0), plain.theta);
+        try testing.expectEqual(@as(f32, 1.0), plain.factor);
+        try testing.expectEqual(@as(usize, 1048576), plain.original_max_position_embeddings);
+        const compressed = try model.ropeScalingForLayer(1);
+        try testing.expectEqual(@as(f32, 160000.0), compressed.theta);
+        try testing.expectEqual(@as(f32, 16.0), compressed.factor);
+        try testing.expectEqual(@as(usize, 65536), compressed.original_max_position_embeddings);
+        var rx: [8]f32 = .{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8 };
+        const positions = [_]u32{3};
+        var rot = try model.applyLayerRotary(allocator, 1, &rx, 1, 8, 4, &positions, false);
+        defer rot.deinit();
+        try testing.expectEqual(@as(usize, 8), rot.out.len);
+        for (rot.out) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expectEqual(@as(f32, rx[0]), rot.out[0]);
+        try testing.expect(@abs(rot.out[5] - rx[5]) > 1e-6);
+    }
 
     // QAD layer: 2 sequences (no held-out split) x 2 tokens, teacher targets.
     const seq_tokens = 2;
@@ -2646,6 +3882,142 @@ test "dsv41 qad model init forward one layerwise step and export roundtrip" {
     for (ry) |v| try testing.expect(std.math.isFinite(v));
 }
 
+test "dsv41 qad model loads sparse production raw and qad and exports frozen fields" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_root = path_buf[0..tmp_len];
+
+    const prod_dims = TestFixtureDims{
+        .qk_nope = 64,
+        .qk_rope = 64,
+        .v_dim = 128,
+        .index_n_heads = 16,
+        .index_head_dim = 128,
+        .index_topk = 2,
+    };
+    for ([_]bool{ false, true }) |raw| {
+        const tag: u8 = if (raw) 'r' else 'q';
+        const src_dir = try std.fmt.allocPrint(allocator, "{s}/prod_src_{c}", .{ tmp_root, tag });
+        defer allocator.free(src_dir);
+        const out_dir = try std.fmt.allocPrint(allocator, "{s}/prod_out_{c}", .{ tmp_root, tag });
+        defer allocator.free(out_dir);
+        try testBuildCheckpoint(allocator, io, src_dir, 2, .{
+            .dims = prod_dims,
+            .production_sparse = true,
+            .production_sparse_raw = raw,
+        });
+
+        var model = try Model.init(allocator, io, src_dir, .{});
+        defer model.deinit();
+        try testing.expectEqual(@as(usize, 2), model.layers.len);
+        try testing.expect(model.layers[0].cfg.sparse_mla);
+        try testing.expectEqual(@as(u32, 0), model.layers[0].cfg.compress_ratio);
+        try testing.expectEqual(@as(usize, 0), model.layers[0].cfg.indexer_topk);
+        const sp0 = model.layers[0].production.?.sparse orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 4), sp0.sink.len);
+        try testing.expect(sp0.compressor == null);
+        try testing.expect(sp0.indexer == null);
+        try testing.expect(model.layers[1].cfg.sparse_mla);
+        try testing.expectEqual(@as(usize, 16), model.layers[1].cfg.indexer_num_heads);
+        try testing.expectEqual(@as(usize, 128), model.layers[1].cfg.indexer_head_dim);
+        try testing.expectEqual(@as(usize, 64), model.layers[1].cfg.indexer_rope_dim);
+        try testing.expectEqual(@as(usize, 2), model.layers[1].cfg.indexer_topk);
+
+        const prod = model.layers[1].production orelse return error.TestUnexpectedResult;
+        const sp = prod.sparse orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 4), sp.sink.len);
+        const comp = sp.compressor orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 128 * 128), comp.wkv.len);
+        try testing.expectEqual(@as(usize, 128 * 128), comp.wgate.len);
+        try testing.expectEqual(@as(usize, 128), comp.norm.len);
+        const ix = sp.indexer orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 16 * 128 * 128), ix.wq.len);
+        try testing.expectEqual(@as(usize, 128 * 128), ix.wk.len);
+        try testing.expectEqual(@as(usize, 16 * 128), ix.weights_proj.len);
+        try testing.expectEqual(@as(usize, 128), ix.k_norm.len);
+        try testing.expect(qad.isFiniteSlice(comp.wkv));
+        try testing.expect(qad.isFiniteSlice(comp.wgate));
+        try testing.expect(qad.isFiniteSlice(ix.wq));
+        try testing.expect(qad.isFiniteSlice(ix.wk));
+        try testing.expect(qad.isFiniteSlice(ix.weights_proj));
+        var nonzero = false;
+        for (comp.wkv) |v| {
+            if (v != 0.0) nonzero = true;
+        }
+        try testing.expect(nonzero);
+
+        const ids = [_]u32{ 0, 1, 2, 3, 4, 5 };
+        const hidden = try model.forwardTokens(allocator, &ids);
+        defer allocator.free(hidden);
+        try testing.expectEqual(@as(usize, ids.len * model.cfg.hidden_size), hidden.len);
+        for (hidden) |v| try testing.expect(std.math.isFinite(v));
+        const logits = try model.forwardLogits(allocator, &ids);
+        defer allocator.free(logits);
+        for (logits) |v| try testing.expect(std.math.isFinite(v));
+
+        const hidden_batch = try allocator.alloc(f32, ids.len * model.cfg.hidden_size);
+        defer allocator.free(hidden_batch);
+        for (hidden_batch, 0..) |*v, i| {
+            v.* = (@as(f32, @floatFromInt(testMix32(@intCast(i + 23)) % 2000)) / 1000.0 - 1.0) * 0.5;
+        }
+        var ql = try model.qadLayer(allocator, 1, hidden_batch, ids.len, .{
+            .layerwise = .{
+                .steps = 1,
+                .batch = 1,
+                .accum = 1,
+                .val = 0,
+                .lr_scale = 0.05,
+                .lr_lut = 0.02,
+                .target_bpw = 3.0,
+            },
+        });
+        defer ql.deinit();
+        const rep = try ql.run();
+        try testing.expect(rep.exported);
+        try testing.expectEqual(@as(usize, 1), rep.optimizer_steps);
+        try testing.expectEqual(@as(usize, 0), rep.skipped_steps);
+
+        const exp = try model.exportQad(io, allocator, out_dir);
+        try testing.expectEqual(model.exports.len, exp.updated_row_scales);
+        try testing.expectEqual(@as(usize, 8), exp.updated_cb3_fields);
+
+        const src_st = try std.fs.path.join(allocator, &.{ src_dir, "model.safetensors" });
+        defer allocator.free(src_st);
+        const out_st = try std.fs.path.join(allocator, &.{ out_dir, "model.safetensors" });
+        defer allocator.free(out_st);
+        var src_sf = try SafetensorsFile.open(allocator, io, src_st);
+        defer src_sf.deinit();
+        var out_sf = try SafetensorsFile.open(allocator, io, out_st);
+        defer out_sf.deinit();
+        try testing.expectEqual(src_sf.tensors.len, out_sf.tensors.len);
+        try testing.expectEqualSlices(
+            u8,
+            src_sf.data(src_sf.get("layers.1.attn.attn_sink").?),
+            out_sf.data(out_sf.get("layers.1.attn.attn_sink").?),
+        );
+        if (!raw) {
+            const frozen_rs = [_][]const u8{
+                "layers.1.attn.compressor.wkv.hi2v6_row_scale",
+                "layers.1.attn.compressor.wgate.hi2v6_row_scale",
+                "layers.1.attn.indexer.wq_b.hi2v6_row_scale",
+                "layers.1.attn.indexer.wk.hi2v6_row_scale",
+                "layers.1.attn.indexer.weights_proj.hi2v6_row_scale",
+            };
+            for (frozen_rs) |name| {
+                try testing.expectEqualSlices(
+                    u8,
+                    src_sf.data(src_sf.get(name).?),
+                    out_sf.data(out_sf.get(name).?),
+                );
+            }
+        }
+    }
+}
+
 test "dsv41 qad model preserves init options and rejects unsupported tensors" {
     const allocator = testing.allocator;
     const io = testing.io;
@@ -2690,5 +4062,56 @@ test "dsv41 qad model preserves init options and rejects unsupported tensors" {
         defer allocator.free(dir);
         try testBuildCheckpoint(allocator, io, dir, 1, .{ .extra_o_proj_qad = true });
         try testing.expectError(error.UnsupportedOProjTensor, Model.init(allocator, io, dir, .{}));
+    }
+
+    // Missing final norm / missing mHC seam weights are hard errors.
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_missing_norm" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 1, .{ .omit_final_norm = true });
+        try testing.expectError(error.MissingTensor, Model.init(allocator, io, dir, .{}));
+    }
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_missing_mhc" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 1, .{ .omit_mhc = "layers.0.hc_ffn_base" });
+        try testing.expectError(error.MissingTensor, Model.init(allocator, io, dir, .{}));
+    }
+
+    // Recognized-but-unsupported roles remain explicit errors.
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_compressor" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 1, .{ .extra_compressor_qad = true });
+        try testing.expectError(error.UnsupportedCompressorTensor, Model.init(allocator, io, dir, .{}));
+    }
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_indexer" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 1, .{ .extra_indexer_qad = true });
+        try testing.expectError(error.UnsupportedIndexerTensor, Model.init(allocator, io, dir, .{}));
+    }
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_hc_head" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 1, .{ .extra_hc_head = true });
+        try testing.expectError(error.UnsupportedHcHeadTensor, Model.init(allocator, io, dir, .{}));
+    }
+    {
+        const dir = try std.fs.path.join(allocator, &.{ tmp_root, "src_sparse_missing_sink" });
+        defer allocator.free(dir);
+        try testBuildCheckpoint(allocator, io, dir, 2, .{
+            .dims = .{
+                .qk_nope = 64,
+                .qk_rope = 64,
+                .v_dim = 128,
+                .index_n_heads = 16,
+                .index_head_dim = 128,
+                .index_topk = 2,
+            },
+            .production_sparse = true,
+            .sparse_missing_sink = true,
+        });
+        try testing.expectError(error.MissingSparseProductionTensor, Model.init(allocator, io, dir, .{}));
     }
 }
