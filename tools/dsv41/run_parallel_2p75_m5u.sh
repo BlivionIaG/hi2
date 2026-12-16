@@ -155,10 +155,14 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || die "missing value for $1"
       BPW_MAP="$2"
       shift 2
+      [ -f "$BPW_MAP" ] || die "bpw map not found: $BPW_MAP"
+      BPW_MAP="$(cd "$(dirname "$BPW_MAP")" && pwd)/$(basename "$BPW_MAP")"
       ;;
     --bpw-map=*|--expert-plan=*)
       BPW_MAP="${1#*=}"
       shift
+      [ -f "$BPW_MAP" ] || die "bpw map not found: $BPW_MAP"
+      BPW_MAP="$(cd "$(dirname "$BPW_MAP")" && pwd)/$(basename "$BPW_MAP")"
       ;;
     --workers|--groups|--jobs)
       [ "$#" -ge 2 ] || die "missing value for $1"
