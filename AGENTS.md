@@ -25,11 +25,18 @@ older notes.
 3. **Calibration floor.** MoE QAD requires >=524,288 tokens; dense >=262,144.
    `--allow-short-calib` is a research escape, not production.
 4. **Rate plan.** For DeepSeek-V4.1-Flash-1214 2.75 body:
-   - routed experts: cid 5 (`u24_tri_f1_k2p75_d4`), 2.75 bpw;
+   - routed experts: **discovered per-expert distribution**, not a uniform codec;
    - attention/MLA/indexer/compressor/shared expert: plain8 cid 23;
    - embed/head/router/norms/hc/vision/aligner: BF16 raw;
    - Engram deferred; MTP excluded unless explicitly requested.
-5. **No fabricated production claim.** A run is qualified only after the
+5. **MoE distribution is a first-class gate.** The default ladder is
+   `2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0` at a 2.75 mean; 3.5 is included,
+   6/8 are opt-in. The allocator is `tools/dsv41/expert_distribution.py`;
+   it must constrain **routing-weighted bpw** separately from mean bpw.
+   Do not call a uniform 2.75 encode the default. The current `bpw_map`
+   path is in-memory only; streaming per-expert wiring is required before a
+   543 GB production claim.
+6. **No fabricated production claim.** A run is qualified only after the
    verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
    runner, and the report. Partial worker logs are not a receipt.
 

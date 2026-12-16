@@ -40,6 +40,10 @@ flowchart LR
 - A QAD result requires the layer-wise `--report` JSON; no final checkpoint
   is accepted from `--qad 1`.
 - Calibration floor: 524,288 MoE tokens; dense floor 262,144.
+- MoE allocation: routing + sensitivity trace -> `tools/dsv41/expert_distribution.py`
+  -> per-expert widths on `2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0`
+  (3.5 included; 6/8 opt-in) -> streaming encoder with one codec per
+  expert matrix. Mean bpw and routing-weighted bpw are separate gates.
 
 The v4.1 stages below also describe the shared pipeline:
 
