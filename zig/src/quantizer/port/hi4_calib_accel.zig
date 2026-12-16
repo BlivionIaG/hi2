@@ -20,6 +20,13 @@
 //!   `metal|kfd`      force the named GPU backend (error if unavailable)
 //!   `gpu|1|auto|on`  prefer the platform GPU, CPU fallback if unavailable
 //!
+//! QAD dense FP32 GEMM override (`HI2_QAD_NAX`):
+//!   `0|off`          force the deterministic CPU GEMM loop
+//!   `1|on`           force accelerated GEMM when a backend is available
+//!                    (bypasses the `GPU_MIN_COLS` size guard)
+//!   unset/auto       use accelerated GEMM when available and above
+//!                    `GPU_MIN_COLS`
+//!
 //! GPU arithmetic uses FP32/FP32-pair (double-float) device compute with
 //! host f64 accumulation at block/panel boundaries; the codec math (E4M3
 //! scales, clips, act-order, GPTQ correction, QAD closed form) is unchanged.
@@ -145,6 +152,14 @@ pub fn nowNs() i128 {
 
 pub fn elapsedMs(start_ns: i128) f64 {
     return msBetween(start_ns, monoNs());
+}
+
+var g_gemm_gpu_calls: usize = 0;
+
+/// Successful GPU executions through `gemmF32Auto` (used by parity tests and
+/// timing harnesses).
+pub fn gemmGpuCalls() usize {
+    return g_gemm_gpu_calls;
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +495,15 @@ pub fn deinit() void {
     }
 }
 
+/// True when the Metal 4 NAX tensor GEMM pipeline is compiled and active on
+/// this host. Ignores the `HI2_QAD_NAX` policy override.
+pub fn naxAvailable() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (backendMode() == .cpu) return false;
+    _ = metalHandle() catch return false;
+    return g_metal_handle != null and g_metal_nax;
+}
+
 pub fn backendInfo() []const u8 {
     if (backendMode() == .cpu) return "cpu (env override)";
     if (comptime builtin.os.tag == .macos) {
@@ -501,8 +525,7 @@ const GpuBackend = struct {
     handle: *anyopaque,
 };
 
-fn getGpuBackendForCols(cols: usize) !?GpuBackend {
-    if (cols < GPU_MIN_COLS) return null;
+fn getGpuBackend() !?GpuBackend {
     const mode = backendMode();
     if (mode == .cpu) return null;
 
@@ -526,6 +549,11 @@ fn getGpuBackendForCols(cols: usize) !?GpuBackend {
     }
 }
 
+fn getGpuBackendForCols(cols: usize) !?GpuBackend {
+    if (cols < GPU_MIN_COLS) return null;
+    return getGpuBackend();
+}
+
 pub fn shouldUseForRotation(cols: usize) !bool {
     return (try getGpuBackendForCols(cols)) != null;
 }
@@ -540,10 +568,35 @@ fn setGpuError(op: []const u8) void {
     }
 }
 
-const GemmFlags = struct {
+pub const GemmF32Flags = struct {
     accumulate: bool = false,
     transpose_left: bool = false,
+    /// Right operand is stored row-major `[n, k]` (logical B^T), e.g. a
+    /// `[rows, cols]` linear weight multiplied from the left by `[tokens, cols]`.
+    transpose_right: bool = false,
 };
+
+const QadNaxMode = enum { auto, cpu, gpu };
+
+fn qadNaxMode() QadNaxMode {
+    const raw = envSlice("HI2_QAD_NAX") orelse return .auto;
+    if (raw.len == 0) return .auto;
+    if (std.mem.eql(u8, raw, "0") or
+        std.ascii.eqlIgnoreCase(raw, "off") or
+        std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "cpu"))
+    {
+        return .cpu;
+    }
+    if (std.mem.eql(u8, raw, "1") or
+        std.ascii.eqlIgnoreCase(raw, "on") or
+        std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "gpu"))
+    {
+        return .gpu;
+    }
+    return .auto;
+}
 
 fn gpuGemm(
     backend: GpuBackend,
@@ -553,7 +606,7 @@ fn gpuGemm(
     m: usize,
     n: usize,
     k: usize,
-    flags: GemmFlags,
+    flags: GemmF32Flags,
 ) !void {
     switch (backend.kind) {
         .metal => {
@@ -586,6 +639,61 @@ fn gpuGemm(
             } else return error.GpuUnavailable;
         },
     }
+}
+
+/// FP32 GEMM through the shared Metal/KFD backend:
+/// `C[m,n] = A[m,k] * B[k,n]` (`flags.transpose_left` reads A as row-major
+/// `[k,m]`; `flags.transpose_right` reads B as row-major `[n,k]` and transposes
+/// it into a temporary `[k,n]` buffer before dispatch; `flags.accumulate` adds
+/// into existing C).
+///
+/// Returns `false` without touching `c` when the caller must keep its
+/// deterministic CPU loop: no accelerated backend, below the existing
+/// `GPU_MIN_COLS` guard (applied to `@max(n, k)`), or `HI2_QAD_NAX=0/off`.
+/// `HI2_QAD_NAX=1/on` forces the accelerator when one is available, bypassing
+/// the size guard.
+///
+/// Backend acquisition failures also return `false` (CPU fallback). GPU
+/// dispatch failures propagate as errors; backends only copy results into `c`
+/// after the command completes successfully. Callers fall back to their CPU
+/// loop. Device FP32 accumulation order may differ from sequential CPU
+/// accumulation in the last bits (~1e-4 relative tolerance for parity
+/// comparisons).
+pub fn gemmF32Auto(
+    a: []const f32,
+    b: []const f32,
+    c: []f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    flags: GemmF32Flags,
+) !bool {
+    if (m == 0 or n == 0 or k == 0) return false;
+    const a_len = std.math.mul(usize, m, k) catch return error.InvalidShape;
+    const b_len = std.math.mul(usize, k, n) catch return error.InvalidShape;
+    const c_len = std.math.mul(usize, m, n) catch return error.InvalidShape;
+    if (a.len < a_len or b.len < b_len or c.len < c_len) return error.InvalidShape;
+    const mode = qadNaxMode();
+    if (mode == .cpu) return false;
+    const gate_cols = @max(n, k);
+    if (mode == .auto and gate_cols < GPU_MIN_COLS) return false;
+    const maybe_backend = if (mode == .gpu)
+        getGpuBackend()
+    else
+        getGpuBackendForCols(gate_cols);
+    const backend = (maybe_backend catch return false) orelse return false;
+    if (flags.transpose_right) {
+        const bt = std.heap.c_allocator.alloc(f32, b_len) catch return error.OutOfMemory;
+        defer std.heap.c_allocator.free(bt);
+        transposeF32Tiled(b[0..b_len], bt, n, k);
+        var gpu_flags = flags;
+        gpu_flags.transpose_right = false;
+        try gpuGemm(backend, a[0..a_len], bt, c[0..c_len], m, n, k, gpu_flags);
+    } else {
+        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
+    }
+    g_gemm_gpu_calls += 1;
+    return true;
 }
 
 fn gpuRotateHessian(

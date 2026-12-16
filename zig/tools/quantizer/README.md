@@ -1,8 +1,8 @@
-# Native HI2 v6.2 quantizer (Zig)
+# Native HI2 v6.2 / HI4 quantizer (Zig)
 
-First slice of the Python → Zig quantizer conversion. It lives next to the
-hix2 runtime and reuses `src/loader/hi2_v6.zig` for the v6 code specs, the
-`u24` constants, and decode validation.
+Full Python-free quantizer path. It lives next to the hix2 runtime and reuses
+`src/loader/hi2_v6.zig` for the v6 code specs, the `u24` constants, and decode
+validation. No Python runtime is imported or executed by the quantizer.
 
 ## Layout
 
@@ -31,7 +31,7 @@ Core modules live in the runtime tree, not in this tool:
   The output loads through `hi2.format_v6.from_tensors_v6` and decodes finite.
 - Optional `--blk 128` emits v6.1 `hi2v6_blk_scale` and `blk_k` in the config.
 - `hi2_hessian.zig`: full `sum x x^T` accumulator, damped inverse factor, and
-  the GPTQ remaining-column error update. Core only; not yet wired to calibration.
+  the GPTQ remaining-column error update, wired to the calibration/Hessian path.
 - Closed-form QAD row-scale polish after encoding (`QAD=1`, default).
 - GPTQ block error propagation via `encodeMatrixGptq` and the CLI Hessian slot.
   The Hessian file is raw row-major F32 `[K,K]` in the already-rotated input
@@ -57,13 +57,18 @@ zig build test
 `inner_scale`/`rel_blk` policy; it is an encoder/format bring-up path, not a
 quality-equivalent checkpoint producer yet.
 
-## Not ported yet
+## Ported surface
 
-- Multi-shard/index writer, `hi2pack` blob layout, `hi2v6_report.json`, manifests.
-- Calibration-driven GPTQ/LDLQ wiring, QAD, sensitivity allocation and mixed codecs.
-- Fine-bit codecs, `u24_p3sum`/`ih4s`, plain6/7/8, MoE and vision layouts.
-- Metal/NAX kernels. The current encoder is scalar CPU Zig; the next slice is a
-  Metal kernel and then the checkpoint pipeline.
+- Checkpoint pipeline: single/multi-shard safetensors and index writer,
+  `hi2pack` blob layout, reports and manifests, auxiliary-file copy.
+- Calibration-driven GPTQ/LDLQ, QAD row-scale polish, sensitivity allocation,
+  mixed codecs and continuous `2.0-8.0` bpw planning.
+- `u24` trellis families, fine-bit codecs, `u24_p3sum`/`ih4s`, plain6/7/8,
+  MoE and vision tensor layouts.
+- HI4 W4A4 export/verify/pack, calibrated Hessian maps, activation QAD.
+- KFD batch encoder, Metal/NAX preprocessing and Viterbi kernels, and the
+  CPU fallback.
+- MCP service/workspace/job-store surface (`hi2-zig mcp`), verify/dequant/bench.
 
 ## M5u Metal path (no Python)
 

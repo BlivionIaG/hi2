@@ -7,6 +7,12 @@
 
 pub const codecs_extra = @import("codecs_extra.zig");
 pub const qad_v6 = @import("qad_v6.zig");
+pub const qad_dsv41_config = @import("qad_dsv41_config.zig");
+pub const qad_dsv41_tensor_map = @import("qad_dsv41_tensor_map.zig");
+pub const qad_dsv41_layer = @import("qad_dsv41_layer.zig");
+pub const qad_dsv41_model = @import("qad_dsv41_model.zig");
+pub const qad_dsv41_ops = @import("qad_dsv41_ops.zig");
+pub const qad_layerwise = @import("qad_layerwise.zig");
 pub const calib = @import("calib.zig");
 pub const moe_transform = @import("moe_transform.zig");
 pub const pipeline = @import("pipeline.zig");

@@ -162,6 +162,19 @@ pub const ViterbiDispatch = struct {
     timeout_ns: u64 = DEFAULT_TIMEOUT_NS,
 };
 
+/// Options for `dispatchViterbiKernel`, used when a caller has already loaded
+/// a specific ladder codec kernel (k2p5/k3/f1/generic HSACOs). The kernel ABI
+/// and buffer layout are identical to `ViterbiDispatch`.
+pub const ViterbiKernelDispatch = struct {
+    kernel: KernelDesc,
+    threads_per_block: u32 = VITERBI_THREADS,
+    src_va: u64,
+    qout_va: u64,
+    words_va: u64,
+    num_tiles: u32,
+    timeout_ns: u64 = DEFAULT_TIMEOUT_NS,
+};
+
 /// KFD/AQL backed quantizer on a single V620-class GPU.
 ///
 /// The backend owns one KFD device handle, one AQL dispatch queue, and one
@@ -335,11 +348,11 @@ pub const Backend = struct {
         try self.device.waitSignal(self.queue, &self.signal, opts.timeout_ns);
     }
 
-    /// Dispatches the u24_tri_k2p5 Viterbi kernel and waits for completion.
-    /// `num_tiles == 0` is a no-op.
-    pub fn dispatchViterbi(self: *Backend, opts: ViterbiDispatch) !void {
+    /// Dispatches a specific loaded Viterbi-layout kernel and waits for
+    /// completion. `num_tiles == 0` is a no-op.
+    pub fn dispatchViterbiKernel(self: *Backend, opts: ViterbiKernelDispatch) !void {
         if (opts.num_tiles == 0) return;
-        const kernel = self.viterbi_kernel orelse return error.KernelNotLoaded;
+        if (opts.threads_per_block == 0) return error.LaunchBoundsMismatch;
         const args = ViterbiKernelArgs{
             .src_va = opts.src_va,
             .qout_va = opts.qout_va,
@@ -348,13 +361,29 @@ pub const Backend = struct {
         };
         try self.device.submitKernel(
             self.queue,
-            kernel,
+            opts.kernel,
             .{ opts.num_tiles, 1, 1 },
-            .{ VITERBI_THREADS, 1, 1 },
+            .{ opts.threads_per_block, 1, 1 },
             0,
             std.mem.asBytes(&args),
             &self.signal,
         );
         try self.device.waitSignal(self.queue, &self.signal, opts.timeout_ns);
+    }
+
+    /// Dispatches the u24_tri_k2p5 Viterbi kernel and waits for completion.
+    /// `num_tiles == 0` is a no-op.
+    pub fn dispatchViterbi(self: *Backend, opts: ViterbiDispatch) !void {
+        if (opts.num_tiles == 0) return;
+        const kernel = self.viterbi_kernel orelse return error.KernelNotLoaded;
+        return self.dispatchViterbiKernel(.{
+            .kernel = kernel,
+            .threads_per_block = VITERBI_THREADS,
+            .src_va = opts.src_va,
+            .qout_va = opts.qout_va,
+            .words_va = opts.words_va,
+            .num_tiles = opts.num_tiles,
+            .timeout_ns = opts.timeout_ns,
+        });
     }
 };

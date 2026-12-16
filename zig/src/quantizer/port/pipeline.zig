@@ -33,6 +33,9 @@ const qad_run = @import("qad_run.zig");
 const qad_eval = @import("qad_eval.zig");
 const lfm3_feed = @import("lfm3_activation_feed");
 const sw = @import("safetensors_write");
+const sf_shards = @import("safetensors_shards");
+const dsv = @import("dsv_source");
+const mx_decode = @import("mx_source_decode");
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -2276,6 +2279,104 @@ pub const Regex = struct {
     }
 };
 
+/// Text-only preset exclusion pattern: engram/ngram tables, MTP/draft heads,
+/// vision/audio encoders and other non-text tensors. Matches whole dotted
+/// segments (or component prefixes) so companion scales/biases are also
+/// excluded.
+pub const TEXT_ONLY_EXCLUDE: []const u8 =
+    "(^|\\.)(engram|ngram|mtp|vision|vision_tower|visual|vit|aligner|audio|speech|dfly_layers|dflash|dspark|depthformer|liquid_codec|draft|nextn|vl|projector|multimodal)(\\.|_|$)" ++
+    "|(^|\\.)image_" ++
+    "|(^|\\.)(mm_projector|multi_modal_projector)" ++
+    "|ngram_embedding|multi_head_embedding|lookup_table|engram_table|engram_embeddings";
+
+fn dropFilterCallback(ctx: ?*const anyopaque, name: []const u8) bool {
+    const self: *const DropFilter = @ptrCast(@alignCast(ctx.?));
+    return self.excludes(name);
+}
+
+/// Compiled tensor-name exclusion filter used by both source readers and
+/// output/config builders. The text-only preset can be combined with a custom
+/// `--exclude-tensors` regex; either match drops a tensor.
+pub const DropFilter = struct {
+    allocator: std.mem.Allocator,
+    text_only: bool = false,
+    custom_pattern: ?[]const u8 = null,
+    preset_re: ?Regex = null,
+    custom_re: ?Regex = null,
+
+    fn compileSearchRegex(allocator: std.mem.Allocator, pattern: []const u8) !Regex {
+        const wrapped = try std.fmt.allocPrint(allocator, "^.*(?:{s})", .{pattern});
+        defer allocator.free(wrapped);
+        return Regex.compile(allocator, wrapped) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRegex,
+        };
+    }
+
+    pub fn compile(
+        allocator: std.mem.Allocator,
+        text_only: bool,
+        custom_pattern: ?[]const u8,
+    ) !DropFilter {
+        var self = DropFilter{
+            .allocator = allocator,
+            .text_only = text_only,
+            .custom_pattern = custom_pattern,
+        };
+        errdefer self.deinit();
+        if (custom_pattern) |pat| {
+            if (pat.len == 0) return error.InvalidRegex;
+            self.custom_re = try compileSearchRegex(allocator, pat);
+        }
+        if (text_only) {
+            self.preset_re = try compileSearchRegex(allocator, TEXT_ONLY_EXCLUDE);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *DropFilter) void {
+        if (self.preset_re) |*r| r.deinit();
+        if (self.custom_re) |*r| r.deinit();
+        self.* = undefined;
+    }
+
+    pub fn active(self: *const DropFilter) bool {
+        return self.text_only or self.custom_re != null;
+    }
+
+    pub fn excludes(self: *const DropFilter, name: []const u8) bool {
+        if (self.preset_re) |*r| {
+            if (r.search(name)) return true;
+        }
+        if (self.custom_re) |*r| {
+            if (r.search(name)) return true;
+        }
+        return false;
+    }
+
+    pub fn nameFilter(self: *const DropFilter) sf_shards.NameFilter {
+        return .{
+            .ctx = @ptrCast(self),
+            .is_excluded = &dropFilterCallback,
+        };
+    }
+
+    pub fn effectivePatternAlloc(self: *const DropFilter, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.text_only) {
+            if (self.custom_pattern) |custom| {
+                return try std.fmt.allocPrint(allocator, "(?:{s})|(?:{s})", .{ TEXT_ONLY_EXCLUDE, custom });
+            }
+            return try allocator.dupe(u8, TEXT_ONLY_EXCLUDE);
+        }
+        if (self.custom_pattern) |custom| return try allocator.dupe(u8, custom);
+        return null;
+    }
+};
+
+pub fn dropFilterExcludes(ctx: ?*const anyopaque, name: []const u8) bool {
+    return dropFilterCallback(ctx, name);
+}
+
 test "regex engine handles anchors classes alternation and invalid syntax" {
     var r1 = try Regex.compile(std.testing.allocator, "^(?:model\\.layers\\.\\d+\\.|lm_head\\.weight$)");
     defer r1.deinit();
@@ -2310,6 +2411,7 @@ pub const DType = enum {
     bf16,
     f8_e4m3,
     f8_e5m2,
+    f8_e8m0,
     i64,
     i32,
     i16,
@@ -2325,8 +2427,13 @@ pub const DType = enum {
         if (std.mem.eql(u8, text, "F32")) return .f32;
         if (std.mem.eql(u8, text, "F16")) return .f16;
         if (std.mem.eql(u8, text, "BF16")) return .bf16;
-        if (std.mem.eql(u8, text, "F8_E4M3")) return .f8_e4m3;
+        if (std.mem.eql(u8, text, "F8_E4M3") or
+            std.mem.eql(u8, text, "F8_E4M3FN") or
+            std.mem.eql(u8, text, "F8_E4M3FNUZ")) return .f8_e4m3;
         if (std.mem.eql(u8, text, "F8_E5M2")) return .f8_e5m2;
+        if (std.mem.eql(u8, text, "F8_E8M0") or
+            std.mem.eql(u8, text, "F8_E8M0FNU") or
+            std.mem.eql(u8, text, "UE8M0")) return .f8_e8m0;
         if (std.mem.eql(u8, text, "I64")) return .i64;
         if (std.mem.eql(u8, text, "I32")) return .i32;
         if (std.mem.eql(u8, text, "I16")) return .i16;
@@ -2347,6 +2454,7 @@ pub const DType = enum {
             .bf16 => "BF16",
             .f8_e4m3 => "F8_E4M3",
             .f8_e5m2 => "F8_E5M2",
+            .f8_e8m0 => "F8_E8M0",
             .i64 => "I64",
             .i32 => "I32",
             .i16 => "I16",
@@ -2364,7 +2472,7 @@ pub const DType = enum {
             .f64, .i64, .u64 => 8,
             .f32, .i32, .u32 => 4,
             .f16, .bf16, .i16, .u16 => 2,
-            .f8_e4m3, .f8_e5m2, .i8, .u8, .bool_ => 1,
+            .f8_e4m3, .f8_e5m2, .f8_e8m0, .i8, .u8, .bool_ => 1,
         };
     }
 
@@ -2467,7 +2575,7 @@ pub const Tensor = struct {
             .i64 => @floatFromInt(@as([*]const i64, @ptrCast(@alignCast(self.data.ptr)))[index]),
             .u64 => @floatFromInt(@as([*]const u64, @ptrCast(@alignCast(self.data.ptr)))[index]),
             .bool_ => if (@as([*]const u8, @ptrCast(self.data.ptr))[index] != 0) 1.0 else 0.0,
-            .f8_e4m3, .f8_e5m2 => 0.0,
+            .f8_e4m3, .f8_e5m2, .f8_e8m0 => 0.0,
         };
     }
 
@@ -2486,13 +2594,13 @@ pub const Tensor = struct {
             .i64 => @as([*]i64, @ptrCast(@alignCast(self.data.ptr)))[index] = @intFromFloat(std.math.trunc(value)),
             .u64 => @as([*]u64, @ptrCast(@alignCast(self.data.ptr)))[index] = @intFromFloat(std.math.clamp(std.math.trunc(value), 0.0, 18446744073709551615.0)),
             .bool_ => @as([*]u8, @ptrCast(self.data.ptr))[index] = if (value != 0.0) 1 else 0,
-            .f8_e4m3, .f8_e5m2 => return error.UnsupportedDtypeConversion,
+            .f8_e4m3, .f8_e5m2, .f8_e8m0 => return error.UnsupportedDtypeConversion,
         }
     }
 
     pub fn toDType(self: *const Tensor, allocator: std.mem.Allocator, target: DType) !Tensor {
         if (target == self.dtype) return try self.clone(allocator);
-        if (target == .f8_e4m3 or target == .f8_e5m2) return error.UnsupportedDtypeConversion;
+        if (target == .f8_e4m3 or target == .f8_e5m2 or target == .f8_e8m0) return error.UnsupportedDtypeConversion;
         var out = try Tensor.initZero(allocator, target, self.shape);
         errdefer out.deinit();
         const n = self.numel();
@@ -2626,7 +2734,7 @@ pub const SafetensorsFile = struct {
         var map = try file.createMemoryMap(io, .{
             .len = len,
             .protection = .{ .read = true, .write = false },
-            .populate = true,
+            .populate = false,
         });
         errdefer map.destroy(io);
         var sf = try SafetensorsFile.initFromBytes(allocator, io, map.memory[0..len]);
@@ -3286,6 +3394,378 @@ pub const Checkpoint = struct {
     }
 };
 
+fn entryIndicatesPackedSource(name: []const u8, dtype: DType) bool {
+    if (dtype == .f8_e4m3 or dtype == .f8_e8m0) return true;
+    if (dtype == .i8 or dtype == .u8) {
+        return std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
+    }
+    return false;
+}
+
+pub fn safetensorsLooksPacked(sf: *const SafetensorsFile) bool {
+    var it = sf.entries.iterator();
+    while (it.next()) |entry| {
+        if (entryIndicatesPackedSource(entry.key_ptr.*, entry.value_ptr.dtype)) return true;
+    }
+    return false;
+}
+
+fn checkpointLooksPacked(allocator: std.mem.Allocator, cp: *Checkpoint) !bool {
+    const shard_names = try cp.shardNames(allocator);
+    defer {
+        for (shard_names) |name| allocator.free(name);
+        allocator.free(shard_names);
+    }
+    for (shard_names) |shard| {
+        const handle = try cp.getHandle(shard);
+        var it = handle.entries.iterator();
+        while (it.next()) |entry| {
+            if (entryIndicatesPackedSource(entry.key_ptr.*, entry.value_ptr.dtype)) return true;
+        }
+    }
+    return false;
+}
+
+fn nonTextConfigKey(key: []const u8) bool {
+    const tokens = [_][]const u8{
+        "engram", "ngram", "mtp", "vision", "visual", "audio", "speech",
+        "aligner", "image", "projector", "multimodal", "multi_modal", "dfly",
+        "dflash", "dspark", "depthformer", "nextn", "liquid_codec",
+    };
+    for (tokens) |token| {
+        if (std.mem.indexOf(u8, key, token) != null) return true;
+    }
+    if (std.mem.indexOf(u8, key, "vit") != null) return true;
+    return false;
+}
+
+fn filteredV6NameEligible(name: []const u8) bool {
+    if (std.mem.indexOf(u8, name, "embed") != null) return false;
+    if (std.mem.indexOf(u8, name, "lm_head") != null) return false;
+    if (std.mem.indexOf(u8, name, "norm") != null) return false;
+    if (std.mem.indexOf(u8, name, "router") != null) return false;
+    if (std.mem.indexOf(u8, name, "indexer") != null) return false;
+    if (std.mem.indexOf(u8, name, "conv1d") != null) return false;
+    if (std.mem.indexOf(u8, name, "hyper_connection") != null) return false;
+    if (std.mem.indexOf(u8, name, "shared_expert_gate") != null) return false;
+    if (std.mem.indexOf(u8, name, ".mlp.gate.") != null or std.mem.endsWith(u8, name, ".mlp.gate")) return false;
+    const non_text_segments = [_][]const u8{
+        ".visual.", ".mtp.", ".vit.", ".vision_tower.", ".dfly_layers.",
+        "ngram_embedding.shard_", "engram_layer.multi_head_embedding",
+    };
+    for (non_text_segments) |segment| {
+        if (std.mem.indexOf(u8, name, segment) != null) return false;
+    }
+    if (std.mem.startsWith(u8, name, "visual.") or
+        std.mem.startsWith(u8, name, "mtp.") or
+        std.mem.startsWith(u8, name, "vit.") or
+        std.mem.startsWith(u8, name, "vision_tower.") or
+        std.mem.startsWith(u8, name, "dfly_layers."))
+    {
+        return false;
+    }
+    if (std.mem.indexOf(u8, name, ".ple.") != null) return false;
+    if (std.mem.indexOf(u8, name, ".in_proj_a") != null) return false;
+    if (std.mem.indexOf(u8, name, ".in_proj_b") != null) return false;
+    if (std.mem.indexOf(u8, name, "hc_attn_layer") != null) return false;
+    if (std.mem.indexOf(u8, name, "hc_mlp_layer") != null) return false;
+    if (std.mem.indexOf(u8, name, "attn_hc") != null) return false;
+    if (std.mem.indexOf(u8, name, "ffn_hc") != null) return false;
+    if (std.mem.indexOf(u8, name, "hc_head") != null) return false;
+    if (std.mem.endsWith(u8, name, ".bias")) return false;
+    return true;
+}
+
+fn sourceFieldIsPackedWeight(field: *const sf_shards.SourceField) bool {
+    const name = field.name;
+    const weight = std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
+    if (!weight) return false;
+    return std.mem.eql(u8, field.dtype, "F8_E4M3") or
+        std.mem.eql(u8, field.dtype, "I8") or
+        std.mem.eql(u8, field.dtype, "U8");
+}
+
+fn sourceFieldFloating(field: *const sf_shards.SourceField) bool {
+    return std.mem.eql(u8, field.dtype, "F32") or
+        std.mem.eql(u8, field.dtype, "F16") or
+        std.mem.eql(u8, field.dtype, "BF16");
+}
+
+fn probeReaderScale(
+    reader: *const sf_shards.SourceReader,
+    candidate: []const u8,
+    matches: *usize,
+    found: *?*const sf_shards.SourceField,
+) void {
+    const field = reader.getField(candidate) orelse return;
+    matches.* += 1;
+    if (found.* == null) found.* = field;
+}
+
+fn findSourceScaleCompanion(
+    reader: *const sf_shards.SourceReader,
+    weight_name: []const u8,
+    matches: *usize,
+) !?*const sf_shards.SourceField {
+    matches.* = 0;
+    var found: ?*const sf_shards.SourceField = null;
+    var buf: [512]u8 = undefined;
+    if (std.mem.endsWith(u8, weight_name, ".weight")) {
+        const base = weight_name[0 .. weight_name.len - ".weight".len];
+        const suffixes = [_][]const u8{
+            ".scale", ".weight_scale", ".weight_scale_inv", ".scale_inv", ".scales",
+        };
+        for (suffixes) |suffix| {
+            const cand = std.fmt.bufPrint(&buf, "{s}{s}", .{ base, suffix }) catch return error.NameTooLong;
+            probeReaderScale(reader, cand, matches, &found);
+        }
+    } else if (std.mem.endsWith(u8, weight_name, "_weight")) {
+        const base = weight_name[0 .. weight_name.len - "_weight".len];
+        const cand1 = std.fmt.bufPrint(&buf, "{s}_scale", .{weight_name}) catch return error.NameTooLong;
+        probeReaderScale(reader, cand1, matches, &found);
+        const cand2 = std.fmt.bufPrint(&buf, "{s}.scale", .{base}) catch return error.NameTooLong;
+        probeReaderScale(reader, cand2, matches, &found);
+        const cand3 = std.fmt.bufPrint(&buf, "{s}.weight_scale", .{base}) catch return error.NameTooLong;
+        probeReaderScale(reader, cand3, matches, &found);
+        const cand4 = std.fmt.bufPrint(&buf, "{s}_scale_inv", .{weight_name}) catch return error.NameTooLong;
+        probeReaderScale(reader, cand4, matches, &found);
+        const cand5 = std.fmt.bufPrint(&buf, "{s}.weight_scale_inv", .{base}) catch return error.NameTooLong;
+        probeReaderScale(reader, cand5, matches, &found);
+    }
+    return found;
+}
+
+const SourceDecodedMatrix = struct {
+    rows: usize,
+    cols: usize,
+    data: []f32,
+};
+
+fn decodeMxSourceFields(
+    allocator: std.mem.Allocator,
+    weight: *const sf_shards.SourceField,
+    weight_data: []const u8,
+    scale: *const sf_shards.SourceField,
+    scale_data: []const u8,
+) !SourceDecodedMatrix {
+    if (weight.shape.len != 2) return error.InvalidMatrixShape;
+    const scale_ok = std.mem.eql(u8, scale.dtype, "U8") or
+        std.mem.eql(u8, scale.dtype, "I8") or
+        std.mem.eql(u8, scale.dtype, "F8_E8M0");
+    if (!scale_ok) return error.UnsupportedSourceDType;
+    if (std.mem.eql(u8, weight.dtype, "F8_E4M3")) {
+        const rows = weight.shape[0];
+        const cols = weight.shape[1];
+        const total = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const out = try allocator.alloc(f32, total);
+        errdefer allocator.free(out);
+        mx_decode.decodeMxfp8(out, weight_data, scale_data, weight.shape, scale.shape) catch |err| switch (err) {
+            error.InvalidShape => return error.MxInvalidShape,
+            error.InvalidScale => return error.MxInvalidScale,
+            error.NaNScale => return error.MxNaNScale,
+        };
+        return .{ .rows = rows, .cols = cols, .data = out };
+    }
+    if (std.mem.eql(u8, weight.dtype, "I8") or std.mem.eql(u8, weight.dtype, "U8")) {
+        const rows = weight.shape[0];
+        const packed_cols = weight.shape[1];
+        const cols = std.math.mul(usize, packed_cols, 2) catch return error.ShapeOverflow;
+        const total = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const out = try allocator.alloc(f32, total);
+        errdefer allocator.free(out);
+        mx_decode.decodeMxfp4(out, weight_data, scale_data, weight.shape, scale.shape) catch |err| switch (err) {
+            error.InvalidShape => return error.MxInvalidShape,
+            error.InvalidScale => return error.MxInvalidScale,
+            error.NaNScale => return error.MxNaNScale,
+        };
+        return .{ .rows = rows, .cols = cols, .data = out };
+    }
+    return error.UnsupportedSourceDType;
+}
+
+fn sourceFieldPackedLogicalShape(field: *const sf_shards.SourceField) !?[2]usize {
+    if (field.shape.len != 2) return error.InvalidMatrixShape;
+    if (std.mem.eql(u8, field.dtype, "F8_E4M3")) {
+        return .{ field.shape[0], field.shape[1] };
+    }
+    if (std.mem.eql(u8, field.dtype, "I8") or std.mem.eql(u8, field.dtype, "U8")) {
+        const cols = std.math.mul(usize, field.shape[1], 2) catch return error.ShapeOverflow;
+        return .{ field.shape[0], cols };
+    }
+    return null;
+}
+
+fn sourceFieldToF32(
+    allocator: std.mem.Allocator,
+    field: *const sf_shards.SourceField,
+    data: []const u8,
+) ![]f32 {
+    if (field.shape.len != 2) return error.InvalidMatrixShape;
+    const total = std.math.mul(usize, field.shape[0], field.shape[1]) catch return error.ShapeOverflow;
+    const out = try allocator.alloc(f32, total);
+    errdefer allocator.free(out);
+    if (std.mem.eql(u8, field.dtype, "F32")) {
+        if (data.len != total * 4) return error.InvalidTensorSize;
+        for (0..total) |i| {
+            out[i] = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
+        }
+    } else if (std.mem.eql(u8, field.dtype, "F16")) {
+        if (data.len != total * 2) return error.InvalidTensorSize;
+        for (0..total) |i| {
+            const bits = std.mem.readInt(u16, data[i * 2 ..][0..2], .little);
+            out[i] = @floatCast(@as(f16, @bitCast(bits)));
+        }
+    } else if (std.mem.eql(u8, field.dtype, "BF16")) {
+        if (data.len != total * 2) return error.InvalidTensorSize;
+        for (0..total) |i| {
+            const bits = std.mem.readInt(u16, data[i * 2 ..][0..2], .little);
+            out[i] = @bitCast(@as(u32, bits) << 16);
+        }
+    } else {
+        return error.UnsupportedSourceDType;
+    }
+    return out;
+}
+
+pub const ExpertMatrixLocator = struct {
+    layer: usize,
+    expert: usize,
+    proj: dsv.Projection,
+};
+
+pub const SourceMatrix = struct {
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+    binding: *const dsv.MatrixBinding,
+    expert: ?ExpertMatrixLocator = null,
+    format: dsv.QuantFormat,
+    role: dsv.TensorRole,
+
+    pub fn roleAllowsQuantization(self: SourceMatrix) bool {
+        return switch (self.role) {
+            .router, .embedding, .head, .norm, .engram, .vision, .aligner, .mtp => false,
+            .routed_expert, .shared_expert, .attention, .other => true,
+        };
+    }
+};
+
+fn findExpertsSegmentEnd(name: []const u8) ?usize {
+    var start: usize = 0;
+    while (start < name.len) {
+        const dot = std.mem.indexOfScalarPos(u8, name, start, '.') orelse name.len;
+        if (std.mem.eql(u8, name[start..dot], "experts")) return dot;
+        start = if (dot < name.len) dot + 1 else name.len;
+    }
+    return null;
+}
+
+fn expertLogicalName(
+    a: std.mem.Allocator,
+    binding: *const dsv.MatrixBinding,
+    expert_id: usize,
+    proj: dsv.Projection,
+) ![]const u8 {
+    const proj_name = switch (proj) {
+        .w1 => "w1",
+        .w2 => "w2",
+        .w3 => "w3",
+        else => return error.UnsupportedProjection,
+    };
+    if (!binding.stacked and binding.expert != null and binding.projection == proj) {
+        return try a.dupe(u8, binding.weight_name);
+    }
+    if (findExpertsSegmentEnd(binding.weight_name)) |end| {
+        return try std.fmt.allocPrint(a, "{s}.{d}.{s}.weight", .{
+            binding.weight_name[0..end], expert_id, proj_name,
+        });
+    }
+    var base = binding.weight_name;
+    if (std.mem.endsWith(u8, base, ".weight")) {
+        base = base[0 .. base.len - ".weight".len];
+    } else if (std.mem.endsWith(u8, base, "_weight")) {
+        base = base[0 .. base.len - "_weight".len];
+    }
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return error.UnsupportedExpertName;
+    return try std.fmt.allocPrint(a, "{s}.{d}.{s}.weight", .{ base[0..dot], expert_id, proj_name });
+}
+
+pub const PackedMatrices = struct {
+    allocator: std.mem.Allocator,
+    source: dsv.Source,
+    matrices: []SourceMatrix,
+
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !PackedMatrices {
+        var source = try dsv.Source.open(allocator, io, dir_path);
+        errdefer source.deinit();
+        const a = source.arena.allocator();
+        var list = std.ArrayList(SourceMatrix).empty;
+        for (0..source.denseCount()) |i| {
+            const binding = source.denseBinding(i);
+            try list.append(a, .{
+                .name = binding.weight_name,
+                .rows = binding.rows,
+                .cols = binding.cols,
+                .binding = binding,
+                .format = binding.format,
+                .role = binding.role,
+            });
+        }
+        const projections = [_]dsv.Projection{ .w1, .w2, .w3 };
+        for (0..source.layerCount()) |li| {
+            const layer_id = source.layerIdAt(li);
+            var it = try source.iterateExperts(layer_id);
+            while (it.next()) |ev| {
+                for (projections) |proj| {
+                    const binding_index = ev.bindingIndex(proj) orelse continue;
+                    const binding = source.bindingAt(binding_index);
+                    var rows = binding.rows;
+                    if (binding.projection == .w13 or binding.projection == .gate_up_proj) {
+                        if (proj == .w1 or proj == .w3) {
+                            if (binding.rows % 2 != 0) return error.InvalidFusedProjectionShape;
+                            rows = binding.rows / 2;
+                        }
+                    }
+                    const name = try expertLogicalName(a, binding, ev.expert, proj);
+                    try list.append(a, .{
+                        .name = name,
+                        .rows = rows,
+                        .cols = binding.cols,
+                        .binding = binding,
+                        .expert = .{ .layer = layer_id, .expert = ev.expert, .proj = proj },
+                        .format = binding.format,
+                        .role = binding.role,
+                    });
+                }
+            }
+        }
+        const matrices = try list.toOwnedSlice(a);
+        std.mem.sort(SourceMatrix, matrices, {}, struct {
+            fn lt(_: void, lhs: SourceMatrix, rhs: SourceMatrix) bool {
+                return std.mem.order(u8, lhs.name, rhs.name) == .lt;
+            }
+        }.lt);
+        return .{ .allocator = allocator, .source = source, .matrices = matrices };
+    }
+
+    pub fn deinit(self: *PackedMatrices) void {
+        self.source.deinit();
+        self.* = undefined;
+    }
+
+    pub fn decode(
+        self: *const PackedMatrices,
+        matrix: SourceMatrix,
+        out_allocator: std.mem.Allocator,
+    ) !dsv.DenseMatrix {
+        if (matrix.expert) |locator| {
+            const ev = try self.source.expert(locator.layer, locator.expert);
+            return ev.decode(locator.proj, out_allocator);
+        }
+        return self.source.decodeBinding(matrix.binding, out_allocator);
+    }
+};
+
 pub const DescriptorKind = enum { parameter, buffer };
 
 pub const ModuleTensorDescriptor = struct {
@@ -3671,6 +4151,10 @@ pub const RunConfig = struct {
     eval_seqs: i64 = 8,
     include: ?[]const u8 = null,
     exclude: []const u8 = DEFAULT_EXCLUDE,
+    /// Text-only source/output mode (preset excluding engram/ngram/MTP/vision).
+    text_only: bool = false,
+    /// Additional regex of tensor names excluded from reading/output.
+    exclude_tensors: ?[]const u8 = null,
     rot_in: i64 = 128,
     rot_out: i64 = 1,
     v6_profile: []const u8 = "quality",
@@ -3789,6 +4273,8 @@ pub const RunConfig = struct {
             .eval_seqs = self.eval_seqs,
             .include = if (self.include) |v| try a.dupe(u8, v) else null,
             .exclude = try a.dupe(u8, self.exclude),
+            .text_only = self.text_only,
+            .exclude_tensors = if (self.exclude_tensors) |v| try a.dupe(u8, v) else null,
             .rot_in = self.rot_in,
             .rot_out = self.rot_out,
             .v6_profile = try a.dupe(u8, self.v6_profile),
@@ -3844,7 +4330,7 @@ fn isAllowedConfigField(key: []const u8) bool {
         "qad_lr_p", "qad_lr_cb", "qad_train_norms", "qad_kl_layers", "qad_surrogate",
         "qad_rfs_amp", "qad_rfs_norm", "final_kl", "final_batch", "final_lr_p",
         "final_lr_cb", "final_lr_cs", "final_lr_norm", "warmup", "devices", "verify",
-        "eval_path", "eval_seqs", "include", "exclude", "rot_in", "rot_out",
+        "eval_path", "eval_seqs", "include", "exclude", "text_only", "exclude_tensors", "rot_in", "rot_out",
         "v6_profile", "v62_candidates", "encode_devices", "qad_seq_len",
         "plain6_include", "tier6_include", "plain8_include", "row_table_quant",
         "row_table_include", "row_table_bits", "qad_manifest", "blk_k", "moe_down_bpw",
@@ -4086,6 +4572,10 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
         if (v.* == .null) return error.InvalidRecipeType;
         rc.exclude = try rc.dupe(try cfgExpectString(v));
     }
+    if (src.get("text_only")) |v| {
+        if (v.* == .null) rc.text_only = false else rc.text_only = try cfgExpectBool(v);
+    }
+    if (src.get("exclude_tensors")) |v| try configSetOptString(&rc, &rc.exclude_tensors, v);
     if (src.get("rot_in")) |v| rc.rot_in = try cfgExpectInt(v);
     if (src.get("rot_out")) |v| rc.rot_out = try cfgExpectInt(v);
     if (src.get("v6_profile")) |v| rc.v6_profile = try rc.dupe(try cfgExpectString(v));
@@ -4225,6 +4715,8 @@ pub fn configDict(rc: *const RunConfig, allocator: std.mem.Allocator) !JsonValue
     try jsonObjectPut(allocator, &obj, "eval_seqs", .{ .integer = rc.eval_seqs });
     try putOptStr(allocator, &obj, "include", rc.include);
     try jsonObjectPutString(allocator, &obj, "exclude", rc.exclude);
+    if (rc.text_only) try jsonObjectPut(allocator, &obj, "text_only", .{ .boolean = true });
+    if (rc.exclude_tensors) |pat| try jsonObjectPutString(allocator, &obj, "exclude_tensors", pat);
     try jsonObjectPut(allocator, &obj, "rot_in", .{ .integer = rc.rot_in });
     try jsonObjectPut(allocator, &obj, "rot_out", .{ .integer = rc.rot_out });
     try jsonObjectPutString(allocator, &obj, "v6_profile", rc.v6_profile);
@@ -4633,6 +5125,9 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
         const pat = rc.row_table_include orelse DEFAULT_ROW_TABLE_INCLUDE;
         row_table_re = Regex.compile(allocator, pat) catch return error.InvalidRegex;
     }
+    var drop_filter = try DropFilter.compile(allocator, rc.text_only, rc.exclude_tensors);
+    defer drop_filter.deinit();
+    if (drop_filter.active() and !std.mem.eql(u8, rc.format_version, "6.2")) return error.TextOnlyRequiresHi2V62;
 
     const inc_ptr = optRegexPtr(&include_re);
     const p6_ptr = optRegexPtr(&plain6_re);
@@ -4645,46 +5140,86 @@ pub fn checkInputs(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
     var fused_logical_tensors: u64 = 0;
     var total_weights: u64 = 0;
 
-    const shard_names = try cp.shardNames(allocator);
-    defer {
-        for (shard_names) |n| allocator.free(n);
-        allocator.free(shard_names);
-    }
-    for (shard_names) |shard| {
-        const handle = try cp.getHandle(shard);
-        var eit = handle.entries.iterator();
-        while (eit.next()) |entry| {
-            const name = entry.key_ptr.*;
-            const meta = entry.value_ptr.*;
-            const shape = meta.shape;
-            const floating = meta.dtype.isModelFloatEligible();
-            if (is_qad) {
-                if (std.mem.endsWith(u8, name, ".hi2v6_codes")) {
-                    eligible += 1;
-                    if (shape.len > 0) {
-                        total_weights += @intCast(shape[0]);
-                    }
-                }
-                continue;
-            }
-            if (is_hi4) {
-                if (isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+    if (drop_filter.active()) {
+        var reader = try sf_shards.SourceReader.open(allocator, io, rc.src, .{
+            .filter = drop_filter.nameFilter(),
+        });
+        defer reader.deinit();
+        for (reader.fields) |*field| {
+            if (!std.mem.endsWith(u8, field.name, ".weight")) continue;
+            if (!filteredV6NameEligible(field.name)) continue;
+            if (sourceFieldIsPackedWeight(field)) {
+                const logical = (try sourceFieldPackedLogicalShape(field)) orelse continue;
+                var shape = [2]usize{ logical[0], logical[1] };
+                if (isEligibleV6(field.name, &shape, true, inc_ptr, &exclude_re, &hard_v6, rc.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)) {
+                    var matches: usize = 0;
+                    const scale = try findSourceScaleCompanion(&reader, field.name, &matches);
+                    if (matches == 0 or scale == null) return error.MissingScalePair;
+                    if (matches > 1) return error.DuplicateScalePair;
                     eligible += 1;
                     total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
                 }
-            } else if (try isFusedExpertTensor(allocator, name, shape, floating, inc_ptr, &exclude_re)) {
-                fused_expert_tensors += 1;
-                const parts = fusedExpertParts(name).?;
-                fused_logical_tensors += fusedLogicalCount(shape, parts.kind);
-                const prod = std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
-                total_weights += std.math.mul(u64, prod, @intCast(shape[2])) catch return error.ShapeOverflow;
-            } else if (if (is_v6)
-                isEligibleV6(name, shape, floating, inc_ptr, &exclude_re, &hard_v6, rc.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)
-            else
-                isEligibleV5(name, shape, floating, inc_ptr, &exclude_re, &hard_v5, rc.rot_in, p8_ptr, rt_ptr))
-            {
+            } else if (sourceFieldFloating(field)) {
+                if (isEligibleV6(field.name, field.shape, true, inc_ptr, &exclude_re, &hard_v6, rc.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)) {
+                    eligible += 1;
+                    total_weights += std.math.mul(u64, @intCast(field.shape[0]), @intCast(field.shape[1])) catch return error.ShapeOverflow;
+                }
+            }
+        }
+    } else if (try checkpointLooksPacked(allocator, &cp)) {
+        if (!is_v6) return error.UnsupportedPackedSourceFormat;
+        var packed_mats = try PackedMatrices.open(allocator, io, rc.src);
+        defer packed_mats.deinit();
+        for (packed_mats.matrices) |matrix| {
+            if (!matrix.roleAllowsQuantization()) continue;
+            const shape = [2]usize{ matrix.rows, matrix.cols };
+            if (isEligibleV6(matrix.name, &shape, true, inc_ptr, &exclude_re, &hard_v6, rc.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)) {
                 eligible += 1;
-                total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
+                total_weights += std.math.mul(u64, @intCast(matrix.rows), @intCast(matrix.cols)) catch return error.ShapeOverflow;
+            }
+        }
+    } else {
+        const shard_names = try cp.shardNames(allocator);
+        defer {
+            for (shard_names) |n| allocator.free(n);
+            allocator.free(shard_names);
+        }
+        for (shard_names) |shard| {
+            const handle = try cp.getHandle(shard);
+            var eit = handle.entries.iterator();
+            while (eit.next()) |entry| {
+                const name = entry.key_ptr.*;
+                const meta = entry.value_ptr.*;
+                const shape = meta.shape;
+                const floating = meta.dtype.isModelFloatEligible();
+                if (is_qad) {
+                    if (std.mem.endsWith(u8, name, ".hi2v6_codes")) {
+                        eligible += 1;
+                        if (shape.len > 0) {
+                            total_weights += @intCast(shape[0]);
+                        }
+                    }
+                    continue;
+                }
+                if (is_hi4) {
+                    if (isEligibleHi4(name, shape, floating, inc_ptr, &exclude_re)) {
+                        eligible += 1;
+                        total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
+                    }
+                } else if (try isFusedExpertTensor(allocator, name, shape, floating, inc_ptr, &exclude_re)) {
+                    fused_expert_tensors += 1;
+                    const parts = fusedExpertParts(name).?;
+                    fused_logical_tensors += fusedLogicalCount(shape, parts.kind);
+                    const prod = std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
+                    total_weights += std.math.mul(u64, prod, @intCast(shape[2])) catch return error.ShapeOverflow;
+                } else if (if (is_v6)
+                    isEligibleV6(name, shape, floating, inc_ptr, &exclude_re, &hard_v6, rc.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)
+                else
+                    isEligibleV5(name, shape, floating, inc_ptr, &exclude_re, &hard_v5, rc.rot_in, p8_ptr, rt_ptr))
+                {
+                    eligible += 1;
+                    total_weights += std.math.mul(u64, @intCast(shape[0]), @intCast(shape[1])) catch return error.ShapeOverflow;
+                }
             }
         }
     }
@@ -4749,7 +5284,7 @@ fn pythonDtypeBytes(dtype: DType) u64 {
         .f64, .i64 => 8,
         .f32, .i32 => 4,
         .f16, .bf16, .i16 => 2,
-        .i8, .u8, .bool_ => 1,
+        .f8_e4m3, .f8_e5m2, .f8_e8m0, .i8, .u8, .bool_ => 1,
         else => 1,
     };
 }
@@ -4823,6 +5358,16 @@ pub const InspectModelInfo = struct {
 };
 
 pub fn inspectModel(allocator: std.mem.Allocator, io: std.Io, src_raw: []const u8) !InspectModelInfo {
+    return inspectModelFiltered(allocator, io, src_raw, null);
+}
+
+fn inspectModelFiltered(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_raw: []const u8,
+    drop_filter: ?*const DropFilter,
+) !InspectModelInfo {
+    const active_drop = if (drop_filter) |df| df.active() else false;
     const src = resolvePathAlloc(allocator, io, src_raw, true) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return error.ModelNotFound,
         else => return err,
@@ -4842,48 +5387,79 @@ pub fn inspectModel(allocator: std.mem.Allocator, io: std.Io, src_raw: []const u
     var largest_hessian_bytes: u64 = 0;
     var parameters: u64 = 0;
 
-    const shard_names = try cp.shardNames(allocator);
-    defer {
-        for (shard_names) |n| allocator.free(n);
-        allocator.free(shard_names);
-    }
-    for (shard_names) |shard| {
-        const handle = cp.getHandle(shard) catch |err| switch (err) {
-            error.MissingModelShard => return error.MissingModelShard,
-            else => return err,
-        };
-        var mit = cp.weight_map.iterator();
-        while (mit.next()) |e| {
-            if (std.mem.eql(u8, e.value_ptr.*, shard)) {
-                if (handle.entry(e.key_ptr.*) == null) return error.MissingIndexedTensor;
-            }
-        }
-        count += @intCast(handle.entries.count());
-        var it = handle.entries.iterator();
-        while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const meta = entry.value_ptr.*;
+    if (active_drop) {
+        var reader = try sf_shards.SourceReader.open(allocator, io, src, .{
+            .filter = drop_filter.?.nameFilter(),
+        });
+        defer reader.deinit();
+        if (reader.count() == 0) return error.NoTensors;
+        for (reader.fields) |field| {
             var elements: u64 = 1;
-            for (meta.shape) |d| {
+            for (field.shape) |d| {
                 elements = std.math.mul(u64, elements, @intCast(d)) catch return error.ShapeOverflow;
             }
             parameters += elements;
-            const size_bytes = elements * pythonDtypeBytes(meta.dtype);
+            const size_bytes: u64 = @intCast(field.data_len);
             tensor_bytes += size_bytes;
             if (size_bytes > largest_tensor_bytes) largest_tensor_bytes = size_bytes;
-            if (meta.shape.len == 2 and std.mem.endsWith(u8, key, ".weight")) {
-                const cols: u64 = @intCast(meta.shape[1]);
+            if (field.shape.len == 2 and std.mem.endsWith(u8, field.name, ".weight")) {
+                const cols: u64 = @intCast(field.shape[1]);
                 const hess = cols * cols * 4;
                 if (hess > largest_hessian_bytes) largest_hessian_bytes = hess;
-            } else if (meta.shape.len == 3 and
-                (std.mem.endsWith(u8, key, "gate_up_proj") or std.mem.endsWith(u8, key, "down_proj")))
+            } else if (field.shape.len == 3 and
+                (std.mem.endsWith(u8, field.name, "gate_up_proj") or std.mem.endsWith(u8, field.name, "down_proj")))
             {
-                const cols: u64 = @intCast(meta.shape[2]);
+                const cols: u64 = @intCast(field.shape[2]);
                 const hess = cols * cols * 4;
                 if (hess > largest_hessian_bytes) largest_hessian_bytes = hess;
             }
         }
-        size += @intCast(handle.bytes.len);
+        count = @intCast(reader.count());
+        size = reader.stats.source_total_bytes;
+    } else {
+        const shard_names = try cp.shardNames(allocator);
+        defer {
+            for (shard_names) |n| allocator.free(n);
+            allocator.free(shard_names);
+        }
+        for (shard_names) |shard| {
+            const handle = cp.getHandle(shard) catch |err| switch (err) {
+                error.MissingModelShard => return error.MissingModelShard,
+                else => return err,
+            };
+            var mit = cp.weight_map.iterator();
+            while (mit.next()) |e| {
+                if (std.mem.eql(u8, e.value_ptr.*, shard)) {
+                    if (handle.entry(e.key_ptr.*) == null) return error.MissingIndexedTensor;
+                }
+            }
+            count += @intCast(handle.entries.count());
+            var it = handle.entries.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const meta = entry.value_ptr.*;
+                var elements: u64 = 1;
+                for (meta.shape) |d| {
+                    elements = std.math.mul(u64, elements, @intCast(d)) catch return error.ShapeOverflow;
+                }
+                parameters += elements;
+                const size_bytes = elements * pythonDtypeBytes(meta.dtype);
+                tensor_bytes += size_bytes;
+                if (size_bytes > largest_tensor_bytes) largest_tensor_bytes = size_bytes;
+                if (meta.shape.len == 2 and std.mem.endsWith(u8, key, ".weight")) {
+                    const cols: u64 = @intCast(meta.shape[1]);
+                    const hess = cols * cols * 4;
+                    if (hess > largest_hessian_bytes) largest_hessian_bytes = hess;
+                } else if (meta.shape.len == 3 and
+                    (std.mem.endsWith(u8, key, "gate_up_proj") or std.mem.endsWith(u8, key, "down_proj")))
+                {
+                    const cols: u64 = @intCast(meta.shape[2]);
+                    const hess = cols * cols * 4;
+                    if (hess > largest_hessian_bytes) largest_hessian_bytes = hess;
+                }
+            }
+            size += @intCast(handle.bytes.len);
+        }
     }
 
     const cfg = &cp.config;
@@ -5319,6 +5895,16 @@ fn namesAdd(allocator: std.mem.Allocator, names: *std.StringHashMapUnmanaged(voi
 }
 
 pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, src: []const u8) ![64]u8 {
+    return modelFingerprintFiltered(allocator, io, src, null);
+}
+
+fn modelFingerprintFiltered(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src: []const u8,
+    drop_filter: ?*const DropFilter,
+) ![64]u8 {
+    const active_drop = if (drop_filter) |df| df.active() else false;
     var names = std.StringHashMapUnmanaged(void).empty;
     defer {
         var it = names.keyIterator();
@@ -5326,11 +5912,13 @@ pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, src: []const u
         names.deinit(allocator);
     }
     try namesAdd(allocator, &names, "config.json");
-    const entries = try listDirAlloc(allocator, io, src);
-    defer freeNameList(allocator, entries);
-    for (entries) |entry_name| {
-        if (std.mem.eql(u8, pythonSuffix(entry_name), ".safetensors")) {
-            try namesAdd(allocator, &names, entry_name);
+    if (!active_drop) {
+        const entries = try listDirAlloc(allocator, io, src);
+        defer freeNameList(allocator, entries);
+        for (entries) |entry_name| {
+            if (std.mem.eql(u8, pythonSuffix(entry_name), ".safetensors")) {
+                try namesAdd(allocator, &names, entry_name);
+            }
         }
     }
     const index_name = "model.safetensors.index.json";
@@ -5349,9 +5937,16 @@ pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, src: []const u
         try namesAdd(allocator, &names, index_name);
         var wit = wm.object.iterator();
         while (wit.next()) |e| {
+            if (active_drop and drop_filter.?.excludes(e.key_ptr.*)) continue;
             const shard = e.value_ptr.asString() orelse return error.InvalidModelConfig;
             try namesAdd(allocator, &names, shard);
         }
+    } else if (active_drop) {
+        var reader = try sf_shards.SourceReader.open(allocator, io, src, .{
+            .filter = drop_filter.?.nameFilter(),
+        });
+        defer reader.deinit();
+        if (reader.count() > 0) try namesAdd(allocator, &names, "model.safetensors");
     }
     var keys = try allocator.alloc([]const u8, names.count());
     defer allocator.free(keys);
@@ -5459,7 +6054,12 @@ pub fn runIdentity(allocator: std.mem.Allocator, io: std.Io, rc: *const RunConfi
         tmp.deinit(allocator);
     }
     try jsonObjectPutString(allocator, &source, "path", rc.src);
-    const fingerprint = try modelFingerprint(allocator, io, rc.src);
+    var drop_filter = try DropFilter.compile(allocator, rc.text_only, rc.exclude_tensors);
+    defer drop_filter.deinit();
+    const fingerprint = if (drop_filter.active())
+        try modelFingerprintFiltered(allocator, io, rc.src, &drop_filter)
+    else
+        try modelFingerprint(allocator, io, rc.src);
     try jsonObjectPutString(allocator, &source, "fingerprint", &fingerprint);
     var assets = JsonObject.empty;
     errdefer {
@@ -5801,6 +6401,11 @@ pub fn resolveConfig(
     if (cfg.qad_rfs_amp > 0.2206) return error.InvalidConfig;
 
     try validateRegex(allocator, cfg.exclude);
+    var drop_check = try DropFilter.compile(allocator, cfg.text_only, cfg.exclude_tensors);
+    defer drop_check.deinit();
+    if (drop_check.active() and !std.mem.eql(u8, cfg.format_version, "6.2")) {
+        return error.TextOnlyRequiresHi2V62;
+    }
     if (cfg.include == null) {
         cfg.include = defaultIncludeForSource(arena, io, cfg.src);
         if (cfg.include) |inc| {
@@ -5854,7 +6459,7 @@ pub fn resolveConfig(
     try checkOutputPaths(allocator, io, inputs.items, outputs.items);
 
     const facts = try checkInputs(allocator, io, &cfg, options.log);
-    var info = try inspectModel(allocator, io, cfg.src);
+    var info = try inspectModelFiltered(allocator, io, cfg.src, if (drop_check.active()) &drop_check else null);
     var info_owned = true;
     errdefer if (info_owned) info.deinit();
 
@@ -5920,10 +6525,12 @@ pub fn planRun(
     defer bits_list.deinit(allocator);
     const is_v6 = std.mem.eql(u8, cfg.format_version, "6.2") or std.mem.eql(u8, cfg.format_version, "6.3");
     const is_qad = std.mem.eql(u8, cfg.format_version, "qad");
+    var v6_plan: ?CodePlan = null;
     if (is_qad) {
         // Full-model QAD refines an already quantized HI2 v6 checkpoint.
     } else if (is_v6) {
         const plan = try selectV6CodePlan(cfg.v6_profile, cfg.target_bpw);
+        v6_plan = plan;
         var ids = [_]u8{ plan.low_id, plan.high_id };
         if (ids[0] > ids[1]) std.mem.swap(u8, &ids[0], &ids[1]);
         try bits_list.append(allocator, ids[0]);
@@ -5982,6 +6589,11 @@ pub fn planRun(
     }
     try jsonObjectPutString(allocator, &out, "codebook", cfg.codebook);
     try jsonObjectPut(allocator, &out, "target_bpw", .{ .float = cfg.target_bpw });
+    if (v6_plan) |plan| {
+        try jsonObjectPutString(allocator, &out, "low_code", plan.low_code);
+        try jsonObjectPutString(allocator, &out, "high_code", plan.high_code);
+        try jsonObjectPut(allocator, &out, "high_frac", .{ .float = plan.high_frac });
+    }
     try jsonObjectPutOptionalString(allocator, &out, "bpw_map", cfg.bpw_map);
     try jsonObjectPut(allocator, &out, "bits", .{ .array = bits_arr });
     try jsonObjectPutString(allocator, &out, "rounding", if (calibrated) "gptq" else "nearest");
@@ -6370,24 +6982,24 @@ fn quantQadRefineTensor(
     return outcome;
 }
 
-fn quantEncodeTensor(
+fn quantEncodeMatrixData(
     allocator: std.mem.Allocator,
     out_alloc: std.mem.Allocator,
     out_fields: *std.ArrayList(QuantOutTensor),
-    sf: *SafetensorsFile,
     name: []const u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
     codec: codecs_extra.Codec,
     blk_k: usize,
     qad: bool,
 ) !QuantTensorStats {
-    const meta = sf.entries.get(name) orelse return error.TensorNotFound;
-    if (meta.shape.len != 2) return error.InvalidMatrixShape;
-    const rows = meta.shape[0];
-    const cols = meta.shape[1];
     if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
         return error.InvalidMatrixShape;
     if (blk_k != 0 and (blk_k % 128 != 0 or cols % blk_k != 0))
         return error.InvalidBlockSize;
+    const total = std.math.mul(usize, rows, cols) catch return error.InvalidMatrixShape;
+    if (data.len != total) return error.InvalidMatrixShape;
 
     const n_rt = rows / 16;
     const n_kt = cols / 16;
@@ -6401,10 +7013,6 @@ fn quantEncodeTensor(
     const scales = try out_alloc.alloc(f32, rows);
     const blk_scales: ?[]f16 = if (n_blk == 0) null else try out_alloc.alloc(f16, rows * n_blk);
 
-    var tensor = try sf.loadTensor(allocator, name);
-    defer tensor.deinit();
-    const data = try tensor.toF32Alloc(allocator);
-    defer allocator.free(data);
     const group = try allocator.alloc(f32, 16 * cols);
     defer allocator.free(group);
 
@@ -6590,6 +7198,31 @@ fn quantEncodeTensor(
         });
     }
     return stats;
+}
+
+fn quantEncodeTensor(
+    allocator: std.mem.Allocator,
+    out_alloc: std.mem.Allocator,
+    out_fields: *std.ArrayList(QuantOutTensor),
+    sf: *SafetensorsFile,
+    name: []const u8,
+    codec: codecs_extra.Codec,
+    blk_k: usize,
+    qad: bool,
+) !QuantTensorStats {
+    const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+    if (meta.shape.len != 2) return error.InvalidMatrixShape;
+    const rows = meta.shape[0];
+    const cols = meta.shape[1];
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+        return error.InvalidMatrixShape;
+    if (blk_k != 0 and (blk_k % 128 != 0 or cols % blk_k != 0))
+        return error.InvalidBlockSize;
+    var tensor = try sf.loadTensor(allocator, name);
+    defer tensor.deinit();
+    const data = try tensor.toF32Alloc(allocator);
+    defer allocator.free(data);
+    return try quantEncodeMatrixData(allocator, out_alloc, out_fields, name, rows, cols, data, codec, blk_k, qad);
 }
 
 const Hi4LayerHessianStat = struct {
@@ -7791,6 +8424,72 @@ fn quantizeRunBackendQad(
     return try runQadModel(allocator, io, &opts, progress);
 }
 
+fn markPackedBindingConsumed(consumed: *std.StringHashMap(void), binding: *const dsv.MatrixBinding) !void {
+    try consumed.put(binding.weight_name, {});
+    if (binding.scale_name) |name| try consumed.put(name, {});
+    if (binding.amax_name) |name| try consumed.put(name, {});
+    if (binding.denominator_name) |name| try consumed.put(name, {});
+    if (binding.global_scale_name) |name| try consumed.put(name, {});
+}
+
+fn v6AppendRawTensor(
+    oa: std.mem.Allocator,
+    out_fields: *std.ArrayList(QuantOutTensor),
+    name: []const u8,
+    dtype: DType,
+    shape: []const usize,
+    data: []const u8,
+) !void {
+    const dtype_name = dtype.name();
+    if (!sw.supportsDType(dtype_name)) return error.UnsupportedSourceDType;
+    try out_fields.append(oa, .{
+        .name = name,
+        .dtype = dtype,
+        .shape = shape,
+        .data = data,
+    });
+}
+
+fn v6AppendTensorReport(
+    allocator: std.mem.Allocator,
+    tensor_reports: *std.ArrayList(JsonValue),
+    cfg: *const RunConfig,
+    codec: codecs_extra.Codec,
+    name: []const u8,
+    stats: QuantTensorStats,
+) !void {
+    var item = JsonObject.empty;
+    errdefer {
+        var tmp = JsonValue{ .object = item };
+        tmp.deinit(allocator);
+    }
+    try jsonObjectPutString(allocator, &item, "name", name);
+    try jsonObjectPut(allocator, &item, "rows", .{ .integer = @intCast(stats.rows) });
+    try jsonObjectPut(allocator, &item, "cols", .{ .integer = @intCast(stats.cols) });
+    try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec.code_id) });
+    try jsonObjectPut(allocator, &item, "weights", .{ .integer = @intCast(stats.weights) });
+    if (quantSqnrDb(stats.sumsq, stats.sumerr)) |q| {
+        try jsonObjectPut(allocator, &item, "sqnr_db", .{ .float = q });
+    } else {
+        try jsonObjectPut(allocator, &item, "sqnr_db", .null);
+    }
+    if (cfg.qad) {
+        try jsonObjectPut(allocator, &item, "qad", .{ .boolean = stats.qad_ran });
+        if (stats.qad_ran) {
+            try jsonObjectPutString(allocator, &item, "qad_objective", stats.qad_objective orelse QUANT_QAD_OBJECTIVE);
+            if (stats.qad_sqnr_delta_db) |d| {
+                try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .{ .float = d });
+            } else {
+                try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .null);
+            }
+        } else {
+            try jsonObjectPutString(allocator, &item, "qad_reason", stats.qad_reason orelse "unsupported_tensor");
+        }
+    }
+    try tensor_reports.append(allocator, .{ .object = item });
+    item = JsonObject.empty;
+}
+
 fn quantizeRunBackendExecute(
     _: ?*anyopaque,
     allocator: std.mem.Allocator,
@@ -7802,6 +8501,11 @@ fn quantizeRunBackendExecute(
     progress: ?*Progress,
 ) anyerror!JsonValue {
     const cfg = &resolved.config;
+    if ((cfg.text_only or cfg.exclude_tensors != null) and
+        !std.mem.eql(u8, cfg.format_version, "6.2"))
+    {
+        return error.TextOnlyRequiresHi2V62;
+    }
     if (std.mem.eql(u8, cfg.format_version, "qad")) {
         return quantizeRunBackendQad(allocator, io, resolved, progress);
     }
@@ -7852,6 +8556,12 @@ fn quantizeRunBackendExecute(
     defer if (row_table_re) |*r| r.deinit();
     const rt_pat = cfg.row_table_include orelse DEFAULT_ROW_TABLE_INCLUDE;
     row_table_re = Regex.compile(allocator, rt_pat) catch return error.InvalidRegex;
+    var drop_filter = try DropFilter.compile(allocator, cfg.text_only, cfg.exclude_tensors);
+    defer drop_filter.deinit();
+
+    const packed_mode = if (!drop_filter.active()) try checkpointLooksPacked(allocator, &cp) else false;
+    var packed_opt: ?PackedMatrices = null;
+    defer if (packed_opt) |*pm| pm.deinit();
 
     const names = try allocator.alloc([]const u8, cp.weight_map.count());
     defer allocator.free(names);
@@ -7885,8 +8595,270 @@ fn quantizeRunBackendExecute(
     var qad_total_before_sumerr: f64 = 0.0;
     var qad_total_after_sumerr: f64 = 0.0;
     var qad_unsupported_reason: ?[]const u8 = null;
+    var source_bytes_read: u64 = 0;
+    var source_metadata_bytes_read: u64 = 0;
+    var skipped_bytes: u64 = 0;
+    var skipped_tensors: u64 = 0;
+    var skipped_shards: u64 = 0;
 
-    for (names) |name| {
+    if (drop_filter.active()) {
+        var reader = try sf_shards.SourceReader.open(allocator, io, cfg.src, .{
+            .filter = drop_filter.nameFilter(),
+        });
+        defer reader.deinit();
+        var consumed = std.StringHashMap(void).init(allocator);
+        defer consumed.deinit();
+        const inc_ptr = optRegexPtr(&include_re);
+        const p6_ptr = optRegexPtr(&plain6_re);
+        const t6_ptr = optRegexPtr(&tier6_re);
+        const p8_ptr = optRegexPtr(&plain8_re);
+        const rt_ptr = optRegexPtr(&row_table_re);
+
+        for (reader.fields) |*field| {
+            const name = field.name;
+            if (!std.mem.endsWith(u8, name, ".weight")) continue;
+            if (!filteredV6NameEligible(name)) continue;
+            if (sourceFieldIsPackedWeight(field)) {
+                const logical_opt = try sourceFieldPackedLogicalShape(field);
+                const logical = logical_opt orelse continue;
+                var shape = [2]usize{ logical[0], logical[1] };
+                if (!isEligibleV6(name, &shape, true, inc_ptr, &exclude_re, &hard_v6, cfg.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)) {
+                    continue;
+                }
+                var matches: usize = 0;
+                const scale_opt = try findSourceScaleCompanion(&reader, name, &matches);
+                if (matches == 0 or scale_opt == null) return error.MissingScalePair;
+                if (matches > 1) return error.DuplicateScalePair;
+                const scale = scale_opt.?;
+                const weight_data = try reader.readField(allocator, field);
+                defer allocator.free(weight_data);
+                const scale_data = try reader.readField(allocator, scale);
+                defer allocator.free(scale_data);
+                const decoded = try decodeMxSourceFields(allocator, field, weight_data, scale, scale_data);
+                defer allocator.free(decoded.data);
+                if (decoded.rows != shape[0] or decoded.cols != shape[1] or
+                    decoded.data.len != shape[0] * shape[1])
+                {
+                    return error.InvalidSourceMatrixShape;
+                }
+                const stats = try quantEncodeMatrixData(
+                    allocator,
+                    oa,
+                    &out_fields,
+                    name,
+                    decoded.rows,
+                    decoded.cols,
+                    decoded.data,
+                    codec,
+                    blk_k,
+                    cfg.qad,
+                );
+                quantized_layers += 1;
+                total_weights += stats.weights;
+                total_quant_bytes += stats.bytes;
+                total_sumsq += stats.sumsq;
+                total_sumerr += stats.sumerr;
+                if (cfg.qad) {
+                    if (stats.qad_ran) {
+                        qad_ran_layers += 1;
+                        qad_total_sumsq += stats.sumsq;
+                        qad_total_before_sumerr += stats.qad_before_sumerr;
+                        qad_total_after_sumerr += stats.sumerr;
+                    } else if (qad_unsupported_reason == null) {
+                        qad_unsupported_reason = stats.qad_reason orelse "unsupported_tensor";
+                    }
+                }
+                if (progress) |p| {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "quantized {s} [{d},{d}] codec={s} (cid={d})",
+                        .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+                    );
+                    defer allocator.free(msg);
+                    p.log(allocator, msg);
+                }
+                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec, name, stats);
+                try consumed.put(name, {});
+                try consumed.put(scale.name, {});
+            } else if (sourceFieldFloating(field)) {
+                if (!isEligibleV6(name, field.shape, true, inc_ptr, &exclude_re, &hard_v6, cfg.rot_in, p6_ptr, t6_ptr, p8_ptr, rt_ptr)) {
+                    continue;
+                }
+                const weight_data = try reader.readField(allocator, field);
+                defer allocator.free(weight_data);
+                const f32_data = try sourceFieldToF32(allocator, field, weight_data);
+                defer allocator.free(f32_data);
+                const stats = try quantEncodeMatrixData(
+                    allocator,
+                    oa,
+                    &out_fields,
+                    name,
+                    field.shape[0],
+                    field.shape[1],
+                    f32_data,
+                    codec,
+                    blk_k,
+                    cfg.qad,
+                );
+                quantized_layers += 1;
+                total_weights += stats.weights;
+                total_quant_bytes += stats.bytes;
+                total_sumsq += stats.sumsq;
+                total_sumerr += stats.sumerr;
+                if (cfg.qad) {
+                    if (stats.qad_ran) {
+                        qad_ran_layers += 1;
+                        qad_total_sumsq += stats.sumsq;
+                        qad_total_before_sumerr += stats.qad_before_sumerr;
+                        qad_total_after_sumerr += stats.sumerr;
+                    } else if (qad_unsupported_reason == null) {
+                        qad_unsupported_reason = stats.qad_reason orelse "unsupported_tensor";
+                    }
+                }
+                if (progress) |p| {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "quantized {s} [{d},{d}] codec={s} (cid={d})",
+                        .{ name, stats.rows, stats.cols, codec.name, codec.code_id },
+                    );
+                    defer allocator.free(msg);
+                    p.log(allocator, msg);
+                }
+                try v6AppendTensorReport(allocator, &tensor_reports, cfg, codec, name, stats);
+                try consumed.put(name, {});
+            }
+        }
+        for (reader.fields) |*field| {
+            if (consumed.contains(field.name)) continue;
+            const dtype = try DType.fromName(field.dtype);
+            const name_copy = try oa.dupe(u8, field.name);
+            const shape_copy = try oa.dupe(usize, field.shape);
+            const data = try reader.readField(oa, field);
+            try v6AppendRawTensor(oa, &out_fields, name_copy, dtype, shape_copy, data);
+            copied_tensors += 1;
+        }
+        source_bytes_read = reader.stats.payload_bytes_read;
+        source_metadata_bytes_read = reader.stats.metadataBytesRead();
+        skipped_bytes = reader.stats.skipped_bytes;
+        skipped_tensors = reader.stats.skipped_tensors;
+        skipped_shards = reader.stats.shards_skipped;
+    } else if (packed_mode) {
+        packed_opt = try PackedMatrices.open(allocator, io, cfg.src);
+        const packed_mats = &packed_opt.?;
+        var consumed = std.StringHashMap(void).init(allocator);
+        defer consumed.deinit();
+        const inc_ptr = optRegexPtr(&include_re);
+        const p6_ptr = optRegexPtr(&plain6_re);
+        const t6_ptr = optRegexPtr(&tier6_re);
+        const p8_ptr = optRegexPtr(&plain8_re);
+        const rt_ptr = optRegexPtr(&row_table_re);
+        for (packed_mats.matrices) |matrix| {
+            if (!matrix.roleAllowsQuantization()) continue;
+            const shape = [2]usize{ matrix.rows, matrix.cols };
+            const eligible = isEligibleV6(
+                matrix.name,
+                &shape,
+                true,
+                inc_ptr,
+                &exclude_re,
+                &hard_v6,
+                cfg.rot_in,
+                p6_ptr,
+                t6_ptr,
+                p8_ptr,
+                rt_ptr,
+            );
+            if (!eligible) continue;
+            var decoded = try packed_mats.decode(matrix, allocator);
+            defer decoded.deinit();
+            if (decoded.rows != matrix.rows or decoded.cols != matrix.cols or
+                decoded.data.len != matrix.rows * matrix.cols)
+            {
+                return error.InvalidSourceMatrixShape;
+            }
+            const stats = try quantEncodeMatrixData(
+                allocator,
+                oa,
+                &out_fields,
+                matrix.name,
+                matrix.rows,
+                matrix.cols,
+                decoded.data,
+                codec,
+                blk_k,
+                cfg.qad,
+            );
+            quantized_layers += 1;
+            total_weights += stats.weights;
+            total_quant_bytes += stats.bytes;
+            total_sumsq += stats.sumsq;
+            total_sumerr += stats.sumerr;
+            if (cfg.qad) {
+                if (stats.qad_ran) {
+                    qad_ran_layers += 1;
+                    qad_total_sumsq += stats.sumsq;
+                    qad_total_before_sumerr += stats.qad_before_sumerr;
+                    qad_total_after_sumerr += stats.sumerr;
+                } else if (qad_unsupported_reason == null) {
+                    qad_unsupported_reason = stats.qad_reason orelse "unsupported_tensor";
+                }
+            }
+            if (progress) |p| {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "quantized {s} [{d},{d}] codec={s} (cid={d})",
+                    .{ matrix.name, stats.rows, stats.cols, codec.name, codec.code_id },
+                );
+                defer allocator.free(msg);
+                p.log(allocator, msg);
+            }
+            var item = JsonObject.empty;
+            errdefer {
+                var tmp = JsonValue{ .object = item };
+                tmp.deinit(allocator);
+            }
+            try jsonObjectPutString(allocator, &item, "name", matrix.name);
+            try jsonObjectPut(allocator, &item, "rows", .{ .integer = @intCast(stats.rows) });
+            try jsonObjectPut(allocator, &item, "cols", .{ .integer = @intCast(stats.cols) });
+            try jsonObjectPut(allocator, &item, "codec_id", .{ .integer = @intCast(codec.code_id) });
+            try jsonObjectPut(allocator, &item, "weights", .{ .integer = @intCast(stats.weights) });
+            if (quantSqnrDb(stats.sumsq, stats.sumerr)) |q| {
+                try jsonObjectPut(allocator, &item, "sqnr_db", .{ .float = q });
+            } else {
+                try jsonObjectPut(allocator, &item, "sqnr_db", .null);
+            }
+            if (cfg.qad) {
+                try jsonObjectPut(allocator, &item, "qad", .{ .boolean = stats.qad_ran });
+                if (stats.qad_ran) {
+                    try jsonObjectPutString(allocator, &item, "qad_objective", stats.qad_objective orelse QUANT_QAD_OBJECTIVE);
+                    if (stats.qad_sqnr_delta_db) |d| {
+                        try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .{ .float = d });
+                    } else {
+                        try jsonObjectPut(allocator, &item, "qad_sqnr_delta_db", .null);
+                    }
+                } else {
+                    try jsonObjectPutString(allocator, &item, "qad_reason", stats.qad_reason orelse "unsupported_tensor");
+                }
+            }
+            try tensor_reports.append(allocator, .{ .object = item });
+            item = JsonObject.empty;
+            try markPackedBindingConsumed(&consumed, matrix.binding);
+        }
+        for (names) |name| {
+            if (consumed.contains(name)) continue;
+            const shard = cp.weight_map.get(name) orelse continue;
+            const sf = try cp.getHandle(shard);
+            const meta = sf.entries.get(name) orelse return error.TensorNotFound;
+            const header_len_u64 = std.mem.readInt(u64, sf.bytes[0..8], .little);
+            const data_base = 8 + @as(usize, @intCast(header_len_u64));
+            const start_file = data_base + meta.data_start;
+            const end_file = data_base + meta.data_end;
+            if (end_file > sf.bytes.len or start_file > end_file) return error.InvalidSafetensors;
+            try v6AppendRawTensor(oa, &out_fields, name, meta.dtype, meta.shape, sf.bytes[start_file..end_file]);
+            copied_tensors += 1;
+        }
+    } else {
+        for (names) |name| {
         const shard = cp.weight_map.get(name) orelse continue;
         const sf = try cp.getHandle(shard);
         const meta = sf.entries.get(name) orelse return error.TensorNotFound;
@@ -7918,12 +8890,7 @@ fn quantizeRunBackendExecute(
             const start_file = data_base + meta.data_start;
             const end_file = data_base + meta.data_end;
             if (end_file > sf.bytes.len or start_file > end_file) return error.InvalidSafetensors;
-            try out_fields.append(oa, .{
-                .name = name,
-                .dtype = meta.dtype,
-                .shape = meta.shape,
-                .data = sf.bytes[start_file..end_file],
-            });
+            try v6AppendRawTensor(oa, &out_fields, name, meta.dtype, meta.shape, sf.bytes[start_file..end_file]);
             copied_tensors += 1;
             continue;
         }
@@ -7980,8 +8947,9 @@ fn quantizeRunBackendExecute(
                 try jsonObjectPutString(allocator, &item, "qad_reason", stats.qad_reason orelse "unsupported_tensor");
             }
         }
-        try tensor_reports.append(allocator, .{ .object = item });
-        item = JsonObject.empty;
+            try tensor_reports.append(allocator, .{ .object = item });
+            item = JsonObject.empty;
+        }
     }
     if (quantized_layers == 0) return error.NoEligibleWeights;
     const actual_bpw: f64 = if (total_weights > 0)
@@ -7991,13 +8959,60 @@ fn quantizeRunBackendExecute(
     const qad_did_run = cfg.qad and qad_ran_layers > 0;
 
     const dst = cfg.dst;
-    const st_path = try pathJoin(allocator, dst, "model.safetensors");
-    defer allocator.free(st_path);
-    try quantWriteSafetensors(allocator, io, st_path, out_fields.items);
+    const shard_budget: usize = if (cfg.shard_bytes) |sb| sb else blk: {
+        const mb = std.math.cast(usize, cfg.max_shard_mb) orelse return error.InvalidConfig;
+        const bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidConfig;
+        if (bytes == 0) return error.InvalidConfig;
+        break :blk bytes;
+    };
+    var total_payload: u64 = 0;
+    for (out_fields.items) |field| {
+        total_payload = std.math.add(u64, total_payload, @intCast(field.data.len)) catch return error.TotalSizeOverflow;
+    }
+    const use_sharded = cfg.shard_bytes != null or
+        cfg.max_shard_mb < 4096 or
+        total_payload > @as(u64, shard_budget);
+    if (use_sharded) {
+        try std.Io.Dir.cwd().createDirPath(io, dst);
+        var sw_fields = std.ArrayList(sw.Field).empty;
+        defer sw_fields.deinit(allocator);
+        for (out_fields.items) |field| {
+            try sw_fields.append(allocator, .{
+                .name = field.name,
+                .dtype = field.dtype.name(),
+                .shape = field.shape,
+                .data = field.data,
+            });
+        }
+        var plan = try sf_shards.writeShards(allocator, io, dst, sw_fields.items, shard_budget);
+        plan.deinit();
+    } else {
+        const st_path = try pathJoin(allocator, dst, "model.safetensors");
+        defer allocator.free(st_path);
+        try quantWriteSafetensors(allocator, io, st_path, out_fields.items);
+    }
 
     var out_cfg = try cloneJson(allocator, &cp.config);
     defer out_cfg.deinit(allocator);
     if (out_cfg != .object) return error.InvalidModelConfig;
+    const effective_drop_pattern = try drop_filter.effectivePatternAlloc(allocator);
+    defer if (effective_drop_pattern) |p| allocator.free(p);
+    if (drop_filter.text_only) {
+        var key_index: usize = 0;
+        while (key_index < out_cfg.object.count()) {
+            const key = out_cfg.object.keys()[key_index];
+            if (nonTextConfigKey(key)) {
+                if (out_cfg.object.fetchSwapRemove(key)) |removed| {
+                    allocator.free(removed.key);
+                    var removed_value = removed.value;
+                    removed_value.deinit(allocator);
+                }
+            } else {
+                key_index += 1;
+            }
+        }
+        try jsonObjectPut(allocator, &out_cfg.object, "text_only", .{ .boolean = true });
+    }
     var qcfg = JsonObject.empty;
     errdefer {
         var tmp = JsonValue{ .object = qcfg };
@@ -8025,6 +9040,17 @@ fn quantizeRunBackendExecute(
     try jsonObjectPutString(allocator, &qcfg, "rounding", "nearest");
     try jsonObjectPut(allocator, &qcfg, "qad", .{ .boolean = qad_did_run });
     if (blk_k > 0) try jsonObjectPut(allocator, &qcfg, "blk_k", .{ .integer = @intCast(blk_k) });
+    if (drop_filter.active()) {
+        try jsonObjectPut(allocator, &qcfg, "text_only", .{ .boolean = drop_filter.text_only });
+        if (effective_drop_pattern) |pat| try jsonObjectPutString(allocator, &qcfg, "exclude_tensors", pat);
+        try jsonObjectPut(allocator, &qcfg, "source_bytes_read", .{ .integer = @intCast(source_bytes_read) });
+        try jsonObjectPut(allocator, &qcfg, "source_metadata_bytes_read", .{ .integer = @intCast(source_metadata_bytes_read) });
+        try jsonObjectPut(allocator, &qcfg, "source_total_bytes_read", .{ .integer = @intCast(source_bytes_read + source_metadata_bytes_read) });
+        try jsonObjectPut(allocator, &qcfg, "output_bytes_written", .{ .integer = @intCast(total_payload) });
+        try jsonObjectPut(allocator, &qcfg, "skipped_bytes", .{ .integer = @intCast(skipped_bytes) });
+        try jsonObjectPut(allocator, &qcfg, "skipped_tensors", .{ .integer = @intCast(skipped_tensors) });
+        try jsonObjectPut(allocator, &qcfg, "skipped_shards", .{ .integer = @intCast(skipped_shards) });
+    }
     try jsonObjectPut(allocator, &out_cfg.object, "quantization_config", .{ .object = qcfg });
     qcfg = JsonObject.empty;
     const cfg_path = try pathJoin(allocator, dst, "config.json");
@@ -8046,6 +9072,17 @@ fn quantizeRunBackendExecute(
     try jsonObjectPut(allocator, &report, "quantized_layers", .{ .integer = @intCast(quantized_layers) });
     try jsonObjectPut(allocator, &report, "non_quant_tensors", .{ .integer = @intCast(copied_tensors) });
     try jsonObjectPut(allocator, &report, "weights", .{ .integer = @intCast(total_weights) });
+    if (drop_filter.active()) {
+        try jsonObjectPut(allocator, &report, "text_only", .{ .boolean = drop_filter.text_only });
+        if (effective_drop_pattern) |pat| try jsonObjectPutString(allocator, &report, "exclude_tensors", pat);
+        try jsonObjectPut(allocator, &report, "source_bytes_read", .{ .integer = @intCast(source_bytes_read) });
+        try jsonObjectPut(allocator, &report, "source_metadata_bytes_read", .{ .integer = @intCast(source_metadata_bytes_read) });
+        try jsonObjectPut(allocator, &report, "source_total_bytes_read", .{ .integer = @intCast(source_bytes_read + source_metadata_bytes_read) });
+        try jsonObjectPut(allocator, &report, "output_bytes_written", .{ .integer = @intCast(total_payload) });
+        try jsonObjectPut(allocator, &report, "skipped_bytes", .{ .integer = @intCast(skipped_bytes) });
+        try jsonObjectPut(allocator, &report, "skipped_tensors", .{ .integer = @intCast(skipped_tensors) });
+        try jsonObjectPut(allocator, &report, "skipped_shards", .{ .integer = @intCast(skipped_shards) });
+    }
     if (quantSqnrDb(total_sumsq, total_sumerr)) |q| {
         try jsonObjectPut(allocator, &report, "sqnr_db", .{ .float = q });
     } else {
@@ -10989,6 +12026,23 @@ test "resolve config validates settings and missing model and calibration inputs
         var rc = try RunConfig.init(alloc, model_dir, dst);
         defer rc.deinit();
         rc.allow_nonproduction = true;
+        rc.v6_profile = "fast";
+        rc.target_bpw = 2.8;
+        var plan = try planRun(alloc, io, &rc, .{});
+        defer plan.deinit(alloc);
+        try std.testing.expectEqualStrings("u24_tri_f1_k2p75_d4", plan.getString("low_code").?);
+        try std.testing.expectEqualStrings("u24_tri_f1_k3_d3", plan.getString("high_code").?);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.2), plan.get("high_frac").?.asFloat().?, 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.8), plan.get("target_bpw").?.asFloat().?, 1e-12);
+        const bits = plan.get("bits").?;
+        try std.testing.expectEqual(@as(usize, 2), bits.array.len);
+        try std.testing.expectEqual(@as(i64, 5), bits.array[0].asInteger().?);
+        try std.testing.expectEqual(@as(i64, 6), bits.array[1].asInteger().?);
+    }
+    {
+        var rc = try RunConfig.init(alloc, model_dir, dst);
+        defer rc.deinit();
+        rc.allow_nonproduction = true;
         rc.bpw_map = "model.layers.0.self_attn.q_proj.weight=4";
         var plan = try planRun(alloc, io, &rc, .{});
         defer plan.deinit(alloc);
@@ -12662,4 +13716,265 @@ test "qad-model runs tiny HI2 v6 checkpoint through full QAD and reloads export"
     try std.testing.expectEqual(@as(i64, 8), pipeline_report.getInteger("quantized_layers").?);
     try std.testing.expect(pipeline_report.getInteger("calibration_tokens").? >= @as(i64, qad_run.QAD_MIN_CALIB_TOKENS_DENSE));
     try std.testing.expect(pipeline_report.get("export") != null);
+}
+
+test "quantizeRunBackend quantizes sharded MXFP4 experts and MXFP8 dense" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_dir = try pathJoin(alloc, root, "mx_model");
+    defer alloc.free(model_dir);
+    const dst = try pathJoin(alloc, root, "mx_out");
+    defer alloc.free(dst);
+    try std.Io.Dir.cwd().createDirPath(io, model_dir);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var shard1 = std.ArrayList(sw.Field).empty;
+    var shard2 = std.ArrayList(sw.Field).empty;
+
+    const dense_bytes = try a.alloc(u8, 32 * 128);
+    for (dense_bytes, 0..) |*b, i| b.* = @intCast(0x38 + (i % 5));
+    const dense_scale = try a.alloc(u8, 32 * 4);
+    @memset(dense_scale, 127);
+    try shard1.append(a, .{
+        .name = "layers.0.self_attn.q_proj.weight",
+        .dtype = "F8_E4M3",
+        .shape = &[_]usize{ 32, 128 },
+        .data = dense_bytes,
+    });
+    try shard1.append(a, .{
+        .name = "layers.0.self_attn.q_proj.scale",
+        .dtype = "F8_E8M0",
+        .shape = &[_]usize{ 32, 4 },
+        .data = dense_scale,
+    });
+    var norm_vals: [128]f32 = undefined;
+    @memset(&norm_vals, 1.0);
+    try shard1.append(a, .{
+        .name = "layers.0.norm.weight",
+        .dtype = "F32",
+        .shape = &[_]usize{128},
+        .data = std.mem.sliceAsBytes(&norm_vals),
+    });
+
+    for (0..2) |expert| {
+        for ([_][]const u8{ "w1", "w2" }) |proj| {
+            const weight = try a.alloc(u8, 32 * 64);
+            for (weight, 0..) |*b, i| {
+                const lo: u8 = @intCast((i + expert + 1) % 16);
+                const hi: u8 = @intCast((i * 3 + expert) % 16);
+                b.* = lo | (hi << 4);
+            }
+            const scale = try a.alloc(u8, 32 * 4);
+            @memset(scale, 127);
+            const prefix = try std.fmt.allocPrint(a, "layers.0.ffn.experts.{d}.{s}", .{ expert, proj });
+            try shard2.append(a, .{
+                .name = try std.fmt.allocPrint(a, "{s}.weight", .{prefix}),
+                .dtype = "I8",
+                .shape = &[_]usize{ 32, 64 },
+                .data = weight,
+            });
+            try shard2.append(a, .{
+                .name = try std.fmt.allocPrint(a, "{s}.scale", .{prefix}),
+                .dtype = "U8",
+                .shape = &[_]usize{ 32, 4 },
+                .data = scale,
+            });
+        }
+    }
+
+    const shard1_name = "model-00001-of-00002.safetensors";
+    const shard2_name = "model-00002-of-00002.safetensors";
+    const shard1_path = try pathJoin(alloc, model_dir, shard1_name);
+    defer alloc.free(shard1_path);
+    const shard2_path = try pathJoin(alloc, model_dir, shard2_name);
+    defer alloc.free(shard2_path);
+    try sw.write(alloc, io, shard1_path, shard1.items);
+    try sw.write(alloc, io, shard2_path, shard2.items);
+
+    var index_buf = std.Io.Writer.Allocating.init(alloc);
+    defer index_buf.deinit();
+    var jw: std.json.Stringify = .{ .writer = &index_buf.writer, .options = .{} };
+    try jw.beginObject();
+    try jw.objectField("weight_map");
+    try jw.beginObject();
+    for (shard1.items) |field| {
+        try jw.objectField(field.name);
+        try jw.write(shard1_name);
+    }
+    for (shard2.items) |field| {
+        try jw.objectField(field.name);
+        try jw.write(shard2_name);
+    }
+    try jw.endObject();
+    try jw.endObject();
+    const index_path = try pathJoin(alloc, model_dir, "model.safetensors.index.json");
+    defer alloc.free(index_path);
+    try atomicWriteFile(io, index_path, index_buf.written());
+    const cfg_path = try pathJoin(alloc, model_dir, "config.json");
+    defer alloc.free(cfg_path);
+    try atomicWriteFile(io, cfg_path,
+        \\{"model_type":"deepseek_v4.1_flash","architectures":["DeepseekV41ForCausalLM"],"hidden_size":128,"num_hidden_layers":1}
+    );
+
+    var rc = try RunConfig.init(alloc, model_dir, dst);
+    defer rc.deinit();
+    rc.allow_nonproduction = true;
+    rc.target_bpw = 3.5;
+    rc.qad = false;
+    rc.verify = false;
+    var report = try executeRun(alloc, io, &rc, quantizeRunBackend(), null, .{});
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 5), report.getInteger("quantized_layers").?);
+    const out_model = try pathJoin(alloc, dst, "model.safetensors");
+    defer alloc.free(out_model);
+    try std.testing.expect(try pathIsFile(io, alloc, out_model));
+    var sf = try SafetensorsFile.open(alloc, io, out_model);
+    defer sf.deinit();
+    try std.testing.expect(sf.entries.contains("layers.0.self_attn.q_proj.hi2v6_codes"));
+    try std.testing.expect(sf.entries.contains("layers.0.ffn.experts.1.w2.hi2v6_codes"));
+    try std.testing.expect(sf.entries.contains("layers.0.norm.weight"));
+}
+
+test "quantizeRunBackend text-only skips engram shard and writes accounting" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const model_dir = try pathJoin(alloc, root, "text_model");
+    defer alloc.free(model_dir);
+    const dst = try pathJoin(alloc, root, "text_out");
+    defer alloc.free(dst);
+    try std.Io.Dir.cwd().createDirPath(io, model_dir);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body_fields = std.ArrayList(sw.Field).empty;
+    var engram_fields = std.ArrayList(sw.Field).empty;
+
+    const dense_bytes = try a.alloc(u8, 32 * 128);
+    for (dense_bytes, 0..) |*b, i| b.* = @intCast(0x38 + (i % 5));
+    const scale = try a.alloc(u8, 32 * 4);
+    @memset(scale, 127);
+    try body_fields.append(a, .{
+        .name = "layers.0.self_attn.q_proj.weight",
+        .dtype = "F8_E4M3",
+        .shape = &[_]usize{ 32, 128 },
+        .data = dense_bytes,
+    });
+    try body_fields.append(a, .{
+        .name = "layers.0.self_attn.q_proj.scale",
+        .dtype = "F8_E8M0",
+        .shape = &[_]usize{ 32, 4 },
+        .data = scale,
+    });
+    var norm_vals: [128]f32 = undefined;
+    @memset(&norm_vals, 1.0);
+    try body_fields.append(a, .{
+        .name = "layers.0.norm.weight",
+        .dtype = "F32",
+        .shape = &[_]usize{128},
+        .data = std.mem.sliceAsBytes(&norm_vals),
+    });
+
+    const engram_bytes = try a.alloc(u8, 256 * 256);
+    @memset(engram_bytes, 0x38);
+    const engram_scale = try a.alloc(u8, 256 * 8);
+    @memset(engram_scale, 127);
+    try engram_fields.append(a, .{
+        .name = "layers.0.engram.embed.weight",
+        .dtype = "F8_E4M3",
+        .shape = &[_]usize{ 256, 256 },
+        .data = engram_bytes,
+    });
+    try engram_fields.append(a, .{
+        .name = "layers.0.engram.embed.scale",
+        .dtype = "F8_E8M0",
+        .shape = &[_]usize{ 256, 8 },
+        .data = engram_scale,
+    });
+
+    const body_name = "model-00001-of-00002.safetensors";
+    const engram_name = "model-00002-of-00002.safetensors";
+    const body_path = try pathJoin(alloc, model_dir, body_name);
+    defer alloc.free(body_path);
+    const engram_path = try pathJoin(alloc, model_dir, engram_name);
+    defer alloc.free(engram_path);
+    try sw.write(alloc, io, body_path, body_fields.items);
+    try sw.write(alloc, io, engram_path, engram_fields.items);
+
+    var index_buf = std.Io.Writer.Allocating.init(alloc);
+    defer index_buf.deinit();
+    var jw: std.json.Stringify = .{ .writer = &index_buf.writer, .options = .{} };
+    try jw.beginObject();
+    try jw.objectField("weight_map");
+    try jw.beginObject();
+    for (body_fields.items) |field| {
+        try jw.objectField(field.name);
+        try jw.write(body_name);
+    }
+    for (engram_fields.items) |field| {
+        try jw.objectField(field.name);
+        try jw.write(engram_name);
+    }
+    try jw.endObject();
+    try jw.endObject();
+    const index_path = try pathJoin(alloc, model_dir, "model.safetensors.index.json");
+    defer alloc.free(index_path);
+    try atomicWriteFile(io, index_path, index_buf.written());
+    const cfg_path = try pathJoin(alloc, model_dir, "config.json");
+    defer alloc.free(cfg_path);
+    try atomicWriteFile(io, cfg_path,
+        \\{"model_type":"deepseek_v4.1_flash","architectures":["DeepseekV41ForCausalLM"],"hidden_size":128,"num_hidden_layers":1,"engram_layer_ids":[0],"vision_config":{"hidden_size":16}}
+    );
+
+    var rc = try RunConfig.init(alloc, model_dir, dst);
+    defer rc.deinit();
+    rc.allow_nonproduction = true;
+    rc.target_bpw = 3.5;
+    rc.qad = false;
+    rc.verify = false;
+    rc.text_only = true;
+    var report = try executeRun(alloc, io, &rc, quantizeRunBackend(), null, .{});
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), report.getInteger("quantized_layers").?);
+    try std.testing.expectEqual(true, report.getBool("text_only").?);
+    try std.testing.expectEqual(@as(i64, 1), report.getInteger("skipped_shards").?);
+    try std.testing.expectEqual(@as(i64, 2), report.getInteger("skipped_tensors").?);
+    try std.testing.expect(report.getInteger("skipped_bytes").? >= @as(i64, @intCast(engram_bytes.len + engram_scale.len)));
+    try std.testing.expect(report.getInteger("source_bytes_read").? > 0);
+    try std.testing.expect(report.getInteger("source_bytes_read").? < @as(i64, @intCast(engram_bytes.len)));
+    try std.testing.expect(report.getInteger("output_bytes_written").? > 0);
+
+    const out_cfg_path = try pathJoin(alloc, dst, "config.json");
+    defer alloc.free(out_cfg_path);
+    var out_cfg = try readJsonFile(alloc, io, out_cfg_path, 4 * 1024 * 1024);
+    defer out_cfg.deinit(alloc);
+    try std.testing.expectEqual(true, out_cfg.getBool("text_only").?);
+    try std.testing.expect(out_cfg.get("engram_layer_ids") == null);
+    try std.testing.expect(out_cfg.get("vision_config") == null);
+    const qcfg = out_cfg.get("quantization_config").?;
+    try std.testing.expectEqual(true, qcfg.getBool("text_only").?);
+    try std.testing.expect(qcfg.get("exclude_tensors") != null);
+    try std.testing.expectEqual(@as(i64, 1), qcfg.getInteger("skipped_shards").?);
+    try std.testing.expectEqual(@as(i64, 2), qcfg.getInteger("skipped_tensors").?);
+
+    const out_model = try pathJoin(alloc, dst, "model.safetensors");
+    defer alloc.free(out_model);
+    var sf = try SafetensorsFile.open(alloc, io, out_model);
+    defer sf.deinit();
+    var it = sf.entries.keyIterator();
+    while (it.next()) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, name.*, "engram") == null);
+    }
+    try std.testing.expect(sf.entries.contains("layers.0.self_attn.q_proj.hi2v6_codes"));
+    try std.testing.expect(sf.entries.contains("layers.0.norm.weight"));
 }

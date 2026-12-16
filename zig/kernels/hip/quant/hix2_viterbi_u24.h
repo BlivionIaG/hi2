@@ -12,10 +12,11 @@
 //          words[0..WC) MSB-first coarse branch bits (64 * KS bits);
 //          words[WC..NW) byte-lane LSB-first fine bits (8 * FB words).
 //
-// Families: FAM 0 = u24_tri, FAM 1 = u24_ih4s, FAM 3 = u24_p3sum.
-// Fine modes: FB 0, 1, 2 with per-weight delta. This header depends only on
-// the KIR ABI/arch headers and clang device builtins so it compiles offline
-// with -nogpuinc -nogpulib via tools/quantizer/build_kfd_hsaco.sh.
+// Families: FAM 0 = u24_tri, FAM 1 = u24_ih4s, FAM 3 = u24_p3sum,
+// FAM 4 = u24_p4sum. Fine modes: FB 0, 1, 2, 3, 4 with per-weight delta
+// (FB >= 3 use the asymmetric round + 2^(FB-1) mapping). This header depends
+// only on the KIR ABI/arch headers and clang device builtins so it compiles
+// offline with -nogpuinc -nogpulib via tools/quantizer/build_kfd_hsaco.sh.
 
 #pragma once
 
@@ -105,6 +106,25 @@ __device__ __forceinline__ int32_t kir_viterbi_u24_cb3_b(uint32_t idx) {
     return static_cast<int32_t>(static_cast<int8_t>(byte));
 }
 
+// DEFAULT_CB4_A / DEFAULT_CB4_B packed little-endian by index.
+__device__ __forceinline__ int32_t kir_viterbi_u24_cb4_a(uint32_t idx) {
+    const uint64_t lo = 0xFEF9F4EFE9E2D8CAULL;
+    const uint64_t hi = 0x36281E17110C0702ULL;
+    const uint32_t i = idx & 15u;
+    const uint64_t word = (i < 8u) ? lo : hi;
+    const uint8_t byte = static_cast<uint8_t>(word >> (8u * (i & 7u)));
+    return static_cast<int32_t>(static_cast<int8_t>(byte));
+}
+
+__device__ __forceinline__ int32_t kir_viterbi_u24_cb4_b(uint32_t idx) {
+    const uint64_t lo = 0xFFFDFBF9F6F2EEE6ULL;
+    const uint64_t hi = 0x1A120E0A07050301ULL;
+    const uint32_t i = idx & 15u;
+    const uint64_t word = (i < 8u) ? lo : hi;
+    const uint8_t byte = static_cast<uint8_t>(word >> (8u * (i & 7u)));
+    return static_cast<int32_t>(static_cast<int8_t>(byte));
+}
+
 __device__ __forceinline__ float kir_viterbi_u24_round_even_f32(float x) {
     const float lo = __builtin_floorf(x);
     const float frac = x - lo;
@@ -157,11 +177,15 @@ __device__ __forceinline__ int32_t kir_viterbi_u24_base(uint32_t a, uint32_t b) 
         const uint32_t neg = (b & 0x0F0F0F0Fu) + ((b >> 4) & 0x0F0F0F0Fu);
         return static_cast<int32_t>((pos >> sh) & 0xFFu) -
             static_cast<int32_t>((neg >> sh) & 0xFFu);
-    } else {
-        static_assert(FAM == 3u, "unsupported HIX2 Viterbi u24 family");
+    } else if constexpr (FAM == 3u) {
         const uint32_t bk = (a >> sh) & 0xFFu;
         return kir_viterbi_u24_cb3_a((bk >> 5u) & 7u) +
             kir_viterbi_u24_cb3_b((bk >> 1u) & 7u);
+    } else {
+        static_assert(FAM == 4u, "unsupported HIX2 Viterbi u24 family");
+        const uint32_t bk = (a >> sh) & 0xFFu;
+        return kir_viterbi_u24_cb4_a((bk >> 4u) & 15u) +
+            kir_viterbi_u24_cb4_b(bk & 15u);
     }
 }
 
@@ -178,14 +202,23 @@ __device__ __forceinline__ float kir_viterbi_u24_lane(
     } else if constexpr (FB == 1u) {
         f = (y > static_cast<float>(c)) ? 1u : 0u;
         tot = c + static_cast<int32_t>(DELTA) * (2 * static_cast<int32_t>(f) - 1);
-    } else {
-        static_assert(FB == 2u, "unsupported HIX2 Viterbi u24 fine bits");
+    } else if constexpr (FB == 2u) {
         const float delta_f = static_cast<float>(DELTA);
         const float arg = (y - static_cast<float>(c)) / (2.0f * delta_f) + 1.5f;
         float r = kir_viterbi_u24_round_even_f32(arg);
         r = (r < 0.0f) ? 0.0f : ((r > 3.0f) ? 3.0f : r);
         f = static_cast<uint32_t>(static_cast<int32_t>(r));
         tot = c + static_cast<int32_t>(DELTA) * (2 * static_cast<int32_t>(f) - 3);
+    } else {
+        static_assert(FB == 3u || FB == 4u, "unsupported HIX2 Viterbi u24 fine bits");
+        constexpr int32_t fmax = (1 << FB) - 1;
+        constexpr int32_t bias = 1 << (FB - 1);
+        const float delta_f = static_cast<float>(DELTA);
+        const float arg = (y - static_cast<float>(c)) / delta_f;
+        float r = kir_viterbi_u24_round_even_f32(arg) + static_cast<float>(bias);
+        r = (r < 0.0f) ? 0.0f : ((r > static_cast<float>(fmax)) ? static_cast<float>(fmax) : r);
+        f = static_cast<uint32_t>(static_cast<int32_t>(r));
+        tot = c + static_cast<int32_t>(DELTA) * (static_cast<int32_t>(f) - bias);
     }
     tot = kir_viterbi_u24_clamp_i8(tot);
     if constexpr (EMIT) {
@@ -317,8 +350,9 @@ struct KirViterbiU24Spec {
     static constexpr uint32_t kStateMask = (1u << (24u - KS)) - 1u;
 
     static_assert(KS >= 6u && KS <= 12u, "HIX2 Viterbi u24 supports KS 6..12");
-    static_assert(FAM == 0u || FAM == 1u || FAM == 3u, "unsupported family");
-    static_assert(FB <= 2u, "unsupported fine-bit count");
+    static_assert(FAM == 0u || FAM == 1u || FAM == 3u || FAM == 4u,
+                  "unsupported HIX2 Viterbi u24 family");
+    static_assert(FB <= 4u, "unsupported HIX2 Viterbi u24 fine-bit count");
     static_assert(kWc + 8u * FB == NW, "NW must match coarse + fine word layout");
     static_assert(kWc <= 32u, "word packing uses one thread per word");
 };
@@ -334,8 +368,6 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
     constexpr uint32_t HALF_N = Spec::kHalfN;
     constexpr uint32_t WC = Spec::kWc;
     constexpr uint32_t STATE_MASK = Spec::kStateMask;
-    constexpr uint32_t STEPS_PER_WORD = (FB > 0u) ? (8u / FB) : 1u;
-    constexpr uint32_t FINE_LANE_MASK = (FB == 0u) ? 0u : (((1u << FB) - 1u) * 0x01010101u);
 
     const uint32_t tile = static_cast<uint32_t>(blockIdx.x);
     if (tile >= args.num_tiles) {
@@ -593,9 +625,14 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
         if (tid < NW) {
             const uint32_t f = tid - WC;
             uint32_t fw_word = 0u;
-            for (uint32_t s = 0u; s < STEPS_PER_WORD; ++s) {
-                const uint32_t step = f * STEPS_PER_WORD + s;
-                fw_word |= (s_fw[step] & FINE_LANE_MASK) << (FB * s);
+            // Fine words are a per-lane bitstream: word f carries per-lane
+            // bit positions 8f..8f+7 of the 64-step FB-bit sequence.
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                const uint32_t pos = f * 8u + b;
+                const uint32_t step = pos / FB;
+                const uint32_t sub = pos % FB;
+                const uint32_t bit = ((s_fw[step] >> sub) & 0x01010101u) << b;
+                fw_word |= bit;
             }
             words[word_base + tid] = fw_word;
         }
