@@ -3,8 +3,9 @@
 Production recipe for quantizing the body-only DeepSeek-V4.1-Flash-1214
 checkpoint to HI2 v6.2 with routed experts at **2.75 bpw**, attention / MLA /
 indexer / compressor and the shared expert at **plain8 (8.0 bpw)**, BF16 static
-and vision tensors retained, Engram deferred, MTP omitted by default, and
-quantizer QAD on (`--qad 1`) on Apple M5U Metal.
+and vision tensors retained, Engram deferred, MTP omitted by default, on Apple
+M5U Metal. The PTQ encode is followed by the layer-wise `qad-dsv41` pass; the
+`--qad 1` row-scale polish is not accepted as production QAD.
 
 ## Checkpoint and real cache snapshot
 
@@ -28,7 +29,7 @@ body-source directory, and rejects destinations inside the HF cache.
 
 ## Expected rates and output size
 
-Hi2 v6.2 codecs used by `--target-bpw 2.75 --qad 1 --blk-k 0`:
+Hi2 v6.2 codecs used by the PTQ encode (`--target-bpw 2.75 --qad 0 --blk-k 0`):
 
 - Routed experts: `u24_tri_f1_k2p75_d4` (codec id 5, `n_words=22`, `ks=7`,
   `delta=4`), exactly 2.75 bits/weight in `hi2v6_codes`, plus per-row F32
@@ -170,14 +171,29 @@ HI2_METAL_PREPROCESS_MSL=../../kernels/metal/quant/preprocess_rows.metal \
   /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source/config.json \
   /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial \
   /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial/config.json \
-  --format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 \
-  --shard-bytes 8589934592 --exclude-tensors '^mtp\.'
+  --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
+  --eight-bit-roles --shard-bytes 8589934592 --exclude-tensors '^mtp\.'
 ```
 
 Then the script copies tokenizer/chat-template files into the staging directory,
 verifies it, and atomically renames `*.partial` to the final output directory.
 The final output is self-contained: `config.json`, `model.safetensors.index.json`,
 sharded `model-*.safetensors`, and tokenizer files.
+
+After PTQ, run the exact layer-wise QAD on the PTQ checkpoint:
+
+```bash
+cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration/zig/tools/quantizer
+./zig-out/bin/hi2-zig qad-dsv41 \
+  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U \
+  /Users/kletorch/models/dsv41-calib/corpus.txt \
+  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad \
+  --steps 200 --seq-len 2048 --eval-seqs 8 --target-bpw 2.75 \
+  --report /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad/qad.json
+```
+
+The encode command above is the **PTQ stage only**. A checkpoint produced by
+`--qad 1` is a row-scale-polish artifact, not the accepted production result.
 
 Verify an existing source view and output without encoding:
 
@@ -224,29 +240,35 @@ M5U volume state at recipe time (2026-12-16): `/System/Volumes/Data` has
   directory is removed; rerun after freeing memory. Streaming/tensor-level
   checkpointing is an architecture follow-up, not part of this recipe.
 
-## QAD and the `qad-model` limitation for DSV4
+## QAD: exact Zig port is mandatory
 
-QAD is on for this production recipe via `--qad 1` in `quantize-model`. That
-runs the closed-form row-scale QAD polish (`qadRefineRowScalesForCodec` /
-`qadRefineRowScalesPlan`, with Metal acceleration where available) after
-encoding each quantized matrix; `qad=0` is rejected by the production policy
-unless `--allow-nonproduction` is passed, and this recipe does not pass it.
-The output config records `qad: true`.
+`quantize-model --qad 1` is **not** the production QAD implementation. It runs
+only the closed-form row-scale polish (`qadRefineRowScalesForCodec`). That is a
+useful PTQ finalizer, but it is not the layer-wise QAD implementation we shipped
+in Python and it is not accepted as production QAD for this recipe.
 
-The separate `hi2-zig qad-model <checkpoint_dir> <calibration_corpus> <out_dir>`
-CLI is **not usable for DeepSeek-V4.1 yet**:
+Production is two stages:
 
-- `pipeline.runQadModel` loads `qad_lfm3_model` (LFM3 config, LFM3 tokenizer,
-  LFM3 conv/dense layer projections and `LayerCountMismatch` checks) and requires
-  an LFM3 calibration corpus/minimum token count. Handing it a DSV4.1 checkpoint
-  fails in the LFM3 loader/layer-count validation before any QAD step runs.
-- The in-tree `qad_dsv41_*` model/layer modules are still partial: they do not
-  yet provide a complete DSV4.1 teacher forward for the 40-layer, 384-expert MoE
-  body with sparse MLA, compressor/indexer, mHC residuals, YaRN, embeddings/head,
-  vision/aligner, and Engram, and are not wired into the `qad-model` CLI. Full
-  teacher-student QAD also has no M5U Metal path; the production route is
-  CPU/CUDA-oriented.
+1. **PTQ encode** with `--qad 0 --allow-nonproduction` (the production policy
+   requires the explicit escape because QAD is applied later).
+2. **Layer-wise QAD** with `hi2-zig qad-dsv41`, which ports the Python reference
+   in `hi2-v6/hi2/streaming_v6.py` (QAD block around lines 2865-3303) through
+   `qad_dsv41_run.zig`, `qad_dsv41_layer.zig`, `qad_layerwise.zig`, and
+   `qad_v6.zig`.
 
-Therefore DSV4.1 production uses `quantize-model --qad 1` only. Do not invoke
-`qad-model` on DSV4.1 until the DSV4 QAD runner, calibration pipeline, and
-Metal backend are completed and wired into the CLI.
+The release defaults are quality-first: **200 steps/layer**, `batch=4`,
+`val=8`, `seq_len=2048`, `lr_cb=1e-2`, RFS-Act `rfs_a=0.06`, and
+`default_qad_lr_v6(target_bpw)` (5e-4 at 2.75). `200` is the quality choice over
+the streaming reference default of 64; both are the same arithmetic loop.
+
+The existing `hi2-zig qad-model` is LFM3-only. `qad-dsv41` is the DeepSeek-V4.1
+entry point and uses the DeepSeek model/layer bridge. It requires:
+
+- the PTQ HI2 v6 checkpoint directory,
+- a real calibration corpus (MoE floor 524,288 tokens; the M5U corpus is
+  `~/models/dsv41-calib/corpus.txt`),
+- enough disk for the PTQ checkpoint and the QAD output.
+
+No final checkpoint is accepted from `quantize-model --qad 1`. The layer-wise
+runner writes a `--report` JSON; `qad-dsv41` does not emit
+`hi2v6_qad_manifest.json` yet, so do not claim that file.

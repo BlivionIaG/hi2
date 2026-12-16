@@ -8,6 +8,39 @@ per-tensor `hi2v4_cb{2,3,4}` codebooks, and optional `col_scale` factors while
 keeping the wire format compatible with the `quant_method: "hi2"` loader in
 `vllm-rdna` (`PR #240`, `PR #242`).
 
+## v6.2/v6.3 QAD in the Zig quantizer (authoritative)
+
+For the `hi2-zig` production path, the QAD reference is the Python
+layer-wise implementation in `hi2-v6/hi2/streaming_v6.py` (QAD block around
+lines 2865-3303), not the QAD text below, which documents the legacy v4.1
+trainer.
+
+| Item | Value |
+| --- | --- |
+| Production command | `hi2-zig qad-dsv41 <ptq_ckpt> <corpus> <out>` |
+| Default steps | **200** (quality choice over the Python streaming default 64) |
+| Batch / held-out | `4` / `8` sequences |
+| Window | `2048` tokens |
+| LR | `default_qad_lr_v6` = `5e-4` at 2.75 bpw; `lr_cb=1e-2` |
+| Surrogate | RFS-Act, `rfs_a=0.06` |
+| Calibration floor | `524,288` MoE / `262,144` dense tokens |
+| Output | checkpoint + `qad.json` report (no `hi2v6_qad_manifest.json` yet) |
+
+`quantize-model --qad 1` is **not** this implementation. It is only the
+closed-form `qadRefineRowScalesForCodec` row-scale polish. A checkpoint built
+with it is a PTQ artifact for QAD input or a smoke test, never the accepted
+production result.
+
+The exact port lives in:
+
+- `zig/src/quantizer/port/qad_v6.zig` - quantized-linear/expert forward and
+  backward, RFS-Act, row-scale and cb3 gradients.
+- `zig/src/quantizer/port/qad_layerwise.zig` - validation split, micro-batches,
+  AdamW/cosine schedule, clipping, rollback, accept/reject.
+- `zig/src/quantizer/port/qad_dsv41_layer.zig` / `qad_dsv41_model.zig` -
+  DeepSeek-V4.1 layer and checkpoint bridge.
+- `zig/src/quantizer/port/qad_dsv41_run.zig` - `qad-dsv41` orchestration.
+
 ## Quick start
 
 QAD is **on by default** whenever calibration text is given (`--calib`):

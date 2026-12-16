@@ -18,9 +18,9 @@ const ds_model = @import("qad_dsv41_model.zig");
 
 pub const usage =
     \\usage: hi2-zig qad-dsv41 <hi2v6_checkpoint_dir> <calibration_corpus> <out_dir> [options]
-    \\  --steps N          layerwise QAD optimizer steps (default: 4)
-    \\  --seq-len N        calibration window length (default: 512)
-    \\  --eval-seqs N      held-out eval windows (default: 1)
+    \\  --steps N          layerwise QAD optimizer steps (default: 200)
+    \\  --seq-len N        calibration window length (default: 2048)
+    \\  --eval-seqs N      held-out eval windows (default: 8)
     \\  --target-bpw F     target bpw for v6 code plan / LR selection (default: 2.75)
     \\  --seed N           deterministic seed offset (default: 0)
     \\  --lr-scale F       explicit row-scale LR override
@@ -34,9 +34,9 @@ pub const Options = struct {
     checkpoint_dir: []const u8,
     calibration_corpus: []const u8,
     out_dir: []const u8,
-    steps: usize = 4,
-    seq_len: usize = 512,
-    eval_seqs: usize = 1,
+    steps: usize = 200,
+    seq_len: usize = 2048,
+    eval_seqs: usize = 8,
     target_bpw: f64 = 2.75,
     seed: u64 = 0,
     lr_scale: ?f64 = null,
@@ -573,9 +573,9 @@ test "qad-dsv41 parses options and partitions tokenizer windows" {
     try std.testing.expectEqualStrings("ckpt", d.checkpoint_dir);
     try std.testing.expectEqualStrings("corpus.txt", d.calibration_corpus);
     try std.testing.expectEqualStrings("out", d.out_dir);
-    try std.testing.expectEqual(@as(usize, 4), d.steps);
-    try std.testing.expectEqual(@as(usize, 512), d.seq_len);
-    try std.testing.expectEqual(@as(usize, 1), d.eval_seqs);
+    try std.testing.expectEqual(@as(usize, 200), d.steps);
+    try std.testing.expectEqual(@as(usize, 2048), d.seq_len);
+    try std.testing.expectEqual(@as(usize, 8), d.eval_seqs);
     try std.testing.expectApproxEqAbs(@as(f64, 2.75), d.target_bpw, 1e-12);
     try std.testing.expectEqual(@as(u64, 0), d.seed);
     try std.testing.expect(d.lr_scale == null);

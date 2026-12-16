@@ -2,11 +2,15 @@
 
 Parallel production recipe for quantizing the body-only
 DeepSeek-V4.1-Flash-1214 checkpoint to HI2 v6.2 at **2.75 bpw** on M5U Metal.
-It runs the same encode configuration as `run_2p75_m5u.sh`
-(`--format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 --eight-bit-roles
---exclude-tensors '^mtp\.'`), split across `N` independent `quantize-model`
-processes (default `N = 4`), then move-merges the group outputs into one
-verified checkpoint without copying the ~198 GB payload.
+It runs the same **PTQ** configuration as the first stage of
+`run_2p75_m5u.sh` (`--format v6.2 --target-bpw 2.75 --qad 0
+--allow-nonproduction --blk-k 0 --eight-bit-roles --exclude-tensors '^mtp\.'`),
+split across `N` independent `quantize-model` processes (default `N = 4`), then
+move-merges the group outputs into one verified checkpoint without copying the
+~198 GB payload. The merged checkpoint is then refined by the exact layer-wise
+ `qad-dsv41` runner; `--qad 1` row-scale polish is not accepted as production.
+ The merge verifier in this doc checks the PTQ stage (`qad=false`); the QAD
+ stage is checked by its own `--report` JSON.
 
 ## Files
 
@@ -109,7 +113,7 @@ HI2_METAL_PREPROCESS_MSL=../../kernels/metal/quant/preprocess_rows.metal \
 ./zig-out/bin/hi2-zig quantize-model \
   <work>/split/group-000 <work>/split/group-000/config.json \
   <work>/encode/group-000 <work>/encode/group-000/config.json \
-  --format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 \
+  --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
   --eight-bit-roles --shard-bytes 8589934592 --exclude-tensors '^mtp\.'
 ```
 
@@ -151,7 +155,7 @@ All work lives next to `--output` on the same filesystem:
    (`vision_config` etc.) and aggregating the worker quantization configs:
    - `quant_method = "hi2"`, `format_version = "6.2"`,
      `low_code = "u24_tri_f1_k2p75_d4"`, `high_code = "plain8"`,
-     `high_frac = 0.0`, `target_bpw = 2.75`, `qad = true`,
+     `high_frac = 0.0`, `target_bpw = 2.75`, `qad = false` (PTQ),
      `exclude_tensors = "^mtp\\."`, `blk_k` absent/0,
    - `quantized_tensors`, `weights`, `output_bytes_written`,
      `source_*_bytes_read`, `skipped_tensors/bytes/shards` summed across
@@ -174,8 +178,9 @@ automatically by `merge`) checks:
 
 - Body source validity: no Engram/ngram tensors or shards 47/48, no
   duplicate/missing tensors, shard/index exact match, valid config/tokenizer.
-- Output config: rate fields (`low_code`, `high_code=plain8`,
-  `high_frac=0.0`, `target_bpw=2.75`), `qad=true`, `blk_k=0`/absent,
+ - Output config: rate fields (`low_code`, `high_code=plain8`,
+   `high_frac=0.0`, `target_bpw=2.75`), `qad=false` for this PTQ stage,
+   `blk_k=0`/absent,
   `exclude_tensors="^mtp\\."`, exact `quantized_tensors`/`weights`,
   `actual_encoded_bpw`, `encoded_high_fraction`, `output_bytes_written`,
   aggregated skipped stats, preserved top-level source config fields
@@ -302,8 +307,8 @@ PYTHONDONTWRITEBYTECODE=1 "$ROOT/tools/dsv41/run_parallel_2p75_m5u.sh" \
   --quantizer "$ROOT/zig/tools/quantizer/zig-out/bin/hi2-zig" \
   --workers 2 --shard-bytes 20000
 # exit status: 0
-# verified: shards=3 quantized_tensors=3 raw_tensors=2 entries=11 payload=26886 bytes;
-# target=2.75 experts=cid5 attn/shared=cid23 plain8 qad=on
+ # verified: shards=3 quantized_tensors=3 raw_tensors=2 entries=11 payload=26886 bytes;
+ # target=2.75 experts=cid5 attn/shared=cid23 plain8 qad=off (PTQ)
 PYTHONDONTWRITEBYTECODE=1 "$ROOT/tools/dsv41/run_parallel_2p75_m5u.sh" \
   --body-source "$T/body" --output "$T/out" \
   --quantizer "$ROOT/zig/tools/quantizer/zig-out/bin/hi2-zig" --workers 2 --verify-only

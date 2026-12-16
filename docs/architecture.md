@@ -4,6 +4,43 @@
 layers) into a compact HI2 checkpoint (`quant_method: "hi2"`). The default CLI path
 emits **HI2 v4.1** (`hi2v4_*`); `--format-version 5.0` emits the current **HI2 v5.0**
 (`hi2v5_*`) format, and `--format-version 6.0` emits **HI2 v6.0** (`hi2v6_*`).
+## Zig production architecture (HI2 v6.2/v6.3, `hi2-zig`)
+
+The Rust/Python quantizer reference below is the source of truth for the
+format. The `hi2-zig` path is the zero-ROCm production quantizer and must match
+it exactly, especially QAD:
+
+```mermaid
+flowchart LR
+    S["HF/MXFP4 source<br/>body-only view"] --> P["PTQ encode<br/>quantize-model --qad 0"]
+    P --> C["HI2 v6.2 checkpoint<br/>expert 2.75, attn/shared plain8"]
+    C --> Q["Layer-wise QAD<br/>qad-dsv41 (exact Python port)"]
+    K["Calibration corpus<br/>>=524,288 MoE tokens"] --> Q
+    Q --> R["QAD output + qad.json report"]
+    R --> V["Verifier: tensor coverage,<br/>cid5/cid23, qad=true"]
+```
+
+| Zig module | Python reference | Role |
+| --- | --- | --- |
+| `zig/src/quantizer/port/qad_v6.zig` | `hi2/qad_v6.py` | Quantized linear/experts forward-backward, RFS-Act, row-scale and cb3 gradients. |
+| `zig/src/quantizer/port/qad_layerwise.zig` | `hi2/streaming_v6.py` QAD block | Validation split, micro-batches, AdamW, cosine LR, clipping, rollback, accept/reject. |
+| `zig/src/quantizer/port/qad_dsv41_layer.zig` | `hi2/streaming_v6.py` + DSV4 model | DSV4.1 layer bridge: sparse MLA, compressor/indexer, mHC seams, shared/routed experts. |
+| `zig/src/quantizer/port/qad_dsv41_model.zig` | `hi2/model_loader.py` / DSV4 export | Checkpoint load/capture/export and teacher snapshots. |
+| `zig/src/quantizer/port/qad_dsv41_run.zig` | `hi2/pipeline.py` / `streaming_v6.py` CLI | `qad-dsv41` orchestration, tokenized windows, layer loop, report. |
+| `zig/src/quantizer/hi2_v62.zig` | `hi2/format_v6.py` | Codec words, dequant, row-scale storage. |
+
+**Production QAD contract**
+
+- `qad-dsv41` defaults: **200 steps/layer** (quality choice over the Python
+  streaming default 64), `batch=4`, `val=8`, `seq_len=2048`, `lr_cb=1e-2`,
+  RFS-Act `rfs_a=0.06`, `default_qad_lr_v6(target_bpw)`.
+- `quantize-model --qad 1` is **only** `qadRefineRowScalesForCodec`, a
+  closed-form row-scale polish. It is a PTQ finalizer, not layer-wise QAD.
+- Production order: PTQ (`--qad 0 --allow-nonproduction`) then `qad-dsv41`.
+- A QAD result requires a report and the output manifest; no final checkpoint
+  is accepted from `--qad 1`.
+- Calibration floor: 524,288 MoE tokens; dense floor 262,144.
+
 The v4.1 stages below also describe the shared pipeline:
 
 1. **Collect & Transform** (`transform.py`, `hessian.py`, `encode_v4.py`): apply

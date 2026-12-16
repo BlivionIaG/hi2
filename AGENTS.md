@@ -1,0 +1,64 @@
+# Agent Instructions — hi2 Zig quantizer
+
+Operational rules for `hi2-zig-migration`. These override convenience paths in
+older notes.
+
+## Production invariants
+
+1. **Exact QAD port, not a lookalike.** The production QAD reference is the
+   Python layer-wise implementation in `../hi2-v6/hi2/streaming_v6.py` (QAD
+   block around lines 2865-3303), surfaced through
+   `zig/src/quantizer/port/qad_dsv41_run.zig`.
+   - `quantize-model --qad 1` is only
+     `qadRefineRowScalesForCodec`, a closed-form row-scale polish. It is a PTQ
+     finalizer and a smoke-test path, **never** an accepted production QAD.
+   - Production order is PTQ first (`--qad 0 --allow-nonproduction`), then
+     `hi2-zig qad-dsv41` on the PTQ checkpoint.
+   - A QAD receipt must include the layer-wise `--report` JSON. A
+     `hi2v6_qad_manifest.json` is not emitted by `qad-dsv41` yet; do not claim
+     one. `qad: true` in a `quantize-model` config is not sufficient evidence.
+2. **Quality-first defaults.** `qad-dsv41` uses 200 steps/layer (quality choice
+   over the Python streaming default 64), batch 4, held-out 8, window 2048,
+   `lr_cb=1e-2`, RFS-Act `rfs_a=0.06`, and
+   `default_qad_lr_v6(target_bpw)` (5e-4 at 2.75). Do not lower these to make a
+   run finish without an explicit user decision and a recorded quality delta.
+3. **Calibration floor.** MoE QAD requires >=524,288 tokens; dense >=262,144.
+   `--allow-short-calib` is a research escape, not production.
+4. **Rate plan.** For DeepSeek-V4.1-Flash-1214 2.75 body:
+   - routed experts: cid 5 (`u24_tri_f1_k2p75_d4`), 2.75 bpw;
+   - attention/MLA/indexer/compressor/shared expert: plain8 cid 23;
+   - embed/head/router/norms/hc/vision/aligner: BF16 raw;
+   - Engram deferred; MTP excluded unless explicitly requested.
+5. **No fabricated production claim.** A run is qualified only after the
+   verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
+   runner, and the report. Partial worker logs are not a receipt.
+
+## Toolchain
+
+- Local source of truth: this tree.
+- Apple M5U: `ssh kletorch@192.168.1.51`; Zig at
+  `/Users/kletorch/Apps/zig-aarch64-macos-0.17.1/zig`;
+  build `zig/tools/quantizer`, binary `zig-out/bin/hi2-zig`.
+- `par1-cs25` (`192.168.1.84`, key `~/.ssh/id_ed25519_ansible`) is the
+  gfx1030 qualification host; never `192.168.1.176`.
+- Never store run logs in `/tmp` on the remote; use `~/w4a8_runs/…`.
+- Never run `pkill -f` with a pattern that is present in your own SSH command.
+
+## Verification
+
+```bash
+cd zig/tools/quantizer
+zig build
+zig build test --summary all
+./zig-out/bin/hi2-zig qad-dsv41 --help
+```
+
+For documentation changes, update all of:
+
+- `docs/architecture.md` (module and data flow),
+- `docs/qad.md` (authoritative QAD behavior),
+- `docs/dsv41-2p75-production.md` and `docs/dsv41-2p75-parallel.md`
+  (operational recipe),
+- this file when rules or hardware change.
+
+Do not edit `../hi2-v6` Python reference code to make parity tests pass.

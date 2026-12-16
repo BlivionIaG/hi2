@@ -55,6 +55,11 @@ hi2 eval MODEL OUT --text heldout.txt
   `131,072` MoE. `--no-qad`, `--allow-short-calib` and data-free rounding are
   smoke-test modes, not production quality.
 - Keep `OUT`, `OUT.work` and the cache directory to resume or invalidate runs.
+- **Production QAD is the layer-wise `hi2-zig qad-dsv41` pass**, ported from
+  `hi2/streaming_v6.py` with quality-first 200 steps/layer, batch 4, held-out 8,
+  window 2048, RFS-Act 0.06, and `lr_cb=1e-2`. `quantize-model --qad 1` is only
+  a closed-form row-scale polish and is not an accepted production result.
+  PTQ first (`--qad 0 --allow-nonproduction`), then `qad-dsv41`.
 - Structural validation and dense evaluation do not qualify a native runtime.
   Qualify the served checkpoint separately.
 
@@ -84,6 +89,9 @@ The full document index is [docs/README.md](docs/README.md).
 
 ## Status
 
+- **v6.2/v6.3:** `hi2-zig` PTQ (`--format v6.2`) plus the exact layer-wise
+  `qad-dsv41` port. `--qad 1` inside `quantize-model` is a PTQ finalizer, not
+  production QAD.
 - **v6.1 (default):** quantizer (`--format-version 6.1`, default) with `blk_k=128`
   block scales, MoE sensitivity controls, lazy HF shard streaming, and atomic resume.
   Existing `v6.0` checkpoints (`Qwen4-35B-A3B-HI2-v6-4bpw`, `vllm-rdna` `#270`)
