@@ -45,9 +45,11 @@ older notes.
    `--qad 0` is only the PTQ stage before that pass. QAD calibration must be
    real tokenized text, never generated tokens or synthetic activations;
    the DSV4.1 corpus is `~/models/dsv41-calib/corpus-curated-real.txt`
-   (36.2 MB, 627,463 lines; real local text/source plus the original real
-   corpus, above the 524,288-token MoE floor). The provenance manifest is
-   `corpus-curated-real.manifest.txt`; do not substitute generated text.
+   (67.2 MB, 1,780,704 lines; real local text/source, Tatoeba, real chat and
+   tool traces, Wikipedia long-form, and public science/security feeds, above
+   the 524,288-token MoE floor). The provenance manifest is
+   `~/models/dsv41-calib/categories/manifest.json`; do not substitute generated
+   text.
 7. **No fabricated production claim.** A run is qualified only after the
    verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
    runner, and the report. Partial worker logs are not a receipt.
