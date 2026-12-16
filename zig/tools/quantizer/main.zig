@@ -2896,6 +2896,23 @@ fn sourceFieldToF32(
     return out;
 }
 
+fn isEightBitRole(name: []const u8) bool {
+    // Non-expert linear work stays at plain8: attention/MLA/indexer/compressor
+    // and the always-active shared expert. Static tensors are already skipped.
+    const needles = [_][]const u8{
+        ".attn.",       ".attention.",  "self_attn",
+        "q_lora",       "kv_lora",      "q_proj",
+        "k_proj",       "v_proj",       "o_proj",
+        "kv_b_proj",    "q_a_proj",     "q_b_proj",
+        "compressor",   "indexer",      "mla",
+        "shared_expert", ".shared",
+    };
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, name, needle) != null) return true;
+    }
+    return false;
+}
+
 fn cliMXSkipName(name: []const u8) bool {
     return std.mem.indexOf(u8, name, "embed_tokens") != null or
         std.mem.indexOf(u8, name, "lm_head") != null or
@@ -3071,6 +3088,7 @@ const QuantModelBuildCtx = struct {
     low_cid: u8,
     high_cid: u8,
     high_frac: f64,
+    eight_cid: ?u8 = null,
     codec_ctx: q.CodecContext,
     blk_k: u32,
     do_qad: bool,
@@ -3092,7 +3110,9 @@ const QuantModelBuildCtx = struct {
 
     fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
         const n_rt = rows / 16;
-        const mixed_plan = self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
+        const role_cid: ?u8 = if (isEightBitRole(name)) self.eight_cid else null;
+        const mixed_plan = role_cid == null and
+            self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
         var strip_ids_owned: ?[]u8 = null;
         defer if (strip_ids_owned) |s| self.alloc.free(s);
         var strip_ids: []const u8 = &[_]u8{};
@@ -3128,7 +3148,7 @@ const QuantModelBuildCtx = struct {
             }
             if (uniform) single_cid = ids[0];
         } else {
-            single_cid = if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
+            single_cid = role_cid orelse if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
         }
 
         var enc_owned = true;
@@ -3355,7 +3375,11 @@ fn quantizeModelV62(
 ) !void {
     const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
     const low_id: u8 = if (opts.codec_plan) |p| p.low_id else opts.codec_id;
-    const high_id: u8 = if (opts.codec_plan) |p| p.high_id else opts.codec_id;
+    // Plain8 is a separate per-tensor lane for attention/MLA/compressor/shared.
+    // Keeping it as the high batch lets the Metal/preprocess batcher resolve it
+    // without changing the expert low/high plan or its high fraction.
+    const eight_spec = try profiles.codecByName("plain8");
+    const high_id: u8 = eight_spec.code_id;
     const high_frac: f64 = if (opts.codec_plan) |p| p.high_frac else 0.0;
     if (!std.math.isFinite(high_frac) or high_frac < 0.0 or high_frac > 1.0)
         return error.InvalidCodecPlan;
@@ -3420,6 +3444,7 @@ fn quantizeModelV62(
         .low_cid = low_id,
         .high_cid = high_id,
         .high_frac = high_frac,
+        .eight_cid = eight_spec.code_id,
         .codec_ctx = batches.codecContext(low_id, high_id),
         .blk_k = blk_k,
         .do_qad = do_qad,
