@@ -7,7 +7,7 @@
 # shard header tensor set exactly).  Each group directory symlinks all original
 # shards plus config/tokenizer files and carries its own filtered index.  N
 # quantize-model processes run concurrently with the production flags
-# (--format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 --eight-bit-roles
+# (--format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 --eight-bit-roles
 # --exclude-tensors '^mtp\.') into group staging directories.
 #
 # Merge moves each group's output safetensors into the final staging directory
@@ -48,7 +48,7 @@ Usage: tools/dsv41/run_parallel_2p75_m5u.sh [options]
 
 Split the body-only source by shard groups and run N concurrent HI2 v6.2
 2.75 bpw quantize-model workers on M5U Metal, then move-merge and verify:
-  routed experts: 2.75 bpw (u24_tri_f1_k2p75_d4, codec id 5), QAD on
+  routed experts: 2.75 bpw (u24_tri_f1_k2p75_d4, codec id 5), PTQ stage (QAD via qad-dsv41)
   attention/MLA/indexer/compressor + shared expert: plain8 (codec id 23)
   BF16 static tensors + vision/aligner: retained raw
   Engram: deferred (must be absent from the body source view)
@@ -462,7 +462,7 @@ while [ "$i" -lt "$WORKERS" ]; do
     "$QUANTIZER" quantize-model \
       "$group_dir" "$group_dir/config.json" \
       "$out_dir" "$out_dir/config.json" \
-      --format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 \
+      --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
       --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\.'
   ) >"$log" 2>&1 &
   PIDS[$i]=$!

@@ -131,8 +131,8 @@ def _check_worker_qcfg(qcfg, group, label):
     target_bpw = _as_float(qcfg.get("target_bpw"), "%s target_bpw" % (label,))
     if abs(target_bpw - EXPECTED_TARGET_BPW) > 1e-9:
         fail("%s target_bpw=%r, expected %.2f" % (label, target_bpw, EXPECTED_TARGET_BPW))
-    if qcfg.get("qad") is not True:
-        fail("%s quantization_config.qad must be true" % (label,))
+    if not isinstance(qcfg.get("qad"), bool):
+        fail("%s quantization_config.qad must be boolean" % (label,))
     if "blk_k" in qcfg and qcfg.get("blk_k") not in (None, 0):
         fail("%s blk_k=%r, expected 0" % (label, qcfg.get("blk_k")))
     if qcfg.get("exclude_tensors") != EXPECTED_EXCLUDE:
@@ -297,8 +297,8 @@ def verify_output(output_arg, body_source_arg):
     if qcfg.get("format_version") != EXPECTED_FORMAT_VERSION:
         fail("output format_version=%r, expected %r"
              % (qcfg.get("format_version"), EXPECTED_FORMAT_VERSION))
-    if qcfg.get("qad") is not True:
-        fail("output quantization_config.qad must be true")
+    if qcfg.get("qad") is not False:
+        fail("PTQ output quantization_config.qad must be false")
     if qcfg.get("low_code") != EXPECTED_LOW_CODE:
         fail("output low_code=%r, expected %r"
              % (qcfg.get("low_code"), EXPECTED_LOW_CODE))
@@ -526,7 +526,7 @@ def _print_verified(summary):
     print(
         "verified: shards=%d quantized_tensors=%d raw_tensors=%d entries=%d "
         "payload=%d bytes (%.3f GB); target=2.75 experts=cid5 attn/shared=cid23 "
-        "plain8 qad=on"
+        "plain8 qad=off (PTQ)"
         % (
             summary["shards"],
             summary["quantized_tensors"],
@@ -579,7 +579,7 @@ def _merged_quant_config(worker_infos, source_inspect, classification):
     qcfg["quantized_tensors"] = total_q
     qcfg["tensor_count"] = total_q
     qcfg["weights"] = total_weights
-    qcfg["qad"] = True
+    qcfg["qad"] = False
     qcfg.pop("blk_k", None)
     qcfg["exclude_tensors"] = EXPECTED_EXCLUDE
     if "text_only" in qcfg:

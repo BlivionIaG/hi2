@@ -44,7 +44,7 @@ usage() {
 Usage: tools/dsv41/run_2p75_m5u.sh [options]
 
 Build/verify the body-only source view and run HI2 v6.2 quantization:
-  routed experts: 2.75 bpw (u24_tri_f1_k2p75_d4, codec id 5), QAD on
+  routed experts: 2.75 bpw (u24_tri_f1_k2p75_d4, codec id 5), PTQ stage (QAD via qad-dsv41)
   attention/MLA/indexer/compressor + shared expert: plain8 (codec id 23)
   BF16 static tensors + vision/aligner: retained raw
   Engram: deferred (dropped with shards 47/48)
@@ -250,7 +250,8 @@ fi
 
 # Inline estimator/verifier. It mirrors cliMXSkipName / isEightBitRole in
 # zig/tools/quantizer/main.zig and the safetensors fields produced by
-# quantize-model at --target-bpw 2.75 --qad 1 --blk-k 0.
+# quantize-model at --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0.
+# This script is the PTQ stage; run qad-dsv41 on the result for production QAD.
 python_model() {
   local mode="$1"
   local target="$2"
@@ -523,8 +524,8 @@ if not isinstance(qcfg, dict):
     fail("output config.json has no quantization_config")
 if qcfg.get("quant_method") != "hi2":
     fail("output quant_method=%r, expected 'hi2'" % (qcfg.get("quant_method"),))
-if qcfg.get("qad") is not True:
-    fail("output quantization_config.qad must be true")
+if qcfg.get("qad") is not False:
+    fail("PTQ output quantization_config.qad must be false")
 if qcfg.get("low_code") != "u24_tri_f1_k2p75_d4":
     fail("output low_code=%r, expected u24_tri_f1_k2p75_d4" % (qcfg.get("low_code"),))
 if qcfg.get("high_code") != "plain8":
@@ -668,7 +669,7 @@ if set(out_meta) != expected_names:
     fail("output tensor set mismatch (missing=%s extra=%s)"
          % (", ".join(missing[:3]) or "-", ", ".join(extra[:3]) or "-"))
 
-print("verified: shards=%d quantized_tensors=%d raw_tensors=%d entries=%d payload=%d bytes (%.3f GB); target=2.75 experts=cid5 attn/shared=cid23 plain8 qad=on"
+print("verified: shards=%d quantized_tensors=%d raw_tensors=%d entries=%d payload=%d bytes (%.3f GB); target=2.75 experts=cid5 attn/shared=cid23 plain8 qad=off (PTQ)"
       % (len(out_shards), len(quantized), len(raw_expected), len(out_meta),
          expected_payload, expected_payload / 1e9))
 PY
@@ -784,7 +785,7 @@ export HI2_METAL=1
 export HI2_METAL_MSL="$MSL_275"
 export HI2_METAL_PREPROCESS_MSL="$MSL_PREPROCESS"
 
-echo "encode: starting quantize-model (--target-bpw 2.75 --qad 1, qad-model is LFM3-only and not invoked)"
+echo "encode: starting PTQ quantize-model (--target-bpw 2.75 --qad 0; run qad-dsv41 afterwards)"
 STAGING_ACTIVE=1
 (
   cd "$REPO_ROOT/zig/tools/quantizer"
@@ -792,13 +793,13 @@ STAGING_ACTIVE=1
     "$QUANTIZER" quantize-model \
       "$BODY_SOURCE" "$BODY_SOURCE/config.json" \
       "$STAGING" "$STAGING/config.json" \
-      --format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 \
+      --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
       --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\.'
   else
     "$QUANTIZER" quantize-model \
       "$BODY_SOURCE" "$BODY_SOURCE/config.json" \
       "$STAGING" "$STAGING/config.json" \
-      --format v6.2 --target-bpw 2.75 --qad 1 --blk-k 0 \
+      --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
       --eight-bit-roles --shard-bytes "$SHARD_BYTES"
   fi
 ) || die "quantize-model failed; staging is removed by trap"
