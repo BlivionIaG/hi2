@@ -196,10 +196,66 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../../src/quantizer/port/qad_v6.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+    if (kfd_hal) |kh| port_qad_v6.addImport("kfd_aql", kh);
     port_qad_v6.addImport("hi2_v6", v6);
     port_qad_v6.addImport("kir_compute", kir_compute);
     port_qad_v6.addImport("safetensors_write", sfw);
+    port_qad_v6.addImport("safetensors_shards", sf_shards);
+    if (is_macos) {
+        port_qad_v6.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_v6.linkFramework("Metal", .{ .needed = true });
+        port_qad_v6.linkFramework("Foundation", .{ .needed = true });
+        port_qad_v6.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_v6.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_dsv41_tensor_map = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_tensor_map.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_dsv41_config = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_config.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_dsv41_layer = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_layer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_dsv41_layer.addImport("kfd_aql", kh);
+    port_qad_dsv41_layer.addImport("hi2_v6", v6);
+    port_qad_dsv41_layer.addImport("kir_compute", kir_compute);
+    port_qad_dsv41_layer.addImport("safetensors_write", sfw);
+    port_qad_dsv41_layer.addImport("safetensors_shards", sf_shards);
+    const port_qad_dsv41_ops = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_ops.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_dsv41_model = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_model.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_dsv41_model.addImport("kfd_aql", kh);
+    port_qad_dsv41_model.addImport("hi2_v6", v6);
+    port_qad_dsv41_model.addImport("kir_compute", kir_compute);
+    port_qad_dsv41_model.addImport("safetensors_write", sfw);
+    port_qad_dsv41_model.addImport("safetensors_shards", sf_shards);
+    const port_qad_layerwise = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_layerwise.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const port_calib = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/calib.zig"),
         .target = target,
@@ -223,6 +279,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const port_mx_source_decode = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    const port_dsv_source = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/dsv_source.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    port_dsv_source.addImport("mx_source_decode", port_mx_source_decode);
     const port_pipeline = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/pipeline.zig"),
         .target = target,
@@ -234,6 +303,8 @@ pub fn build(b: *std.Build) void {
     port_pipeline.addImport("safetensors_write", sfw);
     port_pipeline.addImport("safetensors_shards", sf_shards);
     port_pipeline.addImport("lfm3_activation_feed", lfm3_feed);
+    port_pipeline.addImport("dsv_source", port_dsv_source);
+    port_pipeline.addImport("mx_source_decode", port_mx_source_decode);
     port_pipeline.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_pipeline.addImport("qad_run", port_qad_run);
     port_pipeline.addImport("qad_eval", port_qad_eval);
@@ -248,6 +319,8 @@ pub fn build(b: *std.Build) void {
     port_service.addImport("safetensors_write", sfw);
     port_service.addImport("safetensors_shards", sf_shards);
     port_service.addImport("lfm3_activation_feed", lfm3_feed);
+    port_service.addImport("dsv_source", port_dsv_source);
+    port_service.addImport("mx_source_decode", port_mx_source_decode);
     port_service.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_service.addImport("qad_run", port_qad_run);
     port_service.addImport("qad_eval", port_qad_eval);
@@ -263,6 +336,8 @@ pub fn build(b: *std.Build) void {
     port_mod.addImport("safetensors_write", sfw);
     port_mod.addImport("safetensors_shards", sf_shards);
     port_mod.addImport("lfm3_activation_feed", lfm3_feed);
+    port_mod.addImport("dsv_source", port_dsv_source);
+    port_mod.addImport("mx_source_decode", port_mx_source_decode);
     port_mod.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_mod.addImport("qad_run", port_qad_run);
     port_mod.addImport("qad_eval", port_qad_eval);
@@ -291,6 +366,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
     root.addImport("kir_compute", kir_compute);
+    root.addImport("kir_plan", kir_plan);
     root.addImport("port_mod", port_mod);
     root.addImport("verify", verify_mod);
     root.addImport("dequant", dequant_mod);
@@ -298,6 +374,8 @@ pub fn build(b: *std.Build) void {
     root.addImport("safetensors_write", sfw);
     root.addImport("safetensors_shards", sf_shards);
     root.addImport("lfm3_activation_feed", lfm3_feed);
+    root.addImport("dsv_source", port_dsv_source);
+    root.addImport("mx_source_decode", port_mx_source_decode);
     root.addImport("build_options", build_options.createModule());
     if (is_macos) {
         root.addCSourceFile(.{
@@ -310,12 +388,20 @@ pub fn build(b: *std.Build) void {
             .flags = &.{ "-fobjc-arc", "-fblocks" },
             .language = .objective_c,
         });
+        root.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
         root.linkFramework("Metal", .{ .needed = true });
         root.linkFramework("Foundation", .{ .needed = true });
         root.linkFramework("QuartzCore", .{ .needed = true });
         root.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
     }
     const exe = b.addExecutable(.{ .name = "hi2-zig", .root_module = root });
+    // hi4_calib_accel.zig resolves the Metal host entry points through
+    // dlsym(dlopen(null)) so they must not be dead-stripped in release builds.
+    exe.link_gc_sections = false;
     b.installArtifact(exe);
 
     // Scripted stdio MCP handshake: spawn the built binary, send
@@ -410,11 +496,26 @@ pub fn build(b: *std.Build) void {
     const shard_tests = b.addTest(.{ .root_module = shard_test_mod });
     const run_shard_tests = b.addRunArtifact(shard_tests);
     test_step.dependOn(&run_shard_tests.step);
+    const sf_shards_tests = b.addTest(.{ .root_module = sf_shards });
+    test_step.dependOn(&b.addRunArtifact(sf_shards_tests).step);
 
     const port_codecs_extra_tests = b.addTest(.{ .root_module = port_codecs_extra });
     test_step.dependOn(&b.addRunArtifact(port_codecs_extra_tests).step);
     const port_qad_v6_tests = b.addTest(.{ .root_module = port_qad_v6 });
+    port_qad_v6_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_v6_tests).step);
+    const port_qad_dsv41_tensor_map_tests = b.addTest(.{ .root_module = port_qad_dsv41_tensor_map });
+    test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_tensor_map_tests).step);
+    const port_qad_dsv41_config_tests = b.addTest(.{ .root_module = port_qad_dsv41_config });
+    test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_config_tests).step);
+    const port_qad_dsv41_layer_tests = b.addTest(.{ .root_module = port_qad_dsv41_layer });
+    test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_layer_tests).step);
+    const port_qad_dsv41_ops_tests = b.addTest(.{ .root_module = port_qad_dsv41_ops });
+    test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_ops_tests).step);
+    const port_qad_dsv41_model_tests = b.addTest(.{ .root_module = port_qad_dsv41_model });
+    test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_model_tests).step);
+    const port_qad_layerwise_tests = b.addTest(.{ .root_module = port_qad_layerwise });
+    test_step.dependOn(&b.addRunArtifact(port_qad_layerwise_tests).step);
     const port_qad_engine_tests = b.addTest(.{ .root_module = port_qad_engine });
     test_step.dependOn(&b.addRunArtifact(port_qad_engine_tests).step);
     const port_qad_lfm3_ops_tests = b.addTest(.{ .root_module = port_qad_lfm3_ops });
@@ -431,6 +532,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(lfm3_feed_tests).step);
     const port_moe_transform_tests = b.addTest(.{ .root_module = port_moe_transform });
     test_step.dependOn(&b.addRunArtifact(port_moe_transform_tests).step);
+    const port_mx_source_decode_tests = b.addTest(.{ .root_module = port_mx_source_decode });
+    test_step.dependOn(&b.addRunArtifact(port_mx_source_decode_tests).step);
+    const port_dsv_source_tests = b.addTest(.{ .root_module = port_dsv_source });
+    test_step.dependOn(&b.addRunArtifact(port_dsv_source_tests).step);
     const port_pipeline_tests = b.addTest(.{ .root_module = port_pipeline });
     test_step.dependOn(&b.addRunArtifact(port_pipeline_tests).step);
     const port_service_tests = b.addTest(.{ .root_module = port_service });

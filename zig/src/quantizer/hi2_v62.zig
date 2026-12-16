@@ -82,8 +82,6 @@ fn sortTop(cands: []Candidate) void {
     std.mem.sort(Candidate, cands, {}, lessCost);
 }
 
-
-
 /// 1D FWHT-128 with the column signs used by HI2 v6.2 (`rot_1d`).
 pub const rot1d = kir_compute.rot1d;
 
@@ -105,15 +103,15 @@ pub const MatrixEncoded = struct {
 /// Host-provided batch encoder for complete matrices of 16x16 target tiles.
 /// `targets` is `[n_tiles, 256]` row-major f32; the callback fills `q`
 /// (`[n_tiles, 256]` i8) and `words` (`[n_tiles, n_words]` u32).
-/// Host batch kernels cover no-fine `u24_tri`, cid 5
-/// (`u24_tri_f1_k2p75_d4`), and generic `u24_ih4s`/`u24_p3sum`; the scalar
-/// path handles every fine-bit f1 `u24_tri` codec in the registry.
+/// Host batch kernels cover every codec in the shared KIR descriptor table:
+/// the full v6.2 fast/quality ladders (1.5-8.0 bpw) plus legacy cids 2, 8, 12.
 fn batchCodecSupported(cid: u8, spec: v6.V6CodeSpec) bool {
-    if (spec.fam == v6.FAM_U24_TRI) {
-        if (spec.f_bits == 0) return true;
-        return cid == 5 and spec.f_bits == 1;
-    }
-    return genericCodecSupported(spec);
+    if (!scalarCodecSupported(spec)) return false;
+    return switch (cid) {
+        // V6_FAST_LADDER + V6_QUALITY_LADDER (1.5-8.0 bpw) plus legacy 2, 8, 12.
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 17, 18, 19, 20, 23, 24, 25, 27, 28, 29 => true,
+        else => false,
+    };
 }
 
 /// Legacy no-fine top-128 path kept for the existing `u24_tri` codecs.
@@ -121,32 +119,65 @@ fn scalarTriCodecSupported(spec: v6.V6CodeSpec) bool {
     return spec.fam == v6.FAM_U24_TRI and spec.f_bits == 0;
 }
 
-/// Generic scalar families: codebook sum (`p3sum`) and two-stream nibble
-/// (`ih4s`) with 0/1/2 fine bits per weight, plus every fine-bit f1
-/// `u24_tri` codec through the same Viterbi evaluator.
+/// Generic scalar families: codebook sum (`p3sum`), four-codebook sum
+/// (`p4sum`), two-stream nibble (`ih4s`), and fine-bit `u24_tri` through the
+/// same top-128 Viterbi evaluator. Fine-bit modes 3 and 4 use the asymmetric
+/// `round + 2^(f_bits-1)` mapping from the v6 wire format.
 fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
-    if (spec.fam == v6.FAM_U24_TRI) return spec.f_bits == 1;
-    if (spec.fam != v6.FAM_U24_IH4S and spec.fam != v6.FAM_U24_P3SUM) return false;
-    return spec.f_bits <= 2;
+    if (spec.fam == v6.FAM_U24_TRI) return spec.f_bits >= 1 and spec.f_bits <= 2;
+    if (spec.fam == v6.FAM_U24_IH4S) return spec.f_bits <= 2;
+    if (spec.fam == v6.FAM_U24_P3SUM or spec.fam == v6.FAM_U24_P4SUM) {
+        return spec.f_bits <= 4;
+    }
+    return false;
+}
+
+fn scalarPlainCodecSupported(spec: v6.V6CodeSpec) bool {
+    return spec.fam == v6.FAM_PLAIN8 and spec.n_words == 64;
 }
 
 fn sigmaCFor(cid: u8) f64 {
     return switch (cid) {
-        0 => 5.196, 1 => 5.196, 2 => 5.196, 3 => 6.557, 4 => 7.937,
-        5 => 6.557, 6 => 6.0, 7 => 7.937, 8 => 5.196, 9 => 6.856,
-        10 => 6.856, 11 => 11.445, 12 => 12.649, 13 => 7.681, 14 => 26.749,
-        15 => 31.169, 16 => 33.399, 17 => 31.169, 18 => 34.864, 19 => 37.901,
-        20 => 35.951, 21 => 39.205, 22 => 17.9, 23 => 73.32, 24 => 28.866,
-        25 => 36.447, 26 => 34.605, 27 => 36.447, 28 => 28.788, 29 => 36.337,
-        30 => 42.149, 31 => 36.309, 32 => 36.66,
+        0 => 5.196,
+        1 => 5.196,
+        2 => 5.196,
+        3 => 6.557,
+        4 => 7.937,
+        5 => 6.557,
+        6 => 6.0,
+        7 => 7.937,
+        8 => 5.196,
+        9 => 6.856,
+        10 => 6.856,
+        11 => 11.445,
+        12 => 12.649,
+        13 => 7.681,
+        14 => 26.749,
+        15 => 31.169,
+        16 => 33.399,
+        17 => 31.169,
+        18 => 34.864,
+        19 => 37.901,
+        20 => 35.951,
+        21 => 39.205,
+        22 => 17.9,
+        23 => 73.32,
+        24 => 28.866,
+        25 => 36.447,
+        26 => 34.605,
+        27 => 36.447,
+        28 => 28.788,
+        29 => 36.337,
+        30 => 42.149,
+        31 => 36.309,
+        32 => 36.66,
         else => 5.196,
     };
 }
 
 fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
-    return scalarTriCodecSupported(spec) or genericCodecSupported(spec);
+    return scalarTriCodecSupported(spec) or genericCodecSupported(spec) or scalarPlainCodecSupported(spec);
 }
-
 
 /// Optional backend hook that transforms raw row-major `data` (`[rows, cols]`)
 /// directly into normalized `[n_tiles, 256]` f32 targets plus per-row scales
@@ -155,6 +186,20 @@ fn scalarCodecSupported(spec: v6.V6CodeSpec) bool {
 pub const PreprocessFn = *const fn (
     ctx: ?*anyopaque,
     data: []const f32,
+    rows: usize,
+    cols: usize,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: []f32,
+    row_scale: []f32,
+    blk_scale: ?[]f16,
+) anyerror!void;
+
+pub const MappedPreprocessFn = *const fn (
+    ctx: ?*anyopaque,
+    data: []const f32,
+    src_rows: usize,
+    row_map: []const u32,
     rows: usize,
     cols: usize,
     sigma_c: f32,
@@ -174,6 +219,7 @@ pub const BatchEncoder = struct {
         words: []u32,
     ) anyerror!void,
     preprocess_fn: ?PreprocessFn = null,
+    preprocess_mapped_fn: ?MappedPreprocessFn = null,
 
     pub fn preprocess(
         self: BatchEncoder,
@@ -206,6 +252,57 @@ pub const BatchEncoder = struct {
         try preprocess_fn(
             self.ctx,
             data,
+            rows,
+            cols,
+            sigma_c,
+            blk_k,
+            targets,
+            row_scale,
+            blk_scale,
+        );
+    }
+
+    pub fn preprocessMapped(
+        self: BatchEncoder,
+        data: []const f32,
+        src_rows: usize,
+        row_map: []const u32,
+        rows: usize,
+        cols: usize,
+        sigma_c: f32,
+        blk_k: u32,
+        targets: []f32,
+        row_scale: []f32,
+        blk_scale: ?[]f16,
+    ) !void {
+        const preprocess_mapped_fn = self.preprocess_mapped_fn orelse
+            return error.PreprocessUnavailable;
+        if (src_rows == 0 or rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+            return error.InvalidPreprocessShape;
+        if (row_map.len != rows) return error.InvalidPreprocessShape;
+        const src_elems = std.math.mul(usize, src_rows, cols) catch
+            return error.InvalidPreprocessShape;
+        const n_elems = std.math.mul(usize, rows, cols) catch
+            return error.InvalidPreprocessShape;
+        if (data.len != src_elems or targets.len != n_elems or row_scale.len != rows)
+            return error.InvalidPreprocessShape;
+        for (row_map) |r| if (r >= src_rows) return error.InvalidPreprocessShape;
+        if (blk_k != 0) {
+            if (blk_k % 128 != 0 or cols % blk_k != 0)
+                return error.InvalidPreprocessBlockSize;
+            const n_blk = cols / blk_k;
+            const n_blk_elems = std.math.mul(usize, rows, n_blk) catch
+                return error.InvalidPreprocessShape;
+            if (blk_scale == null or blk_scale.?.len != n_blk_elems)
+                return error.InvalidPreprocessBlockScale;
+        } else if (blk_scale != null) {
+            return error.InvalidPreprocessBlockScale;
+        }
+        try preprocess_mapped_fn(
+            self.ctx,
+            data,
+            src_rows,
+            row_map,
             rows,
             cols,
             sigma_c,
@@ -383,6 +480,661 @@ pub fn encodeMatrixBlkWith(
         try encoder.encode(cid, batch_targets.?, batch_q.?, codes);
     }
     return .{ .codes = codes, .tile_code_id = ids, .row_scale = scales, .blk_scale = blk_scales, .blk_k = blk_k };
+}
+
+/// Optional async-session hooks used by backends that can enqueue a whole
+/// all-preprocess plan (preprocess low/high + encode low/high) into one
+/// command buffer and wait once in `session_end_fn`.
+pub const SessionBeginFn = *const fn () anyerror!void;
+pub const SessionEndFn = *const fn () anyerror!void;
+pub const SessionAbortFn = *const fn () void;
+
+/// Per-codec batch encoders for a continuous target plan. Low and high may
+/// name the same codec for exact single-tier targets.
+pub const CodecContext = struct {
+    low_cid: u8,
+    high_cid: u8,
+    low_batch: ?BatchEncoder = null,
+    high_batch: ?BatchEncoder = null,
+    session_begin_fn: ?SessionBeginFn = null,
+    session_end_fn: ?SessionEndFn = null,
+    session_abort_fn: ?SessionAbortFn = null,
+
+    pub fn batchFor(self: CodecContext, cid: u8) ?BatchEncoder {
+        if (cid == self.low_cid) return self.low_batch;
+        if (cid == self.high_cid) return self.high_batch;
+        return null;
+    }
+};
+
+/// True when the codec can be encoded by the scalar path.
+pub fn codecSupported(cid: u8) bool {
+    const spec = v6.codeSpec(cid) catch return false;
+    return scalarCodecSupported(spec);
+}
+
+/// True when the HIX2-KIR batch path implements the codec.
+pub fn batchSupportsCodec(cid: u8) bool {
+    const spec = v6.codeSpec(cid) catch return false;
+    return batchCodecSupported(cid, spec);
+}
+
+fn copyGroupScalesBack(
+    strip_cids: []const u8,
+    cid: u8,
+    group_scales: []const f32,
+    group_blk_scales: ?[]const f16,
+    scales: []f32,
+    blk_scales: ?[]f16,
+    n_blk: usize,
+) void {
+    var group_rt: usize = 0;
+    for (strip_cids, 0..) |strip_cid, rt| {
+        if (strip_cid != cid) continue;
+        @memcpy(
+            scales[rt * 16 ..][0..16],
+            group_scales[group_rt * 16 ..][0..16],
+        );
+        if (blk_scales) |dst_bs| {
+            @memcpy(
+                dst_bs[rt * 16 * n_blk ..][0 .. 16 * n_blk],
+                group_blk_scales.?[group_rt * 16 * n_blk ..][0 .. 16 * n_blk],
+            );
+        }
+        group_rt += 1;
+    }
+}
+
+/// Group-order preprocess outputs whose host copy-out completes only when an
+/// async session ends. Kept alive until `session_end_fn` so the backend can
+/// write the group-order scales without touching freed memory.
+const DeferredGroupScales = struct {
+    cid: u8,
+    group_scales: []f32,
+    group_blk_scales: ?[]f16,
+};
+
+fn discardDeferredGroupScales(
+    allocator: std.mem.Allocator,
+    deferred: *?DeferredGroupScales,
+) void {
+    if (deferred.*) |d| {
+        allocator.free(d.group_scales);
+        if (d.group_blk_scales) |b| allocator.free(b);
+        deferred.* = null;
+    }
+}
+
+fn finishDeferredGroupScales(
+    allocator: std.mem.Allocator,
+    deferred: *?DeferredGroupScales,
+    strip_cids: []const u8,
+    scales: []f32,
+    blk_scales: ?[]f16,
+    n_blk: usize,
+) void {
+    if (deferred.*) |d| {
+        copyGroupScalesBack(
+            strip_cids,
+            d.cid,
+            d.group_scales,
+            d.group_blk_scales,
+            scales,
+            blk_scales,
+            n_blk,
+        );
+        allocator.free(d.group_scales);
+        if (d.group_blk_scales) |b| allocator.free(b);
+        deferred.* = null;
+    }
+}
+
+/// Preprocess all strips with `cid` as one contiguous matrix, then copy the
+/// returned row scales (and block scales) back to the original strip rows.
+/// `targets` is consumed in group strip order, matching `encodeMatrixBlkWithPlan`'s
+/// per-codec batch layout.
+///
+/// Environment behavior:
+///   - `HI2_MAPPED=1` (exact token) with a preprocess backend exposing
+///     `preprocess_mapped_fn` uses the row-mapped kernel: source row =
+///     `row_map[row]` in the original `src_rows x cols` matrix, while output
+///     rows stay in group order for `targets`, `row_scale`, and `blk_scale`.
+///     It avoids the host `group_data` copy.
+///   - `HI2_MAPPED=0`, unset, or any other value keeps the copied-group
+///     fallback (one host `group_data` copy, then the unmapped kernel).
+///   - A backend without `preprocess_mapped_fn` always falls back to the
+///     copied-group path. With no batch preprocess backend (CPU
+///     `HI2_METAL=0`), `encodeMatrixBlkWithPlan` uses the scalar CPU path.
+/// The mapped path remains opt-in (default off) until byte parity with
+/// `HI2_MAPPED=0` and the CPU path is proven on target hardware.
+fn preprocessGroupedStrips(
+    allocator: std.mem.Allocator,
+    encoder: BatchEncoder,
+    cid: u8,
+    strip_cids: []const u8,
+    data: []const f32,
+    cols: usize,
+    blk_k: u32,
+    n_blk: usize,
+    targets: []f32,
+    scales: []f32,
+    blk_scales: ?[]f16,
+    defer_copy: bool,
+    deferred: *?DeferredGroupScales,
+) !void {
+    var strip_count: usize = 0;
+    for (strip_cids) |strip_cid| {
+        if (strip_cid == cid) strip_count += 1;
+    }
+    if (strip_count == 0) return;
+
+    const group_rows = strip_count * 16;
+    const strip_elems = 16 * cols;
+    const group_elems = group_rows * cols;
+    if (strip_count == strip_cids.len) {
+        try encoder.preprocess(
+            data,
+            group_rows,
+            cols,
+            @floatCast(sigmaCFor(cid)),
+            blk_k,
+            targets[0..group_elems],
+            scales,
+            blk_scales,
+        );
+        return;
+    }
+
+    const group_scales = try allocator.alloc(f32, group_rows);
+    var group_scales_owned = true;
+    defer if (group_scales_owned) allocator.free(group_scales);
+    const group_blk_scales: ?[]f16 = if (n_blk == 0)
+        null
+    else
+        try allocator.alloc(f16, group_rows * n_blk);
+    var group_blk_owned = group_blk_scales != null;
+    defer if (group_blk_owned) allocator.free(group_blk_scales.?);
+
+    var group_rt: usize = 0;
+    // Default on when the backend supplies a mapped preprocess entry point.
+    // Byte parity: mapped == copied-group == CPU on M4 and M5U, including the
+    // full LFM3-1.7B 2.8 bpw checkpoint. `HI2_MAPPED=0` forces the fallback.
+    const mapped_enabled = if (std.c.getenv("HI2_MAPPED")) |raw|
+        !std.mem.eql(u8, std.mem.span(raw), "0")
+    else
+        true;
+    if (mapped_enabled and encoder.preprocess_mapped_fn != null) {
+        const row_map = try allocator.alloc(u32, group_rows);
+        defer allocator.free(row_map);
+        for (strip_cids, 0..) |strip_cid, rt| {
+            if (strip_cid != cid) continue;
+            for (0..16) |rr| {
+                row_map[group_rt * 16 + rr] = @intCast(rt * 16 + rr);
+            }
+            group_rt += 1;
+        }
+        const src_rows = data.len / cols;
+        try encoder.preprocessMapped(
+            data,
+            src_rows,
+            row_map,
+            group_rows,
+            cols,
+            @floatCast(sigmaCFor(cid)),
+            blk_k,
+            targets[0..group_elems],
+            group_scales,
+            group_blk_scales,
+        );
+    } else {
+        const group_data = try allocator.alloc(f32, group_elems);
+        defer allocator.free(group_data);
+        for (strip_cids, 0..) |strip_cid, rt| {
+            if (strip_cid != cid) continue;
+            @memcpy(
+                group_data[group_rt * strip_elems ..][0..strip_elems],
+                data[rt * strip_elems ..][0..strip_elems],
+            );
+            group_rt += 1;
+        }
+
+        try encoder.preprocess(
+            group_data,
+            group_rows,
+            cols,
+            @floatCast(sigmaCFor(cid)),
+            blk_k,
+            targets[0..group_elems],
+            group_scales,
+            group_blk_scales,
+        );
+    }
+
+    if (defer_copy) {
+        deferred.* = .{
+            .cid = cid,
+            .group_scales = group_scales,
+            .group_blk_scales = group_blk_scales,
+        };
+        group_scales_owned = false;
+        group_blk_owned = false;
+        return;
+    }
+    copyGroupScalesBack(
+        strip_cids,
+        cid,
+        group_scales,
+        group_blk_scales,
+        scales,
+        blk_scales,
+        n_blk,
+    );
+}
+
+fn scatterGroupWords(
+    codes: []u32,
+    strip_off: []const usize,
+    strip_cids: []const u8,
+    cid: u8,
+    n_kt: usize,
+    nw: usize,
+    words: []const u32,
+) void {
+    var tile_cursor: usize = 0;
+    for (strip_cids, 0..) |strip_cid, rt| {
+        if (strip_cid != cid) continue;
+        for (0..n_kt) |kt| {
+            const src = words[(tile_cursor + kt) * nw ..][0..nw];
+            const dst = codes[strip_off[rt] + kt * nw ..][0..nw];
+            @memcpy(dst, src);
+        }
+        tile_cursor += n_kt;
+    }
+}
+
+fn abortPlanSession(ctx: CodecContext) void {
+    if (ctx.session_abort_fn) |abort| {
+        abort();
+    } else if (ctx.session_end_fn) |end| {
+        end() catch {};
+    }
+}
+
+/// Encode a matrix whose row strips may use different codecs. Each entry of
+/// `strip_cids` selects the codec for one 16-row strip. Uniform non-preprocess
+/// strips delegate to `encodeMatrixBlkWith` so single-codec targets keep the
+/// existing path; preprocess-capable plans run one preprocess call per codec.
+/// When `ctx` provides session hooks, the all-preprocess path enqueues both
+/// preprocess calls and both encode calls into one backend session so there is
+/// one commit/wait per tensor instead of four.
+pub fn encodeMatrixBlkWithPlan(
+    allocator: std.mem.Allocator,
+    ctx: CodecContext,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    blk_k: u32,
+    strip_cids: []const u8,
+) !MatrixEncoded {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
+        return error.InvalidMatrixShape;
+    if (data.len != rows * cols) return error.InvalidMatrixData;
+    if (blk_k != 0 and (blk_k % 128 != 0 or cols % blk_k != 0))
+        return error.InvalidBlockSize;
+    const n_rt = rows / 16;
+    if (strip_cids.len != n_rt) return error.InvalidCodecPlan;
+    var uniform = true;
+    var all_preprocess = true;
+    for (strip_cids, 0..) |cid, rt| {
+        if (cid != ctx.low_cid and cid != ctx.high_cid) return error.InvalidCodecPlan;
+        const spec = try v6.codeSpec(cid);
+        if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
+        if (ctx.batchFor(cid)) |encoder| {
+            if (!batchCodecSupported(cid, spec)) return error.UnsupportedCodec;
+            if (encoder.preprocess_fn == null) all_preprocess = false;
+        } else {
+            all_preprocess = false;
+        }
+        if (rt > 0 and cid != strip_cids[0]) uniform = false;
+    }
+    if (uniform and !all_preprocess) {
+        return encodeMatrixBlkWith(
+            allocator,
+            strip_cids[0],
+            rows,
+            cols,
+            data,
+            blk_k,
+            ctx.batchFor(strip_cids[0]),
+        );
+    }
+
+    const n_kt = cols / 16;
+    const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
+    const strip_off = try allocator.alloc(usize, n_rt + 1);
+    defer allocator.free(strip_off);
+    strip_off[0] = 0;
+    var low_count: usize = 0;
+    var high_count: usize = 0;
+    var low_first: usize = 0;
+    var low_last: usize = 0;
+    var high_first: usize = 0;
+    var high_last: usize = 0;
+    for (strip_cids, 0..) |cid, rt| {
+        const spec = try v6.codeSpec(cid);
+        const strip_words = std.math.mul(usize, n_kt, @as(usize, spec.n_words)) catch
+            return error.InvalidMatrixShape;
+        strip_off[rt + 1] = std.math.add(usize, strip_off[rt], strip_words) catch
+            return error.InvalidMatrixShape;
+        if (cid == ctx.low_cid) {
+            if (low_count == 0) low_first = rt;
+            low_last = rt;
+            low_count += 1;
+        } else {
+            if (high_count == 0) high_first = rt;
+            high_last = rt;
+            high_count += 1;
+        }
+    }
+    const low_contiguous = low_count > 0 and low_last - low_first + 1 == low_count;
+    const high_contiguous = high_count > 0 and high_last - high_first + 1 == high_count;
+
+    const codes = try allocator.alloc(u32, strip_off[n_rt]);
+    errdefer allocator.free(codes);
+    const ids = try allocator.alloc(u8, n_rt);
+    errdefer allocator.free(ids);
+    @memcpy(ids, strip_cids);
+    const scales = try allocator.alloc(f32, rows);
+    errdefer allocator.free(scales);
+    const blk_scales: ?[]f16 = if (n_blk == 0) null else try allocator.alloc(f16, rows * n_blk);
+    errdefer if (blk_scales) |b| allocator.free(b);
+
+    const low_batch: ?BatchEncoder = if (low_count > 0) ctx.batchFor(ctx.low_cid) else null;
+    const high_batch: ?BatchEncoder = if (high_count > 0) ctx.batchFor(ctx.high_cid) else null;
+    const low_tiles = low_count * n_kt;
+    const high_tiles = high_count * n_kt;
+    const low_nw: usize = if (low_batch != null) (try v6.codeSpec(ctx.low_cid)).n_words else 0;
+    const high_nw: usize = if (high_batch != null) (try v6.codeSpec(ctx.high_cid)).n_words else 0;
+
+    const low_targets: ?[]f32 = if (low_batch != null) try allocator.alloc(f32, low_tiles * 256) else null;
+    defer if (low_targets) |b| allocator.free(b);
+    const high_targets: ?[]f32 = if (high_batch != null) try allocator.alloc(f32, high_tiles * 256) else null;
+    defer if (high_targets) |b| allocator.free(b);
+
+    // One q scratch buffer is reused by both encode calls; q is not returned.
+    const q_scratch: ?[]i8 = if (low_batch != null or high_batch != null)
+        try allocator.alloc(i8, @max(low_tiles, high_tiles) * 256)
+    else
+        null;
+    defer if (q_scratch) |b| allocator.free(b);
+    const low_q: ?[]i8 = if (low_batch != null) q_scratch.?[0 .. low_tiles * 256] else null;
+    const high_q: ?[]i8 = if (high_batch != null) q_scratch.?[0 .. high_tiles * 256] else null;
+
+    // Encode directly into `codes` when a codec group occupies one contiguous
+    // strip run (the normal mixed-bpw layout); interleaved groups fall back to
+    // a temporary words buffer scattered after encode.
+    const low_words_direct: ?[]u32 = if (low_batch != null and low_contiguous)
+        codes[strip_off[low_first]..strip_off[low_last + 1]]
+    else
+        null;
+    const high_words_direct: ?[]u32 = if (high_batch != null and high_contiguous)
+        codes[strip_off[high_first]..strip_off[high_last + 1]]
+    else
+        null;
+    if (low_words_direct) |words| std.debug.assert(words.len == low_tiles * low_nw);
+    if (high_words_direct) |words| std.debug.assert(words.len == high_tiles * high_nw);
+    var low_words_scratch: ?[]u32 = null;
+    defer if (low_words_scratch) |b| allocator.free(b);
+    var high_words_scratch: ?[]u32 = null;
+    defer if (high_words_scratch) |b| allocator.free(b);
+
+    var session_open = false;
+    errdefer if (session_open) {
+        abortPlanSession(ctx);
+    };
+    if (all_preprocess and ctx.session_begin_fn != null and ctx.session_end_fn != null) {
+        try ctx.session_begin_fn.?();
+        session_open = true;
+    }
+
+    var deferred_low: ?DeferredGroupScales = null;
+    var deferred_high: ?DeferredGroupScales = null;
+    defer discardDeferredGroupScales(allocator, &deferred_low);
+    defer discardDeferredGroupScales(allocator, &deferred_high);
+
+    if (all_preprocess) {
+        if (low_count > 0) {
+            try preprocessGroupedStrips(
+                allocator,
+                low_batch.?,
+                ctx.low_cid,
+                strip_cids,
+                data,
+                cols,
+                blk_k,
+                n_blk,
+                low_targets.?,
+                scales,
+                blk_scales,
+                session_open,
+                &deferred_low,
+            );
+        }
+        if (high_count > 0) {
+            try preprocessGroupedStrips(
+                allocator,
+                high_batch.?,
+                ctx.high_cid,
+                strip_cids,
+                data,
+                cols,
+                blk_k,
+                n_blk,
+                high_targets.?,
+                scales,
+                blk_scales,
+                session_open,
+                &deferred_high,
+            );
+        }
+    } else {
+        const group = try allocator.alloc(f32, 16 * cols);
+        defer allocator.free(group);
+        var low_cursor_tiles: usize = 0;
+        var high_cursor_tiles: usize = 0;
+        var stack_target: [256]f32 = undefined;
+        var stack_q: [256]i8 = undefined;
+        for (strip_cids, 0..) |cid, rt| {
+            const spec = try v6.codeSpec(cid);
+            const nw: usize = spec.n_words;
+            const encoder = ctx.batchFor(cid);
+            if (encoder != null and encoder.?.preprocess_fn != null) {
+                const target_dest: []f32 = if (cid == ctx.low_cid)
+                    low_targets.?[(low_cursor_tiles * 256)..][0 .. n_kt * 256]
+                else
+                    high_targets.?[(high_cursor_tiles * 256)..][0 .. n_kt * 256];
+                const scale_dest = scales[rt * 16 ..][0..16];
+                const blk_dest: ?[]f16 = if (blk_scales) |bs|
+                    bs[rt * 16 * n_blk ..][0 .. 16 * n_blk]
+                else
+                    null;
+                try encoder.?.preprocess(
+                    data[rt * 16 * cols ..][0 .. 16 * cols],
+                    16,
+                    cols,
+                    @floatCast(sigmaCFor(cid)),
+                    blk_k,
+                    target_dest,
+                    scale_dest,
+                    blk_dest,
+                );
+            } else {
+                const g = group;
+                for (0..16) |rr| {
+                    const src = data[(rt * 16 + rr) * cols ..][0..cols];
+                    const dst = g[rr * cols ..][0..cols];
+                    @memcpy(dst, src);
+                    try rot1d(dst, 0);
+                    const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
+                    scales[rt * 16 + rr] = sc;
+                    if (blk_scales) |bs| {
+                        var ss: f64 = 0;
+                        for (dst) |x| ss += @as(f64, x) * @as(f64, x);
+                        const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+                        for (0..n_blk) |b| {
+                            const lo = b * blk_k;
+                            const hi = lo + blk_k;
+                            var sb: f64 = 0;
+                            for (dst[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
+                            const brms = @sqrt(sb / @as(f64, @floatFromInt(blk_k)));
+                            const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
+                            bs[(rt * 16 + rr) * n_blk + b] = @floatCast(rel);
+                        }
+                    }
+                }
+                if (encoder != null) {
+                    const target_dest: []f32 = if (cid == ctx.low_cid)
+                        low_targets.?[(low_cursor_tiles * 256)..][0 .. n_kt * 256]
+                    else
+                        high_targets.?[(high_cursor_tiles * 256)..][0 .. n_kt * 256];
+                    for (0..n_kt) |kt| {
+                        const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
+                        const tile = target_dest[kt * 256 ..][0..256];
+                        for (0..16) |rr| {
+                            const r = rt * 16 + rr;
+                            const blk_rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
+                            const sc = scales[r] * blk_rel;
+                            for (0..16) |cc| {
+                                tile[rr * 16 + cc] = g[rr * cols + kt * 16 + cc] / sc;
+                            }
+                        }
+                    }
+                } else {
+                    for (0..n_kt) |kt| {
+                        const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
+                        for (0..16) |rr| {
+                            const r = rt * 16 + rr;
+                            const blk_rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
+                            const sc = scales[r] * blk_rel;
+                            for (0..16) |cc| {
+                                stack_target[rr * 16 + cc] = g[rr * cols + kt * 16 + cc] / sc;
+                            }
+                        }
+                        const out = codes[strip_off[rt] + kt * nw ..][0..nw];
+                        try encodeTile(allocator, cid, &stack_target, &stack_q, out);
+                    }
+                }
+            }
+            if (encoder != null) {
+                if (cid == ctx.low_cid) {
+                    low_cursor_tiles += n_kt;
+                } else {
+                    high_cursor_tiles += n_kt;
+                }
+            }
+        }
+    }
+
+    if (low_batch) |encoder| {
+        const words: []u32 = if (low_words_direct) |direct|
+            direct
+        else blk: {
+            low_words_scratch = try allocator.alloc(u32, low_tiles * low_nw);
+            break :blk low_words_scratch.?;
+        };
+        try encoder.encode(ctx.low_cid, low_targets.?, low_q.?, words);
+        if (!session_open and low_words_direct == null) {
+            scatterGroupWords(codes, strip_off, strip_cids, ctx.low_cid, n_kt, low_nw, words);
+            allocator.free(low_words_scratch.?);
+            low_words_scratch = null;
+        }
+    }
+    if (high_batch) |encoder| {
+        const words: []u32 = if (high_words_direct) |direct|
+            direct
+        else blk: {
+            high_words_scratch = try allocator.alloc(u32, high_tiles * high_nw);
+            break :blk high_words_scratch.?;
+        };
+        try encoder.encode(ctx.high_cid, high_targets.?, high_q.?, words);
+        if (!session_open and high_words_direct == null) {
+            scatterGroupWords(codes, strip_off, strip_cids, ctx.high_cid, n_kt, high_nw, words);
+            allocator.free(high_words_scratch.?);
+            high_words_scratch = null;
+        }
+    }
+    if (session_open) {
+        session_open = false;
+        try ctx.session_end_fn.?();
+        finishDeferredGroupScales(allocator, &deferred_low, strip_cids, scales, blk_scales, n_blk);
+        finishDeferredGroupScales(allocator, &deferred_high, strip_cids, scales, blk_scales, n_blk);
+        if (low_words_scratch) |words| {
+            scatterGroupWords(codes, strip_off, strip_cids, ctx.low_cid, n_kt, low_nw, words);
+            allocator.free(words);
+            low_words_scratch = null;
+        }
+        if (high_words_scratch) |words| {
+            scatterGroupWords(codes, strip_off, strip_cids, ctx.high_cid, n_kt, high_nw, words);
+            allocator.free(words);
+            high_words_scratch = null;
+        }
+    }
+    return .{ .codes = codes, .tile_code_id = ids, .row_scale = scales, .blk_scale = blk_scales, .blk_k = blk_k };
+}
+
+/// Refine per-row scales for a matrix whose strips may use different codecs.
+pub fn qadRefineRowScalesPlan(
+    allocator: std.mem.Allocator,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    enc: *MatrixEncoded,
+) !void {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0)
+        return error.InvalidMatrixShape;
+    if (data.len != rows * cols) return error.InvalidMatrixData;
+    if (enc.row_scale.len != rows) return error.InvalidMatrixShape;
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    if (enc.tile_code_id.len != n_rt) return error.InvalidCodecPlan;
+    var total_strip_words: usize = 0;
+    for (enc.tile_code_id) |cid| {
+        const spec = try v6.codeSpec(cid);
+        if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
+        total_strip_words = std.math.add(usize, total_strip_words, @as(usize, spec.n_words)) catch
+            return error.InvalidMatrixData;
+    }
+    if (total_strip_words == 0 or enc.codes.len % total_strip_words != 0)
+        return error.InvalidMatrixData;
+    if (enc.codes.len / total_strip_words != n_kt) return error.InvalidMatrixShape;
+
+    const row_buf = try allocator.alloc(f32, cols);
+    defer allocator.free(row_buf);
+    var q_tile: [256]i8 = undefined;
+    var word_base: usize = 0;
+    for (0..n_rt) |rt| {
+        const cid = enc.tile_code_id[rt];
+        const spec = try v6.codeSpec(cid);
+        const nw: usize = spec.n_words;
+        for (0..16) |rr| {
+            const r = rt * 16 + rr;
+            @memcpy(row_buf, data[r * cols ..][0..cols]);
+            try rot1d(row_buf, 0);
+            var num: f64 = 0;
+            var den: f64 = 0;
+            for (0..n_kt) |kt| {
+                const words = enc.codes[word_base + kt * nw ..][0..nw];
+                try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
+                for (0..16) |cc| {
+                    const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
+                    num += @as(f64, row_buf[kt * 16 + cc]) * qv;
+                    den += qv * qv;
+                }
+            }
+            if (den > 0) enc.row_scale[r] = @floatCast(num / den);
+        }
+        word_base += nw * n_kt;
+    }
 }
 
 /// GPTQ block encoder: after each 16-column tile is quantized, propagate its
@@ -573,7 +1325,33 @@ pub fn encodeTile(
 ) !void {
     const spec = try v6.codeSpec(cid);
     if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
+    if (scalarPlainCodecSupported(spec)) {
+        return encodePlain8Tile(spec, target, q_out, words_out);
+    }
     return encodeTriTile(allocator, cid, target, q_out, words_out);
+}
+
+fn encodePlain8Tile(
+    spec: v6.V6CodeSpec,
+    target: *const [256]f32,
+    q_out: *[256]i8,
+    words_out: []u32,
+) !void {
+    if (!scalarPlainCodecSupported(spec)) return error.UnsupportedCodec;
+    if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
+    for (0..256) |i| {
+        const clamped = std.math.clamp(roundEvenF32(target[i]), -127.0, 127.0);
+        const qi: i32 = @intFromFloat(clamped);
+        q_out[i] = @intCast(qi);
+    }
+    for (0..64) |t| {
+        var w: u32 = 0;
+        for (0..4) |v| {
+            const b: u32 = @as(u8, @bitCast(q_out[t * 4 + v]));
+            w |= b << @intCast(8 * v);
+        }
+        words_out[t] = w;
+    }
 }
 
 /// Encode one 256-weight tile. Existing no-fine `u24_tri` codecs keep the
@@ -843,6 +1621,14 @@ fn fineBaseLanes(
                 lanes[v] = @as(i32, ca[(bk >> 5) & 7]) + @as(i32, cb[(bk >> 1) & 7]);
             }
         },
+        v6.FAM_U24_P4SUM => {
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                const bk: usize = @intCast((a >> sh) & 0xFF);
+                lanes[v] = @as(i32, v6.DEFAULT_CB4_A[(bk >> 4) & 15]) +
+                    @as(i32, v6.DEFAULT_CB4_B[bk & 15]);
+            }
+        },
         else => unreachable,
     }
 }
@@ -880,6 +1666,16 @@ fn evalGenericStep(
             const r = roundEvenF32(arg);
             const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 3.0));
             tot = std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
+            fw |= @as(u32, @intCast(f)) << sh;
+        } else if (fb >= 3 and fb <= 4) {
+            const fmax: i32 = (@as(i32, 1) << @intCast(fb)) - 1;
+            const bias: i32 = @as(i32, 1) << @intCast(fb - 1);
+            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / delta_f;
+            const r = roundEvenF32(arg);
+            const shifted = r + @as(f32, @floatFromInt(bias));
+            const fc = std.math.clamp(shifted, 0.0, @as(f32, @floatFromInt(fmax)));
+            const f: i32 = @intFromFloat(fc);
+            tot = std.math.clamp(c + delta_i * (f - bias), -127, 127);
             fw |= @as(u32, @intCast(f)) << sh;
         } else {
             unreachable;
@@ -1113,14 +1909,17 @@ fn encodeGenericTile(
 
             const fb = spec.f_bits;
             if (fb > 0) {
-                const steps_per_word: usize = 8 / @as(usize, fb);
-                const lane_mask: u32 = if (fb == 1) 0x0101_0101 else 0x0303_0303;
+                // Fine words are a per-lane bitstream: word f holds per-lane
+                // bits 8f..8f+7 of the 64-step fb-bit sequence. This layout
+                // matches hi2_v6's fineWordScalar decoder for every fb 1..4.
                 for (0..n_fine) |wi| {
                     var wval: u32 = 0;
-                    for (0..steps_per_word) |s| {
-                        const t = wi * steps_per_word + s;
-                        const shift: u5 = @intCast(@as(usize, fb) * s);
-                        wval |= (fw_by_t[t] & lane_mask) << shift;
+                    for (0..8) |b| {
+                        const pos = wi * 8 + b;
+                        const step = pos / fb;
+                        const sub = pos % fb;
+                        const bit: u32 = (fw_by_t[step] >> @intCast(sub)) & 0x0101_0101;
+                        wval |= bit << @intCast(b);
                     }
                     words_out[wc + wi] = wval;
                 }
@@ -1254,6 +2053,23 @@ test "generic fine codecs decode to encoder q with finite MSE" {
     }
 }
 
+test "ladder scalar codecs 9/10/19/20/23-29 match wire decode" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rand = prng.random();
+    for ([_]u8{ 9, 10, 19, 20, 23, 24, 25, 27, 28, 29 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        var target: [256]f32 = undefined;
+        for (&target) |*x| x.* = rand.floatNorm(f32) * @as(f32, @floatCast(sigmaCFor(cid)));
+        var q: [256]i8 = undefined;
+        var words: [64]u32 = undefined;
+        try encodeTile(allocator, cid, &target, &q, words[0..spec.n_words]);
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &q, &decoded);
+        for (q) |v| try std.testing.expect(v >= -127 and v <= 127);
+    }
+}
 test "encodeMatrixBlk accepts generic codecs without batch" {
     const allocator = std.testing.allocator;
     const rows: usize = 16;
@@ -1271,6 +2087,313 @@ test "encodeMatrixBlk accepts generic codecs without batch" {
         try std.testing.expectEqual(cid, enc.tile_code_id[0]);
         try std.testing.expectEqual(n_kt * @as(usize, spec.n_words), enc.codes.len);
         try std.testing.expectEqual(rows, enc.row_scale.len);
+    }
+}
+
+test "encodeMatrixBlkWithPlan dispatches mixed strips to both batch encoders" {
+    const allocator = std.testing.allocator;
+    const MockState = struct {
+        low_cid: u8,
+        high_cid: u8,
+        low_calls: usize = 0,
+        high_calls: usize = 0,
+        low_tiles: usize = 0,
+        high_tiles: usize = 0,
+
+        fn encode(
+            ctx: ?*anyopaque,
+            cid: u8,
+            targets: []const f32,
+            q_tiles: []i8,
+            words: []u32,
+        ) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (cid == self.low_cid) {
+                self.low_calls += 1;
+                self.low_tiles += targets.len / 256;
+            } else if (cid == self.high_cid) {
+                self.high_calls += 1;
+                self.high_tiles += targets.len / 256;
+            } else {
+                return error.UnexpectedCodec;
+            }
+            @memset(q_tiles, 0);
+            @memset(words, 0);
+        }
+    };
+    var state = MockState{ .low_cid = 5, .high_cid = 6 };
+    const ctx = CodecContext{
+        .low_cid = 5,
+        .high_cid = 6,
+        .low_batch = .{ .ctx = @ptrCast(&state), .encode_fn = MockState.encode },
+        .high_batch = .{ .ctx = @ptrCast(&state), .encode_fn = MockState.encode },
+    };
+    const rows: usize = 32;
+    const cols: usize = 128;
+    var data: [rows * cols]f32 = undefined;
+    for (&data, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 23)) - 11)) / 4.0;
+    }
+    const strips = [_]u8{ 5, 6 };
+    var enc = try encodeMatrixBlkWithPlan(allocator, ctx, rows, cols, &data, 0, &strips);
+    defer enc.deinit(allocator);
+    const spec5 = try v6.codeSpec(5);
+    const spec6 = try v6.codeSpec(6);
+    try std.testing.expectEqualSlices(u8, &strips, enc.tile_code_id);
+    const n_kt = cols / 16;
+    try std.testing.expectEqual(
+        n_kt * (@as(usize, spec5.n_words) + @as(usize, spec6.n_words)),
+        enc.codes.len,
+    );
+    try std.testing.expectEqual(@as(usize, 1), state.low_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.high_calls);
+    try std.testing.expectEqual(n_kt, state.low_tiles);
+    try std.testing.expectEqual(n_kt, state.high_tiles);
+}
+
+const PlanPreprocessState = struct {
+    allocator: std.mem.Allocator,
+    expected_cid: u8,
+    preprocess_calls: usize = 0,
+    preprocess_rows: usize = 0,
+    encode_calls: usize = 0,
+};
+
+fn planTestPreprocess(
+    ctx: ?*anyopaque,
+    data: []const f32,
+    rows: usize,
+    cols: usize,
+    sigma_c: f32,
+    blk_k: u32,
+    targets: []f32,
+    row_scale: []f32,
+    blk_scale: ?[]f16,
+) anyerror!void {
+    const state: *PlanPreprocessState = @ptrCast(@alignCast(ctx orelse return error.MissingTestContext));
+    state.preprocess_calls += 1;
+    state.preprocess_rows += rows;
+    const n_kt = cols / 16;
+    const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
+    const row_buf = try state.allocator.alloc(f32, cols);
+    defer state.allocator.free(row_buf);
+    for (0..rows) |r| {
+        @memcpy(row_buf, data[r * cols ..][0..cols]);
+        try rot1d(row_buf, 0);
+        const sc = kir_compute.deriveRowScale(row_buf, sigma_c);
+        row_scale[r] = sc;
+        if (blk_scale) |bs| {
+            var ss: f64 = 0;
+            for (row_buf) |x| ss += @as(f64, x) * @as(f64, x);
+            const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+            for (0..n_blk) |b| {
+                const lo = b * blk_k;
+                const hi = lo + blk_k;
+                var sb: f64 = 0;
+                for (row_buf[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
+                const brms = @sqrt(sb / @as(f64, @floatFromInt(blk_k)));
+                const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
+                bs[r * n_blk + b] = @floatCast(rel);
+            }
+        }
+        const rt = r / 16;
+        const rr = r % 16;
+        for (0..n_kt) |kt| {
+            const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
+            const blk_rel: f32 = if (blk_scale) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
+            const row_sc = row_scale[r] * blk_rel;
+            const tile_idx = rt * n_kt + kt;
+            for (0..16) |cc| {
+                targets[tile_idx * 256 + rr * 16 + cc] = row_buf[kt * 16 + cc] / row_sc;
+            }
+        }
+    }
+}
+
+fn planTestEncode(
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    q_tiles: []i8,
+    words: []u32,
+) anyerror!void {
+    const state: *PlanPreprocessState = @ptrCast(@alignCast(ctx orelse return error.MissingTestContext));
+    if (cid != state.expected_cid) return error.UnexpectedCodec;
+    state.encode_calls += 1;
+    const spec = try v6.codeSpec(cid);
+    const nw: usize = spec.n_words;
+    const n_tiles = targets.len / 256;
+    if (q_tiles.len != targets.len) return error.InvalidTestShape;
+    if (words.len != n_tiles * nw) return error.InvalidTestShape;
+    for (0..n_tiles) |t| {
+        const tile = targets[t * 256 ..][0..256];
+        var h: u32 = 0x811c9dc5 ^ @as(u32, cid);
+        for (tile) |x| {
+            h ^= @as(u32, @bitCast(x));
+            h *%= 16777619;
+        }
+        for (0..nw) |w| {
+            words[t * nw + w] = h ^ (@as(u32, @intCast(w)) *% 0x9e3779b9);
+        }
+        for (0..256) |i| {
+            q_tiles[t * 256 + i] = @intCast(@as(i32, @intCast((h +% @as(u32, @intCast(i))) & 0x7f)) - 64);
+        }
+    }
+}
+
+fn planTestEncoder(state: *PlanPreprocessState, with_preprocess: bool) BatchEncoder {
+    return .{
+        .ctx = @ptrCast(state),
+        .encode_fn = planTestEncode,
+        .preprocess_fn = if (with_preprocess) planTestPreprocess else null,
+    };
+}
+
+fn expectMatrixEncodedBytesEqual(expected: *const MatrixEncoded, actual: *const MatrixEncoded) !void {
+    try std.testing.expectEqualSlices(u32, expected.codes, actual.codes);
+    try std.testing.expectEqualSlices(u8, expected.tile_code_id, actual.tile_code_id);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(expected.row_scale),
+        std.mem.sliceAsBytes(actual.row_scale),
+    );
+    try std.testing.expectEqual(expected.blk_k, actual.blk_k);
+    if (expected.blk_scale) |expected_blk| {
+        const actual_blk = actual.blk_scale orelse return error.MissingActualBlockScale;
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(expected_blk),
+            std.mem.sliceAsBytes(actual_blk),
+        );
+    } else {
+        try std.testing.expect(actual.blk_scale == null);
+    }
+}
+
+test "encodeMatrixBlkWithPlan groups preprocess calls per codec with byte parity" {
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        rows: usize,
+        cols: usize,
+        blk_k: u32,
+        strips: []const u8,
+    };
+    const strips_64 = [_]u8{ 5, 6, 5, 6 };
+    const strips_256 = [_]u8{ 6, 5, 5, 6, 6, 5, 6, 5, 5, 5, 6, 6, 5, 6, 5, 6 };
+    const cases = [_]Case{
+        .{ .rows = 64, .cols = 256, .blk_k = 128, .strips = &strips_64 },
+        .{ .rows = 256, .cols = 2048, .blk_k = 0, .strips = &strips_256 },
+    };
+    var prng = std.Random.DefaultPrng.init(97);
+    const rand = prng.random();
+    for (cases) |case| {
+        const data = try allocator.alloc(f32, case.rows * case.cols);
+        defer allocator.free(data);
+        for (data) |*x| x.* = rand.floatNorm(f32);
+
+        var low_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 5 };
+        var high_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 6 };
+        const fast_ctx = CodecContext{
+            .low_cid = 5,
+            .high_cid = 6,
+            .low_batch = planTestEncoder(&low_state, true),
+            .high_batch = planTestEncoder(&high_state, true),
+        };
+        var fast = try encodeMatrixBlkWithPlan(
+            allocator,
+            fast_ctx,
+            case.rows,
+            case.cols,
+            data,
+            case.blk_k,
+            case.strips,
+        );
+        defer fast.deinit(allocator);
+
+        var low_count: usize = 0;
+        var high_count: usize = 0;
+        for (case.strips) |cid| {
+            if (cid == 5) low_count += 1 else high_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), low_state.preprocess_calls);
+        try std.testing.expectEqual(@as(usize, 1), high_state.preprocess_calls);
+        try std.testing.expectEqual(low_count * 16, low_state.preprocess_rows);
+        try std.testing.expectEqual(high_count * 16, high_state.preprocess_rows);
+        try std.testing.expectEqual(@as(usize, 1), low_state.encode_calls);
+        try std.testing.expectEqual(@as(usize, 1), high_state.encode_calls);
+
+        var low_ref_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 5 };
+        var high_ref_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 6 };
+        const ref_ctx = CodecContext{
+            .low_cid = 5,
+            .high_cid = 6,
+            .low_batch = planTestEncoder(&low_ref_state, false),
+            .high_batch = planTestEncoder(&high_ref_state, false),
+        };
+        var ref = try encodeMatrixBlkWithPlan(
+            allocator,
+            ref_ctx,
+            case.rows,
+            case.cols,
+            data,
+            case.blk_k,
+            case.strips,
+        );
+        defer ref.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), low_ref_state.preprocess_calls);
+        try std.testing.expectEqual(@as(usize, 0), high_ref_state.preprocess_calls);
+        try expectMatrixEncodedBytesEqual(&ref, &fast);
+    }
+}
+
+test "encodeMatrixBlkWithPlan handles empty low or high group with one preprocess call" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(103);
+    const rand = prng.random();
+    const rows: usize = 32;
+    const cols: usize = 256;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    for (data) |*x| x.* = rand.floatNorm(f32);
+
+    const strip_sets = [_][2]u8{ .{ 5, 5 }, .{ 6, 6 } };
+    for (strip_sets) |strips| {
+        var low_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 5 };
+        var high_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 6 };
+        const ctx = CodecContext{
+            .low_cid = 5,
+            .high_cid = 6,
+            .low_batch = planTestEncoder(&low_state, true),
+            .high_batch = planTestEncoder(&high_state, true),
+        };
+        var enc = try encodeMatrixBlkWithPlan(allocator, ctx, rows, cols, data, 0, &strips);
+        defer enc.deinit(allocator);
+        const is_low = strips[0] == 5;
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            if (is_low) low_state.preprocess_calls else high_state.preprocess_calls,
+        );
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            if (is_low) high_state.preprocess_calls else low_state.preprocess_calls,
+        );
+        try std.testing.expectEqual(
+            rows,
+            if (is_low) low_state.preprocess_rows else high_state.preprocess_rows,
+        );
+        try std.testing.expectEqual(@as(usize, 1), low_state.encode_calls + high_state.encode_calls);
+
+        var low_ref_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 5 };
+        var high_ref_state = PlanPreprocessState{ .allocator = allocator, .expected_cid = 6 };
+        const ref_ctx = CodecContext{
+            .low_cid = 5,
+            .high_cid = 6,
+            .low_batch = planTestEncoder(&low_ref_state, false),
+            .high_batch = planTestEncoder(&high_ref_state, false),
+        };
+        var ref = try encodeMatrixBlkWithPlan(allocator, ref_ctx, rows, cols, data, 0, &strips);
+        defer ref.deinit(allocator);
+        try expectMatrixEncodedBytesEqual(&ref, &enc);
     }
 }
 

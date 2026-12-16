@@ -1,8 +1,8 @@
-// HIX2-KIR-METAL: generic u24 trellis families `u24_p3sum` (fam 3) and
-// `u24_ih4s` (fam 1) with 1 or 2 fine bits per weight.
-// One 256-thread threadgroup per 16x16 tile. Scalar compute, not NAX.
-// Top-128 beam, 512 candidates, matching the CPU reference search in
-// src/quantizer/hi2_v62.zig.
+// HIX2-KIR-METAL: generic u24 trellis families `u24_tri` (0), `u24_ih4s`
+// (1), `u24_p3sum` (3), `u24_p4sum` (4) with 0..4 fine bits per weight, plus
+// `plain8` (fam 6). One 256-thread threadgroup per 16x16 tile. Scalar
+// compute, not NAX. Top-128 beam, 512 candidates, matching the CPU reference
+// search in src/quantizer/hi2_v62.zig.
 // Layout matches viterbi_u24_k2p5.metal / viterbi_u24_f1_k2p75.metal:
 //   src:  [num_tiles * 256] f32 row-major 16x16 tiles
 //   qout: [num_tiles * 256] i8 weights clipped to [-127, 127]
@@ -28,6 +28,47 @@ using namespace metal;
 #define KIR_DELTA 16u
 #endif
 
+static inline int kir_clamp_int(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float kir_round_even_f32(float x) {
+    const float lo = floor(x);
+    const float frac = x - lo;
+    if (frac == 0.5f) {
+        if (floor(lo * 0.5f) == lo * 0.5f) return lo;
+        return lo + 1.0f;
+    }
+    return round(x);
+}
+
+#if KIR_FAM == 6
+// plain8: each 16x16 tile is 256 weights quantized directly to i8
+// (round-half-even, clamped to [-127, 127]) and packed as 64 u32 words with
+// 4 little-endian bytes per word.
+kernel void kir_metal_viterbi_plain8(
+    device const float* src [[buffer(0)]],
+    device int8_t* qout [[buffer(1)]],
+    device uint* words [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint gid [[threadgroup_position_in_grid]])
+{
+    if (tid >= 64u) return;
+    const uint base = gid * 256u + tid * 4u;
+    uint w = 0u;
+    for (uint v = 0u; v < 4u; v++) {
+        float r = kir_round_even_f32(src[base + v]);
+        if (r < -127.0f) r = -127.0f;
+        if (r > 127.0f) r = 127.0f;
+        const int q = (int)r;
+        qout[base + v] = (int8_t)q;
+        w |= ((uint)(uchar)(int8_t)q) << (8u * v);
+    }
+    words[gid * 64u + tid] = w;
+}
+
+#else
+
 constant uint KS = KIR_KS;
 constant uint NW = KIR_NW;
 constant uint FB = KIR_FB;
@@ -42,30 +83,20 @@ constant uint K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
 constant uint K1[4] = {0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u};
 constant int CB3_A[8] = {-38, -20, -10, -3, 3, 10, 20, 38};
 constant int CB3_B[8] = {-21, -11, -5, -1, 1, 5, 11, 21};
+constant int CB4_A[16] = {-54, -40, -30, -23, -17, -12, -7, -2,
+                          2, 7, 12, 17, 23, 30, 40, 54};
+constant int CB4_B[16] = {-26, -18, -14, -10, -7, -5, -3, -1,
+                          1, 3, 5, 7, 10, 14, 18, 26};
 
-#if KIR_FB == 1
-constant uint STEPS_PER_WORD = 8u;
-constant uint FINE_LANE_MASK = 0x01010101u;
-#elif KIR_FB == 2
-constant uint STEPS_PER_WORD = 4u;
-constant uint FINE_LANE_MASK = 0x03030303u;
-#else
-#error "viterbi_u24_generic supports KIR_FB 1 or 2"
+#if KIR_KS < 6 || KIR_KS > 12
+#error "viterbi_u24_generic supports KIR_KS 6..12"
 #endif
-
-static inline int clamp_int(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-static inline float round_even_f32(float x) {
-    const float lo = floor(x);
-    const float frac = x - lo;
-    if (frac == 0.5f) {
-        if (floor(lo * 0.5f) == lo * 0.5f) return lo;
-        return lo + 1.0f;
-    }
-    return round(x);
-}
+#if KIR_FB > 4
+#error "viterbi_u24_generic supports KIR_FB 0..4"
+#endif
+#if KIR_FAM != 0 && KIR_FAM != 1 && KIR_FAM != 3 && KIR_FAM != 4
+#error "viterbi_u24_generic supports KIR_FAM 0, 1, 3, 4 or plain8 (6)"
+#endif
 
 // Exact generic step semantics from src/quantizer/hi2_v62.zig
 // (`fineBaseLanes` + `evalGenericStep`). q and fw_out may be nullptr during
@@ -78,7 +109,15 @@ static inline float eval_step(uint win, uint k0, uint k1,
     const uint x = win & 0xFFFFFFu;
     const uint a = x * k0;
     int base[4];
-#if KIR_FAM == 1
+#if KIR_FAM == 0
+    (void)k1;
+    const uint hi = (a >> 4u) & 0x0F0F0F0Fu;
+    const uint lo = a & 0x0F0F0F0Fu;
+    for (uint v = 0u; v < 4u; v++) {
+        const uint sh = 8u * v;
+        base[v] = (int)((hi >> sh) & 0xFFu) - (int)((lo >> sh) & 0xFFu);
+    }
+#elif KIR_FAM == 1
     const uint b = x * k1;
     const uint pos = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
     const uint neg = (b & 0x0F0F0F0Fu) + ((b >> 4u) & 0x0F0F0F0Fu);
@@ -94,7 +133,12 @@ static inline float eval_step(uint win, uint k0, uint k1,
         base[v] = CB3_A[(bk >> 5u) & 7u] + CB3_B[(bk >> 1u) & 7u];
     }
 #else
-#error "viterbi_u24_generic supports KIR_FAM 1 or 3"
+    (void)k1;
+    for (uint v = 0u; v < 4u; v++) {
+        const uint sh = 8u * v;
+        const uint bk = (a >> sh) & 0xFFu;
+        base[v] = CB4_A[(bk >> 4u) & 15u] + CB4_B[bk & 15u];
+    }
 #endif
 
     float err = 0.0f;
@@ -103,21 +147,31 @@ static inline float eval_step(uint win, uint k0, uint k1,
         const int c = base[v];
         const float yv = y[v];
         int tot;
-#if KIR_FB == 1
+#if KIR_FB == 0
+        tot = c;
+#elif KIR_FB == 1
         const int f = (yv > (float)c) ? 1 : 0;
-        tot = clamp_int(c + (int)DELTA * (2 * f - 1), -127, 127);
+        tot = kir_clamp_int(c + (int)DELTA * (2 * f - 1), -127, 127);
         fw |= ((uint)f) << (8u * v);
 #elif KIR_FB == 2
         const float dscale = (float)DELTA;
         const float arg = (yv - (float)c) / (2.0f * dscale) + 1.5f;
-        float r = round_even_f32(arg);
+        float r = kir_round_even_f32(arg);
         if (r < 0.0f) r = 0.0f;
         if (r > 3.0f) r = 3.0f;
         const int f = (int)r;
-        tot = clamp_int(c + (int)DELTA * (2 * f - 3), -127, 127);
+        tot = kir_clamp_int(c + (int)DELTA * (2 * f - 3), -127, 127);
         fw |= ((uint)f) << (8u * v);
 #else
-#error "viterbi_u24_generic supports KIR_FB 1 or 2"
+        const int fmax = (1 << KIR_FB) - 1;
+        const int bias = 1 << (KIR_FB - 1);
+        const float arg = (yv - (float)c) / (float)DELTA;
+        float r = kir_round_even_f32(arg) + (float)bias;
+        if (r < 0.0f) r = 0.0f;
+        if (r > (float)fmax) r = (float)fmax;
+        const int f = (int)r;
+        tot = kir_clamp_int(c + (int)DELTA * (f - bias), -127, 127);
+        fw |= ((uint)f) << (8u * v);
 #endif
         if (q != nullptr) q[lane * 4u + v] = (int8_t)tot;
         const float d = (float)tot - yv;
@@ -242,13 +296,37 @@ kernel void kir_metal_viterbi_u24_generic(
             uint st0 = 0xFFFFFFFFu, st1 = 0xFFFFFFFFu;
             uint mt0 = 0u, mt1 = 0u;
             if (t == 0u) {
-                if (tid < BRANCH_N) {
-                    const uint branch = tid;
-                    if ((branch & req_mask) == req_val) {
+                if (KS <= 8u) {
+                    if (tid < BRANCH_N) {
+                        const uint branch = tid;
+                        if ((branch & req_mask) == req_val) {
+                            const uint win = (((start_state & STATE_MASK) << KS) | branch) & 0xFFFFFFu;
+                            c0 = eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+                            st0 = win & STATE_MASK;
+                            mt0 = meta_pack(0u, branch);
+                        }
+                    }
+                } else {
+                    const uint reps = BRANCH_N / 256u;
+                    for (uint k = 0u; k < reps; k++) {
+                        const uint branch = (k << 8u) | tid;
+                        if ((branch & req_mask) != req_val) continue;
                         const uint win = (((start_state & STATE_MASK) << KS) | branch) & 0xFFFFFFu;
-                        c0 = eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
-                        st0 = win & STATE_MASK;
-                        mt0 = meta_pack(0u, branch);
+                        const float tot = eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+                        const uint nst = win & STATE_MASK;
+                        const uint meta = meta_pack(0u, branch);
+                        if (tot < c0) {
+                            c1 = c0;
+                            st1 = st0;
+                            mt1 = mt0;
+                            c0 = tot;
+                            st0 = nst;
+                            mt0 = meta;
+                        } else if (tot < c1) {
+                            c1 = tot;
+                            st1 = nst;
+                            mt1 = meta;
+                        }
                     }
                 }
             } else {
@@ -342,13 +420,24 @@ kernel void kir_metal_viterbi_u24_generic(
             cw |= b << (31u - bit);
         }
         words[tile * NW + tid] = cw;
+#if KIR_FB > 0
     } else if (tid < NW) {
+        // Fine words are a per-lane bitstream: word f carries per-lane bit
+        // positions 8f..8f+7 of the 64-step FB-bit sequence.
         const uint f = tid - WC;
         uint fw_word = 0u;
-        for (uint s = 0u; s < STEPS_PER_WORD; s++) {
-            const uint step = f * STEPS_PER_WORD + s;
-            fw_word |= (s_fw[step] & FINE_LANE_MASK) << (FB * s);
+        for (uint b = 0u; b < 8u; b++) {
+            const uint pos = f * 8u + b;
+            const uint step = pos / FB;
+            const uint sub = pos % FB;
+            const uint bit = ((s_fw[step] >> sub) & 0x01010101u) << b;
+            fw_word |= bit;
         }
         words[tile * NW + tid] = fw_word;
     }
+#else
+    }
+#endif
 }
+
+#endif

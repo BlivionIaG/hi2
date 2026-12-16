@@ -19,13 +19,10 @@
 //!
 //! `kir_plan` supplies each codec's `(ks, nw, fine-bit)` geometry, dispatch
 //! chunking (`tiles_per_dispatch`), and launch bounds; this file maps cid to the
-//! matching compiled KFD kernel:
-//!   2  -> kir_hip_viterbi_u24_k2p5 (existing backend path)
-//!   5  -> kir_hip_viterbi_u24_f1_k2p75
-//!   8  -> kir_hip_viterbi_u24_k3
-//!   11 -> kir_hip_viterbi_u24_ih4s_k3p5_d3
-//!   12 -> kir_hip_viterbi_u24_ih4s_k3p5
-//!   15 -> kir_hip_viterbi_u24_p3sum_k2p75
+//! matching compiled KFD kernel through the shared
+//! `src/quantizer/kir_viterbi_codecs.inc` descriptor table. Every v6.2
+//! fast/quality ladder codec 1.5-8.0 bpw is covered, plus legacy cids 2, 8,
+//! 12; unknown cids are explicitly rejected.
 
 const std = @import("std");
 const kfd_backend = @import("kfd_backend");
@@ -39,14 +36,7 @@ pub const KFD_CODEC_ID: u8 = 2;
 const TARGET_ARCH_SPEC = kir_plan.specFor(.gfx1030);
 const TILE_ELEMS: usize = @intCast(kir_plan.TILE_ELEMS);
 
-const K3_HSACO_FILE: []const u8 = "viterbi_u24_k3.hsaco";
-const K3_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_k3";
-const F1_HSACO_FILE: []const u8 = "viterbi_u24_f1.hsaco";
-const F1_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_f1_k2p75";
-const GENERIC_HSACO_FILE: []const u8 = "viterbi_u24_generic.hsaco";
-const IH4S_D3_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_ih4s_k3p5_d3";
-const IH4S_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_ih4s_k3p5";
-const P3SUM_KERNEL_NAME: [:0]const u8 = "kir_hip_viterbi_u24_p3sum_k2p75";
+const codecs = kir_plan.viterbi_codecs;
 const PREPROCESS_HSACO_FILE: []const u8 = "preprocess_rows.hsaco";
 const PREPROCESS_KERNEL_NAME: [:0]const u8 = "kir_hip_preprocess_rows";
 /// Match kernels/hip/quant/preprocess_rows.hip and the gfx1030 KIR plan:
@@ -68,21 +58,7 @@ const PreprocessRowsArgs = extern struct {
     sigma_c: f32 = 0,
 };
 
-const ViterbiKernelArgs = extern struct {
-    src_va: u64 = 0,
-    qout_va: u64 = 0,
-    words_va: u64 = 0,
-    num_tiles: u32 = 0,
-    pad: u32 = 0,
-};
-
 comptime {
-    if (@sizeOf(ViterbiKernelArgs) != 32) @compileError("ViterbiKernelArgs must be 32 bytes");
-    if (@offsetOf(ViterbiKernelArgs, "src_va") != 0) @compileError("ViterbiKernelArgs.src_va offset");
-    if (@offsetOf(ViterbiKernelArgs, "qout_va") != 8) @compileError("ViterbiKernelArgs.qout_va offset");
-    if (@offsetOf(ViterbiKernelArgs, "words_va") != 16) @compileError("ViterbiKernelArgs.words_va offset");
-    if (@offsetOf(ViterbiKernelArgs, "num_tiles") != 24) @compileError("ViterbiKernelArgs.num_tiles offset");
-
     if (@sizeOf(PreprocessRowsArgs) != 48) @compileError("PreprocessRowsArgs must be 48 bytes");
     if (@offsetOf(PreprocessRowsArgs, "src_va") != 0) @compileError("PreprocessRowsArgs.src_va offset");
     if (@offsetOf(PreprocessRowsArgs, "targets_va") != 8) @compileError("PreprocessRowsArgs.targets_va offset");
@@ -156,12 +132,8 @@ pub const KfdBatchRuntime = struct {
     /// Codec whose `kir_plan` geometry drives `preprocessRows` chunking/bounds.
     codec_id: u8 = KFD_CODEC_ID,
     live_num_cus: u32,
-    k2p5_kernel: kfd_backend.KernelDesc,
-    k3_kernel: kfd_backend.KernelDesc,
-    f1_kernel: kfd_backend.KernelDesc,
-    ih4s_d3_kernel: kfd_backend.KernelDesc,
-    ih4s_kernel: kfd_backend.KernelDesc,
-    p3sum_kernel: kfd_backend.KernelDesc,
+    /// KFD kernels indexed parallel to `kir_plan.viterbi_codecs.descriptors`.
+    kernels: [codecs.descriptors.len]kfd_backend.KernelDesc,
     preprocess_kernel: kfd_backend.KernelDesc,
 
     /// Initializes the KFD device/queue and loads the quantizer HSACOs from
@@ -176,23 +148,47 @@ pub const KfdBatchRuntime = struct {
         });
         errdefer backend.deinit();
         try backend.loadKernelsFromDir(allocator, io, hsaco_dir);
-        const k2p5_kernel = backend.viterbi_kernel orelse return error.KernelNotLoaded;
-        const k3_kernel = try loadCheckedKernel(
-            &backend,
-            allocator,
-            io,
-            hsaco_dir,
-            K3_HSACO_FILE,
-            K3_KERNEL_NAME,
+        const k2p5_kernel = try checkKernelDescriptor(
+            backend.viterbi_kernel orelse return error.KernelNotLoaded,
         );
-        const f1_kernel = try loadCheckedKernel(
-            &backend,
-            allocator,
-            io,
-            hsaco_dir,
-            F1_HSACO_FILE,
-            F1_KERNEL_NAME,
-        );
+        const ModuleEntry = struct {
+            file: []const u8,
+            handle: kfd_backend.ModuleHandle,
+        };
+        var modules: [8]ModuleEntry = undefined;
+        var module_count: usize = 0;
+        var kernels: [codecs.descriptors.len]kfd_backend.KernelDesc = undefined;
+        for (codecs.descriptors, 0..) |desc, idx| {
+            if (std.mem.eql(u8, desc.hip_hsaco_file, kfd_backend.VITERBI_HSACO_FILE) and
+                std.mem.eql(u8, desc.hip_kernel, kfd_backend.VITERBI_KERNEL_NAME))
+            {
+                kernels[idx] = k2p5_kernel;
+                continue;
+            }
+            var module_handle: ?kfd_backend.ModuleHandle = null;
+            for (modules[0..module_count]) |entry| {
+                if (std.mem.eql(u8, entry.file, desc.hip_hsaco_file)) {
+                    module_handle = entry.handle;
+                    break;
+                }
+            }
+            if (module_handle == null) {
+                if (module_count >= modules.len) return error.TooManyKernelModules;
+                const handle = try backend.device.loadHsacoFile(
+                    allocator,
+                    io,
+                    backend.dev_idx,
+                    hsaco_dir,
+                    desc.hip_hsaco_file,
+                );
+                modules[module_count] = .{ .file = desc.hip_hsaco_file, .handle = handle };
+                module_count += 1;
+                module_handle = handle;
+            }
+            kernels[idx] = try checkKernelDescriptor(
+                try backend.device.getKernel(module_handle.?, desc.hip_kernel_z),
+            );
+        }
         const preprocess_kernel = try checkPreprocessKernelDescriptor(try loadCheckedKernel(
             &backend,
             allocator,
@@ -201,34 +197,13 @@ pub const KfdBatchRuntime = struct {
             PREPROCESS_HSACO_FILE,
             PREPROCESS_KERNEL_NAME,
         ));
-        const generic_module = try backend.device.loadHsacoFile(
-            allocator,
-            io,
-            backend.dev_idx,
-            hsaco_dir,
-            GENERIC_HSACO_FILE,
-        );
-        const ih4s_d3_kernel = try checkKernelDescriptor(
-            try backend.device.getKernel(generic_module, IH4S_D3_KERNEL_NAME),
-        );
-        const ih4s_kernel = try checkKernelDescriptor(
-            try backend.device.getKernel(generic_module, IH4S_KERNEL_NAME),
-        );
-        const p3sum_kernel = try checkKernelDescriptor(
-            try backend.device.getKernel(generic_module, P3SUM_KERNEL_NAME),
-        );
         const gpu = backend.topo.gpus[0];
         const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
         const live_num_cus = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
         return .{
             .backend = backend,
             .live_num_cus = live_num_cus,
-            .k2p5_kernel = k2p5_kernel,
-            .k3_kernel = k3_kernel,
-            .f1_kernel = f1_kernel,
-            .ih4s_d3_kernel = ih4s_d3_kernel,
-            .ih4s_kernel = ih4s_kernel,
-            .p3sum_kernel = p3sum_kernel,
+            .kernels = kernels,
             .preprocess_kernel = preprocess_kernel,
         };
     }
@@ -258,15 +233,8 @@ pub const KfdBatchRuntime = struct {
     }
 
     fn kernelFor(self: *const KfdBatchRuntime, cid: u8) ?kfd_backend.KernelDesc {
-        return switch (cid) {
-            KFD_CODEC_ID => self.k2p5_kernel,
-            5 => self.f1_kernel,
-            8 => self.k3_kernel,
-            11 => self.ih4s_d3_kernel,
-            12 => self.ih4s_kernel,
-            15 => self.p3sum_kernel,
-            else => null,
-        };
+        const idx = codecs.findIndex(cid) orelse return null;
+        return self.kernels[idx];
     }
 
     /// BatchEncoder only exposes the flattened tile count; encode it as a
@@ -314,26 +282,14 @@ pub const KfdBatchRuntime = struct {
     ) !void {
         if (num_tiles == 0) return;
         if (threads_per_block != kfd_backend.VITERBI_THREADS) return error.LaunchBoundsMismatch;
-        const args = ViterbiKernelArgs{
+        try self.backend.dispatchViterbiKernel(.{
+            .kernel = kernel,
+            .threads_per_block = threads_per_block,
             .src_va = src_va,
             .qout_va = qout_va,
             .words_va = words_va,
             .num_tiles = num_tiles,
-        };
-        try self.backend.device.submitKernel(
-            self.backend.queue,
-            kernel,
-            .{ num_tiles, 1, 1 },
-            .{ threads_per_block, 1, 1 },
-            0,
-            std.mem.asBytes(&args),
-            &self.backend.signal,
-        );
-        try self.backend.device.waitSignal(
-            self.backend.queue,
-            &self.backend.signal,
-            kfd_backend.DEFAULT_TIMEOUT_NS,
-        );
+        });
     }
 
     fn dispatchPreprocess(
@@ -518,6 +474,7 @@ pub const KfdBatchRuntime = struct {
         words: []u32,
     ) anyerror!void {
         const self: *KfdBatchRuntime = @ptrCast(@alignCast(ctx orelse return error.MissingKfdContext));
+        const desc = codecs.find(cid) orelse return error.UnsupportedKfdCodec;
         const kernel = self.kernelFor(cid) orelse return error.UnsupportedKfdCodec;
         if (targets.len == 0 or targets.len % TILE_ELEMS != 0) return error.InvalidKfdBatchShape;
         const n_tiles_usize = targets.len / TILE_ELEMS;
@@ -530,7 +487,8 @@ pub const KfdBatchRuntime = struct {
         };
         if (q_tiles.len != targets.len) return error.InvalidKfdBatchShape;
         if (words.len != n_tiles_usize * @as(usize, plan.nw)) return error.InvalidKfdBatchShape;
-        if (plan.cid != cid or plan.ks == 0) return error.PlanDispatchMismatch;
+        if (plan.cid != cid or plan.nw != desc.n_words) return error.PlanDispatchMismatch;
+        if (!desc.isPlain8() and plan.ks == 0) return error.PlanDispatchMismatch;
         if (kernel.wavefront_size != plan.launch_bounds.wave_size) return error.UnsupportedWavefront;
         if (kernel.vgpr_count > plan.launch_bounds.max_vgprs) return error.VgprBudgetExceeded;
         if (kernel.group_segment_size > plan.launch_bounds.lds_bytes) return error.LdsBudgetExceeded;

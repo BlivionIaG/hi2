@@ -26,6 +26,13 @@
 //!   f32 tensors. Least-squares scale refinement accumulates in f64 and stores
 //!   f32, matching `qadRefineRowScales`. Row-scale std initialization computes
 //!   the unbiased std in f64 and stores f32.
+//! - The three dense `QadLinear` matmuls (`forwardNoGrad`, `forwardGrad`,
+//!   `backward` dX/dW) optionally run through `hi4_calib_accel.gemmF32Auto`
+//!   (Metal 4 NAX tensor GEMM or KFD when available, deterministic CPU loop
+//!   otherwise). GPU FP32 tiled/FMA accumulation can differ from the
+//!   sequential CPU loop in the last bits; parity comparisons allow ~1e-4
+//!   relative error. `HI2_QAD_NAX=0/off` forces CPU, `1/on` forces GPU when
+//!   available, unset = auto.
 //!
 //! Module gate (module-root rules prevent plain `zig test <file>` from
 //! importing sibling/shared modules):
@@ -39,6 +46,7 @@ const std = @import("std");
 const v6 = @import("hi2_v6");
 const kir = @import("kir_compute");
 const safetensors_write = @import("safetensors_write");
+const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 pub const QAD_RFS_A: f64 = 0.06;
 pub const QAD_LR_LOW_BPW: f64 = 5e-4;
@@ -1272,14 +1280,31 @@ pub const QadLinear = struct {
 
         const y_raw = try allocator.alloc(f32, tokens * self.rows);
         defer allocator.free(y_raw);
-        for (0..tokens) |t| {
-            const xq = x_q[t * self.cols ..][0..self.cols];
-            const dxt = dx[t];
-            for (0..self.rows) |r| {
-                const wrow = w_q[r * self.cols ..][0..self.cols];
-                var acc: f32 = 0.0;
-                for (0..self.cols) |k| acc += xq[k] * wrow[k];
-                y_raw[t * self.rows + r] = acc * dxt;
+        const used_gpu = hi4_calib_accel.gemmF32Auto(
+            x_q,
+            w_q,
+            y_raw,
+            tokens,
+            self.rows,
+            self.cols,
+            .{ .transpose_right = true },
+        ) catch false;
+        if (used_gpu) {
+            for (0..tokens) |t| {
+                const dxt = dx[t];
+                const row = y_raw[t * self.rows ..][0..self.rows];
+                for (row) |*v| v.* *= dxt;
+            }
+        } else {
+            for (0..tokens) |t| {
+                const xq = x_q[t * self.cols ..][0..self.cols];
+                const dxt = dx[t];
+                for (0..self.rows) |r| {
+                    const wrow = w_q[r * self.cols ..][0..self.cols];
+                    var acc: f32 = 0.0;
+                    for (0..self.cols) |k| acc += xq[k] * wrow[k];
+                    y_raw[t * self.rows + r] = acc * dxt;
+                }
             }
         }
 
@@ -1331,13 +1356,24 @@ pub const QadLinear = struct {
 
         const y_raw = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(y_raw);
-        for (0..tokens) |t| {
-            const xq = x_q[t * self.cols ..][0..self.cols];
-            for (0..self.rows) |r| {
-                const wrow = w_q[r * self.cols ..][0..self.cols];
-                var acc: f32 = 0.0;
-                for (0..self.cols) |k| acc += xq[k] * wrow[k];
-                y_raw[t * self.rows + r] = acc;
+        const used_gpu = hi4_calib_accel.gemmF32Auto(
+            x_q,
+            w_q,
+            y_raw,
+            tokens,
+            self.rows,
+            self.cols,
+            .{ .transpose_right = true },
+        ) catch false;
+        if (!used_gpu) {
+            for (0..tokens) |t| {
+                const xq = x_q[t * self.cols ..][0..self.cols];
+                for (0..self.rows) |r| {
+                    const wrow = w_q[r * self.cols ..][0..self.cols];
+                    var acc: f32 = 0.0;
+                    for (0..self.cols) |k| acc += xq[k] * wrow[k];
+                    y_raw[t * self.rows + r] = acc;
+                }
             }
         }
 
@@ -1439,13 +1475,26 @@ pub const QadLinear = struct {
         const grad_w = try allocator.alloc(f32, self.rows * self.cols);
         defer allocator.free(grad_w);
         @memset(grad_w, 0.0);
-        for (0..tokens) |t| {
-            const xq = cache.x_q[t * self.cols ..][0..self.cols];
-            for (0..self.rows) |r| {
-                const g = grad_raw[t * self.rows + r];
-                if (g == 0.0) continue;
-                const grow = grad_w[r * self.cols ..][0..self.cols];
-                for (0..self.cols) |k| grow[k] += g * xq[k];
+        const used_dw_gpu = hi4_calib_accel.gemmF32Auto(
+            grad_raw,
+            cache.x_q,
+            grad_w,
+            self.rows,
+            self.cols,
+            tokens,
+            .{ .transpose_left = true },
+        ) catch false;
+        if (!used_dw_gpu) {
+            // Discard any partial GPU result before the CPU accumulation.
+            @memset(grad_w, 0.0);
+            for (0..tokens) |t| {
+                const xq = cache.x_q[t * self.cols ..][0..self.cols];
+                for (0..self.rows) |r| {
+                    const g = grad_raw[t * self.rows + r];
+                    if (g == 0.0) continue;
+                    const grow = grad_w[r * self.cols ..][0..self.cols];
+                    for (0..self.cols) |k| grow[k] += g * xq[k];
+                }
             }
         }
 
@@ -1468,13 +1517,26 @@ pub const QadLinear = struct {
 
         if (grads.grad_x) |grad_x| {
             @memset(grad_x, 0.0);
-            for (0..tokens) |t| {
-                const gx = grad_x[t * self.cols ..][0..self.cols];
-                for (0..self.rows) |r| {
-                    const g = grad_raw[t * self.rows + r];
-                    if (g == 0.0) continue;
-                    const wrow = cache.w_q[r * self.cols ..][0..self.cols];
-                    for (0..self.cols) |k| gx[k] += g * wrow[k];
+            const used_dx_gpu = hi4_calib_accel.gemmF32Auto(
+                grad_raw,
+                cache.w_q,
+                grad_x,
+                tokens,
+                self.cols,
+                self.rows,
+                .{},
+            ) catch false;
+            if (!used_dx_gpu) {
+                // Discard any partial GPU result before the CPU accumulation.
+                @memset(grad_x, 0.0);
+                for (0..tokens) |t| {
+                    const gx = grad_x[t * self.cols ..][0..self.cols];
+                    for (0..self.rows) |r| {
+                        const g = grad_raw[t * self.rows + r];
+                        if (g == 0.0) continue;
+                        const wrow = cache.w_q[r * self.cols ..][0..self.cols];
+                        for (0..self.cols) |k| gx[k] += g * wrow[k];
+                    }
                 }
             }
             for (0..tokens * self.cols) |i| grad_x[i] *= cache.g_saved[i];
@@ -2774,8 +2836,8 @@ pub const BatchedExpertsV6 = struct {
                 gu_out_buf[r] = gu_raw_buf[r] * (self.rs_gu[e * 2 * I + r] * sm);
             }
             if (want_grad) {
-                @memcpy(cache_gu_raw.?[p * 2 * I ..][0..2 * I], gu_raw_buf);
-                @memcpy(cache_gu_out.?[p * 2 * I ..][0..2 * I], gu_out_buf);
+                @memcpy(cache_gu_raw.?[p * 2 * I ..][0 .. 2 * I], gu_raw_buf);
+                @memcpy(cache_gu_out.?[p * 2 * I ..][0 .. 2 * I], gu_out_buf);
             }
             for (0..I) |l| {
                 h_buf[l] = self.actForwardOne(gu_out_buf[l], gu_out_buf[I + l]);
@@ -3189,6 +3251,12 @@ pub fn rmsScaleGrad(x: []const f32, g: []const f32, r: f32, out: []f32) !void {
 
 const testing = std.testing;
 
+const QadTestEnv = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+};
+
 fn expectClose(actual: f32, expected: f32, tol: f32) !void {
     try testing.expectApproxEqAbs(@as(f64, expected), @as(f64, actual), @as(f64, tol));
 }
@@ -3373,10 +3441,10 @@ test "qad lr policy and v6 profile code plan" {
 
 test "rfs act known vector plus zero constant outlier rows" {
     const x = [_]f32{
-        0.5, -0.25, 1.5, -1.0, 0.125, 0.75, -0.375, 0.25,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0,
-        1000.0, 1.0, -2.0, 0.001, -0.5, 3.0, -0.25, 0.75,
+        0.5,    -0.25, 1.5,  -1.0,  0.125, 0.75, -0.375, 0.25,
+        0,      0,     0,    0,     0,     0,    0,      0,
+        2.0,    2.0,   2.0,  2.0,   2.0,   2.0,  2.0,    2.0,
+        1000.0, 1.0,   -2.0, 0.001, -0.5,  3.0,  -0.25,  0.75,
     };
     var q: [32]f32 = undefined;
     var g: [32]f32 = undefined;
@@ -3412,8 +3480,8 @@ test "rfs act known vector plus zero constant outlier rows" {
     // Row-scale std initialization: zero and constant rows clamp to 1e-6; the
     // outlier row uses the unbiased std with Bessel correction.
     const d = [_]f32{
-        0, 0, 0, 0, 0, 0, 0, 0,
-        2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5,
+        0,      0,   0,    0,     0,    0,   0,     0,
+        2.5,    2.5, 2.5,  2.5,   2.5,  2.5, 2.5,   2.5,
         1000.0, 1.0, -2.0, 0.001, -0.5, 3.0, -0.25, 0.75,
     };
     var rs: [3]f32 = undefined;
@@ -3577,9 +3645,9 @@ test "qad refinement known vector to 1e-6 with zero constant outlier rows" {
     const refined = try refineRowScalesClosedForm(allocator, tb.view(rows, cols), data);
     defer allocator.free(refined);
     const expected = [_]f32{
-        0.25,          0.125705389,  0.695971243,  0.028368658,  0.0336137924,
-        0.0126735038,  0.0171912486, 0.0210616505, 0.0239423993, 0.0288415289,
-        0.0113499538,  0.0161164928, 0.0206239183, 0.024631992,  0.0286530268,
+        0.25,         0.125705389,  0.695971243,  0.028368658,  0.0336137924,
+        0.0126735038, 0.0171912486, 0.0210616505, 0.0239423993, 0.0288415289,
+        0.0113499538, 0.0161164928, 0.0206239183, 0.024631992,  0.0286530268,
         0.011121262,
     };
     try expectSliceClose(refined, &expected, 1e-6);
@@ -3591,12 +3659,94 @@ test "qad refinement known vector to 1e-6 with zero constant outlier rows" {
     var std_out: [rows]f32 = undefined;
     try rowScaleInitInto(rows, cols, data, &std_out);
     const expected_std = [_]f32{
-        9.99999997e-7, 9.99999997e-7, 88.3883667, 0.763267457, 0.901490927,
+        9.99999997e-7, 9.99999997e-7, 88.3883667,  0.763267457, 0.901490927,
         0.347487599,   0.485331863,   0.623310387, 0.761314452, 0.899325192,
         0.34645319,    0.484243125,   0.622288585, 0.760508537, 0.898896396,
         0.346589804,
     };
     try expectSliceClose(&std_out, &expected_std, 1e-4);
+}
+
+fn expectRelCloseSlices(actual: []const f32, expected: []const f32, rel_tol: f32) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    var max_err: f32 = 0.0;
+    var max_abs: f32 = 0.0;
+    for (expected) |v| {
+        try testing.expect(std.math.isFinite(v));
+        max_abs = @max(max_abs, @abs(v));
+    }
+    for (actual, expected) |a, e| {
+        try testing.expect(std.math.isFinite(a));
+        max_err = @max(max_err, @abs(a - e));
+    }
+    for (actual) |v| max_abs = @max(max_abs, @abs(v));
+    if (max_abs == 0.0) {
+        try testing.expectEqual(@as(f32, 0.0), max_err);
+        return;
+    }
+    const rel_err = max_err / max_abs;
+    if (rel_err > rel_tol) {
+        std.debug.print(
+            "relative error {e} exceeds {e} (max_err={e}, max_abs={e})\n",
+            .{ rel_err, rel_tol, max_err, max_abs },
+        );
+    }
+    try testing.expect(rel_err <= rel_tol);
+}
+
+const QadGemmParityResult = struct {
+    out_ng: []f32,
+    out_grad: []f32,
+    sm_grad: []f32,
+    ga: [4]f32,
+    gb: [4]f32,
+    x_grad: []f32,
+
+    fn deinit(self: *QadGemmParityResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.out_ng);
+        allocator.free(self.out_grad);
+        allocator.free(self.sm_grad);
+        allocator.free(self.x_grad);
+        self.* = undefined;
+    }
+};
+
+fn runQadGemmParityPass(
+    allocator: std.mem.Allocator,
+    qm: *const QadLinear,
+    x_in: []const f32,
+    grad_out: []const f32,
+    tokens: usize,
+) !QadGemmParityResult {
+    const out_ng = try qm.forwardNoGrad(allocator, x_in, tokens);
+    errdefer allocator.free(out_ng);
+    var res = try qm.forwardGrad(allocator, x_in, tokens);
+    defer res.deinit();
+    const out_grad = try allocator.dupe(f32, res.out);
+    errdefer allocator.free(out_grad);
+    const sm_grad = try allocator.alloc(f32, qm.rows);
+    errdefer allocator.free(sm_grad);
+    @memset(sm_grad, 0.0);
+    const x_grad = try allocator.alloc(f32, tokens * qm.cols);
+    errdefer allocator.free(x_grad);
+    @memset(x_grad, 0.0);
+    var ga: [4]f32 = @splat(0.0);
+    var gb: [4]f32 = @splat(0.0);
+    var grads = QadLinearGrads{
+        .scale_mult = sm_grad,
+        .cb3_a_pos = &ga,
+        .cb3_b_pos = &gb,
+        .grad_x = x_grad,
+    };
+    try qm.backward(&res, grad_out, &grads);
+    return .{
+        .out_ng = out_ng,
+        .out_grad = out_grad,
+        .sm_grad = sm_grad,
+        .ga = ga,
+        .gb = gb,
+        .x_grad = x_grad,
+    };
 }
 
 fn fillQgadInputs(
@@ -3658,22 +3808,22 @@ test "qad linear plain8 forward backward and blk scale" {
     fillQgadInputs(x_in, tokens, cols, grad_out, rows);
 
     const expected_y = [_]f32{
-        -1.51836944, -10.5459566, -6.78139591, 5.02041912, 0.290405184, 7.31441069, 22.6448135, -16.4291496,
-        -22.704525,  -14.6625938, 16.6937714,  6.43655872, 15.0208454, 44.1768646, -25.3137932, -18.0455265,
-        8.67297935,  3.31938839,  -0.666137755, -16.3903236, 0.981612146, -2.67402267, 21.9914742, 4.20182657,
-        8.99028397,  -5.63903427, -28.8200665, 6.39479065, 8.71533489, 34.9518471, 7.21452951, 8.11377525,
+        -1.51836944, -10.5459566, -6.78139591,  5.02041912,  0.290405184, 7.31441069,  22.6448135,  -16.4291496,
+        -22.704525,  -14.6625938, 16.6937714,   6.43655872,  15.0208454,  44.1768646,  -25.3137932, -18.0455265,
+        8.67297935,  3.31938839,  -0.666137755, -16.3903236, 0.981612146, -2.67402267, 21.9914742,  4.20182657,
+        8.99028397,  -5.63903427, -28.8200665,  6.39479065,  8.71533489,  34.9518471,  7.21452951,  8.11377525,
     };
     var res = try qm.forwardGrad(allocator, x_in, tokens);
     defer res.deinit();
     try expectSliceClose(res.out, &expected_y, 1e-5);
 
     const exp_sm = [_]f32{
-        -0.975411057, -0.449497193, 1.28966546, 7.42730665, 0.421685368, -2.1943233, 0.261335254, 1.260548,
-        8.18278217,   -1.57926142,  -7.43339014, -4.49723768, 7.36183691, -5.34018803, -14.8212557, 1.44095719,
+        -0.975411057, -0.449497193, 1.28966546,  7.42730665,  0.421685368, -2.1943233,  0.261335254, 1.260548,
+        8.18278217,   -1.57926142,  -7.43339014, -4.49723768, 7.36183691,  -5.34018803, -14.8212557, 1.44095719,
     };
     const exp_x = [_]f32{
-        1.35688984, -1.31965053, 0.982779741, -2.41316032, 0.154888213, -2.5377214, -0.442090094, -0.779550254,
-        -2.4023087, -0.82547015, 0.335892379, -0.677644074, 2.06303525, -2.34106803, 1.33169127, -1.14927793,
+        1.35688984, -1.31965053, 0.982779741, -2.41316032,  0.154888213, -2.5377214,  -0.442090094, -0.779550254,
+        -2.4023087, -0.82547015, 0.335892379, -0.677644074, 2.06303525,  -2.34106803, 1.33169127,   -1.14927793,
     };
     var sm_grad: [rows]f32 = @splat(0.0);
     var x_grad: [tokens * cols]f32 = @splat(0.0);
@@ -3727,18 +3877,18 @@ test "qad linear p3sum lut forward backward clamp and updated tensor" {
     fillQgadInputs(x_in, tokens, cols, grad_out, rows);
 
     const exp_y = [_]f32{
-        -2.32806516, -3.81921911, 6.06990862, 3.35757637, 0.145353153, -1.67618752, 17.1873283, 2.35580873,
-        6.81270933,  -0.999880016, -1.43317735, -1.08208525, 7.17720032, 5.93860388, 0.360570401, -2.69584727,
-        -5.56942415, 3.11183167,  1.611238,    8.06135464, 4.40810728, -5.45020437, -0.207940295, -12.7882214,
-        9.35937977,  2.31069088,  -5.8089304,  -8.21674538, -4.94453239, -5.71065235, -4.39428663, 3.27022815,
+        -2.32806516, -3.81921911,  6.06990862,  3.35757637,  0.145353153, -1.67618752, 17.1873283,   2.35580873,
+        6.81270933,  -0.999880016, -1.43317735, -1.08208525, 7.17720032,  5.93860388,  0.360570401,  -2.69584727,
+        -5.56942415, 3.11183167,   1.611238,    8.06135464,  4.40810728,  -5.45020437, -0.207940295, -12.7882214,
+        9.35937977,  2.31069088,   -5.8089304,  -8.21674538, -4.94453239, -5.71065235, -4.39428663,  3.27022815,
     };
     var res = try qm.forwardGrad(allocator, x_in, tokens);
     defer res.deinit();
     try expectSliceClose(res.out, &exp_y, 1e-5);
 
     const exp_sm = [_]f32{
-        2.27791715,  0.792071402, -1.05285788, -0.739617467, 1.77777779, 0.502856255, 6.95810795, -3.83646536,
-        -3.66102147, -1.45530891, -1.01846778, 2.18439126,  -1.03682566, -1.75878608, 1.4985714, 1.03850627,
+        2.27791715,  0.792071402, -1.05285788, -0.739617467, 1.77777779,  0.502856255, 6.95810795, -3.83646536,
+        -3.66102147, -1.45530891, -1.01846778, 2.18439126,   -1.03682566, -1.75878608, 1.4985714,  1.03850627,
     };
     const exp_ga = [_]f32{ -0.113965794, 0.15978986, 0.169754148, 0.113586217 };
     const exp_gb = [_]f32{ -0.169378713, 0.220529854, -0.402282596, 0.245111495 };
@@ -3771,6 +3921,88 @@ test "qad linear p3sum lut forward backward clamp and updated tensor" {
     try testing.expectEqualSlices(u32, tb.codes, upd.codes);
     try testing.expectEqualSlices(i8, &.{ -38, -20, -10, -7, 7, 10, 20, 38 }, &upd.cb3_a.?);
     try testing.expectEqualSlices(i8, &.{ -17, -11, -5, -1, 1, 5, 11, 17 }, &upd.cb3_b.?);
+}
+
+test "qad linear nax gemm parity 64x128x64" {
+    const allocator = testing.allocator;
+    if (!hi4_calib_accel.naxAvailable()) {
+        std.debug.print("SKIP qad linear nax gemm parity: Metal 4 NAX unavailable on this host\n", .{});
+        return;
+    }
+    const rows = 64;
+    const cols = 128;
+    const tokens = 64;
+    var row_scale: [rows]f32 = undefined;
+    for (&row_scale, 0..) |*v, r| v.* = 0.02 + 0.001 * @as(f32, @floatFromInt(r));
+    var tb = try packUniformWordsTensor(allocator, 16, rows, cols, &row_scale, 0, 0x1234567);
+    defer tb.deinit();
+    var qm = try QadLinear.init(allocator, tb.view(rows, cols), .{
+        .rfs_a = QAD_RFS_A,
+        .tune_cb3 = true,
+        .precache_weight_f32 = false,
+    });
+    defer qm.deinit();
+    try testing.expect(qm.idx6_u8 != null);
+    try testing.expect(qm.f_s_i8 != null);
+    try testing.expect(qm.cb3_a_pos != null);
+    try testing.expect(qm.cb3_b_pos != null);
+
+    const x_in = try allocator.alloc(f32, tokens * cols);
+    defer allocator.free(x_in);
+    const grad_out = try allocator.alloc(f32, tokens * rows);
+    defer allocator.free(grad_out);
+    fillQgadInputs(x_in, tokens, cols, grad_out, rows);
+
+    // Save/restore HI2_QAD_NAX around the in-process CPU vs forced-GPU runs.
+    const env_name: [*:0]const u8 = "HI2_QAD_NAX";
+    const orig_env: ?[:0]u8 = if (QadTestEnv.getenv(env_name)) |raw| blk: {
+        const span = std.mem.span(raw);
+        const copy = try allocator.allocSentinel(u8, span.len, 0);
+        @memcpy(copy[0..span.len], span);
+        break :blk copy;
+    } else null;
+    defer {
+        if (orig_env) |value| {
+            _ = QadTestEnv.setenv(env_name, value.ptr, 1);
+            allocator.free(value);
+        } else {
+            _ = QadTestEnv.unsetenv(env_name);
+        }
+    }
+
+    const fb_a = [_]f32{ 1, 2, 3, 4 };
+    const fb_b = [_]f32{ 5, 6, 7, 8 };
+    var fb_c = [_]f32{ 9, 10, 11, 12 };
+
+    try testing.expectEqual(@as(c_int, 0), QadTestEnv.setenv(env_name, "0", 1));
+    try testing.expect(!try hi4_calib_accel.gemmF32Auto(&fb_a, &fb_b, &fb_c, 2, 2, 2, .{}));
+    try testing.expectEqualSlices(f32, &.{ 9, 10, 11, 12 }, &fb_c);
+    const calls_before_cpu = hi4_calib_accel.gemmGpuCalls();
+    var cpu = try runQadGemmParityPass(allocator, &qm, x_in, grad_out, tokens);
+    defer cpu.deinit(allocator);
+    const calls_after_cpu = hi4_calib_accel.gemmGpuCalls();
+    try testing.expectEqual(calls_before_cpu, calls_after_cpu);
+
+    // Auto mode below GPU_MIN_COLS must also decline without touching C.
+    try testing.expectEqual(@as(c_int, 0), QadTestEnv.unsetenv(env_name));
+    try testing.expect(!try hi4_calib_accel.gemmF32Auto(&fb_a, &fb_b, &fb_c, 2, 2, 2, .{}));
+    try testing.expectEqualSlices(f32, &.{ 9, 10, 11, 12 }, &fb_c);
+
+    try testing.expectEqual(@as(c_int, 0), QadTestEnv.setenv(env_name, "1", 1));
+    var gpu = try runQadGemmParityPass(allocator, &qm, x_in, grad_out, tokens);
+    defer gpu.deinit(allocator);
+    const gpu_calls = hi4_calib_accel.gemmGpuCalls() - calls_after_cpu;
+    if (gpu_calls < 4) {
+        std.debug.print("expected 4 forced GPU GEMMs, got {d}\n", .{gpu_calls});
+    }
+    try testing.expect(gpu_calls >= 4);
+
+    try expectRelCloseSlices(gpu.out_ng, cpu.out_ng, 1e-4);
+    try expectRelCloseSlices(gpu.out_grad, cpu.out_grad, 1e-4);
+    try expectRelCloseSlices(gpu.sm_grad, cpu.sm_grad, 1e-4);
+    try expectRelCloseSlices(&gpu.ga, &cpu.ga, 1e-4);
+    try expectRelCloseSlices(&gpu.gb, &cpu.gb, 1e-4);
+    try expectRelCloseSlices(gpu.x_grad, cpu.x_grad, 1e-4);
 }
 
 test "qad helpers indexed gather and rms scale gradient" {

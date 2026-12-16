@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the hix2 project
 //! Minimal safetensors writer for one quantized tensor container.
 //! Supports the dtypes emitted by the v6.2 slim writer and HI4 (including
-//! 1-byte F8_E4M3 group scales); the hix2 loader reads this file through its
-//! normal reader.
+//! 1-byte F8_E4M3 group scales and F8_E8M0 MX block scales); the hix2 loader
+//! reads this file through its normal reader.
 
 const std = @import("std");
 
@@ -93,15 +93,37 @@ pub fn writeWithMetadata(
     for (fields) |field| try file.writeStreamingAll(io, field.data);
 }
 
-fn dtypeSize(dtype: []const u8) ?usize {
-    if (std.mem.eql(u8, dtype, "F32") or std.mem.eql(u8, dtype, "I32")) return 4;
+pub fn dtypeSize(dtype: []const u8) ?usize {
+    if (std.mem.eql(u8, dtype, "F32") or std.mem.eql(u8, dtype, "I32") or
+        std.mem.eql(u8, dtype, "U32")) return 4;
     if (std.mem.eql(u8, dtype, "F16") or std.mem.eql(u8, dtype, "BF16") or
         std.mem.eql(u8, dtype, "I16") or std.mem.eql(u8, dtype, "U16")) return 2;
-    if (std.mem.eql(u8, dtype, "F8_E4M3") or std.mem.eql(u8, dtype, "U8") or
-        std.mem.eql(u8, dtype, "I8") or std.mem.eql(u8, dtype, "BOOL")) return 1;
+    if (std.mem.eql(u8, dtype, "F8_E4M3") or std.mem.eql(u8, dtype, "F8_E4M3FN") or
+        std.mem.eql(u8, dtype, "F8_E4M3FNUZ") or std.mem.eql(u8, dtype, "F8_E5M2") or
+        std.mem.eql(u8, dtype, "F8_E8M0") or std.mem.eql(u8, dtype, "F8_E8M0FNU") or
+        std.mem.eql(u8, dtype, "UE8M0") or
+        std.mem.eql(u8, dtype, "U8") or std.mem.eql(u8, dtype, "I8") or
+        std.mem.eql(u8, dtype, "BOOL")) return 1;
     if (std.mem.eql(u8, dtype, "F64") or std.mem.eql(u8, dtype, "I64") or
         std.mem.eql(u8, dtype, "U64")) return 8;
     return null;
+}
+
+/// Map safetensors dtype spellings to the canonical dtype strings emitted by
+/// the HI2 writer. Returns `null` for unsupported dtypes.
+pub fn canonicalDType(dtype: []const u8) ?[]const u8 {
+    if (dtypeSize(dtype) == null) return null;
+    if (std.mem.eql(u8, dtype, "F8_E4M3") or
+        std.mem.eql(u8, dtype, "F8_E4M3FN") or
+        std.mem.eql(u8, dtype, "F8_E4M3FNUZ")) return "F8_E4M3";
+    if (std.mem.eql(u8, dtype, "F8_E8M0") or
+        std.mem.eql(u8, dtype, "F8_E8M0FNU") or
+        std.mem.eql(u8, dtype, "UE8M0")) return "F8_E8M0";
+    return dtype;
+}
+
+pub fn supportsDType(dtype: []const u8) bool {
+    return dtypeSize(dtype) != null;
 }
 
 test "writer emits a readable safetensors header" {

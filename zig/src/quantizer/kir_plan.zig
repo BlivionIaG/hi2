@@ -26,6 +26,7 @@
 const std = @import("std");
 const arch = @import("arch_spec");
 const v6 = @import("hi2_v6");
+pub const viterbi_codecs = @import("kir_viterbi_codecs.zig");
 
 pub const ArchSpec = arch.ArchSpec;
 pub const ArchId = arch.ArchId;
@@ -171,22 +172,27 @@ fn ceilDivU32(n: u32, d: u32) u32 {
     return @intCast(@max(@as(u64, 1), (n64 + d64 - 1) / d64));
 }
 
-/// Mirrors `hi2_v62.batchCodecSupported`: no-fine `u24_tri`, cid 5
-/// (`u24_tri_f1_k2p75_d4`), and `u24_ih4s` / `u24_p3sum` with <= 2 fine bits.
+/// Batch support is defined by the shared `kir_viterbi_codecs.inc` descriptor
+/// table: every codec used by the v6.2 fast/quality ladders (plus the legacy
+/// batch-supported cids 2, 8, 12). Unsupported cids are rejected explicitly.
 fn batchCodecSupported(cid: u8, code: v6.V6CodeSpec) bool {
-    const generic = (code.fam == v6.FAM_U24_IH4S or code.fam == v6.FAM_U24_P3SUM) and
-        code.f_bits <= 2;
-    if (generic) return true;
-    if (code.fam != v6.FAM_U24_TRI) return false;
-    if (code.f_bits == 0) return true;
-    return cid == 5 and code.f_bits == 1;
+    const desc = viterbi_codecs.find(cid) orelse return false;
+    return desc.fam == code.fam and
+        desc.ks == code.ks_c and
+        desc.f_bits == code.f_bits and
+        desc.delta == code.delta and
+        desc.n_words == code.n_words;
 }
 
 fn resolveCodec(cid: u8) PlanError!v6.V6CodeSpec {
     const code = v6.codeSpec(cid) catch return error.UnsupportedCodec;
     if (!batchCodecSupported(cid, code)) return error.UnsupportedCodec;
-    // The 24-bit trellis window needs 1..23 branch bits and 1..23 state bits.
-    if (code.ks_c == 0 or code.ks_c >= 24) return error.UnsupportedCodec;
+    if (code.fam == v6.FAM_PLAIN8) {
+        if (code.n_words != 64) return error.UnsupportedCodec;
+        return code;
+    }
+    // The generic KIR kernels support KS 6..12 in a 24-bit trellis window.
+    if (code.ks_c < 6 or code.ks_c > 12) return error.UnsupportedCodec;
     if (code.n_words == 0) return error.UnsupportedCodec;
     return code;
 }
@@ -610,6 +616,32 @@ test "live CU count scales resident blocks and dispatch chunks" {
     try std.testing.expect(one.tiles_per_dispatch != full.tiles_per_dispatch);
 }
 
+test "shared descriptor table covers every v6.2 ladder codec" {
+    const v620 = arch.specFor(.gfx1030);
+    const fast_ladder = [_]u8{ 0, 1, 4, 5, 6, 17, 11, 18, 9, 10, 24, 28, 23 };
+    const quality_ladder = [_]u8{ 0, 14, 15, 19, 20, 11, 18, 9, 10, 25, 27, 29, 23 };
+    for ([_][]const u8{ &fast_ladder, &quality_ladder }) |ladder| {
+        for (ladder) |cid| {
+            try std.testing.expect(viterbi_codecs.find(cid) != null);
+            const code = try v6.codeSpec(cid);
+            const plan = try planEncode(v620, cid, 16, 128);
+            try std.testing.expectEqual(@as(u32, 8), plan.total_tiles);
+            try std.testing.expectEqual(@as(u32, code.ks_c), plan.ks);
+            try std.testing.expectEqual(@as(u32, code.n_words), plan.nw);
+            try std.testing.expectEqual(code.f_bits, plan.f_bits);
+            try std.testing.expectEqual(code.delta, plan.delta);
+            try std.testing.expectEqual(code.fam, plan.v6_fam);
+        }
+    }
+    for (viterbi_codecs.descriptors) |desc| {
+        const code = try v6.codeSpec(desc.cid);
+        try std.testing.expectEqual(code.fam, desc.fam);
+        try std.testing.expectEqual(code.ks_c, desc.ks);
+        try std.testing.expectEqual(code.f_bits, desc.f_bits);
+        try std.testing.expectEqual(code.delta, desc.delta);
+        try std.testing.expectEqual(code.n_words, desc.n_words);
+    }
+}
 test "unsupported codecs, bad shapes, and tight hardware budgets are rejected" {
     const v620 = arch.specFor(.gfx1030);
 
