@@ -20,6 +20,7 @@ const hi4 = port.hi4;
 const hi4_calib = port.hi4_calib;
 const hi4_act_qad = port.hi4_act_qad;
 const lfm3_feed = @import("lfm3_activation_feed");
+const expert_plan = @import("expert_plan.zig");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
@@ -703,9 +704,10 @@ const QuantBatchSet = struct {
             .high_batch = self.high,
         };
         if (comptime build_options.metal_available) {
-            const metal_ready = self.metal_low != null and
-                (high_id == low_id or self.metal_high != null) and
-                self.low != null and self.high != null;
+            // Mixed plans can use a Metal low codec (2.5/2.75) even when the
+            // high codec (3.5) has no Metal kernel. The high codec falls back
+            // to the CPU path; requiring both batches disabled Metal entirely.
+            const metal_ready = self.metal_low != null and self.low != null;
             if (metal_ready) {
                 ctx.session_begin_fn = metalSessionBegin;
                 ctx.session_end_fn = metalSessionEnd;
@@ -3800,6 +3802,13 @@ pub fn main(init: std.process.Init) !void {
         defer raw_args.deinit(alloc);
         while (args.next()) |a| try raw_args.append(alloc, a);
         try port.qad_dsv41_run.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "expert-plan")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try expert_plan.run(alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "quantize-tensor")) {
