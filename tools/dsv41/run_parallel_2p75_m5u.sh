@@ -33,6 +33,7 @@ PYTHON="${PYTHON:-python3}"
 SHARD_BYTES="8589934592" # 8 GiB tensor payload budget per output shard
 BPW_MAP=""
 WORKERS=4
+TARGET_BPW="${TARGET_BPW:-2.75}"
 MODE="symlink"
 VERIFY_ONLY=0
 FORCE_SOURCE=0
@@ -349,11 +350,26 @@ MSL_PREPROCESS="$MSL_DIR/preprocess_rows.metal"
 WORK_ACTIVE=0
 FINAL_ACTIVE=0
 cleanup() {
-  if [ "$FINAL_ACTIVE" -eq 1 ] && { [ -e "$FINAL_STAGING" ] || [ -L "$FINAL_STAGING" ]; }; then
-    rm -rf -- "$FINAL_STAGING" || true
-  fi
-  if [ "$WORK_ACTIVE" -eq 1 ] && { [ -e "$WORK" ] || [ -L "$WORK" ]; }; then
-    rm -rf -- "$WORK" || true
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    # Keep the expensive encoded shards when merge/verification fails.
+    # Re-encoding 14 hours because one metadata check rejected the output is
+    # unacceptable; preserve both the work tree and the partial merge.
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    if [ "$FINAL_ACTIVE" -eq 1 ] && { [ -e "$FINAL_STAGING" ] || [ -L "$FINAL_STAGING" ]; }; then
+      mv -- "$FINAL_STAGING" "${OUTPUT}.failed-${stamp}.partial" || true
+    fi
+    if [ "$WORK_ACTIVE" -eq 1 ] && { [ -e "$WORK" ] || [ -L "$WORK" ]; }; then
+      mv -- "$WORK" "${OUTPUT}.failed-${stamp}.work" || true
+    fi
+    echo "preserved failed staging at ${OUTPUT}.failed-${stamp}.{partial,work}" >&2
+  else
+    if [ "$FINAL_ACTIVE" -eq 1 ] && { [ -e "$FINAL_STAGING" ] || [ -L "$FINAL_STAGING" ]; }; then
+      rm -rf -- "$FINAL_STAGING" || true
+    fi
+    if [ "$WORK_ACTIVE" -eq 1 ] && { [ -e "$WORK" ] || [ -L "$WORK" ]; }; then
+      rm -rf -- "$WORK" || true
+    fi
   fi
 }
 trap cleanup EXIT
@@ -362,15 +378,23 @@ if [ -e "$FINAL_STAGING" ] || [ -L "$FINAL_STAGING" ]; then
   if [ -L "$FINAL_STAGING" ] || [ ! -d "$FINAL_STAGING" ]; then
     die "staging path exists and is not a directory: $FINAL_STAGING"
   fi
-  echo "resume: removing unfinished staging directory: $FINAL_STAGING"
-  rm -rf -- "$FINAL_STAGING"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  echo "resume: preserving unfinished staging directory as ${FINAL_STAGING}.paused-${stamp}"
+  mv -- "$FINAL_STAGING" "${FINAL_STAGING}.paused-${stamp}"
 fi
+RESUME_WORK=0
 if [ -e "$WORK" ] || [ -L "$WORK" ]; then
   if [ -L "$WORK" ] || [ ! -d "$WORK" ]; then
     die "work path exists and is not a directory: $WORK"
   fi
-  echo "resume: removing unfinished work directory: $WORK"
-  rm -rf -- "$WORK"
+  if find "$WORK/encode" -name model.safetensors.index.json -print -quit 2>/dev/null | grep -q .; then
+    RESUME_WORK=1
+    echo "resume: reusing completed group outputs under $WORK"
+  else
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    echo "resume: preserving work directory without completed groups as ${WORK}.paused-${stamp}"
+    mv -- "$WORK" "${WORK}.paused-${stamp}"
+  fi
 fi
 
 mkdir -p "$OUTPUT_PARENT" || die "cannot create output parent: $OUTPUT_PARENT"
@@ -459,7 +483,7 @@ fi
 
 # Step 4: run N quantize-model workers concurrently into group staging dirs.
 export HI2_METAL="${HI2_METAL:-1}"
-export HI2_METAL_MSL="$MSL_275"
+export HI2_METAL_MSL="$MSL_GENERIC"
 export HI2_METAL_PREPROCESS_MSL="$MSL_PREPROCESS"
 
 mkdir -p "$WORK/encode" "$WORK/logs"
@@ -472,13 +496,19 @@ while [ "$i" -lt "$WORKERS" ]; do
   log="$WORK/logs/group-$tag.log"
   [ -d "$group_dir" ] || die "split group directory missing: $group_dir"
   mkdir -p "$out_dir"
+  if [ -f "$out_dir/model.safetensors.index.json" ] && [ -f "$out_dir/config.json" ]; then
+    echo "resume: group-$tag already complete; skipping encode"
+    PIDS[$i]=""
+    i=$((i + 1))
+    continue
+  fi
   echo "encode: launching worker group-$tag (log: $log)"
   (
     cd "$REPO_ROOT/zig/tools/quantizer"
     "$QUANTIZER" quantize-model \
       "$group_dir" "$group_dir/config.json" \
       "$out_dir" "$out_dir/config.json" \
-      --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
+      --format v6.2 --target-bpw "$TARGET_BPW" --qad 0 --allow-nonproduction --blk-k 0 \
       --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\\.' \
       ${BPW_MAP:+--bpw-map "$BPW_MAP"}
   ) >"$log" 2>&1 &
@@ -492,6 +522,10 @@ while [ "$i" -lt "$WORKERS" ]; do
   tag="$(printf '%03d' "$i")"
   log="$WORK/logs/group-$tag.log"
   pid="${PIDS[$i]}"
+  if [ -z "$pid" ]; then
+    i=$((i + 1))
+    continue
+  fi
   if wait "$pid"; then
     echo "encode: group-$tag complete: $(tail -n 1 "$log" 2>/dev/null || true)"
   else

@@ -78,9 +78,21 @@ HI2_METAL=1 ./zig-out/bin/hi2-zig quantize-model SRC.safetensors CONFIG.json OUT
   --target-bpw 2.75 --allow-nonproduction --qad 1
 ```
 
-2.75 -> `u24_tri_f1_k2p75_d4` (ks=7, nw=22); 3.0 -> `u24_tri_k3` (ks=12, nw=24).
+2.75 -> `u24_tri_f1_k2p75_d4` (ks=7, nw=22); 3.0 -> `u24_tri_f1_k3_d3` (ks=8, nw=24).
 The Metal ABI is C/Objective-C (`tools/kir-metal/metal_batch.m`); there is no Python runtime path.
 
 Multi-shard output: append `--shard-bytes N` and pass a directory as OUT path. The writer emits
 `model-0000N-of-0000M.safetensors` plus `model.safetensors.index.json`; the payload budget is
 counted per tensor payload, and a tensor larger than the budget is rejected rather than split.
+
+## PTQ profiling
+
+Set `HI2_PTQ_PROFILE=1` to log per-tensor `source read_ns`, `decode_ns`, and
+`encode ns` lines to stderr. Unset, it adds no timing calls. Use it before
+changing worker count, Metal buffer lifetime, or streaming output: the split
+tells you whether the run is decode/copy-bound or Viterbi-bound.
+
+Build mode matters. `zig build` defaults to Debug; production binaries should be
+built explicitly with `zig build -Doptimize=ReleaseFast` (or `ReleaseSafe` when
+bit-stable float behavior is required). Do not assume a binary handed to a run is
+optimized; record its mode/hash in the run manifest.

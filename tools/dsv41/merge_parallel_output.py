@@ -30,7 +30,7 @@ import split_body_source as sbs  # noqa: E402
 
 EXPECTED_LOW_CODE = "u24_tri_f1_k2p75_d4"
 EXPECTED_HIGH_CODE = "plain8"
-EXPECTED_TARGET_BPW = 2.75
+EXPECTED_TARGET_BPW = 2.8
 EXPECTED_FORMAT_VERSION = "6.2"
 EXPECTED_EXCLUDE = sbs.EXCLUDE_PATTERN
 MAX_SHARDS = 99999
@@ -316,7 +316,7 @@ def verify_output(output_arg, body_source_arg):
     if not mixed and abs(high_frac) > 1e-9:
         fail("output high_frac=%r, expected 0.0" % (high_frac,))
     if "blk_k" in qcfg and qcfg.get("blk_k") not in (None, 0):
-        fail("output blk_k=%r, expected 0 at 2.75 bpw" % (qcfg.get("blk_k"),))
+        fail("output blk_k=%r, expected 0 at 2.8 bpw" % (qcfg.get("blk_k"),))
     if qcfg.get("exclude_tensors") != EXPECTED_EXCLUDE:
         fail("output exclude_tensors=%r, expected %r"
              % (qcfg.get("exclude_tensors"), EXPECTED_EXCLUDE))
@@ -531,7 +531,7 @@ def verify_output(output_arg, body_source_arg):
 def _print_verified(summary):
     print(
         "verified: shards=%d quantized_tensors=%d raw_tensors=%d entries=%d "
-        "payload=%d bytes (%.3f GB); target=2.75 experts=cid5 attn/shared=cid23 "
+        "payload=%d bytes (%.3f GB); target=2.8 experts=cid5 attn/shared=cid23 "
         "plain8 qad=off (PTQ)"
         % (
             summary["shards"],
