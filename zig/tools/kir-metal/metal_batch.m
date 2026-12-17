@@ -144,11 +144,18 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to compile MSL");
         return NULL;
     }
+    // The generic MSL exports one kernel for every family. A generic-path
+    // batch is shared by map codecs, so its cid descriptor may name a
+    // codec-specific kernel that this library does not contain.
+    const char *kernel_name = spec->kernel_name;
+    if (strstr(path, "viterbi_u24_generic.metal") != NULL) {
+        kernel_name = "kir_metal_viterbi_u24_generic";
+    }
     id<MTLFunction> fn = [lib newFunctionWithName:
-        [NSString stringWithUTF8String:spec->kernel_name]];
+        [NSString stringWithUTF8String:kernel_name]];
     if (fn == nil) {
         set_error(err, err_cap, [NSString stringWithFormat:@"kernel %s not found",
-                                 spec->kernel_name]);
+                                 kernel_name]);
         return NULL;
     }
     id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&e];

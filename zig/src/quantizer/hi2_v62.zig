@@ -106,12 +106,14 @@ pub const MatrixEncoded = struct {
 /// `targets` is `[n_tiles, 256]` row-major f32; the callback fills `q`
 /// (`[n_tiles, 256]` i8) and `words` (`[n_tiles, n_words]` u32).
 /// Host batch kernels cover every codec in the shared KIR descriptor table:
-/// the full v6.2 fast/quality ladders (1.5-8.0 bpw) plus legacy cids 2, 8, 12.
+/// the full v6.2 optimized table (1.5-8.0 bpw) plus legacy cids 2, 8, 12.
 fn batchCodecSupported(cid: u8, spec: v6.V6CodeSpec) bool {
     if (!scalarCodecSupported(spec)) return false;
     return switch (cid) {
         // V6_FAST_LADDER + V6_QUALITY_LADDER (1.5-8.0 bpw) plus legacy 2, 8, 12.
-        0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 17, 18, 19, 20, 23, 24, 25, 27, 28, 29 => true,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29,
+        33, 34, 35, 36, 37, 38,
+        => true,
         else => false,
     };
 }
@@ -159,6 +161,7 @@ fn sigmaCFor(cid: u8) f64 {
         16 => 33.399,
         17 => 31.169,
         18 => 34.864,
+        38 => 33.0,
         19 => 37.901,
         20 => 35.951,
         21 => 39.205,
@@ -173,6 +176,9 @@ fn sigmaCFor(cid: u8) f64 {
         30 => 42.149,
         31 => 36.309,
         32 => 36.66,
+        33 => 5.196,
+        34, 35 => 6.856,
+        36, 37 => 36.447,
         else => 5.196,
     };
 }
@@ -498,6 +504,10 @@ pub const CodecContext = struct {
     high_cid: u8,
     low_batch: ?BatchEncoder = null,
     high_batch: ?BatchEncoder = null,
+    /// Generic fallback encoder (the generic MSL/KIR kernel covers every
+    /// ladder codec). Used for per-tensor 0.25 plans whose pair is not the
+    /// global low/high pair.
+    any_batch: ?BatchEncoder = null,
     session_begin_fn: ?SessionBeginFn = null,
     session_end_fn: ?SessionEndFn = null,
     session_abort_fn: ?SessionAbortFn = null,
@@ -505,7 +515,7 @@ pub const CodecContext = struct {
     pub fn batchFor(self: CodecContext, cid: u8) ?BatchEncoder {
         if (cid == self.low_cid) return self.low_batch;
         if (cid == self.high_cid) return self.high_batch;
-        return null;
+        return self.any_batch;
     }
 };
 
@@ -2944,4 +2954,11 @@ test "quantize-tensor --target-bpw 2.75 works without Metal or KFD" {
     }
     try std.testing.expect(ref > 0.0);
     try std.testing.expect(err / ref < 0.25);
+}
+
+test "final codec set is batch-supported" {
+    const final_ids = [_]u8{ 1, 33, 2, 15, 16, 17, 38, 18, 9, 10, 34, 35, 24, 26, 28, 23 };
+    for (final_ids) |cid| {
+        try std.testing.expect(batchSupportsCodec(cid));
+    }
 }

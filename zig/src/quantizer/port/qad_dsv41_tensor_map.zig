@@ -411,6 +411,9 @@ fn classifyRouted(body: []const []const u8, idx: usize, layer: ?usize) TensorInf
     };
 }
 
+// Actual DeepSeek-V4.1 checkpoint/PTQ keys keep `attn.wq_a`, `attn.wkv`,
+// `compressor.wkv`, and `compressor.wgate` separate. `fused_wqa_wkv` and
+// `fused_wkv_wgate` are vLLM runtime module names, not wire keys.
 fn attentionRole(seg: []const u8) ?Role {
     if (eql(seg, "q_a_proj") or eql(seg, "q_a") or eql(seg, "wq_a")) return .q_a;
     if (eql(seg, "q_b_proj") or eql(seg, "q_b") or eql(seg, "wq_b")) return .q_b;

@@ -8,7 +8,7 @@ bandwidth bounded by the routing-weighted width.
 ## Why 3.5 bpw is in the default ladder
 
 `3.5` is a real quality step, not just a rounding artifact. It is the last
-cheap step before `4.0`, and the v6 codec `u24_ih4s_k3p5_d3` is already
+cheap step before `4.0`, and the v6 codec `u24_p3sum_k3p5` is already
 registered. At a `2.75` target, `3.5` is only `+0.75` bpw per expert; a
 20–30 % share costs `0.15–0.225` average bpw, which must be paid for by
 downgrading cold experts to `2.0–2.5`.

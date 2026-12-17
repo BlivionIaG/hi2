@@ -73,6 +73,8 @@ pub const Config = struct {
     v_head_dim: usize = 0,
     q_lora_rank: usize = 0,
     kv_lora_rank: usize = 0,
+    /// Total grouped output rank across `o_groups`; HF config.json stores the
+    /// per-group rank and `parse` multiplies it by `o_groups`.
     o_lora_rank: usize = 0,
     o_groups: usize = 0,
     n_routed_experts: usize = 0,
@@ -372,6 +374,12 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
     };
     errdefer cfg.deinit();
 
+    // HF DeepSeek-V4.1 stores `o_lora_rank` as the per-group rank d_g
+    // (1024 for production); qad_dsv41_layer's Config uses the total rank
+    // across all groups (8192) for wo_a rows and wo_b columns.
+    cfg.o_lora_rank = std.math.mul(usize, cfg.o_lora_rank, cfg.o_groups) catch
+        return Error.InvalidConfig;
+
     if (cfg.head_dim == 0) {
         cfg.head_dim = cfg.qk_rope_head_dim + cfg.qk_nope_head_dim;
     }
@@ -576,6 +584,7 @@ test "parse DeepSeek-V4.1 text config and layer roles" {
     try std.testing.expect(cfg.layer(1).kind == .moe);
     const lc = cfg.layerParams();
     try std.testing.expectEqual(@as(usize, 1280), lc.q_lora_rank);
+    try std.testing.expectEqual(@as(usize, 8192), lc.o_lora_rank);
 }
 
 test "parse mHC and nested DSV4.1 YaRN scaling" {

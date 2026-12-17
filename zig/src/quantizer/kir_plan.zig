@@ -618,9 +618,12 @@ test "live CU count scales resident blocks and dispatch chunks" {
 
 test "shared descriptor table covers every v6.2 ladder codec" {
     const v620 = arch.specFor(.gfx1030);
-    const fast_ladder = [_]u8{ 0, 1, 4, 5, 6, 17, 11, 18, 9, 10, 24, 28, 23 };
-    const quality_ladder = [_]u8{ 0, 14, 15, 19, 20, 11, 18, 9, 10, 25, 27, 29, 23 };
-    for ([_][]const u8{ &fast_ladder, &quality_ladder }) |ladder| {
+    const optimized_ladder = [_]u8{
+        0,  1,  2,  4,  5,  6,  8,  9,  10, 11, 12, 14, 15,
+        16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 33,
+        34, 35, 36, 37, 38,
+    };
+    for ([_][]const u8{&optimized_ladder}) |ladder| {
         for (ladder) |cid| {
             try std.testing.expect(viterbi_codecs.find(cid) != null);
             const code = try v6.codeSpec(cid);

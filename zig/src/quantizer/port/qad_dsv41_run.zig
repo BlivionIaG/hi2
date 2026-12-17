@@ -5,9 +5,10 @@
 //! Loads a HI2 v6 DSV4.1 checkpoint and its `<checkpoint>/tokenizer.json`,
 //! tokenizes the calibration corpus into `--seq-len` windows with
 //! `--eval-seqs` held out, captures each decoder layer's input hidden states
-//! via `Model.forwardTokensCapture`, trains each layer through
-//! `Model.qadLayer` with clean teacher targets (`targets = null`), and
-//! exports the updated QAD tensors with `Model.exportQad`.
+//! through the streaming `ModelShell` chunked-prefix path into a bf16 scratch
+//! store, trains one layer at a time with clean teacher targets (`targets =
+//! null`), and patches only row scales / codebooks into an APFS-cloned PTQ
+//! checkpoint.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -19,12 +20,15 @@ const ds_model = @import("qad_dsv41_model.zig");
 pub const usage =
     \\usage: hi2-zig qad-dsv41 <hi2v6_checkpoint_dir> <calibration_corpus> <out_dir> [options]
     \\  --steps N          layerwise QAD optimizer steps (default: 200)
+    \\  --full-corpus      cover every training window for --epochs (overrides --steps)
+    \\  --epochs N         full-corpus passes (default: 1)
     \\  --seq-len N        calibration window length (default: 2048)
     \\  --eval-seqs N      held-out eval windows (default: 8)
     \\  --target-bpw F     target bpw for v6 code plan / LR selection (default: 2.75)
     \\  --seed N           deterministic seed offset (default: 0)
     \\  --lr-scale F       explicit row-scale LR override
     \\  --lr-cb F          LUT learning rate (default: 0.01)
+    \\  --scratch DIR      disk-backed bf16 calibration scratch directory
     \\  --report PATH      optional JSON report path
     \\  --help             show this help
     \\
@@ -35,12 +39,15 @@ pub const Options = struct {
     calibration_corpus: []const u8,
     out_dir: []const u8,
     steps: usize = 200,
+    full_corpus: bool = false,
+    epochs: usize = 1,
     seq_len: usize = 2048,
     eval_seqs: usize = 8,
     target_bpw: f64 = 2.75,
     seed: u64 = 0,
     lr_scale: ?f64 = null,
     lr_cb: f64 = 0.01,
+    scratch_dir: ?[]const u8 = null,
     report_path: ?[]const u8 = null,
 };
 
@@ -68,6 +75,7 @@ fn validateOptions(opts: Options) !void {
         return error.InvalidQadDsv41Options;
     }
     if (opts.steps == 0) return error.InvalidQadSteps;
+    if (opts.epochs == 0) return error.InvalidQadEpochs;
     if (opts.seq_len < 2) return error.InvalidQadSeqLen;
     if (opts.eval_seqs == 0) return error.InvalidQadEvalSeqs;
     if (!std.math.isFinite(opts.target_bpw)) return error.InvalidTargetBpw;
@@ -78,6 +86,9 @@ fn validateOptions(opts: Options) !void {
         if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidLearningRate;
         const lr_f: f32 = @floatCast(lr);
         if (!std.math.isFinite(lr_f)) return error.InvalidLearningRate;
+    }
+    if (opts.scratch_dir) |s| {
+        if (s.len == 0) return error.InvalidScratchPath;
     }
 }
 
@@ -113,6 +124,11 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "steps")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.steps = std.fmt.parseInt(usize, v, 10) catch return error.InvalidQadSteps;
+        } else if (std.mem.eql(u8, name, "full-corpus") or std.mem.eql(u8, name, "full_corpus")) {
+            opts.full_corpus = true;
+        } else if (std.mem.eql(u8, name, "epochs")) {
+            const v = try optionValue(raw_args, &i, inline_value);
+            opts.epochs = std.fmt.parseInt(usize, v, 10) catch return error.InvalidQadEpochs;
         } else if (std.mem.eql(u8, name, "seq-len") or std.mem.eql(u8, name, "seq_len")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.seq_len = std.fmt.parseInt(usize, v, 10) catch return error.InvalidQadSeqLen;
@@ -134,6 +150,11 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.lr_cb = std.fmt.parseFloat(f64, v) catch return error.InvalidLearningRate;
         } else if (std.mem.eql(u8, name, "report")) {
             opts.report_path = try optionValue(raw_args, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "scratch") or
+            std.mem.eql(u8, name, "scratch-dir") or
+            std.mem.eql(u8, name, "scratch_dir"))
+        {
+            opts.scratch_dir = try optionValue(raw_args, &i, inline_value);
         } else {
             return error.UnknownQadDsv41Option;
         }
@@ -303,7 +324,6 @@ fn writeReportJson(
     io: std.Io,
     path: []const u8,
     opts: Options,
-    profile: qad.Profile,
     plan: qad.CodePlan,
     lr_profile: qad.QadLrProfile,
     lr_scale: f32,
@@ -328,7 +348,6 @@ fn writeReportJson(
     try w.print("  \"eval_seqs\": {d},\n", .{opts.eval_seqs});
     try w.print("  \"seed\": {d},\n", .{opts.seed});
     try w.print("  \"target_bpw\": {d},\n", .{opts.target_bpw});
-    try w.print("  \"profile\": \"{s}\",\n", .{@tagName(profile)});
     try w.writeAll("  \"code_plan\": {\"low\": ");
     try writeJsonString(w, plan.low_name);
     try w.writeAll(", \"high\": ");
@@ -390,14 +409,24 @@ fn writeReportJson(
     try writeBytesFile(io, path, out.written());
 }
 
+/// Full-corpus QAD covers every non-held-out window: each optimizer step sees
+/// `layerwise.Config.batch` windows, so ceil(train_windows / batch) steps per
+/// epoch. This is the production override for `--steps`.
+pub fn fullCorpusOptimizerSteps(train_windows: usize, epochs: usize) !usize {
+    if (epochs == 0) return error.InvalidQadSteps;
+    const full_batch: usize = (layerwise.Config{}).batch;
+    if (full_batch == 0) return error.InvalidQadSteps;
+    const steps_per_epoch = (train_windows + full_batch - 1) / full_batch;
+    return std.math.mul(usize, steps_per_epoch, epochs) catch error.InvalidQadSteps;
+}
+
 pub fn runQadDsv41(
     allocator: Allocator,
     io: std.Io,
     opts: Options,
 ) !RunSummary {
     try validateOptions(opts);
-    const profile: qad.Profile = .fast;
-    const plan = qad.selectV6CodePlan(opts.target_bpw, profile) catch |err| switch (err) {
+    const plan = qad.selectV6CodePlan(opts.target_bpw) catch |err| switch (err) {
         error.InvalidTargetBpw => return error.InvalidTargetBpw,
         error.UnknownCodeName => return error.InvalidTargetBpw,
     };
@@ -424,20 +453,61 @@ pub fn runQadDsv41(
     const token_count = std.math.mul(usize, corpus.split.window_count, opts.seq_len) catch
         return error.InsufficientCalibrationTokens;
 
-    var model = try ds_model.Model.load(allocator, io, opts.checkpoint_dir);
-    defer model.deinit();
-    const layer_count = model.layers.len;
+    var shell = try ds_model.ModelShell.init(allocator, io, opts.checkpoint_dir, .{});
+    defer shell.deinit();
+    const layer_count = shell.layerCount();
     if (layer_count == 0) return error.NoDecoderLayers;
 
-    const hidden = model.cfg.hidden_size;
-    const seq_elems = std.math.mul(usize, opts.seq_len, hidden) catch return error.InvalidShape;
-    const batch_elems = std.math.mul(usize, corpus.split.window_count, seq_elems) catch
-        return error.InvalidCalibrationShape;
-    const hidden_batch = try allocator.alloc(f32, batch_elems);
-    defer allocator.free(hidden_batch);
+    const hidden = shell.hiddenSize();
 
+    const out_base = std.mem.trimEnd(u8, opts.out_dir, "/");
+    const default_scratch_dir = if (opts.scratch_dir == null)
+        try std.fmt.allocPrint(allocator, "{s}.scratch", .{if (out_base.len == 0) "qad_out" else out_base})
+    else
+        null;
+    defer if (default_scratch_dir) |p| allocator.free(p);
+    const scratch_dir = opts.scratch_dir orelse default_scratch_dir.?;
+    const scratch_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-calib.bf16" });
+    defer allocator.free(scratch_file);
+
+    const store_total = try ds_model.CalibStore.totalBytesFor(
+        corpus.split.window_count,
+        opts.seq_len,
+        hidden,
+        .bf16,
+    );
+    const patch_est = shell.estimateOutputPatchBytes();
+    const out_probe = if (std.fs.path.dirname(opts.out_dir)) |p| p else ".";
+    const out_free = try ds_model.freeSpaceAtNearestExisting(allocator, out_probe);
+    const out_need = std.math.add(u64, patch_est, ds_model.MIN_DISK_SAFETY_BYTES) catch
+        return error.DiskSpaceOverflow;
+    if (out_free < out_need) return error.InsufficientOutputSpace;
+
+    const scratch_free = try ds_model.freeSpaceAtNearestExisting(allocator, scratch_file);
+    const scratch_with_patch = std.math.add(u64, store_total, patch_est) catch
+        return error.DiskSpaceOverflow;
+    const scratch_need = std.math.add(u64, scratch_with_patch, ds_model.MIN_DISK_SAFETY_BYTES) catch
+        return error.DiskSpaceOverflow;
+    if (scratch_free < scratch_need) return error.InsufficientScratchSpace;
+
+    const scratch_dir_owned = opts.scratch_dir == null;
+    try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
+    defer {
+        if (scratch_dir_owned) std.Io.Dir.cwd().deleteDir(io, scratch_dir) catch {};
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, scratch_file) catch {};
+
+    var overlay = ds_model.QadOverlay.init(allocator);
+    defer overlay.deinit();
+    var exporter = try ds_model.CheckpointExporter.begin(allocator, io, &shell, opts.out_dir);
+    defer exporter.deinit();
+
+    const resolved_steps = if (opts.full_corpus)
+        try fullCorpusOptimizerSteps(corpus.split.train_windows, opts.epochs)
+    else
+        opts.steps;
     const lw_cfg = layerwise.Config{
-        .steps = opts.steps,
+        .steps = resolved_steps,
         .val = opts.eval_seqs,
         .target_bpw = opts.target_bpw,
         .lr_scale = lr_scale,
@@ -448,41 +518,78 @@ pub fn runQadDsv41(
 
     const reports = try allocator.alloc(layerwise.LayerReport, layer_count);
     defer allocator.free(reports);
+    var expected_exports: usize = 0;
 
     for (0..layer_count) |li| {
-        for (0..corpus.split.window_count) |wi| {
-            const wtoks = corpus.tokens[wi * opts.seq_len ..][0..opts.seq_len];
-            var capture = try model.forwardTokensCapture(allocator, wtoks);
-            defer capture.deinit();
-            if (capture.layer_inputs.len != layer_count) return error.InvalidCaptureShape;
-            const src = capture.layer_inputs[li];
-            if (src.len != seq_elems) return error.InvalidCaptureShape;
-            @memcpy(hidden_batch[wi * seq_elems ..][0..seq_elems], src);
-        }
-        var ql = try model.qadLayer(allocator, li, hidden_batch, opts.seq_len, .{
-            .layerwise = lw_cfg,
+        var store = try ds_model.CalibStore.initFile(
+            allocator,
+            io,
+            scratch_file,
+            corpus.split.window_count,
+            opts.seq_len,
+            hidden,
+            .bf16,
+        );
+        defer store.deinit();
+        try shell.captureLayerInputs(
+            allocator,
+            corpus.tokens,
+            opts.seq_len,
+            li,
+            &store,
+            &overlay,
+        );
+        var loader = try ds_model.LayerLoader.load(&shell, li, &overlay);
+        defer loader.deinit();
+        expected_exports += loader.exportEntryCount();
+        var layer_lw_cfg = lw_cfg;
+        layer_lw_cfg.target_bpw = loader.effectiveCodeBpw() catch opts.target_bpw;
+        var ql = try shell.qadLayerStreaming(allocator, &loader, &store, opts.seq_len, .{
+            .layerwise = layer_lw_cfg,
             .targets = null,
+            .overlay = &overlay,
+            .exporter = &exporter,
         });
         defer ql.deinit();
         reports[li] = try ql.run();
+        if (!ql.exported) {
+            try loader.commitPatch(&shell, &overlay, &exporter);
+        }
     }
 
-    const exp = try model.exportQad(io, allocator, opts.out_dir);
+    try exporter.verifyRowScaleCount(expected_exports);
+    const exp = try exporter.finish();
+    const default_report = try std.fs.path.join(allocator, &.{ opts.out_dir, "qad.json" });
+    defer allocator.free(default_report);
+    try writeReportJson(
+        allocator,
+        io,
+        default_report,
+        opts,
+        plan,
+        lr_profile,
+        lr_scale,
+        corpus.split,
+        token_count,
+        reports,
+        exp,
+    );
     if (opts.report_path) |report_path| {
-        try writeReportJson(
-            allocator,
-            io,
-            report_path,
-            opts,
-            profile,
-            plan,
-            lr_profile,
-            lr_scale,
-            corpus.split,
-            token_count,
-            reports,
-            exp,
-        );
+        if (!std.mem.eql(u8, report_path, default_report)) {
+            try writeReportJson(
+                allocator,
+                io,
+                report_path,
+                opts,
+                plan,
+                lr_profile,
+                lr_scale,
+                corpus.split,
+                token_count,
+                reports,
+                exp,
+            );
+        }
     }
     std.debug.print(
         "qad-dsv41: wrote {s} (layers={d}, windows={d}, tokens={d}, exported_row_scales={d}, exported_cb3={d})\n",
@@ -652,4 +759,12 @@ test "qad-dsv41 parses options and partitions tokenizer windows" {
         error.MissingCalibrationCorpus,
         tokenizeCorpusWindows(allocator, io, tok_path, missing_corpus, 8, 1),
     );
+}
+
+test "full-corpus QAD covers every training window and epoch" {
+    try std.testing.expectEqual(@as(usize, 1), try fullCorpusOptimizerSteps(0, 1));
+    try std.testing.expectEqual(@as(usize, 1), try fullCorpusOptimizerSteps(4, 1));
+    try std.testing.expectEqual(@as(usize, 2), try fullCorpusOptimizerSteps(5, 1));
+    try std.testing.expectEqual(@as(usize, 4), try fullCorpusOptimizerSteps(5, 2));
+    try std.testing.expectError(error.InvalidQadSteps, fullCorpusOptimizerSteps(5, 0));
 }

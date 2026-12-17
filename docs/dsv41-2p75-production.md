@@ -1,5 +1,9 @@
 # DeepSeek-V4.1-Flash-1214 body-only HI2 v6.2 2.75 bpw recipe (M5U Metal)
 
+> **Historical recipe.** This documents the 2.75 expert target; the current
+> production target is file-level 2.80 bpw / 2.737 routed-expert mean. See
+> [`rdna2-v62-production.md`](rdna2-v62-production.md).
+
 Production recipe for quantizing the body-only DeepSeek-V4.1-Flash-1214
 checkpoint to HI2 v6.2 with routed experts at **2.75 bpw**, attention / MLA /
 indexer / compressor and the shared expert at **plain8 (8.0 bpw)**, BF16 static

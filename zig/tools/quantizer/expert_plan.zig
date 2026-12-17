@@ -19,7 +19,11 @@ const Row = struct {
     width: f64 = 2.0,
 };
 
-const DefaultWidths = [_]f64{ 2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 4.25, 5.0, 5.25, 6.0, 7.0, 8.0 };
+const DefaultWidths = [_]f64{
+    2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75,
+    4.0, 4.25, 4.5, 4.75, 5.0, 5.25, 5.5, 5.75,
+    6.0, 8.0,
+};
 
 const ScoreMode = enum { sensitivity, routing_sensitivity };
 
@@ -27,11 +31,11 @@ const Options = struct {
     scores: ?[]const u8 = null,
     out: ?[]const u8 = null,
     map: ?[]const u8 = null,
-    name_template: []const u8 = "model.layers.{layer}.ffn.experts.{expert}.{w}.weight",
+    name_template: []const u8 = "layers.{layer}.ffn.experts.{expert}.{w}.weight",
     target_bpw: f64 = 2.8,
     route_cap: ?f64 = null,
     score_mode: ScoreMode = .sensitivity,
-    widths: [16]f64 = undefined,
+    widths: [32]f64 = undefined,
     n_widths: usize = DefaultWidths.len,
 };
 

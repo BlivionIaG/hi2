@@ -86,8 +86,6 @@ pub const ModelConfig = struct {
     hi4_activation_qad: bool = false,
     hi2_col_seed: u32 = hi2_v6.SEED_COL,
     hi2_row_seed: u32 = hi2_v6.SEED_ROW_V6,
-    hi2_profile_buf: [32]u8 = @splat(0),
-    hi2_profile_len: u8 = 0,
     hi2_codebook_buf: [32]u8 = @splat(0),
     hi2_codebook_len: u8 = 0,
     hi2_requires_mask: u64 = 0,
@@ -203,10 +201,6 @@ pub const ModelConfig = struct {
     vision_start_token_id: ?u32 = null,
     vision_end_token_id: ?u32 = null,
     default_temperature: ?f32 = null,
-
-    pub fn hi2Profile(self: *const ModelConfig) []const u8 {
-        return self.hi2_profile_buf[0..self.hi2_profile_len];
-    }
 
     pub fn hi2Codebook(self: *const ModelConfig) []const u8 {
         return self.hi2_codebook_buf[0..self.hi2_codebook_len];
@@ -574,8 +568,6 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     var hi2_outer_svh: ?bool = null;
     var hi2_col_seed: u32 = hi2_v6.SEED_COL;
     var hi2_row_seed: u32 = hi2_v6.SEED_ROW_V6;
-    var hi2_profile_buf: [32]u8 = @splat(0);
-    var hi2_profile_len: u8 = 0;
     var hi2_codebook_buf: [32]u8 = @splat(0);
     var hi2_codebook_len: u8 = 0;
     var hi2_requires_mask: u64 = 0;
@@ -652,9 +644,6 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (qc.object.get("row_seed")) |rsv| {
                 hi2_row_seed = jsonIntU32(rsv) orelse return error.UnsupportedHi2Config;
             }
-            if (qc.object.get("profile")) |pv| {
-                _ = try copyShortHi2Str(&hi2_profile_buf, &hi2_profile_len, pv);
-            }
             if (qc.object.get("codebook")) |cbv| {
                 const cb_name = try copyShortHi2Str(&hi2_codebook_buf, &hi2_codebook_len, cbv);
                 if (quant_format.isHi2V6() and !std.mem.eql(u8, cb_name, "u24_trellis")) {
@@ -687,8 +676,6 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     mc.hi4_activation_qad = hi4_activation_qad;
     mc.hi2_col_seed = hi2_col_seed;
     mc.hi2_row_seed = hi2_row_seed;
-    mc.hi2_profile_buf = hi2_profile_buf;
-    mc.hi2_profile_len = hi2_profile_len;
     mc.hi2_codebook_buf = hi2_codebook_buf;
     mc.hi2_codebook_len = hi2_codebook_len;
     mc.hi2_requires_mask = hi2_requires_mask;
@@ -1349,7 +1336,6 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
         \\    "codebook": "u24_trellis",
         \\    "requires": ["plain8", "u24_tri_f2_k4_d2"],
         \\    "outer_svh": true,
-        \\    "profile": "quality",
         \\    "rot_in": 128,
         \\    "rot_out": 1,
         \\    "col_seed": 305419896,
@@ -1369,7 +1355,6 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     try std.testing.expectEqual(@as(u16, 1), mc.hi2_rot_out);
     try std.testing.expectEqual(@as(u32, 0x12345678), mc.hi2_col_seed);
     try std.testing.expectEqual(@as(u32, 0x9E3779B9), mc.hi2_row_seed);
-    try std.testing.expectEqualStrings("quality", mc.hi2Profile());
     try std.testing.expectEqualStrings("u24_trellis", mc.hi2Codebook());
     try std.testing.expect(mc.hi2_has_requires);
     try std.testing.expectEqual((@as(u64, 1) << 23) | (@as(u64, 1) << 9), mc.hi2_requires_mask);

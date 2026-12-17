@@ -11,10 +11,10 @@ quantization-aware distillation, which trains the quantized model after PTQ
 initialization. **KLD** is Kullback–Leibler divergence between reference and
 quantized token distributions. **bpw** means bits per weight.
 
-**Format versions.** **HI2 v6.1** (`--format-version 6.1`, `hi2v6_*`) is the CLI
-default; **HI2 v5.0** (`--format-version 5.0`, `hi2v5_*`) selects the faster scalar-A8
-track (legacy v4.x has been removed). See `hi2 quantize --help`,
-[format-spec-v6.md](format-spec-v6.md), and [format-spec-v5.md](format-spec-v5.md).
+**Format versions.** **HI2 v6.2** (`--format-version 6.2`, `hi2v6_*`) is the
+only supported HI2 format; **Hi4** is the companion W4A4 format. There is no
+v5, v6.0, v6.1 or v4 public path. See `hi2 quantize --help`,
+[format-spec-v6.md](format-spec-v6.md), and [specs/hi4-v0.md](specs/hi4-v0.md).
 
 ## The simplest run
 

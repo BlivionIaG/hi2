@@ -37,6 +37,10 @@ const sf_shards = @import("safetensors_shards");
 const dsv = @import("dsv_source");
 const mx_decode = @import("mx_source_decode");
 
+pub const engram_source = @import("engram_source.zig");
+pub const engram_quant = @import("engram_quant.zig");
+pub const EngramSourceView = engram_source.EngramSource;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub const FORMAT_VERSION_V5: []const u8 = "5.0";
@@ -4157,7 +4161,6 @@ pub const RunConfig = struct {
     exclude_tensors: ?[]const u8 = null,
     rot_in: i64 = 128,
     rot_out: i64 = 1,
-    v6_profile: []const u8 = "quality",
     v62_candidates: ?[]const u8 = null,
     encode_devices: ?[]const u8 = null,
     qad_seq_len: ?i64 = null,
@@ -4277,7 +4280,6 @@ pub const RunConfig = struct {
             .exclude_tensors = if (self.exclude_tensors) |v| try a.dupe(u8, v) else null,
             .rot_in = self.rot_in,
             .rot_out = self.rot_out,
-            .v6_profile = try a.dupe(u8, self.v6_profile),
             .v62_candidates = if (self.v62_candidates) |v| try a.dupe(u8, v) else null,
             .encode_devices = if (self.encode_devices) |v| try a.dupe(u8, v) else null,
             .qad_seq_len = self.qad_seq_len,
@@ -4331,7 +4333,7 @@ fn isAllowedConfigField(key: []const u8) bool {
         "qad_rfs_amp", "qad_rfs_norm", "final_kl", "final_batch", "final_lr_p",
         "final_lr_cb", "final_lr_cs", "final_lr_norm", "warmup", "devices", "verify",
         "eval_path", "eval_seqs", "include", "exclude", "text_only", "exclude_tensors", "rot_in", "rot_out",
-        "v6_profile", "v62_candidates", "encode_devices", "qad_seq_len",
+        "v62_candidates", "encode_devices", "qad_seq_len",
         "plain6_include", "tier6_include", "plain8_include", "row_table_quant",
         "row_table_include", "row_table_bits", "qad_manifest", "blk_k", "moe_down_bpw",
         "expert_protect_frac", "expert_protect_bpw",
@@ -4578,7 +4580,6 @@ pub fn configFromDict(allocator: std.mem.Allocator, document: *const JsonValue, 
     if (src.get("exclude_tensors")) |v| try configSetOptString(&rc, &rc.exclude_tensors, v);
     if (src.get("rot_in")) |v| rc.rot_in = try cfgExpectInt(v);
     if (src.get("rot_out")) |v| rc.rot_out = try cfgExpectInt(v);
-    if (src.get("v6_profile")) |v| rc.v6_profile = try rc.dupe(try cfgExpectString(v));
     if (src.get("v62_candidates")) |v| try configSetOptString(&rc, &rc.v62_candidates, v);
     if (src.get("encode_devices")) |v| try configSetOptString(&rc, &rc.encode_devices, v);
     if (src.get("qad_seq_len")) |v| {
@@ -4719,7 +4720,6 @@ pub fn configDict(rc: *const RunConfig, allocator: std.mem.Allocator) !JsonValue
     if (rc.exclude_tensors) |pat| try jsonObjectPutString(allocator, &obj, "exclude_tensors", pat);
     try jsonObjectPut(allocator, &obj, "rot_in", .{ .integer = rc.rot_in });
     try jsonObjectPut(allocator, &obj, "rot_out", .{ .integer = rc.rot_out });
-    try jsonObjectPutString(allocator, &obj, "v6_profile", rc.v6_profile);
     try putOptStr(allocator, &obj, "v62_candidates", rc.v62_candidates);
     try putOptStr(allocator, &obj, "encode_devices", rc.encode_devices);
     if (rc.qad_seq_len) |v| {
@@ -5592,42 +5592,31 @@ const LadderEntry = struct {
     id: u8,
 };
 
-const V6_FAST_LADDER = [_]LadderEntry{
+const V6_CODEC_LADDER = [_]LadderEntry{
     .{ .bpw = 1.50, .name = "u24_tri_k1p5", .id = 0 },
     .{ .bpw = 2.00, .name = "u24_tri_k2", .id = 1 },
-    .{ .bpw = 2.50, .name = "u24_tri_f1_k2p5_d6", .id = 4 },
+    .{ .bpw = 2.25, .name = "u24_tri_k2p25", .id = 33 },
+    .{ .bpw = 2.50, .name = "u24_tri_k2p5", .id = 2 },
     .{ .bpw = 2.75, .name = "u24_tri_f1_k2p75_d4", .id = 5 },
     .{ .bpw = 3.00, .name = "u24_tri_f1_k3_d3", .id = 6 },
     .{ .bpw = 3.25, .name = "u24_p3sum_k3p25", .id = 17 },
-    .{ .bpw = 3.50, .name = "u24_ih4s_k3p5_d3", .id = 11 },
+    .{ .bpw = 3.50, .name = "u24_p3sum_k3p5", .id = 38 },
     .{ .bpw = 3.75, .name = "u24_p3sum_k3p75", .id = 18 },
     .{ .bpw = 4.00, .name = "u24_tri_f2_k4_d2", .id = 9 },
     .{ .bpw = 4.25, .name = "u24_tri_f2_k4p25_d2", .id = 10 },
+    .{ .bpw = 4.50, .name = "u24_tri_f2_k4p5_d2", .id = 34 },
+    .{ .bpw = 4.75, .name = "u24_tri_f2_k4p75_d2", .id = 35 },
     .{ .bpw = 5.00, .name = "u24_p3sum_f3", .id = 24 },
+    .{ .bpw = 5.25, .name = "u24_p3sum_f3_k5p25", .id = 26 },
     .{ .bpw = 6.00, .name = "u24_p3sum_f4", .id = 28 },
     .{ .bpw = 8.00, .name = "plain8", .id = 23 },
 };
 
-const V6_QUALITY_LADDER = [_]LadderEntry{
-    .{ .bpw = 1.50, .name = "u24_tri_k1p5", .id = 0 },
-    .{ .bpw = 2.00, .name = "u24_p3sum_k2", .id = 14 },
-    .{ .bpw = 2.75, .name = "u24_p3sum_k2p75", .id = 15 },
-    .{ .bpw = 3.00, .name = "u24_p4sum_k3", .id = 19 },
-    .{ .bpw = 3.25, .name = "u24_p4sum_k3p25", .id = 20 },
-    .{ .bpw = 3.50, .name = "u24_ih4s_k3p5_d3", .id = 11 },
-    .{ .bpw = 3.75, .name = "u24_p3sum_k3p75", .id = 18 },
-    .{ .bpw = 4.00, .name = "u24_tri_f2_k4_d2", .id = 9 },
-    .{ .bpw = 4.25, .name = "u24_tri_f2_k4p25_d2", .id = 10 },
-    .{ .bpw = 5.00, .name = "u24_p4sum_f3", .id = 25 },
-    .{ .bpw = 5.25, .name = "u24_p4sum_f3_k5p25", .id = 27 },
-    .{ .bpw = 6.00, .name = "u24_p4sum_f4", .id = 29 },
-    .{ .bpw = 8.00, .name = "plain8", .id = 23 },
-};
-
-pub fn selectV6CodePlan(profile: []const u8, target_bpw: f64) !CodePlan {
-    if (!std.mem.eql(u8, profile, "fast") and !std.mem.eql(u8, profile, "quality")) return error.InvalidProfile;
+pub fn selectV6CodePlan(target_bpw: f64) !CodePlan {
     if (!(target_bpw >= 1.5 and target_bpw <= 8.0)) return error.InvalidConfig;
-    const ladder: []const LadderEntry = if (std.mem.eql(u8, profile, "fast")) &V6_FAST_LADDER else &V6_QUALITY_LADDER;
+    if (target_bpw > 6.0 and target_bpw < 8.0) return error.InvalidConfig;
+    if (@abs(target_bpw - 5.5) < 1e-9 or @abs(target_bpw - 5.75) < 1e-9) return error.InvalidConfig;
+    const ladder: []const LadderEntry = &V6_CODEC_LADDER;
     for (ladder) |entry| {
         if (@abs(target_bpw - entry.bpw) < 1e-6) {
             return .{
@@ -6298,7 +6287,6 @@ pub fn resolveConfig(
     if (is_v6) {
         if (std.mem.eql(u8, cfg.codebook, "gauss_lm") or std.mem.eql(u8, cfg.codebook, "gauss_lm_i8")) cfg.codebook = "u24_trellis";
         if (!std.mem.eql(u8, cfg.codebook, "u24_trellis")) return error.UnsupportedCodebook;
-        if (!std.mem.eql(u8, cfg.v6_profile, "fast") and !std.mem.eql(u8, cfg.v6_profile, "quality")) return error.InvalidProfile;
         if (!(cfg.target_bpw >= 1.5 and cfg.target_bpw <= 8.0)) return error.InvalidConfig;
         if (cfg.moe_down_bpw) |v| {
             if (!(v >= 1.5 and v <= 8.0)) return error.InvalidConfig;
@@ -6338,7 +6326,6 @@ pub fn resolveConfig(
     } else {
         if (cfg.bits != null) return error.BitsNotAllowed;
         if (!std.mem.eql(u8, cfg.codebook, "u24_trellis")) return error.UnsupportedCodebook;
-        if (!std.mem.eql(u8, cfg.v6_profile, "quality")) return error.InvalidProfile;
         if (!(cfg.target_bpw >= 1.5 and cfg.target_bpw <= 8.0)) return error.InvalidConfig;
         if (!std.mem.eql(u8, cfg.row_table_quant, "none")) return error.UnsupportedRowTableQuantize;
         if (cfg.plain6_include != null or cfg.tier6_include != null or cfg.plain8_include != null or
@@ -6433,7 +6420,6 @@ pub fn resolveConfig(
         if (!cfg.qad) violation = true;
         if (cfg.qad_steps <= 0) violation = true;
         if (cfg.allow_short_calib) violation = true;
-        if (std.mem.eql(u8, cfg.v6_profile, "fast")) violation = true;
         if (violation) return error.NonProductionSettings;
     }
     const calibrated = cfg.calib != null;
@@ -6529,7 +6515,7 @@ pub fn planRun(
     if (is_qad) {
         // Full-model QAD refines an already quantized HI2 v6 checkpoint.
     } else if (is_v6) {
-        const plan = try selectV6CodePlan(cfg.v6_profile, cfg.target_bpw);
+        const plan = try selectV6CodePlan(cfg.target_bpw);
         v6_plan = plan;
         var ids = [_]u8{ plan.low_id, plan.high_id };
         if (ids[0] > ids[1]) std.mem.swap(u8, &ids[0], &ids[1]);
@@ -6585,7 +6571,6 @@ pub fn planRun(
     if (std.mem.eql(u8, cfg.format_version, "6.0") or std.mem.eql(u8, cfg.format_version, "6.1") or
         std.mem.eql(u8, cfg.format_version, "6.2") or std.mem.eql(u8, cfg.format_version, "6.3"))
     {
-        try jsonObjectPutString(allocator, &out, "v6_profile", cfg.v6_profile);
     }
     try jsonObjectPutString(allocator, &out, "codebook", cfg.codebook);
     try jsonObjectPut(allocator, &out, "target_bpw", .{ .float = cfg.target_bpw });
@@ -9047,7 +9032,6 @@ fn quantizeRunBackendExecute(
     try jsonObjectPutString(allocator, &qcfg, "quant_method", "hi2");
     try jsonObjectPutString(allocator, &qcfg, "format_version", "6.2");
     try jsonObjectPutString(allocator, &qcfg, "codebook", "u24_trellis");
-    try jsonObjectPutString(allocator, &qcfg, "profile", cfg.v6_profile);
     try jsonObjectPutString(allocator, &qcfg, "transform", "fwht_1d");
     try jsonObjectPutString(allocator, &qcfg, "activation_quant", "pertok_sym_int8");
     try jsonObjectPut(allocator, &qcfg, "outer_svh", .{ .boolean = true });
@@ -12030,8 +12014,7 @@ test "resolve config validates settings and missing model and calibration inputs
         const sel = resolveExecutionMode(&resolved.config, &resolved.checkpoint_info, resolved.input_facts);
         try std.testing.expectEqualStrings("in_memory", sel.mode);
         try std.testing.expectEqualStrings("per-expert", sel.moe_layout);
-        const plan = try selectV6CodePlan("quality", 3.5);
-        try std.testing.expectEqual(@as(u8, 11), plan.low_id);
+        try std.testing.expectEqual(@as(u8, 38), (try selectV6CodePlan(3.5)).low_id);
     }
     // Plan output shape and defaults.
     {
@@ -12045,7 +12028,7 @@ test "resolve config validates settings and missing model and calibration inputs
         try std.testing.expectEqualStrings("nearest", plan.getString("rounding").?);
         const bits = plan.get("bits").?;
         try std.testing.expectEqual(@as(usize, 1), bits.array.len);
-        try std.testing.expectEqual(@as(i64, 11), bits.array[0].asInteger().?);
+        try std.testing.expectEqual(@as(i64, 38), bits.array[0].asInteger().?);
         try std.testing.expectEqual(@as(i64, 2), plan.getInteger("layers").?);
         try std.testing.expectEqual(@as(i64, 0), plan.getInteger("min_calib_tokens").?);
         const phases = plan.get("phases").?;
@@ -12056,7 +12039,6 @@ test "resolve config validates settings and missing model and calibration inputs
         var rc = try RunConfig.init(alloc, model_dir, dst);
         defer rc.deinit();
         rc.allow_nonproduction = true;
-        rc.v6_profile = "fast";
         rc.target_bpw = 2.8;
         var plan = try planRun(alloc, io, &rc, .{});
         defer plan.deinit(alloc);

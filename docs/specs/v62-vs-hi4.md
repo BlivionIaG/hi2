@@ -1,7 +1,7 @@
 # v6.2 trellis vs Hi4 W4A4: effectiveness on LFM3-1.7B
 
 Status: measurement, 2026-12-14. Specs: v6.2 is
-[`format-spec-v6.md` §9](../../../v62-quality/docs/format-spec-v6.md); Hi4 is
+[`format-spec-v6.md`](../format-spec-v6.md); Hi4 is
 [`hi4-v0.md`](hi4-v0.md).
 
 ## Protocol

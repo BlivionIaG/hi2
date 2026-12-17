@@ -110,42 +110,28 @@ pub fn bpwOfSpec(spec: v6.V6CodeSpec) f64 {
     return @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
 }
 
-pub const Profile = enum { fast, quality };
-
 pub const LadderAnchor = struct {
     bpw: f64,
     name: []const u8,
 };
 
-pub const LADDER_FAST = [_]LadderAnchor{
+const LADDER_PARETO = [_]LadderAnchor{
     .{ .bpw = 1.50, .name = "u24_tri_k1p5" },
     .{ .bpw = 2.00, .name = "u24_tri_k2" },
-    .{ .bpw = 2.50, .name = "u24_tri_f1_k2p5_d6" },
+    .{ .bpw = 2.25, .name = "u24_tri_k2p25" },
+    .{ .bpw = 2.50, .name = "u24_tri_k2p5" },
     .{ .bpw = 2.75, .name = "u24_tri_f1_k2p75_d4" },
     .{ .bpw = 3.00, .name = "u24_tri_f1_k3_d3" },
     .{ .bpw = 3.25, .name = "u24_p3sum_k3p25" },
-    .{ .bpw = 3.50, .name = "u24_ih4s_k3p5_d3" },
+    .{ .bpw = 3.50, .name = "u24_p3sum_k3p5" },
     .{ .bpw = 3.75, .name = "u24_p3sum_k3p75" },
     .{ .bpw = 4.00, .name = "u24_tri_f2_k4_d2" },
     .{ .bpw = 4.25, .name = "u24_tri_f2_k4p25_d2" },
+    .{ .bpw = 4.50, .name = "u24_tri_f2_k4p5_d2" },
+    .{ .bpw = 4.75, .name = "u24_tri_f2_k4p75_d2" },
     .{ .bpw = 5.00, .name = "u24_p3sum_f3" },
+    .{ .bpw = 5.25, .name = "u24_p3sum_f3_k5p25" },
     .{ .bpw = 6.00, .name = "u24_p3sum_f4" },
-    .{ .bpw = 8.00, .name = "plain8" },
-};
-
-pub const LADDER_QUALITY = [_]LadderAnchor{
-    .{ .bpw = 1.50, .name = "u24_tri_k1p5" },
-    .{ .bpw = 2.00, .name = "u24_p3sum_k2" },
-    .{ .bpw = 2.75, .name = "u24_p3sum_k2p75" },
-    .{ .bpw = 3.00, .name = "u24_p4sum_k3" },
-    .{ .bpw = 3.25, .name = "u24_p4sum_k3p25" },
-    .{ .bpw = 3.50, .name = "u24_ih4s_k3p5_d3" },
-    .{ .bpw = 3.75, .name = "u24_p3sum_k3p75" },
-    .{ .bpw = 4.00, .name = "u24_tri_f2_k4_d2" },
-    .{ .bpw = 4.25, .name = "u24_tri_f2_k4p25_d2" },
-    .{ .bpw = 5.00, .name = "u24_p4sum_f3" },
-    .{ .bpw = 5.25, .name = "u24_p4sum_f3_k5p25" },
-    .{ .bpw = 6.00, .name = "u24_p4sum_f4" },
     .{ .bpw = 8.00, .name = "plain8" },
 };
 
@@ -159,13 +145,12 @@ pub const CodePlan = struct {
 };
 
 /// Normative v6 code-plan ladder selection (format_v6.py `select_v6_code_plan`).
-pub fn selectV6CodePlan(target_bpw: f64, profile: Profile) !CodePlan {
+pub fn selectV6CodePlan(target_bpw: f64) !CodePlan {
     const t = target_bpw;
     if (!(t >= 1.5 and t <= 8.0)) return error.InvalidTargetBpw;
-    const ladder: []const LadderAnchor = switch (profile) {
-        .fast => &LADDER_FAST,
-        .quality => &LADDER_QUALITY,
-    };
+    if (t > 6.0 and t < 8.0) return error.InvalidTargetBpw;
+    if (@abs(t - 5.5) < 1e-9 or @abs(t - 5.75) < 1e-9) return error.InvalidTargetBpw;
+    const ladder: []const LadderAnchor = &LADDER_PARETO;
     for (ladder) |a| {
         if (@abs(t - a.bpw) < 1e-6) {
             const id = v6.codeIdByName(a.name) orelse return error.UnknownCodeName;
@@ -2425,6 +2410,31 @@ pub fn canBatchV6Experts(experts: []const ExpertProjSet) bool {
     return true;
 }
 
+/// True when `experts` can use the per-expert non-batched fallback: all
+/// experts share the flat row-scale dimensions and at least one projection is
+/// a p3sum tensor that `canBatchV6Experts` rejects.
+fn p3sumFallbackEligible(experts: []const ExpertProjSet) bool {
+    if (experts.len == 0) return false;
+    const g0 = experts[0].gate;
+    const inter_dim = g0.rows;
+    const h_dim = g0.cols;
+    if (inter_dim == 0 or h_dim == 0) return false;
+    var has_p3sum = false;
+    for (experts) |ex| {
+        const g = ex.gate;
+        const u = ex.up;
+        const d = ex.down;
+        if (g.rows != inter_dim or g.cols != h_dim or
+            u.rows != inter_dim or u.cols != h_dim or
+            d.rows != h_dim or d.cols != inter_dim)
+        {
+            return false;
+        }
+        if (g.idx6_u8 != null or u.idx6_u8 != null or d.idx6_u8 != null) has_p3sum = true;
+    }
+    return has_p3sum;
+}
+
 pub const BatchedExpertsV6 = struct {
     allocator: std.mem.Allocator,
     num_experts: usize,
@@ -2464,6 +2474,16 @@ pub const BatchedExpertsV6 = struct {
     child_projs: []ExpertProjSet,
     child_plain8_flags: []ChildPlain8Flags,
 
+    /// True for the per-expert fallback used when p3sum expert projections
+    /// prevent static batching. Forward/backward then go through each child
+    /// `QadLinear` so p3sum LUT/scale gradients stay live.
+    unbatched: bool = false,
+    /// Per-projection CB3 gradient enable flags (`E * 3`: gate, up, down) and
+    /// accumulation buffers (`E * 3 * 4` f32 each) used by the fallback.
+    cb3_enabled: ?[]bool = null,
+    cb3_grad_a: ?[]f32 = null,
+    cb3_grad_b: ?[]f32 = null,
+
     pub fn init(
         allocator: std.mem.Allocator,
         experts: []const ExpertProjSet,
@@ -2471,7 +2491,12 @@ pub const BatchedExpertsV6 = struct {
         gated: bool,
         acc_fp32: bool,
     ) !BatchedExpertsV6 {
-        if (!canBatchV6Experts(experts)) return error.NotBatchableExperts;
+        if (!canBatchV6Experts(experts)) {
+            if (p3sumFallbackEligible(experts)) {
+                return BatchedExpertsV6.initUnbatched(allocator, experts, act, gated, acc_fp32);
+            }
+            return error.NotBatchableExperts;
+        }
         switch (act) {
             .silu => if (gated) return error.InvalidActivationMode,
             .clamped_swiglu => if (!gated) return error.InvalidActivationMode,
@@ -2599,6 +2624,146 @@ pub const BatchedExpertsV6 = struct {
         };
     }
 
+    /// Per-expert non-batched fallback constructor for p3sum expert sets.
+    pub fn initUnbatched(
+        allocator: std.mem.Allocator,
+        experts: []const ExpertProjSet,
+        act: Activation,
+        gated: bool,
+        acc_fp32: bool,
+    ) !BatchedExpertsV6 {
+        if (!p3sumFallbackEligible(experts)) return error.NotBatchableExperts;
+        switch (act) {
+            .silu => if (gated) return error.InvalidActivationMode,
+            .clamped_swiglu => if (!gated) return error.InvalidActivationMode,
+            .custom => {},
+        }
+        const num_experts = experts.len;
+        const g0 = experts[0].gate;
+        const d0 = experts[0].down;
+        const inter_dim = g0.rows;
+        const h_dim = g0.cols;
+        if (inter_dim == 0 or h_dim == 0) return error.InvalidMatrixShape;
+
+        const child_projs = try allocator.dupe(ExpertProjSet, experts);
+        errdefer allocator.free(child_projs);
+        const child_flags = try allocator.alloc(ChildPlain8Flags, num_experts);
+        errdefer allocator.free(child_flags);
+        const mask_gu = try allocator.alloc(bool, num_experts * 2 * inter_dim);
+        errdefer allocator.free(mask_gu);
+        const mask_dn = try allocator.alloc(bool, num_experts * h_dim);
+        errdefer allocator.free(mask_dn);
+        @memset(mask_gu, false);
+        @memset(mask_dn, false);
+
+        var all_p8_gu = true;
+        var all_p8_dn = true;
+        var has_gu = false;
+        var has_dn = false;
+        for (experts, 0..) |ex, e| {
+            const g_p8 = ex.gate.isAllPlain8();
+            const u_p8 = ex.up.isAllPlain8();
+            const d_p8 = ex.down.isAllPlain8();
+            child_flags[e] = .{ .gate = g_p8, .up = u_p8, .down = d_p8 };
+            if (g_p8) {
+                @memset(mask_gu[(e * 2 * inter_dim)..][0..inter_dim], true);
+                has_gu = true;
+            } else {
+                all_p8_gu = false;
+            }
+            if (u_p8) {
+                @memset(mask_gu[(e * 2 * inter_dim + inter_dim)..][0..inter_dim], true);
+                has_gu = true;
+            } else {
+                all_p8_gu = false;
+            }
+            if (d_p8) {
+                @memset(mask_dn[e * h_dim ..][0..h_dim], true);
+                has_dn = true;
+            } else {
+                all_p8_dn = false;
+            }
+        }
+
+        const rs_gu = try allocator.alloc(f32, num_experts * 2 * inter_dim);
+        errdefer allocator.free(rs_gu);
+        const rs_dn = try allocator.alloc(f32, num_experts * h_dim);
+        errdefer allocator.free(rs_dn);
+        const sm_gu = try allocator.alloc(f32, num_experts * 2 * inter_dim);
+        errdefer allocator.free(sm_gu);
+        const sm_dn = try allocator.alloc(f32, num_experts * h_dim);
+        errdefer allocator.free(sm_dn);
+        for (experts, 0..) |ex, e| {
+            for (0..inter_dim) |r| {
+                rs_gu[(e * 2 * inter_dim) + r] = ex.gate.row_scale[r];
+                rs_gu[(e * 2 * inter_dim) + inter_dim + r] = ex.up.row_scale[r];
+                sm_gu[(e * 2 * inter_dim) + r] = ex.gate.scale_mult[r];
+                sm_gu[(e * 2 * inter_dim) + inter_dim + r] = ex.up.scale_mult[r];
+            }
+            for (0..h_dim) |r| {
+                rs_dn[e * h_dim + r] = ex.down.row_scale[r];
+                sm_dn[e * h_dim + r] = ex.down.scale_mult[r];
+            }
+        }
+
+        const cb3_enabled = try allocator.alloc(bool, num_experts * 3);
+        errdefer allocator.free(cb3_enabled);
+        const cb3_grad_a = try allocator.alloc(f32, num_experts * 3 * 4);
+        errdefer allocator.free(cb3_grad_a);
+        const cb3_grad_b = try allocator.alloc(f32, num_experts * 3 * 4);
+        errdefer allocator.free(cb3_grad_b);
+        @memset(cb3_grad_a, 0.0);
+        @memset(cb3_grad_b, 0.0);
+        for (experts, 0..) |ex, e| {
+            cb3_enabled[e * 3] = ex.gate.idx6_u8 != null and
+                ex.gate.cb3_a_pos != null and ex.gate.cb3_b_pos != null;
+            cb3_enabled[e * 3 + 1] = ex.up.idx6_u8 != null and
+                ex.up.cb3_a_pos != null and ex.up.cb3_b_pos != null;
+            cb3_enabled[e * 3 + 2] = ex.down.idx6_u8 != null and
+                ex.down.cb3_a_pos != null and ex.down.cb3_b_pos != null;
+        }
+
+        return BatchedExpertsV6{
+            .allocator = allocator,
+            .num_experts = num_experts,
+            .inter_dim = inter_dim,
+            .h_dim = h_dim,
+            .act = act,
+            .gated = gated,
+            .acc_fp32 = acc_fp32,
+            .gu_rot_in = g0.rot_in,
+            .gu_col_seed = g0.col_seed,
+            .gu_col_off = g0.col_off,
+            .gu_rfs_a = g0.rfs_a,
+            .dn_rot_in = d0.rot_in,
+            .dn_rot_out = d0.rot_out,
+            .dn_outer_svh = d0.outer_svh,
+            .dn_col_seed = d0.col_seed,
+            .dn_col_off = d0.col_off,
+            .dn_row_seed = d0.row_seed,
+            .dn_row_off = d0.row_off,
+            .dn_rfs_a = d0.rfs_a,
+            .plain8_mask_gu = mask_gu,
+            .plain8_mask_dn = mask_dn,
+            .all_plain8_gu = all_p8_gu,
+            .all_plain8_dn = all_p8_dn,
+            .has_plain8_gu = has_gu,
+            .has_plain8_dn = has_dn,
+            .rs_gu = rs_gu,
+            .rs_dn = rs_dn,
+            .scale_mult_gu = sm_gu,
+            .scale_mult_dn = sm_dn,
+            .w_gu = &.{},
+            .w_dn = &.{},
+            .child_projs = child_projs,
+            .child_plain8_flags = child_flags,
+            .unbatched = true,
+            .cb3_enabled = cb3_enabled,
+            .cb3_grad_a = cb3_grad_a,
+            .cb3_grad_b = cb3_grad_b,
+        };
+    }
+
     pub fn deinit(self: *BatchedExpertsV6) void {
         self.allocator.free(self.child_projs);
         self.allocator.free(self.child_plain8_flags);
@@ -2608,9 +2773,61 @@ pub const BatchedExpertsV6 = struct {
         self.allocator.free(self.rs_dn);
         self.allocator.free(self.scale_mult_gu);
         self.allocator.free(self.scale_mult_dn);
-        self.allocator.free(self.w_gu);
-        self.allocator.free(self.w_dn);
+        if (self.w_gu.len != 0) self.allocator.free(self.w_gu);
+        if (self.w_dn.len != 0) self.allocator.free(self.w_dn);
+        if (self.cb3_enabled) |s| self.allocator.free(s);
+        if (self.cb3_grad_a) |s| self.allocator.free(s);
+        if (self.cb3_grad_b) |s| self.allocator.free(s);
         self.* = undefined;
+    }
+
+    pub fn isUnbatched(self: *const BatchedExpertsV6) bool {
+        return self.unbatched;
+    }
+
+    pub fn setCb3GradEnabled(self: *BatchedExpertsV6, expert: usize, proj: usize, enabled: bool) void {
+        if (!self.unbatched or expert >= self.num_experts or proj >= 3) return;
+        if (self.cb3_enabled) |flags| flags[expert * 3 + proj] = enabled;
+    }
+
+    /// Materialize the dense expert weight snapshot expected by `TeacherLayer`.
+    /// Only called around teacher target generation; normal fallback
+    /// forward/backward keeps decoding through the child `QadLinear`s.
+    pub fn materializeEffectiveWeights(self: *BatchedExpertsV6) !void {
+        if (!self.unbatched or self.w_gu.len != 0 or self.w_dn.len != 0) return;
+        self.syncToWrapped();
+        const E = self.num_experts;
+        const I = self.inter_dim;
+        const H = self.h_dim;
+        const w_gu = try self.allocator.alloc(f32, E * 2 * I * H);
+        errdefer self.allocator.free(w_gu);
+        const w_dn = try self.allocator.alloc(f32, E * H * I);
+        errdefer self.allocator.free(w_dn);
+        for (self.child_projs, 0..) |ex, e| {
+            const gu_base = e * 2 * I * H;
+            try ex.gate.buildEffectiveWeight(w_gu[gu_base..][0 .. I * H]);
+            try ex.up.buildEffectiveWeight(w_gu[gu_base + I * H ..][0 .. I * H]);
+            try ex.down.buildEffectiveWeight(w_dn[e * H * I ..][0 .. H * I]);
+        }
+        self.w_gu = w_gu;
+        self.w_dn = w_dn;
+    }
+
+    pub fn releaseEffectiveWeights(self: *BatchedExpertsV6) void {
+        if (!self.unbatched) return;
+        if (self.w_gu.len != 0) {
+            self.allocator.free(self.w_gu);
+            self.w_gu = &.{};
+        }
+        if (self.w_dn.len != 0) {
+            self.allocator.free(self.w_dn);
+            self.w_dn = &.{};
+        }
+    }
+
+    fn cb3EnabledAt(self: *const BatchedExpertsV6, idx: usize) bool {
+        const flags = self.cb3_enabled orelse return false;
+        return idx < flags.len and flags[idx];
     }
 
     pub fn clampParams(self: *BatchedExpertsV6) void {
@@ -2624,6 +2841,13 @@ pub const BatchedExpertsV6 = struct {
         if (self.has_plain8_dn) {
             for (self.plain8_mask_dn, 0..) |m, i| {
                 if (m) self.scale_mult_dn[i] = 1.0;
+            }
+        }
+        if (self.unbatched) {
+            for (self.child_projs) |ex| {
+                ex.gate.clampParams();
+                ex.up.clampParams();
+                ex.down.clampParams();
             }
         }
     }
@@ -2691,6 +2915,150 @@ pub const BatchedExpertsV6 = struct {
         }
     }
 
+    fn forwardUnbatchedImpl(
+        self: *const BatchedExpertsV6,
+        allocator: std.mem.Allocator,
+        hidden: []const f32,
+        tokens: usize,
+        topk_index: []const u32,
+        topk_weights: []const f32,
+        k: usize,
+        want_grad: bool,
+    ) !BatchedForwardResult {
+        const H = self.h_dim;
+        const I = self.inter_dim;
+        const total = tokens * k;
+        if (hidden.len != tokens * H) return error.InvalidInputShape;
+        if (topk_index.len != total or topk_weights.len != total) return error.InvalidInputShape;
+        self.syncToWrapped();
+
+        const out = try allocator.alloc(f32, tokens * H);
+        errdefer allocator.free(out);
+        @memset(out, 0.0);
+
+        var routing = try computeRouting(allocator, tokens, k, self.num_experts, topk_index);
+        defer if (!want_grad) routing.deinit();
+        errdefer if (want_grad) routing.deinit();
+
+        var cache_hidden: ?[]f32 = null;
+        errdefer if (cache_hidden) |s| allocator.free(s);
+        var cache_topk: ?[]f32 = null;
+        errdefer if (cache_topk) |s| allocator.free(s);
+        if (want_grad) {
+            cache_hidden = try allocator.dupe(f32, hidden);
+            cache_topk = try allocator.dupe(f32, topk_weights);
+        }
+
+        const x_buf = try allocator.alloc(f32, total * H);
+        defer allocator.free(x_buf);
+        const h_buf = try allocator.alloc(f32, total * I);
+        defer allocator.free(h_buf);
+
+        var p: usize = 0;
+        while (p < total) {
+            const e: usize = routing.expert[p];
+            var end = p + 1;
+            while (end < total and routing.expert[end] == e) : (end += 1) {}
+            const n = end - p;
+            if (e >= self.num_experts) return error.InvalidExpertIndex;
+            const ex = self.child_projs[e];
+            const x_e = x_buf[0 .. n * H];
+            for (0..n) |j| {
+                const t: usize = routing.src_tok[p + j];
+                @memcpy(x_e[j * H ..][0..H], hidden[t * H ..][0..H]);
+            }
+            const h_e = h_buf[0 .. n * I];
+            if (want_grad) {
+                var g_res = try ex.gate.forwardGrad(allocator, x_e, n);
+                defer g_res.deinit();
+                var u_res = try ex.up.forwardGrad(allocator, x_e, n);
+                defer u_res.deinit();
+                for (0..n) |j| {
+                    for (0..I) |l| {
+                        h_e[j * I + l] = self.actForwardOne(
+                            g_res.out[j * I + l],
+                            u_res.out[j * I + l],
+                        );
+                    }
+                }
+                var d_res = try ex.down.forwardGrad(allocator, h_e, n);
+                defer d_res.deinit();
+                for (0..n) |j| {
+                    const t: usize = routing.src_tok[p + j];
+                    const slot: usize = routing.src_pos[p + j];
+                    const w = topk_weights[t * k + slot];
+                    const yrow = d_res.out[j * H ..][0..H];
+                    for (0..H) |r| out[t * H + r] += yrow[r] * w;
+                }
+            } else {
+                const g_out = try ex.gate.forwardNoGrad(allocator, x_e, n);
+                defer allocator.free(g_out);
+                const u_out = try ex.up.forwardNoGrad(allocator, x_e, n);
+                defer allocator.free(u_out);
+                for (0..n) |j| {
+                    for (0..I) |l| {
+                        h_e[j * I + l] = self.actForwardOne(
+                            g_out[j * I + l],
+                            u_out[j * I + l],
+                        );
+                    }
+                }
+                const d_out = try ex.down.forwardNoGrad(allocator, h_e, n);
+                defer allocator.free(d_out);
+                for (0..n) |j| {
+                    const t: usize = routing.src_tok[p + j];
+                    const slot: usize = routing.src_pos[p + j];
+                    const w = topk_weights[t * k + slot];
+                    const yrow = d_out[j * H ..][0..H];
+                    for (0..H) |r| out[t * H + r] += yrow[r] * w;
+                }
+            }
+            p = end;
+        }
+
+        if (!want_grad) {
+            return BatchedForwardResult{ .allocator = allocator, .out = out, .cache = null };
+        }
+        const g_x = try allocator.alloc(f32, 0);
+        errdefer allocator.free(g_x);
+        const g_h = try allocator.alloc(f32, 0);
+        errdefer allocator.free(g_h);
+        const gu_raw = try allocator.alloc(f32, 0);
+        errdefer allocator.free(gu_raw);
+        const gu_out = try allocator.alloc(f32, 0);
+        errdefer allocator.free(gu_out);
+        const y_pre = try allocator.alloc(f32, 0);
+        errdefer allocator.free(y_pre);
+        const y_out = try allocator.alloc(f32, 0);
+        errdefer allocator.free(y_out);
+        const src_tok = routing.src_tok;
+        const src_pos = routing.src_pos;
+        const expert = routing.expert;
+        return BatchedForwardResult{
+            .allocator = allocator,
+            .out = out,
+            .cache = BatchedForwardCache{
+                .allocator = allocator,
+                .tokens = tokens,
+                .k = k,
+                .h_dim = H,
+                .inter_dim = I,
+                .src_tok = src_tok,
+                .src_pos = src_pos,
+                .expert = expert,
+                .g_x = g_x,
+                .g_h = g_h,
+                .gu_raw = gu_raw,
+                .gu_out = gu_out,
+                .y_pre = y_pre,
+                .y_out = y_out,
+                .topk_w = cache_topk.?,
+                .hidden = cache_hidden.?,
+                .unbatched = true,
+            },
+        };
+    }
+
     fn forwardImpl(
         self: *const BatchedExpertsV6,
         allocator: std.mem.Allocator,
@@ -2701,6 +3069,9 @@ pub const BatchedExpertsV6 = struct {
         k: usize,
         want_grad: bool,
     ) !BatchedForwardResult {
+        if (self.unbatched) {
+            return self.forwardUnbatchedImpl(allocator, hidden, tokens, topk_index, topk_weights, k, want_grad);
+        }
         const H = self.h_dim;
         const I = self.inter_dim;
         const total = tokens * k;
@@ -2943,12 +3314,239 @@ pub const BatchedExpertsV6 = struct {
         return self.forwardImpl(allocator, hidden, tokens, topk_index, topk_weights, k, true);
     }
 
+    fn backwardUnbatched(
+        self: *const BatchedExpertsV6,
+        result: *const BatchedForwardResult,
+        grad_out: []const f32,
+        grads: *BatchedExpertsGrads,
+    ) !void {
+        const cache = if (result.cache) |*c| c else return error.NoGradCache;
+        if (!cache.unbatched) return error.InvalidCache;
+        const tokens = cache.tokens;
+        const k = cache.k;
+        const H = self.h_dim;
+        const I = self.inter_dim;
+        const total = tokens * k;
+        if (grad_out.len != tokens * H) return error.InvalidInputShape;
+        if (grads.scale_mult_gu.len != self.num_experts * 2 * I) return error.InvalidGradShape;
+        if (grads.scale_mult_dn.len != self.num_experts * H) return error.InvalidGradShape;
+        if (grads.grad_hidden) |gh| {
+            if (gh.len != tokens * H) return error.InvalidGradShape;
+        }
+        if (grads.grad_topk_w) |gtw| {
+            if (gtw.len != total) return error.InvalidGradShape;
+        }
+        const cb3_len = self.num_experts * 3 * 4;
+        if (grads.cb3_a_pos) |s| {
+            if (s.len != cb3_len) return error.InvalidGradShape;
+        }
+        if (grads.cb3_b_pos) |s| {
+            if (s.len != cb3_len) return error.InvalidGradShape;
+        }
+        if (grads.grad_hidden) |gh| @memset(gh, 0.0);
+        if (total == 0) return;
+
+        const hidden = cache.hidden orelse return error.MissingForwardCache;
+        if (hidden.len != tokens * H) return error.InvalidInputShape;
+        if (cache.expert.len != total or cache.src_tok.len != total or
+            cache.src_pos.len != total or cache.topk_w.len != total)
+        {
+            return error.InvalidGradShape;
+        }
+        self.syncToWrapped();
+
+        const allocator = cache.allocator;
+        var cb3_a_buf: ?[]f32 = self.cb3_grad_a;
+        if (grads.cb3_a_pos) |buf| cb3_a_buf = buf;
+        var cb3_b_buf: ?[]f32 = self.cb3_grad_b;
+        if (grads.cb3_b_pos) |buf| cb3_b_buf = buf;
+
+        const x_buf = try allocator.alloc(f32, total * H);
+        defer allocator.free(x_buf);
+        const h_buf = try allocator.alloc(f32, total * I);
+        defer allocator.free(h_buf);
+        const down_grad_out = try allocator.alloc(f32, total * H);
+        defer allocator.free(down_grad_out);
+        const down_grad_in = try allocator.alloc(f32, total * I);
+        defer allocator.free(down_grad_in);
+        const act_grad_gate = try allocator.alloc(f32, total * I);
+        defer allocator.free(act_grad_gate);
+        const act_grad_up = try allocator.alloc(f32, total * I);
+        defer allocator.free(act_grad_up);
+        const grad_x_tmp = try allocator.alloc(f32, total * H);
+        defer allocator.free(grad_x_tmp);
+        const masked_scale_grad = try allocator.alloc(f32, @max(I, H));
+        defer allocator.free(masked_scale_grad);
+
+        var p: usize = 0;
+        while (p < total) {
+            const e: usize = cache.expert[p];
+            var end = p + 1;
+            while (end < total and cache.expert[end] == e) : (end += 1) {}
+            const n = end - p;
+            if (e >= self.num_experts) return error.InvalidExpertIndex;
+            const ex = self.child_projs[e];
+            const x_e = x_buf[0 .. n * H];
+            for (0..n) |j| {
+                const t: usize = cache.src_tok[p + j];
+                @memcpy(x_e[j * H ..][0..H], hidden[t * H ..][0..H]);
+            }
+            const h_e = h_buf[0 .. n * I];
+            var g_res = try ex.gate.forwardGrad(allocator, x_e, n);
+            defer g_res.deinit();
+            var u_res = try ex.up.forwardGrad(allocator, x_e, n);
+            defer u_res.deinit();
+            for (0..n) |j| {
+                for (0..I) |l| {
+                    h_e[j * I + l] = self.actForwardOne(
+                        g_res.out[j * I + l],
+                        u_res.out[j * I + l],
+                    );
+                }
+            }
+            var d_res = try ex.down.forwardGrad(allocator, h_e, n);
+            defer d_res.deinit();
+
+            const d_out_grad = down_grad_out[0 .. n * H];
+            for (0..n) |j| {
+                const t: usize = cache.src_tok[p + j];
+                const slot: usize = cache.src_pos[p + j];
+                const w = cache.topk_w[t * k + slot];
+                if (grads.grad_topk_w) |gtw| {
+                    var acc: f32 = 0.0;
+                    for (0..H) |r| acc += grad_out[t * H + r] * d_res.out[j * H + r];
+                    gtw[t * k + slot] += acc;
+                }
+                for (0..H) |r| d_out_grad[j * H + r] = grad_out[t * H + r] * w;
+            }
+
+            const d_base = (e * 3 + 2) * 4;
+            var d_cb3_a: ?*[4]f32 = null;
+            var d_cb3_b: ?*[4]f32 = null;
+            if (self.cb3EnabledAt(e * 3 + 2) and ex.down.idx6_u8 != null and
+                ex.down.cb3_a_pos != null and ex.down.cb3_b_pos != null)
+            {
+                if (cb3_a_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[d_base]);
+                    d_cb3_a = ptr;
+                }
+                if (cb3_b_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[d_base]);
+                    d_cb3_b = ptr;
+                }
+            }
+            var d_scale_mult: []f32 = grads.scale_mult_dn[e * H ..][0..H];
+            if (self.child_plain8_flags[e].down) {
+                @memset(masked_scale_grad[0..H], 0.0);
+                d_scale_mult = masked_scale_grad[0..H];
+            }
+            var d_grads = QadLinearGrads{
+                .scale_mult = d_scale_mult,
+                .cb3_a_pos = d_cb3_a,
+                .cb3_b_pos = d_cb3_b,
+                .grad_x = down_grad_in[0 .. n * I],
+            };
+            try ex.down.backward(&d_res, d_out_grad, &d_grads);
+
+            const gate_act_grad = act_grad_gate[0 .. n * I];
+            const up_act_grad = act_grad_up[0 .. n * I];
+            for (0..n) |j| {
+                for (0..I) |l| {
+                    const gh = down_grad_in[j * I + l];
+                    var dg: f32 = 0.0;
+                    var du: f32 = 0.0;
+                    self.actBackwardOne(
+                        g_res.out[j * I + l],
+                        u_res.out[j * I + l],
+                        gh,
+                        &dg,
+                        &du,
+                    );
+                    gate_act_grad[j * I + l] = dg;
+                    up_act_grad[j * I + l] = du;
+                }
+            }
+
+            const g_base = (e * 3) * 4;
+            var g_cb3_a: ?*[4]f32 = null;
+            var g_cb3_b: ?*[4]f32 = null;
+            if (self.cb3EnabledAt(e * 3) and ex.gate.idx6_u8 != null and
+                ex.gate.cb3_a_pos != null and ex.gate.cb3_b_pos != null)
+            {
+                if (cb3_a_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[g_base]);
+                    g_cb3_a = ptr;
+                }
+                if (cb3_b_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[g_base]);
+                    g_cb3_b = ptr;
+                }
+            }
+            var g_scale_mult: []f32 = grads.scale_mult_gu[e * 2 * I ..][0..I];
+            if (self.child_plain8_flags[e].gate) {
+                @memset(masked_scale_grad[0..I], 0.0);
+                g_scale_mult = masked_scale_grad[0..I];
+            }
+            var g_grads = QadLinearGrads{
+                .scale_mult = g_scale_mult,
+                .cb3_a_pos = g_cb3_a,
+                .cb3_b_pos = g_cb3_b,
+                .grad_x = grad_x_tmp[0 .. n * H],
+            };
+            try ex.gate.backward(&g_res, gate_act_grad, &g_grads);
+            if (grads.grad_hidden) |gh| {
+                for (0..n) |j| {
+                    const t: usize = cache.src_tok[p + j];
+                    for (0..H) |r| gh[t * H + r] += grad_x_tmp[j * H + r];
+                }
+            }
+
+            const u_base = (e * 3 + 1) * 4;
+            var u_cb3_a: ?*[4]f32 = null;
+            var u_cb3_b: ?*[4]f32 = null;
+            if (self.cb3EnabledAt(e * 3 + 1) and ex.up.idx6_u8 != null and
+                ex.up.cb3_a_pos != null and ex.up.cb3_b_pos != null)
+            {
+                if (cb3_a_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[u_base]);
+                    u_cb3_a = ptr;
+                }
+                if (cb3_b_buf) |buf| {
+                    const ptr: *[4]f32 = @ptrCast(&buf[u_base]);
+                    u_cb3_b = ptr;
+                }
+            }
+            var u_scale_mult: []f32 = grads.scale_mult_gu[e * 2 * I + I ..][0..I];
+            if (self.child_plain8_flags[e].up) {
+                @memset(masked_scale_grad[0..I], 0.0);
+                u_scale_mult = masked_scale_grad[0..I];
+            }
+            var u_grads = QadLinearGrads{
+                .scale_mult = u_scale_mult,
+                .cb3_a_pos = u_cb3_a,
+                .cb3_b_pos = u_cb3_b,
+                .grad_x = grad_x_tmp[0 .. n * H],
+            };
+            try ex.up.backward(&u_res, up_act_grad, &u_grads);
+            if (grads.grad_hidden) |gh| {
+                for (0..n) |j| {
+                    const t: usize = cache.src_tok[p + j];
+                    for (0..H) |r| gh[t * H + r] += grad_x_tmp[j * H + r];
+                }
+            }
+            p = end;
+        }
+    }
+
     pub fn backward(
         self: *const BatchedExpertsV6,
         result: *const BatchedForwardResult,
         grad_out: []const f32,
         grads: *BatchedExpertsGrads,
     ) !void {
+        if (self.unbatched) {
+            return self.backwardUnbatched(result, grad_out, grads);
+        }
         const cache = if (result.cache) |*c| c else return error.NoGradCache;
         const tokens = cache.tokens;
         const k = cache.k;
@@ -3067,6 +3665,9 @@ pub const BatchedExpertsV6 = struct {
     }
 };
 
+/// Public name for the fallback-capable expert container.
+pub const UnbatchedExpertsV6 = BatchedExpertsV6;
+
 pub const BatchedForwardCache = struct {
     allocator: std.mem.Allocator,
     tokens: usize,
@@ -3083,6 +3684,10 @@ pub const BatchedForwardCache = struct {
     y_pre: []f32,
     y_out: []f32,
     topk_w: []f32,
+    /// Fallback-only padded input retained for per-expert backward recompute.
+    hidden: ?[]f32 = null,
+    /// Fallback-only flag marking a per-expert recompute cache.
+    unbatched: bool = false,
 
     pub fn deinit(self: *BatchedForwardCache) void {
         self.allocator.free(self.src_tok);
@@ -3095,6 +3700,7 @@ pub const BatchedForwardCache = struct {
         self.allocator.free(self.y_pre);
         self.allocator.free(self.y_out);
         self.allocator.free(self.topk_w);
+        if (self.hidden) |h| self.allocator.free(h);
         self.* = undefined;
     }
 };
@@ -3116,6 +3722,10 @@ pub const BatchedExpertsGrads = struct {
     scale_mult_dn: []f32,
     grad_hidden: ?[]f32 = null,
     grad_topk_w: ?[]f32 = null,
+    /// Optional external CB3 gradient buffers for fallback mode (`E * 3 * 4`
+    /// each). When null, the fallback accumulates into its own buffers.
+    cb3_a_pos: ?[]f32 = null,
+    cb3_b_pos: ?[]f32 = null,
 };
 
 const Routing = struct {
@@ -3410,23 +4020,23 @@ test "qad lr policy and v6 profile code plan" {
     try testing.expectEqual(QadLrProfile.low_bitrate, qadLrProfile(2.75));
     try testing.expectEqual(QadLrProfile.high_bitrate, qadLrProfile(3.0));
 
-    const f275 = try selectV6CodePlan(2.75, .fast);
+    const f275 = try selectV6CodePlan(2.75);
     try testing.expectEqual(@as(u8, 5), f275.low_code_id);
     try testing.expectEqual(@as(u8, 5), f275.high_code_id);
     try testing.expectEqual(@as(f64, 0.0), f275.high_frac);
     try testing.expectEqualStrings("u24_tri_f1_k2p75_d4", f275.low_name);
-    const q275 = try selectV6CodePlan(2.75, .quality);
-    try testing.expectEqual(@as(u8, 15), q275.low_code_id);
-    try testing.expectEqualStrings("u24_p3sum_k2p75", q275.low_name);
-    const mid = try selectV6CodePlan(2.12, .fast);
+    const q275 = try selectV6CodePlan(2.75);
+    try testing.expectEqual(@as(u8, 5), q275.low_code_id);
+    try testing.expectEqualStrings("u24_tri_f1_k2p75_d4", q275.low_name);
+    const mid = try selectV6CodePlan(2.12);
     try testing.expectEqual(@as(u8, 1), mid.low_code_id);
-    try testing.expectEqual(@as(u8, 4), mid.high_code_id);
-    try testing.expectApproxEqAbs(@as(f64, 0.24), mid.high_frac, 1e-12);
+    try testing.expectEqual(@as(u8, 33), mid.high_code_id);
+    try testing.expectApproxEqAbs(@as(f64, 0.48), mid.high_frac, 1e-12);
     try testing.expectEqual(@as(f64, 2.12), mid.eff_code_bpw);
-    const hi = try selectV6CodePlan(8.0, .quality);
+    const hi = try selectV6CodePlan(8.0);
     try testing.expectEqual(v6.PLAIN8_CODE_ID, hi.low_code_id);
-    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(1.49, .fast));
-    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(8.01, .quality));
+    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(1.49));
+    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(8.01));
 
     const chunks = try chunkRangesForWindow(testing.allocator, 1000, 256);
     defer testing.allocator.free(chunks);
@@ -3439,6 +4049,25 @@ test "qad lr policy and v6 profile code plan" {
     defer testing.allocator.free(small);
     try testing.expectEqual(@as(usize, 1), small.len);
     try testing.expectEqual(@as(usize, 40), small[0].len);
+}
+
+test "pareto frozen grid covers 2.00 through 6.00 in 0.25 steps" {
+    var x100: u16 = 200;
+    while (x100 <= 600) : (x100 += 25) {
+        const bpw = @as(f64, @floatFromInt(x100)) / 100.0;
+        if (x100 == 550 or x100 == 575) {
+            try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(bpw));
+            continue;
+        }
+        const plan = try selectV6CodePlan(bpw);
+        try testing.expectEqual(plan.low_code_id, plan.high_code_id);
+        try testing.expectApproxEqAbs(@as(f64, 0.0), plan.high_frac, 1e-12);
+        try testing.expectEqual(bpw, plan.eff_code_bpw);
+    }
+    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(6.25));
+    try testing.expectError(error.InvalidTargetBpw, selectV6CodePlan(7.0));
+    const p8 = try selectV6CodePlan(8.0);
+    try testing.expectEqual(v6.PLAIN8_CODE_ID, p8.low_code_id);
 }
 
 test "rfs act known vector plus zero constant outlier rows" {

@@ -1,14 +1,19 @@
-# HadamardINT2-INT8/Trellis v6.0 (`hi2v6`) — Normative Specification
+# HI2 v6.2 (`hi2v6`) — Normative Specification
 
-> **Status (`format_version: "6.1"` default / `"6.0"` read-compat, `hi2v6_*` schema): DEFAULT — quantizer (`hi2 quantize`, default `"6.1"`), conformance verifier (`hi2 verify-spec`), and native `gfx1030` runtime (`vllm-rdna` `#270` for `6.0`).**
->
-> **Production policy:** **`HI2 v6.1`** (`hi2v6_*`) is now the CLI/pipeline default (`"6.1"` adds `blk_k=128` block scales, MoE expert protection, and lazy HF shard streaming; existing `"6.0"` checkpoints remain readable/validatable). **`HI2 v5.0`** ([`format-spec-v5.md`](format-spec-v5.md), `hi2v5_*`) remains supported via `--format-version 5.0` as the faster scalar-A8 track (`1.24–1.65x` faster `gfx1030` MoE kernels and mature `vllm-rdna` serving). Legacy **`HI2 v4.x`** has been removed. **`FITQ v1`** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) is also supported in `opengfx1030/vllm-rdna` on `4x Radeon PRO V620`.
+> **Status:** HI2 v6.2 (`format_version: "6.2"`, `hi2v6_*`) is the only supported
+> HI2 format in this repository. v5, v6.0, v6.1, v4 and FITQ are not public
+> paths. The companion W4A4 format is [Hi4](specs/hi4-v0.md), kept next to
+> HI2 v6.2.
+
+> **RDNA2 production scope:** [`rdna2-v62-production.md`](rdna2-v62-production.md)
+> is normative for production HI2 v6.2 on `gfx1030`. It fixes the exact 0.25
+> codec grid, per-expert allocation, and mandatory QAD.
 
 | Property | Scope |
 |---|---|
-| **Status** | **CLI default (`--format-version 6.1`); `"6.0"` qualified (`Qwen4-35B-A3B-HI2-v6-4bpw`, `vllm-rdna` `#270`)** |
-| **Supported Tracks** | **Default: `HI2 v6.1`** (`u24_trellis` + `blk_k=128`); **Supported fast track: scalar `HI2 v5.0`** (`--format-version 5.0`, `vllm-rdna` PRs `#265`–`#268`); **`HI2 v6.0`** read/validation compat; **`.fitq` runtime** (`vllm-rdna` PRs `#261`, `#263`) |
-| **v6 Track** | **RDNA2-native `u24` zero-mean `int8` vector trellis (`HI2 v6.0`)** (`bench_trellis_sqnr.py`, `bench_v6_quality_frontier.py`, `bench_v6_perm_codebooks.py`, `hi2v6_viterbi_hip.hip`, `eval_lfm3_v5_vs_v6.py`, `eval_lfm3_partb_a8_qad.py`, `eval_lfm3_partb2_clean.py`) |
+| **Status** | **Only HI2 format: v6.2** (`--format-version 6.2`) |
+| **Supported Tracks** | **HI2 v6.2 only**; companion Hi4 W4A4 |
+| **v6 Track** | **RDNA2-native `u24` zero-mean `int8` vector trellis (`HI2 v6.2`)** |
 | **Primary Targets** | AMD RDNA2 (`gfx1030`: `v_mul_u32_u24` via `__umul24` + `v_dot4c_i32_i8` `sdot4`) and RDNA3 (`gfx1100`: `WMMA-INT8` + `int8` scratchpad GEMM) |
 | **Core Architecture** | 1-cycle `__umul24` zero-mean `u24` trellis (`0` `v_mul_lo_u32`, `0` `a_sum`, `0` LDS decode) + `int8` scratchpad heavy prefill + Bitonic Top-128 HIP Viterbi + multi-width containers + non-destructive `qheal` |
 
@@ -16,13 +21,13 @@
 
 ## 1. Upstream Snapshot & Strategy (2026-12-06)
 
-Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.0` addresses:
+Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.2` addresses:
 
 | System | Upstream Receipt | Measured Quality | Decode Throughput (`4x V620`) | Heavy Prefill / TTFT (`4x V620`) | Bottleneck Addressed by `v6` |
 |---|---|---|---|---|---|
 | **`HI2 v5.0` (Default)** (`4.0 bpw`, `Qwen4-35B-A3B`) | `hi2` PRs `#128`–`#135`; `vllm-rdna` PRs `#265`–`#266` | WikiText-2 `PPL 7.13` (`NLL 1.964`) | `MTP=2` `c=1`: `167.53` tok/s, `c=8`: `495.85–496.86` tok/s | `1k`: `4600.1` tok/s (`0.22 s`), `16k`: `4784.6` (`3.42 s`), `62k`: `5680.7` (`11.18 s`) | Scalar `gauss_lm_i8` loses `1.9–3.0 dB` SQNR below `3.5 bpw` vs vector trellis |
 | **`FITQ v1`** (`3.90 bpw`, `Qwen3.8-Flash-Next`) | `vllm-rdna` PR `#261`, `#263` | `PPL 4.71`, `PPL_LONG 4.3890` | `c=1`: `49.31` tok/s (`MTP=0`), `c=8`: `214.16` tok/s | `16k` TTFT `6.35 s`, `64k` `26.65 s`, `128k` `43.23 s`; L0 EP4 `M=2048` `3449.0 us` | Quarter-rate `v_mul_lo_u32` (`4` cycles) + non-zero codebook mean (`a_sum` epilogue) |
-| **`HI2 v6.0` Verified** | CPU SQNR + `LFM3-1.7B` GPU Eval ([`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json)) | `LFM3` `3.0 bpw` `PPL 22.46` beats `v5 4.0 bpw` (`23.00`); `2.5 bpw` (`27.34`) beats `v5 3.5 bpw` (`27.57`) | Shipped: zero-LDS `SPLIT_K` `__umul24` (`1` cycle) + `sdot4` | Shipped: `u24 -> int8` scratchpad + `v5` `gemm_w8a8_i8_rdna2` | `vllm-rdna` `#270`; `Qwen4-35B-A3B` 4 bpw `PPL 6.85`, `154.26 tok/s` c1 |
+| **`HI2 v6.2` Verified** | CPU SQNR + `LFM3-1.7B` GPU Eval ([`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json)) | `LFM3` `3.0 bpw` `PPL 22.46` beats `v5 4.0 bpw` (`23.00`); `2.5 bpw` (`27.34`) beats `v5 3.5 bpw` (`27.57`) | Shipped: zero-LDS `SPLIT_K` `__umul24` (`1` cycle) + `sdot4` | Shipped: `u24 -> int8` scratchpad + `v5` `gemm_w8a8_i8_rdna2` | `vllm-rdna` `#270`; `Qwen4-35B-A3B` 4 bpw `PPL 6.85`, `154.26 tok/s` c1 |
 
 ### Development & Promotion Pipeline
 
@@ -91,37 +96,47 @@ Beam convergence check at `2.0 bpw` (`16` Gaussian tiles): `fitq_syav` improves 
    - `u24_p3sum` leads at **`2.00` (`11.367` vs `11.352 dB`)** and **`3.80 bpw` (`21.749 dB`)**; its `2.50 k=10` candidate (`14.064 dB`) trails the coarse `u24_tri_k2p5` (`14.135 dB`) and was never added to the registry, matching `EXLR8 mcg-e4m3` (`11.373 / 17.243 dB`) while keeping SGPR tables tunable during QAD (`0` extra runtime cycles).
    - `u24_p4sum` wins peak Gaussian SQNR at **`2.90` (`16.586 dB`)**, **`3.00` (`17.362 dB`, beating `EXLR8 mul1_f16` `17.331 dB`)**, **`3.20` (`18.419 dB`)**, and **`4.25 bpw` (`24.759 dB`)**.
 3. **Quarter-bit tiers (`2.75 / 3.25 / 3.75`) beat `0.50`-bpw coarse mixtures:** Mixing neighboring `0.25`-bpw native widths at `2.90 / 3.20 / 3.80 bpw` adds **`+0.08 to +0.42 dB`** over `0.50`-bpw mixes (`3.20`: `18.419` vs `18.182`; `3.80`: `21.749` vs `21.328`).
-4. **`u24_ih4s_k3p5` (`d=3`) holds `3.50 bpw`:** `19.973 / 19.996 dB` (`gaussian`) and `19.771 / 19.799 dB` (`fwht_student_t5`), using `16` VALU/`4w`.
+4. **Historical only - `u24_ih4s_k3p5` (`d=3`) held `3.50 bpw`:** `19.973 / 19.996 dB` (`gaussian`) and `19.771 / 19.799 dB` (`fwht_student_t5`), using `16` VALU/`4w`.
 
-### 2.3 Per-Bitrate (`N bpw`) Normative Selection Matrix (`2.0 .. 8.0 bpw`)
+### 2.3 Final codec table (`2.00 .. 6.00` + `8.00`)
 
-All recommendations below fit comfortably inside `gfx1030` V620 decode (`20.1–80.4` free VALU cycles/`4w` behind `400 GB/s` HBM at `M=1`) and `M=2048` scratchpad prefill (`0.00%–0.83%` ALU overhead vs `sdot4`). All `234/234` rows in [`perm_codebook_results.json`](../experiments/hi2_v6/perm_codebook_results.json) passed `10,000`-sample `v_perm_b32` SWAR + circular bitstream roundtrip checks (`roundtrip_ok == True`). For `4.25..8.0 bpw`, closed-loop `LFM3-1.7B` `A8 pertok` evaluation (`16` arms, [`lfm3_high_bpw_results.json`](../experiments/hi2_v6/lfm3_high_bpw_results.json)), real-weight matrix SQNR ([`high_bpw_sqnr_results.json`](../experiments/hi2_v6/high_bpw_sqnr_results.json)), and `gfx1030` Cold-HBM2 (`RING=40`, `160–640 MB > 128 MB` Infinity Cache) decode benchmarks ([`gfx1030_gemv_cold_results.json`](../experiments/hi2_v6/gfx1030_gemv_cold_results.json)) establish **`u24_p3sum` / `u24_p4sum` with `f=3..4` (`5.0–6.0 bpw`)** and **`mix_50_p4f4_plain8` / `plain7` (`7.0 bpw`)** as clear defaults, cutting `plain5`/`plain6` KL by `51.5%–60.3%` at only `+6.75%` (`+2.9 us`) Cold-HBM2 latency vs `plain6`, while refuting `50/50 plain6 + plain8` (`-1.2` to `-3.0 dB` worse than `plain7`).
+One codec per exact width. There are no alternate modes or ladders. The
+production selection and the cost/quality source are in
+[`rdna2-v62-production.md`](rdna2-v62-production.md).
 
-| Target `bpw` | Fast Default (`<= 12` VALU/`4w`, `0`-LDS) | Max-Quality Pick (`<= 17` VALU/`4w`) | `LFM3` `A8` KL (`Fast` / `Max`) | Cold-HBM2 `M=1` (`us`) |
-|---|---|---|---|---|
-| **`2.00`** | `u24_tri_k2` (`k=8, f=0`, `7` VALU) | `u24_p3sum_k2` (`k=8, f=0`, `10` VALU, **QAD LUT**) | `0.5100` / **`0.4971`** (`c1/c2` QAD) | `25.56` (`u24_tri_k2`) |
-| **`2.50`** | `u24_tri_f1_k2p5_d6` (`k=6, f=1, d=6`, `10` VALU) | **`u24_tri_k2p5`** (`k=10, f=0`, `7` VALU) | `0.3086` (`2.44` mix QAD) | `—` |
-| **`3.00`** | `u24_tri_f1_k3_d3` (`k=8, f=1, d=3`, `10` VALU) | **`u24_p4sum_k3`** (`k=8, f=1, d=20`, `17` VALU) | `0.1560` / `0.1493` (`p3` PTQ) | `40.13` / `38.49` |
-| **`3.50`** | `u24_q2z_k3p5` / `u24_p3sum_wide` | **`u24_ih4s_k3p5_d3`** (`k=6, f=2, d=3`, `16` VALU) | `0.0816` (`A16` `ih4s`) | `—` |
-| **`4.00`** | **`u24_tri_f2_k4_d2`** (`k=8, f=2, d=2`, **`10` VALU**) | **`u24_tri_f2_k4_d2`** (`10` VALU — beats `p4sum` & `q2z`) | `—` (`23.20 dB` SQNR) | **`37.35`** |
-| **`4.25`** | **`u24_tri_f2_k4p25_d2`** (`k=9, f=2, d=2`, `10` VALU) | **`u24_tri_f2_k4p25_d2`** (`-15.7%` KL vs `p4sum_k4p25`) | **`0.032413`** (beats `plain5` `0.035272`) | `—` |
-| **`5.00`** | **`u24_p3sum_f3`** (`k=8, f=3, d=6`, `0`-LDS) | **`u24_p4sum_f3`** (`k=8, f=3, d=8`, reg SWAR) | `0.014321` / **`0.014007`** (`-60.3%` vs `plain5`) | `43.67` (`+4.2 us` vs `plain5`) |
-| **`5.25`** | `0.75*p3_f3 + 0.25*p3_f4` | **`u24_p4sum_f3_k5p25`** (`k=9, f=3, d=8`) | `—` / **`0.010155`** (**beats `plain6` `6b`!**) | `—` |
-| **`6.00`** | **`u24_p3sum_f4`** (`k=8, f=4, d=3`, `0`-LDS) | **`u24_p4sum_f4`** (`k=8, f=4, d=4`, reg SWAR) | `0.006209` / **`0.005825`** (`-54.5%` vs `plain6`) | **`46.15`** / `47.27` (`-17%` vs `plain8`) |
-| **`7.00`** | `0.50*p3_f4 + 0.50*plain8` or `plain7` | **`mix_50_p4f4_plain8`** (`w1/w3@p4f4`) / **`u24_p4sum_f5`** | **`0.003811`** (`mix`) / **`0.003780`** (`p4f5`) | `51.42` (`plain7`) / `55.51` (`p4f5`) |
-| **`8.00`** | **`plain8`** (direct signed `int8 [-127..+127]`, `0` VALU) | **`plain8`** (within `0.00044` KL of `BF16 rot128 A8` floor) | **`0.003035`** (`A8` floor `0.002595`) | `55.64` (`301.9 GB/s`) |
+| bpw | Codec | Words / 16x16 | VALU / 4w | KL vs BF16 | PPL |
+|---:|---|---:|---:|---|---:|
+| 2.00 | `u24_tri_k2` | 16 | 7 | 0.5100 (QAD) | 29.1939 |
+| 2.25 | `u24_tri_k2p25` | 18 | 7 | SQNR 12.68 dB | n/m |
+| 2.50 | `u24_tri_k2p5` | 20 | 7 | SQNR 14.02 dB | n/m |
+| 2.75 | `u24_tri_f1_k2p75_d4` | 22 | 10 | n/m | n/m |
+| 3.00 | `u24_tri_f1_k3_d3` | 24 | 10 | 0.155964 (PTQ) | 22.4543 (PTQ) |
+| 3.25 | `u24_p3sum_k3p25` | 26 | 12 | n/m | n/m |
+| 3.50 | `u24_p3sum_k3p5` | 28 | 10 | n/m | n/m |
+| 3.75 | `u24_p3sum_k3p75` | 30 | 10 | n/m | n/m |
+| 4.00 | `u24_tri_f2_k4_d2` | 32 | 10 | SQNR 23.20 dB | n/m |
+| 4.25 | `u24_tri_f2_k4p25_d2` | 34 | 10 | 0.032413 (PTQ) | 20.8964 |
+| 4.50 | `u24_tri_f2_k4p5_d2` | 36 | 10 | n/m | n/m |
+| 4.75 | `u24_tri_f2_k4p75_d2` | 38 | 10 | n/m | n/m |
+| 5.00 | `u24_p3sum_f3` | 40 | 12 | 0.014321 (PTQ) | 19.7882 |
+| 5.25 | `u24_p3sum_f3_k5p25` | 42 | 12 | 0.012896 (PTQ) | 20.3437 |
+| 6.00 | `u24_p3sum_f4` | 48 | 12 | 0.006209 (PTQ) | 20.2143 |
+| 8.00 | `plain8` | 64 | 0 | 0.003035 (PTQ) | 20.0845 |
 
-**Intermediate targets (`fast` vs `quality`, measured 2026-12-13).** The `quality` ladder anchors `2.50` on the coarse `u24_tri_k2p5`; the `fast` ladder keeps `u24_tri_f1_k2p5_d6` for its `2.65x–3.35x` faster encode. On six real `LFM3-1.7B` matrices (64 tiles each, rotated and row-normalized, CPU beam Viterbi) the coarse code is **`14.02 dB`** vs **`12.79 dB`** for the fine code at the same 20 words, and **`12.68 dB`** at `2.25` (`kS_c=9`, not yet a registered code). A `2.35` target now interpolates `2.00` `p3sum` → `2.50` coarse tri at `70%` high (`12.99–13.05 dB` mixed), instead of `2.00` → `2.75` (`≈12.54 dB`). Encode time is the only cost; decode stays one `__umul24` per `4` weights.
+`n/m` means not measured. KL and SQNR are not interchangeable. These are LFM3/codec measurements, not a DeepSeek-V4.1-Flash expert claim.
+3.50 is now `u24_p3sum_k3p5`, same family and decode path as 3.25/3.75; it has no quality measurement yet.
 
-**Allocation granularity (why error spreading stops at 16 rows).** `allocate_v6_codes` assigns one code id per `16 x K` row-tile, ranked by `h_diag`-weighted energy (absolute error reduction is first-order proportional to row energy for a scale-invariant codec). The wire stores `tile_code_id` per `16 x 16` tile, but **mixing codecs within one row is not decodable today**: `row_scale` folds the codec's `sigma_c` and the per-row gain into one scalar, so a row has exactly one `sigma_c`. Per-tile mixing therefore needs a codec-neutral `row_scale` (store `row_std * g`, have the decoder multiply by `1/sigma_c[cid]` once per tile — one scalar select per `16 x 16`, no per-weight op). Until then, the measured per-tile gain (`13.19–13.36 dB` at `2.35` vs `12.55–12.76` uniform `2.25`) is not reachable without a v6.2 wire change.
+**Stage matters:** 2.00 is post-QAD; 3.00 and 4.25/5.00/5.25/6.00/8.00 in
+this table are PTQ. Production runs QAD on every tensor, so the 3.00 PTQ KL
+is not the production 3.00 number. The QAD 3.00 arm (`c5`) measured KL
+`0.185536`, worse than its PTQ `0.149334`; production uses the low-LR heal,
+not that CB3 arm, so neither number is the final production figure.
 
----
-
-## 3. Normative `HI2 v6.0` Codec & Wire Specification
+## 3. Normative `HI2 v6.2` Codec & Wire Specification
 
 ### 3.1 Normative Code Family (`u24` Trellis + `plain6` + `plain8` + Row Tables)
 
-`HI2 v6.0` uses `V = 4` weights per step (`64` steps per `16 x 16` tile, `L = 24` circular MSB-first coarse state window for trellis modes) and `plain6` / `plain8` scalar integer modes for `4.25..8.0 bpw`, decoding strictly to **signed `int8` (`[-127, +127]`, `-128` forbidden)** with zero `a_sum` bias:
+`HI2 v6.2` uses `V = 4` weights per step (`64` steps per `16 x 16` tile, `L = 24` circular MSB-first coarse state window for trellis modes) and `plain6` / `plain8` scalar integer modes for `4.25..8.0 bpw`, decoding strictly to **signed `int8` (`[-127, +127]`, `-128` forbidden)** with zero `a_sum` bias:
 
 | Code Name | `bpw` | Coarse (`L=24`) | `f` (Fine) | `W` (`u32` Words/Tile) | Byte Range | RDNA2 Decode Formula (`__umul24`, wrapping `u32`, `p = t & 3`) |
 |---|---|---|---|---|---|---|
@@ -381,7 +396,10 @@ Canonical 256-weight `int8` SHA-256 conformance digests (for `hi2 verify-spec --
 
 End-to-end validation ran on `Radeon PRO V620 (gfx1030)` using [`eval_lfm3_v5_vs_v6.py`](../experiments/hi2_v6/eval_lfm3_v5_vs_v6.py) and `libhi2v6_viterbi.so` (`128` closed-loop `1024`-token calibration chunks, disjoint `143 x 2048` WikiText-2 test chunks, disjoint `24 x 512` held-out assistant/dialogue KL & Top-1 chunks). `LFM3-1.7B` has `24` layers (`12` `conv`, `6` `full_attention`, `6` `sliding_attention`), `1.4659B` quantized linear parameters (`5,726,208` tiles of `16 x 16`), and `262.1M` tied BF16 embeddings (`est_total_gib` includes BF16 embed/norms + quantized linear bytes + FP32 `row_scale`).
 
-### 4.1 Quantitative Comparison (`HI2 v5.0` Scalar vs `HI2 v6.0` Trellis)
+### 4.1 Historical Comparison (removed v5 scalar baseline vs `HI2 v6.2` Trellis)
+
+> v5 and FITQ measurements in this subsection are historical provenance only;
+> they are not supported formats.
 
 Full machine-readable receipt: [`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json). BF16 baseline: **`wikitext2_ppl = 20.0781`**, `est_total_gib = 3.22`.
 
@@ -406,7 +424,7 @@ Full machine-readable receipt: [`lfm3_1p7b_results.json`](../experiments/hi2_v6/
 
 ### 4.2 Real-Model Conclusions
 
-1. **`HI2 v6.0` gains a full `1.0 bpw` quality-per-size advantage over `HI2 v5.0`:** **`v6_3.0bpw`** (`22.4647` PPL) beats **`v5_4.0bpw`** (`23.0019` PPL), **`v6_2.5bpw`** (`27.3401` PPL) beats **`v5_3.5bpw`** (`27.5667` PPL), and **`v6_3.5bpw`** improves KL/Top-1 over **`v5_4.0bpw`** (`0.081566` vs `0.107446` KL; `87.43%` vs `85.39%` Top-1). At `2.01 bpw`, `v6_2.0bpw_rot1` cuts WikiText-2 PPL by `58.1%` vs `v5_2.0bpw` (`110.1872 -> 46.1278`).
+1. **`HI2 v6.2` gains a full `1.0 bpw` quality-per-size advantage over `HI2 v5.0`:** **`v6_3.0bpw`** (`22.4647` PPL) beats **`v5_4.0bpw`** (`23.0019` PPL), **`v6_2.5bpw`** (`27.3401` PPL) beats **`v5_3.5bpw`** (`27.5667` PPL), and **`v6_3.5bpw`** improves KL/Top-1 over **`v5_4.0bpw`** (`0.081566` vs `0.107446` KL; `87.43%` vs `85.39%` Top-1). At `2.01 bpw`, `v6_2.0bpw_rot1` cuts WikiText-2 PPL by `58.1%` vs `v5_2.0bpw` (`110.1872 -> 46.1278`).
 2. **`rot_out=1` outperforms `rot_out=128` on dense output/down projections:** Keeping natural output rows unrotated (`rot_out=1`) lets per-row `row_scale` absorb output-channel outlier magnitudes (`46.1278` vs `49.4844` PPL at `2.01 bpw`) and removes the output FWHT step; restrict `rot_out=128` to **routed MoE `down_proj` reductions** where `top_k` summation amortizes one shared unrotation (`v5` / `EXLR8` contract).
 3. **`post_ldlq_sv` is a free win:** Closed-form column/row residual refinement (`alpha in [0.5, 2.0]`) improves PPL across both rotation modes (`52.2179 -> 49.4844` on `rot128`; `49.0435 -> 46.1278` on `rot1`) at zero inference overhead.
 4. **Mixed-width hits the sweet spot cleanly (`2.4429 bpw`):** Pairing `3.5 bpw` attention / `3.0 bpw` `w2` + `out_proj` / `2.0 bpw` `w1+w3+in_proj` achieves `27.9647` PPL in `176.31 s` encode time (`2.65x` faster than uniform `u24_tri_k2p5`).
@@ -446,7 +464,7 @@ Across real `gfx1030` Cold-HBM2 `4096×4096` `M=1` GEMV (`RING=40`, `160–640 M
 
 1. **Refuted: Warm-L3 vs Cold-HBM2 latency penalty on `p3sum`/`p4sum`:** A single `4096×4096` tile (`6–16.8 MB`) fits in V620's `128 MB` Infinity Cache, making `u24_p3sum_f4` appear `+59%` slower than `plain6` (`24.75 vs 15.51 us`). Under real LLM Cold-HBM2 streaming, `u24_p3sum_f4` takes **`46.15 us` vs `plain6` `43.23 us` — only `+6.75%` (`+2.9 us`) overhead** (and `17%` faster than `plain8` `55.64 us`) while cutting `A8 pertok` KL by **51.5%** (`0.006209` vs `0.012810`).
 2. **Refuted: `50/50 plain6 + plain8` (`7.0 bpw`):** Loses `-1.2` to `-3.0 dB` matrix SQNR vs `plain7` (`32.85 / 32.64 / 34.28 dB` vs `35.80 / 35.42 / 35.49 dB`). Meanwhile **`mix_50_p4f4_plain8`** (`6.9826 bpw`, `w1/w3` at `u24_p4sum_f4`, rest `plain8`) achieves **`0.003811` `A8` KL / `97.20%` Top-1**, beating `plain7` (`0.004931`) and `u24_p3sum_f5` (`0.004081`).
-3. **Refuted: `u24_p4sum_k4p25` over `u24_tri_f2_k4p25_d2` at `4.25 bpw` under Top-128 HIP Viterbi:** On real `LFM3-1.7B`, `u24_tri_f2_k4p25_d2` (`KL=0.032413`, `PPL=20.8964`, `Top-1=91.87%`) beats `u24_p4sum_k4p25` (`KL=0.038450`, `PPL=21.2765`, `Top-1=91.14%`) AND beats `5.0 bpw plain5` (`KL=0.035272`). Both `fast` and `quality` ladders therefore lock `4.25 bpw -> u24_tri_f2_k4p25_d2`.
+3. **Refuted: `u24_p4sum_k4p25` over `u24_tri_f2_k4p25_d2` at `4.25 bpw` under Top-128 HIP Viterbi:** On real `LFM3-1.7B`, `u24_tri_f2_k4p25_d2` (`KL=0.032413`, `PPL=20.8964`, `Top-1=91.87%`) beats `u24_p4sum_k4p25` (`KL=0.038450`, `PPL=21.2765`, `Top-1=91.14%`) AND beats `5.0 bpw plain5` (`KL=0.035272`). Both measurement alternatives therefore lock `4.25 bpw -> u24_tri_f2_k4p25_d2`.
 
 | Arm | Codec / Strategy | `eff_bpw` | `A8` PPL | `A8` Held-Out KL | `A8` Top-1 | `A16` PPL / KL | Matrix SQNR `lfm3` (`dB`) | Cold-HBM2 `M=1` (`us`) |
 |---|---|---|---|---|---|---|---|---|
@@ -471,9 +489,9 @@ Across real `gfx1030` Cold-HBM2 `4096×4096` `M=1` GEMV (`RING=40`, `160–640 M
 
 ### 4.5 Arithmetic MoE VRAM Capacity Sizing (`4x` & `8x Radeon PRO V620`)
 
-Using `bytes = 1.015 * (routed_B * r_bpw / 8 + shared_B * d_bpw / 8 + embed_B * 2)` (`1.5%` headroom for FP32 `row_scale` / `suh` + `qheal` manifest, `1 GiB = 1024^3` B), `HI2 v6.0` expands deployable MoE envelopes on `4x V620 (128 GiB)` and `8x V620 (256 GiB)`:
+Using `bytes = 1.015 * (routed_B * r_bpw / 8 + shared_B * d_bpw / 8 + embed_B * 2)` (`1.5%` headroom for FP32 `row_scale` / `suh` + `qheal` manifest, `1 GiB = 1024^3` B), `HI2 v6.2` expands deployable MoE envelopes on `4x V620 (128 GiB)` and `8x V620 (256 GiB)`:
 
-| MoE Profile (Routed + Shared + Embed BF16) | `v5.0 (4.0 bpw)` | `v6.0 (3.5 bpw)` | `v6.0 (3.0 bpw)` | `v6.0 (2.44 mixed)` | `v6.0 (2.01 bpw)` |
+| MoE Profile (Routed + Shared + Embed BF16) | `v6.2 (3.5 bpw)` | `v6.2 (3.0 bpw)` | `v6.2 (2.44 mixed)` | `v6.2 (2.01 bpw)` |
 |---|---|---|---|---|---|
 | **`120B` MoE** (`115B` routed, `3.5B` attn, `1.5B` embed) | `58.84 GiB` (`+69.2 GiB` on `4x`) | `52.05 GiB` (`+76.0 GiB` on `4x`) | `45.26 GiB` (`+82.7 GiB` on `4x`) | `37.48 GiB` (`+90.5 GiB` on `4x`) | `31.43 GiB` (`+96.6 GiB` on `4x`) |
 | **`235B` MoE** (`228B` routed, `5.0B` attn, `2.0B` embed) | `113.91 GiB` (`+14.1 GiB` on `4x`) | `100.44 GiB` (`+27.6 GiB` on `4x`) | `86.97 GiB` (`+41.0 GiB` on `4x`) | `71.66 GiB` (`+56.3 GiB` on `4x`) | `59.78 GiB` (`+68.2 GiB` on `4x`) |
@@ -484,7 +502,7 @@ Using `bytes = 1.015 * (routed_B * r_bpw / 8 + shared_B * d_bpw / 8 + embed_B * 
 
 ## 5. Low-Cost Prefill Execution Architecture (Combining `v5`, `FITQ`, `EXLR8`)
 
-To eliminate `FITQ`'s `v_mul_lo_u32` prefill drag while matching or exceeding `HI2 v5.0`'s prefill (`4600–5680` tok/s on `4x V620`), `HI2 v6.0` pairs **shared layer rotations** (`exlr8` / `hi2v5`) with a **three-regime `sdot4` dispatch** that switches to **EXLR8-style native-operand scratchpad dequantization** whenever arithmetic intensity crosses `M >= M_dequant`:
+To eliminate `FITQ`'s `v_mul_lo_u32` prefill drag while matching or exceeding `HI2 v5.0`'s prefill (`4600–5680` tok/s on `4x V620`), `HI2 v6.2` pairs **shared layer rotations** (`exlr8` / `hi2v5`) with a **three-regime `sdot4` dispatch** that switches to **EXLR8-style native-operand scratchpad dequantization** whenever arithmetic intensity crosses `M >= M_dequant`:
 
 ```mermaid
 flowchart TB
@@ -553,7 +571,7 @@ flowchart LR
 
 The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `#270`; the sub-3.0 bpw LFM3 gates below remain the research track.
 
-## 7. Promotion Gates (`HI2 v6.0` Research -> Production)
+## 7. Promotion Gates (`HI2 v6.2` Research -> Production)
 
 | Gate | Requirement | Pass Criteria | Current Status |
 |---|---|---|---|
@@ -565,15 +583,15 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 
 ---
 
-## 8. `HI2 v6.1` (`format_version: "6.1"`): Per-`(row, blk_k=128)` Block Scales & Mixed Expert Protection
+## 8. `HI2 v6.2` (`format_version: "6.2"`): Per-`(row, blk_k=128)` Block Scales & Mixed Expert Protection
 
-`HI2 v6.1` is an additive, backward-compatible extension of `v6.0` (keeping `hi2v6_*` tensor prefixes and all 33 `v6.0` tile codecs):
+`HI2 v6.2` keeps the `hi2v6_*` tensor prefixes and the v6.2 tile codec set:
 
 1. **Optional `hi2v6_blk_scale` (`float16[R, K // blk_k]`, `+0.125 bpw` at `blk_k = 128`):**
    - Normalized relative per-block multipliers (`mean_k(blk_scale[r, :]) ≈ 1.0`, strictly positive finite) applied inside the `K`-loop before `outer_svh` / `row_scale` / `unrot_output`.
    - `blk_k` MUST be a positive multiple of `rot_in` dividing `K` (opt-in: `--blk-k 128`; the default is off), preserving exact `FWHT-128` homogeneity per block while bounding outlier dynamic range inside wide projection matrices (`K = 2560..4096+`).
    - Stacked MoE containers concatenate `blk_scale` along dim 0 matching `row_scale` and `part_off`.
-   - Conformance negative control: `hi2 verify-spec --format-version 6.1 --plant-fault blk_scale_byte`.
+   - Conformance negative control: `hi2 verify-spec --format-version 6.2 --plant-fault blk_scale_byte`.
 2. **Per-Role & Per-Expert Mixed Recipe (`--moe-down-bpw`, `--expert-protect-frac`, `--expert-protect-bpw`):**
    - Allows higher bitrates on MoE `down_proj` (`w2`) than `gate_up_proj` (`w13`) and promotes the top sensitive/active experts per layer (ranked by calibration `H_rot` trace energy, or weight Frobenius energy when data-free) to higher bpw inside existing stacked `hi2v6` containers with zero wire-format change.
 
@@ -581,7 +599,8 @@ The v6.0 runtime and `Qwen4-35B-A3B` 4 bpw qualification landed in `vllm-rdna` `
 
 ## 9. `HI2 v6.2` (`format_version: "6.2"`): Strip Rate Allocation + Optional Slim Container
 
-`v6.2` keeps every `v6.1` wire element and adds two things. There is **no `6.3` format**: the slim layout below was developed under that internal label and is part of `v6.2` (`6.3` is accepted by readers as an alias only).
+`v6.2` keeps every wire element and adds the slim layout below. There is **no
+`6.3` format**; `6.3` is not a version in this repository.
 
 1. **Per-strip rate allocation (`tile_alloc: "error_v1"`).** Each 16-row strip gets one codec, uniform across `K`, chosen from the registered ladder by a Lagrangian sweep over the codecs encoded for real, then adjusted to the requested budget. `--target-bpw` is the **stored wire** bpw: the encoder subtracts the per-tensor metadata overhead before selecting codecs and never exceeds the request.
 2. **Optional slim container (writer default).** Instead of `hi2v6_tile_off` (`int32[n_tiles+1]`, +0.125 bpw) and per-tile `hi2v6_tile_code_id` (+0.031 bpw):
@@ -614,7 +633,6 @@ granularity `0.25 / n_rt` (0.0007 bpw at `n_rt = 384`).
 | 2.75 | `u24_tri_f1_k2p75_d4` | `u24_p3sum_k2p75` |
 | 3.00 | `u24_tri_f1_k3_d3` | `u24_p4sum_k3` |
 | 3.25 | `u24_p4sum_k3p25` | `u24_p3sum_k3p25` |
-| 3.50 | `u24_ih4s_k3p5` | `u24_ih4s_k3p5_d3` |
 | 3.75 | `u24_p3sum_k3p75` | `u24_p4sum_k3p25` |
 | 4.00 | `u24_tri_f2_k4_d2` | `u24_q2z_k4` |
 | 4.25 | `u24_tri_f2_k4p25_d2` | `u24_p4sum_k4p25` |
@@ -624,17 +642,11 @@ granularity `0.25 / n_rt` (0.0007 bpw at `n_rt = 384`).
 | 7.00 | `u24_p3sum_f5`, `plain8` | `u24_p4sum_f5` |
 | 8.00 | `plain8` | `plain8` |
 
-3. **Window**: the nearest anchor below and above plus anchors within 0.5 bpw,
-   capped at 4 anchors (`plan_codec_names`). Between 5.25 and 6.0 this yields
-   6 candidates; at 8.0 only `plain8`.
-4. **Mix**: the allocator encodes every candidate on the real tensor and
-   chooses per 16-row strip from measured error, then adjusts strips along the
-   cheapest error-per-bit direction until the mean is `<= R_code`. Linear
-   interpolation is only the equal-error fallback. Examples (equal-error
-   fallback ratios): 2.30 = 60 % 2.0 + 40 % 2.5; 2.67 = 32 % 2.5 + 68 % 2.75;
-   3.42 = 32 % 3.25 + 68 % 3.5; 5.50 = 67 % 5.25 + 33 % 6.0; 7.50 = 50 %
-   7.0 + 50 % 8.0.
-5. **`plain6` / `plain7` are not in the auto envelope.** Measured (section 2):
+3. **Exact anchors only.** Production selects exactly one target codec per
+   tensor. Fractional targets, intra-tensor mixing and multi-anchor
+   interpolation are **not part of HI2 v6.2 production** and are rejected.
+   The historical mixing experiments are measurement provenance only.
+4. **`plain6` / `plain7` are not in the production envelope.** Measured (section 2):
    `u24_p4sum_f3_k5p25` at 5.25 beats `plain6` at 6.0; `u24_p4sum_f4` at 6.0
    cuts KL 54.5 % vs `plain6`; `u24_p4sum_f5` at 7.0 beats `plain7`. They remain
    registered as the cheapest-decode options and can be forced explicitly;
