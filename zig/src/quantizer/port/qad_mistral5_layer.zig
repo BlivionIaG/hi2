@@ -187,7 +187,211 @@ fn denseLinearNoAlloc(
     in_dim: usize,
     out_dim: usize,
 ) void {
+    const used_gpu = accel.gemmF32Auto(
+        x,
+        w,
+        out,
+        rows,
+        out_dim,
+        in_dim,
+        .{ .transpose_right = true },
+    ) catch false;
+    if (used_gpu) return;
+
+    const work_elems = rows * out_dim * in_dim;
+    if (work_elems >= 2_000_000 and out_dim >= 64) {
+        const Ctx = struct {
+            x: []const f32,
+            w: []const f32,
+            out: []f32,
+            rows: usize,
+            out_dim: usize,
+            in_dim: usize,
+            next_row: std.atomic.Value(usize),
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    const r0 = ctx.next_row.fetchAdd(16, .monotonic);
+                    if (r0 >= ctx.out_dim) break;
+                    const r1 = @min(ctx.out_dim, r0 + 16);
+                    qad.simdGemmTransposeRightRange(ctx.x, ctx.w, ctx.out, null, ctx.rows, ctx.out_dim, ctx.in_dim, r0, r1);
+                }
+            }
+        };
+        const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+        var ctx = Ctx{
+            .x = x,
+            .w = w,
+            .out = out,
+            .rows = rows,
+            .out_dim = out_dim,
+            .in_dim = in_dim,
+            .next_row = std.atomic.Value(usize).init(0),
+        };
+        if (cpu_n <= 1) {
+            ctx.run();
+        } else {
+            var threads: [24]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..cpu_n - 1) |_| {
+                threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+                spawned += 1;
+            }
+            ctx.run();
+            for (threads[0..spawned]) |th| th.join();
+        }
+        return;
+    }
     qad.simdGemmTransposeRightRange(x, w, out, null, rows, out_dim, in_dim, 0, out_dim);
+}
+
+fn weightedSumSlots(
+    slot_outputs: []const f32,
+    weights: []const f32,
+    routed_lat: []f32,
+    tokens: usize,
+    top_k: usize,
+    lat_d: usize,
+) void {
+    const Worker = struct {
+        slot_outputs: []const f32,
+        weights: []const f32,
+        routed_lat: []f32,
+        tokens: usize,
+        top_k: usize,
+        lat_d: usize,
+        next_t: std.atomic.Value(usize),
+
+        fn run(st: *@This()) void {
+            const V8f32 = @Vector(8, f32);
+            while (true) {
+                const t0 = st.next_t.fetchAdd(32, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 32);
+                for (t0..t1) |t| {
+                    const dst = st.routed_lat[t * st.lat_d ..][0..st.lat_d];
+                    @memset(dst, 0.0);
+                    for (0..st.top_k) |ki| {
+                        const w = st.weights[t * st.top_k + ki];
+                        const wv: V8f32 = @splat(w);
+                        const src = st.slot_outputs[(t * st.top_k + ki) * st.lat_d ..][0..st.lat_d];
+                        var d: usize = 0;
+                        while (d + 8 <= st.lat_d) : (d += 8) {
+                            const sv: V8f32 = src[d..][0..8].*;
+                            const dv: V8f32 = dst[d..][0..8].*;
+                            dst[d..][0..8].* = @mulAdd(V8f32, wv, sv, dv);
+                        }
+                        while (d < st.lat_d) : (d += 1) {
+                            dst[d] += w * src[d];
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    var st = Worker{
+        .slot_outputs = slot_outputs,
+        .weights = weights,
+        .routed_lat = routed_lat,
+        .tokens = tokens,
+        .top_k = top_k,
+        .lat_d = lat_d,
+        .next_t = std.atomic.Value(usize).init(0),
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (tokens < 256 or cpu_n <= 1) {
+        st.run();
+        return;
+    }
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cpu_n - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+        spawned += 1;
+    }
+    st.run();
+    for (threads[0..spawned]) |th| th.join();
+}
+
+fn scatterSlotGrads(
+    g_lat: []const f32,
+    route_weights: []const f32,
+    slot_outputs: []const f32,
+    g_slot_outs: []f32,
+    g_weights: ?[]f32,
+    tokens: usize,
+    top_k: usize,
+    lat_d: usize,
+) void {
+    const Worker = struct {
+        g_lat: []const f32,
+        route_weights: []const f32,
+        slot_outputs: []const f32,
+        g_slot_outs: []f32,
+        g_weights: ?[]f32,
+        tokens: usize,
+        top_k: usize,
+        lat_d: usize,
+        next_t: std.atomic.Value(usize),
+
+        fn run(st: *@This()) void {
+            const V8f32 = @Vector(8, f32);
+            while (true) {
+                const t0 = st.next_t.fetchAdd(32, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 32);
+                for (t0..t1) |t| {
+                    const gl_row = st.g_lat[t * st.lat_d ..][0..st.lat_d];
+                    for (0..st.top_k) |ki| {
+                        const w = st.route_weights[t * st.top_k + ki];
+                        const wv: V8f32 = @splat(w);
+                        const s_out = st.slot_outputs[(t * st.top_k + ki) * st.lat_d ..][0..st.lat_d];
+                        const g_so = st.g_slot_outs[(t * st.top_k + ki) * st.lat_d ..][0..st.lat_d];
+                        var d: usize = 0;
+                        while (d + 8 <= st.lat_d) : (d += 8) {
+                            const glv: V8f32 = gl_row[d..][0..8].*;
+                            g_so[d..][0..8].* = glv * wv;
+                        }
+                        while (d < st.lat_d) : (d += 1) {
+                            g_so[d] = gl_row[d] * w;
+                        }
+                        if (st.g_weights) |gw| {
+                            var gw_acc: f64 = 0.0;
+                            for (0..st.lat_d) |di| {
+                                gw_acc += @as(f64, gl_row[di]) * @as(f64, s_out[di]);
+                            }
+                            gw[t * st.top_k + ki] = @floatCast(gw_acc);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    var st = Worker{
+        .g_lat = g_lat,
+        .route_weights = route_weights,
+        .slot_outputs = slot_outputs,
+        .g_slot_outs = g_slot_outs,
+        .g_weights = g_weights,
+        .tokens = tokens,
+        .top_k = top_k,
+        .lat_d = lat_d,
+        .next_t = std.atomic.Value(usize).init(0),
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (tokens < 256 or cpu_n <= 1) {
+        st.run();
+        return;
+    }
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cpu_n - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+        spawned += 1;
+    }
+    st.run();
+    for (threads[0..spawned]) |th| th.join();
 }
 
 fn denseLinearGradXAdd(
@@ -503,11 +707,11 @@ pub const ExpertStepCache = struct {
 pub const ShortcutMoeCache = struct {
     allocator: Allocator,
     tokens: usize,
-    shared_w1_res: qad.QadForwardResult,
-    shared_act_res: ops.ClampedRelu2Forward,
-    shared_w2_res: qad.QadForwardResult,
+    shared_w1_res: ?qad.QadForwardResult,
+    shared_act_res: ?ops.ClampedRelu2Forward,
+    shared_w2_res: ?qad.QadForwardResult,
     route_res: ops.SigmoidRouteForward,
-    down_res: qad.QadForwardResult,
+    down_res: ?qad.QadForwardResult,
     routing: GroupedRouting,
     expert_caches: []ExpertStepCache,
     slot_outputs: []f32, // [tokens * top_k * latent_dim]
@@ -515,11 +719,11 @@ pub const ShortcutMoeCache = struct {
     up_res: qad.QadForwardResult,
 
     pub fn deinit(self: *ShortcutMoeCache) void {
-        self.shared_w1_res.deinit();
-        self.shared_act_res.deinit();
-        self.shared_w2_res.deinit();
+        if (self.shared_w1_res) |*x| x.deinit();
+        if (self.shared_act_res) |*x| x.deinit();
+        if (self.shared_w2_res) |*x| x.deinit();
         self.route_res.deinit();
-        self.down_res.deinit();
+        if (self.down_res) |*x| x.deinit();
         self.routing.deinit();
         for (self.expert_caches) |*ec| ec.deinit();
         self.allocator.free(self.expert_caches);
@@ -1243,21 +1447,26 @@ pub const Layer = struct {
                     }
                 },
                 .shortcut_moe => {
+                    const shared_plain8 = self.shared_w1.?.isAllPlain8() and self.shared_w2.?.isAllPlain8();
+                    const attn_plain8 = self.attnAllPlain8();
+                    const want_shared_grad = want_ffn_grad and (want_attn_grad or !attn_plain8 or !shared_plain8);
+                    const want_down_grad = want_ffn_grad and (want_attn_grad or !attn_plain8 or !self.routed_down_proj.?.isAllPlain8());
+
                     // Shared expert on ffn_in
-                    var sw1_f = try forwardQad(&self.shared_w1.?, allocator, ffn_in, tokens, c.dim, want_ffn_grad);
+                    var sw1_f = try forwardQad(&self.shared_w1.?, allocator, ffn_in, tokens, c.dim, want_shared_grad);
                     errdefer if (sw1_f.res) |*r| r.deinit() else allocator.free(sw1_f.out);
-                    var sact_cache: ?ops.ClampedRelu2Forward = if (want_ffn_grad)
+                    var sact_cache: ?ops.ClampedRelu2Forward = if (want_shared_grad)
                         try ops.clampedRelu2Forward(allocator, sw1_f.out, c.clamp_scale)
                     else
                         null;
                     errdefer if (sact_cache) |*sc| sc.deinit();
-                    const sact_ng: ?[]f32 = if (want_ffn_grad)
+                    const sact_ng: ?[]f32 = if (want_shared_grad)
                         null
                     else
                         try ops.clampedRelu2ForwardNoGrad(allocator, sw1_f.out, c.clamp_scale);
                     errdefer if (sact_ng) |sn| allocator.free(sn);
                     const sact_out = if (sact_cache) |sc| sc.out else sact_ng.?;
-                    var sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_out, tokens, c.shared_hidden_dim, want_ffn_grad);
+                    var sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_out, tokens, c.shared_hidden_dim, want_shared_grad);
                     errdefer if (sw2_f.res) |*r| r.deinit() else allocator.free(sw2_f.out);
 
                     // Router on shortcut_in
@@ -1268,7 +1477,7 @@ pub const Layer = struct {
                     errdefer route_f.deinit();
 
                     // Down-project shortcut_in -> [tokens, expert_latent_dim]
-                    var down_f = try forwardQad(&self.routed_down_proj.?, allocator, shortcut_in_view, tokens, c.dim, want_ffn_grad);
+                    var down_f = try forwardQad(&self.routed_down_proj.?, allocator, shortcut_in_view, tokens, c.dim, want_down_grad);
                     errdefer if (down_f.res) |*r| r.deinit() else allocator.free(down_f.out);
 
                     var routing = try GroupedRouting.build(allocator, route_f.ids, tokens, c.top_k);
@@ -1291,16 +1500,7 @@ pub const Layer = struct {
 
                     const routed_lat = try allocator.alloc(f32, tokens * latent_dim);
                     defer allocator.free(routed_lat);
-                    @memset(routed_lat, 0.0);
-                    for (0..tokens) |t| {
-                        for (0..c.top_k) |ki| {
-                            const w = route_f.weights[t * c.top_k + ki];
-                            const src = slot_outputs[(t * c.top_k + ki) * latent_dim ..][0..latent_dim];
-                            for (0..latent_dim) |d| {
-                                routed_lat[t * latent_dim + d] += w * src[d];
-                            }
-                        }
-                    }
+                    weightedSumSlots(slot_outputs, route_f.weights, routed_lat, tokens, c.top_k, latent_dim);
 
                     var lnorm = try ops.rmsNormForward(allocator, routed_lat, self.routed_expert_norm_w, tokens, latent_dim, c.norm_eps);
                     errdefer lnorm.deinit();
@@ -1316,14 +1516,22 @@ pub const Layer = struct {
                     ffn_out_view = total_out;
 
                     if (want_ffn_grad) {
+                        if (!want_down_grad) {
+                            allocator.free(down_f.out);
+                        }
+                        if (!want_shared_grad) {
+                            allocator.free(sw2_f.out);
+                            allocator.free(sact_ng.?);
+                            allocator.free(sw1_f.out);
+                        }
                         cache.?.shortcut_moe = .{
                             .allocator = allocator,
                             .tokens = tokens,
-                            .shared_w1_res = sw1_f.res.?,
-                            .shared_act_res = sact_cache.?,
-                            .shared_w2_res = sw2_f.res.?,
+                            .shared_w1_res = sw1_f.res,
+                            .shared_act_res = sact_cache,
+                            .shared_w2_res = sw2_f.res,
                             .route_res = route_f,
-                            .down_res = down_f.res.?,
+                            .down_res = down_f.res,
                             .routing = routing,
                             .expert_caches = exp_caches.?,
                             .slot_outputs = slot_outputs,
@@ -1612,10 +1820,10 @@ pub const Layer = struct {
                     if (need_grad_streams or !shared_plain8) {
                         const g_sact = try allocator.alloc(f32, T * c.shared_hidden_dim);
                         defer allocator.free(g_sact);
-                        try backwardQad(&self.shared_w2.?, allocator, &sm.shared_w2_res, g_ffn_out, &grads.shared_w2.?, c.shared_hidden_dim, g_sact);
-                        const g_sw1 = try ops.clampedRelu2Backward(allocator, &sm.shared_act_res.cache, g_sact);
+                        try backwardQad(&self.shared_w2.?, allocator, &sm.shared_w2_res.?, g_ffn_out, &grads.shared_w2.?, c.shared_hidden_dim, g_sact);
+                        const g_sw1 = try ops.clampedRelu2Backward(allocator, &sm.shared_act_res.?.cache, g_sact);
                         defer allocator.free(g_sw1);
-                        try backwardQad(&self.shared_w1.?, allocator, &sm.shared_w1_res, g_sw1, &grads.shared_w1.?, c.dim, g_ffn_in);
+                        try backwardQad(&self.shared_w1.?, allocator, &sm.shared_w1_res.?, g_sw1, &grads.shared_w1.?, c.dim, g_ffn_in);
                     }
 
                     // Routed branch: up_proj -> latent RMSNorm -> weighted sum -> experts -> down_proj + router
@@ -1633,20 +1841,7 @@ pub const Layer = struct {
                     const g_slot_outs = try allocator.alloc(f32, T * c.top_k * lat_d);
                     defer allocator.free(g_slot_outs);
 
-                    for (0..T) |t| {
-                        for (0..c.top_k) |ki| {
-                            const w = sm.route_res.weights[t * c.top_k + ki];
-                            const s_out = sm.slot_outputs[(t * c.top_k + ki) * lat_d ..][0..lat_d];
-                            const g_so = g_slot_outs[(t * c.top_k + ki) * lat_d ..][0..lat_d];
-                            var gw_acc: f64 = 0.0;
-                            for (0..lat_d) |d| {
-                                const gl = g_lat[t * lat_d + d];
-                                g_so[d] = gl * w;
-                                if (g_weights != null) gw_acc += @as(f64, gl) * @as(f64, s_out[d]);
-                            }
-                            if (g_weights) |gw| gw[t * c.top_k + ki] = @floatCast(gw_acc);
-                        }
-                    }
+                    scatterSlotGrads(g_lat, sm.route_res.weights, sm.slot_outputs, g_slot_outs, g_weights, T, c.top_k, lat_d);
 
                     const g_down: ?[]f32 = if (need_g_down) try allocator.alloc(f32, T * lat_d) else null;
                     defer if (g_down) |gd| allocator.free(gd);
@@ -1657,7 +1852,7 @@ pub const Layer = struct {
                     if (need_g_down) {
                         const g_shortcut_in: ?[]f32 = if (need_grad_streams) try allocator.alloc(f32, T * c.dim) else null;
                         defer if (g_shortcut_in) |gsi| allocator.free(gsi);
-                        try backwardQad(&self.routed_down_proj.?, allocator, &sm.down_res, g_down.?, &grads.routed_down.?, c.dim, g_shortcut_in);
+                        try backwardQad(&self.routed_down_proj.?, allocator, &sm.down_res.?, g_down.?, &grads.routed_down.?, c.dim, g_shortcut_in);
 
                         if (g_shortcut_in) |gsi| {
                             const g_rlogits = try ops.sigmoidTopkRouteBackward(allocator, &sm.route_res.cache, g_weights.?);
@@ -1922,7 +2117,9 @@ pub const Layer = struct {
         const grad_out = try allocator.alloc(f32, fwd.out.len);
         defer allocator.free(grad_out);
         try qad.mseLossGrad(fwd.out, target_streams, loss_scale, grad_out);
-        _ = try self.backwardImpl(allocator, &fwd.cache.?, grad_out, grads, false);
+        if (try self.backwardImpl(allocator, &fwd.cache.?, grad_out, grads, false)) |gs| {
+            allocator.free(gs);
+        }
         return mse;
     }
 
@@ -1992,15 +2189,37 @@ pub const DenseLinear = struct {
     }
 
     pub fn forwardLogical(self: *const DenseLinear, allocator: Allocator, logical_x: []const f32, tokens: usize, logical_in: usize) ![]f32 {
+        return self.forwardLogicalWithThreads(allocator, logical_x, tokens, logical_in, true);
+    }
+
+    pub fn forwardLogicalWithThreads(
+        self: *const DenseLinear,
+        allocator: Allocator,
+        logical_x: []const f32,
+        tokens: usize,
+        logical_in: usize,
+        allow_inner_threads: bool,
+    ) ![]f32 {
         const padded = try padMatrixInput(allocator, logical_x, tokens, logical_in, self.cols);
         defer allocator.free(padded);
         const out = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(out);
-        try self.forward(allocator, padded, tokens, out);
+        try self.forwardWithThreads(allocator, padded, tokens, out, allow_inner_threads);
         return out;
     }
 
     fn forward(self: *const DenseLinear, allocator: Allocator, padded_input: []const f32, tokens: usize, out: []f32) !void {
+        return self.forwardWithThreads(allocator, padded_input, tokens, out, true);
+    }
+
+    fn forwardWithThreads(
+        self: *const DenseLinear,
+        allocator: Allocator,
+        padded_input: []const f32,
+        tokens: usize,
+        out: []f32,
+        allow_inner_threads: bool,
+    ) !void {
         if (tokens == 0 or padded_input.len != tokens * self.cols or out.len != tokens * self.rows) {
             return error.InvalidShape;
         }
@@ -2032,7 +2251,7 @@ pub const DenseLinear = struct {
             ) catch false;
         }
         const work_elems = tokens * self.rows * self.cols;
-        if (!used_gpu and work_elems >= 2_000_000 and self.rows >= 64) {
+        if (allow_inner_threads and !used_gpu and work_elems >= 2_000_000 and self.rows >= 64) {
             const Ctx = struct {
                 x_rot: []const f32,
                 weight: []const f32,
@@ -2050,7 +2269,7 @@ pub const DenseLinear = struct {
                     }
                 }
             };
-            const cpu_n = @min(@as(usize, 48), std.Thread.getCpuCount() catch 4);
+            const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
             var ctx = Ctx{
                 .x_rot = x_rot,
                 .weight = self.weight,
@@ -2063,14 +2282,13 @@ pub const DenseLinear = struct {
             if (cpu_n <= 1) {
                 ctx.run();
             } else {
-                const threads = try allocator.alloc(std.Thread, cpu_n);
-                defer allocator.free(threads);
+                var threads: [24]std.Thread = undefined;
                 var spawned: usize = 0;
-                for (0..cpu_n) |wi| {
-                    threads[wi] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+                for (0..cpu_n - 1) |_| {
+                    threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
                     spawned += 1;
                 }
-                if (spawned == 0) ctx.run();
+                ctx.run();
                 for (threads[0..spawned]) |th| th.join();
             }
         } else if (!used_gpu) {
@@ -2434,14 +2652,7 @@ pub const TeacherLayer = struct {
 
                     const routed_lat = try allocator.alloc(f32, tokens * lat_d);
                     defer allocator.free(routed_lat);
-                    @memset(routed_lat, 0.0);
-                    for (0..tokens) |t| {
-                        for (0..c.top_k) |ki| {
-                            const w = route_f.weights[t * c.top_k + ki];
-                            const src = slot_outs[(t * c.top_k + ki) * lat_d ..][0..lat_d];
-                            for (0..lat_d) |d| routed_lat[t * lat_d + d] += w * src[d];
-                        }
-                    }
+                    weightedSumSlots(slot_outs, route_f.weights, routed_lat, tokens, c.top_k, lat_d);
                     var lnorm = try ops.rmsNormForward(allocator, routed_lat, self.routed_expert_norm_w, tokens, lat_d, c.norm_eps);
                     defer lnorm.deinit();
                     const up_out = try self.routed_up_proj.?.forwardLogical(allocator, lnorm.out, tokens, lat_d);
@@ -2501,7 +2712,7 @@ pub const TeacherLayer = struct {
                         const tok = ctx.routing.items[grp.start + j].tok;
                         @memcpy(x_e[j * lat_d ..][0..lat_d], ctx.down_out[tok * lat_d ..][0..lat_d]);
                     }
-                    const h1 = ctx.teacher.experts_w1[grp.expert].forwardLogical(scratch_alloc, x_e, n, lat_d) catch |err| {
+                    const h1 = ctx.teacher.experts_w1[grp.expert].forwardLogicalWithThreads(scratch_alloc, x_e, n, lat_d, false) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
@@ -2509,7 +2720,7 @@ pub const TeacherLayer = struct {
                         ctx.recordErr(err);
                         return;
                     };
-                    const h2 = ctx.teacher.experts_w2[grp.expert].forwardLogical(scratch_alloc, act_out, n, lc.expert_hidden_dim) catch |err| {
+                    const h2 = ctx.teacher.experts_w2[grp.expert].forwardLogicalWithThreads(scratch_alloc, act_out, n, lc.expert_hidden_dim, false) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };

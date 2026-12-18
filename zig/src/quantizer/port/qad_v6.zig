@@ -238,7 +238,7 @@ fn runParallelRows(
         return;
     }
     const cpu_n = std.Thread.getCpuCount() catch 4;
-    const n_workers = @min(@min(@as(usize, 8), rows / 8), cpu_n);
+    const n_workers = @min(@min(@as(usize, 24), rows / 8), cpu_n);
     if (n_workers <= 1) {
         workerFn(ctx, 0, rows);
         return;
@@ -259,7 +259,7 @@ fn runParallelRows(
         .rows = rows,
         .chunk = (rows + n_workers - 1) / n_workers,
     };
-    var threads: [8]std.Thread = undefined;
+    var threads: [24]std.Thread = undefined;
     var spawned: usize = 0;
     for (1..n_workers) |wi| {
         threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
@@ -1609,15 +1609,12 @@ pub const QadLinear = struct {
         defer allocator.free(grad_eff);
         @memset(grad_eff, 0.0);
 
+        const eff_buf = try allocator.alloc(f32, self.rows);
+        defer allocator.free(eff_buf);
+        for (0..self.rows) |r| eff_buf[r] = self.row_scale[r] * self.scale_mult[r];
+
         if (self.outer_svh) {
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const g = grad_out[t * self.rows + r];
-                    grad_eff[r] += g * cache.y_pre_scale[t * self.rows + r];
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    grad_raw[t * self.rows + r] = g * eff;
-                }
-            }
+            accumScaleAndGradRaw(grad_out, cache.y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, self.rows);
             if (self.rot_out > 1) {
                 try unrotOutputBackwardInPlace(grad_raw, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
@@ -1626,14 +1623,7 @@ pub const QadLinear = struct {
             if (self.rot_out > 1) {
                 try unrotOutputBackwardInPlace(grad_raw, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const gm = grad_raw[t * self.rows + r];
-                    grad_eff[r] += gm * cache.y_pre_scale[t * self.rows + r];
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    grad_raw[t * self.rows + r] = gm * eff;
-                }
-            }
+            accumScaleAndGradRaw(grad_raw, cache.y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, self.rows);
         }
 
         for (0..self.rows) |r| {
@@ -1713,6 +1703,101 @@ pub const QadLinear = struct {
 };
 
 const SimdVec8 = @Vector(8, f32);
+
+fn accumScaleAndGradRawRange(
+    grad_in: []const f32,
+    y_pre_scale: []const f32,
+    eff_buf: []const f32,
+    grad_eff: []f32,
+    grad_raw: []f32,
+    tokens: usize,
+    rows: usize,
+    r0: usize,
+    r1: usize,
+) void {
+    for (0..tokens) |t| {
+        const gi = grad_in[t * rows ..][0..rows];
+        const yrow = y_pre_scale[t * rows ..][0..rows];
+        const gr = grad_raw[t * rows ..][0..rows];
+        var r: usize = r0;
+        while (r + 8 <= r1) : (r += 8) {
+            const gv: SimdVec8 = gi[r..][0..8].*;
+            const yv: SimdVec8 = yrow[r..][0..8].*;
+            const ev: SimdVec8 = eff_buf[r..][0..8].*;
+            const ge_v: SimdVec8 = grad_eff[r..][0..8].*;
+            grad_eff[r..][0..8].* = @mulAdd(SimdVec8, gv, yv, ge_v);
+            gr[r..][0..8].* = gv * ev;
+        }
+        while (r < r1) : (r += 1) {
+            const g = gi[r];
+            grad_eff[r] += g * yrow[r];
+            gr[r] = g * eff_buf[r];
+        }
+    }
+}
+
+fn accumScaleAndGradRaw(
+    grad_in: []const f32,
+    y_pre_scale: []const f32,
+    eff_buf: []const f32,
+    grad_eff: []f32,
+    grad_raw: []f32,
+    tokens: usize,
+    rows: usize,
+) void {
+    if (tokens * rows < 1_048_576 or rows < 64) {
+        accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, 0, rows);
+        return;
+    }
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    const n_blocks = (rows + 7) / 8;
+    const n_workers = @min(cpu_n, n_blocks);
+    if (n_workers <= 1) {
+        accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, 0, rows);
+        return;
+    }
+    const State = struct {
+        grad_in: []const f32,
+        y_pre_scale: []const f32,
+        eff_buf: []const f32,
+        grad_eff: []f32,
+        grad_raw: []f32,
+        tokens: usize,
+        rows: usize,
+        chunk: usize,
+        fn entry(st: *@This(), wi: usize) void {
+            const r0 = wi * st.chunk;
+            if (r0 >= st.rows) return;
+            const r1 = @min(st.rows, r0 + st.chunk);
+            accumScaleAndGradRawRange(st.grad_in, st.y_pre_scale, st.eff_buf, st.grad_eff, st.grad_raw, st.tokens, st.rows, r0, r1);
+        }
+    };
+    const blocks_per_worker = (n_blocks + n_workers - 1) / n_workers;
+    var st = State{
+        .grad_in = grad_in,
+        .y_pre_scale = y_pre_scale,
+        .eff_buf = eff_buf,
+        .grad_eff = grad_eff,
+        .grad_raw = grad_raw,
+        .tokens = tokens,
+        .rows = rows,
+        .chunk = blocks_per_worker * 8,
+    };
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..n_workers) |wi| {
+        threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
+        spawned += 1;
+    }
+    st.entry(0);
+    for (threads[0..spawned]) |th| th.join();
+    if (spawned + 1 < n_workers) {
+        const covered = (spawned + 1) * st.chunk;
+        if (covered < rows) {
+            accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, covered, rows);
+        }
+    }
+}
 
 pub fn simdGemmTransposeRightRange(
     x: []const f32,

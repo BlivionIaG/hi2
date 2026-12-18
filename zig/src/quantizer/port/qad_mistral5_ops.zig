@@ -916,8 +916,55 @@ pub const ClampedRelu2Forward = struct {
 fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
     if (!(clamp_scale > 0.0) or !std.math.isFinite(clamp_scale)) return error.InvalidConfig;
     const cs = toF64(clamp_scale);
-    for (x, out) |v, *o| {
-        o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
+    if (x.len < 1_048_576) {
+        for (x, out) |v, *o| {
+            o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
+        }
+        return;
+    }
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    const n_workers = @min(cpu_n, x.len / 4096);
+    if (n_workers <= 1) {
+        for (x, out) |v, *o| {
+            o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
+        }
+        return;
+    }
+    const State = struct {
+        x: []const f32,
+        out: []f32,
+        cs: f64,
+        chunk: usize,
+        fn entry(st: *@This(), wi: usize) void {
+            const lo = wi * st.chunk;
+            if (lo >= st.x.len) return;
+            const hi = @min(st.x.len, lo + st.chunk);
+            for (st.x[lo..hi], st.out[lo..hi]) |v, *o| {
+                o.* = toF32(clampedRelu2Scalar(toF64(v), st.cs));
+            }
+        }
+    };
+    var st = State{
+        .x = x,
+        .out = out,
+        .cs = cs,
+        .chunk = (x.len + n_workers - 1) / n_workers,
+    };
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..n_workers) |wi| {
+        threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
+        spawned += 1;
+    }
+    st.entry(0);
+    for (threads[0..spawned]) |th| th.join();
+    if (spawned + 1 < n_workers) {
+        const covered = (spawned + 1) * st.chunk;
+        if (covered < x.len) {
+            for (x[covered..], out[covered..]) |v, *o| {
+                o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
+            }
+        }
     }
 }
 

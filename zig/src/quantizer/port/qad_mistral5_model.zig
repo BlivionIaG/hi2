@@ -1714,18 +1714,18 @@ pub const QadLayer = struct {
         if (seqs.len == 0) return 0.0;
         const t0 = std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds;
         defer self.train_ns += std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds - t0;
-        _ = self.step_arena.reset(.retain_capacity);
-        const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
         const seq_elems = self.x_buf.len;
-        const batch_buf = try step_alloc.alloc(f32, seqs.len * seq_elems);
+        const batch_buf = try self.allocator.alloc(f32, seqs.len * seq_elems);
+        defer self.allocator.free(batch_buf);
         for (seqs, 0..) |seq_idx, bi| {
             try self.curr_store.readSeqInto(seq_idx, batch_buf[bi * seq_elems ..][0..seq_elems]);
         }
-        const tgt = try self.teacher.forwardBatch(step_alloc, batch_buf, seqs.len, T);
+        const tgt = try self.teacher.forwardBatch(self.allocator, batch_buf, seqs.len, T);
+        defer self.allocator.free(tgt);
         const batch_scale = loss_scale * @as(f32, @floatFromInt(seqs.len));
         const mse = try self.loader.layer.lossAndBackwardBatch(
-            step_alloc,
+            self.allocator,
             batch_buf,
             tgt,
             seqs.len,
@@ -1740,12 +1740,12 @@ pub const QadLayer = struct {
         const self: *QadLayer = @ptrCast(@alignCast(ctx_raw.?));
         const t0 = std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds;
         defer self.eval_ns += std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds - t0;
-        _ = self.step_arena.reset(.retain_capacity);
-        const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
         try self.curr_store.readSeqInto(seq_idx, self.x_buf);
-        const tgt = try self.teacher.forward(step_alloc, self.x_buf, T);
-        const pred = try self.loader.layer.forwardNoGrad(step_alloc, self.x_buf, T);
+        const tgt = try self.teacher.forward(self.allocator, self.x_buf, T);
+        defer self.allocator.free(tgt);
+        const pred = try self.loader.layer.forwardNoGrad(self.allocator, self.x_buf, T);
+        defer self.allocator.free(pred);
         return qad.mseLoss(pred, tgt);
     }
 
