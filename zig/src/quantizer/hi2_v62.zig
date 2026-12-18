@@ -1693,39 +1693,80 @@ fn evalGenericStep(
     const delta_f: f32 = @floatFromInt(spec.delta);
     var err: f32 = 0;
     var fw: u32 = 0;
-    for (0..4) |v| {
-        const sh: u5 = @intCast(8 * v);
-        const c = base[v];
-        const yv = y[v];
-        var tot: i32 = undefined;
-        if (fb == 0) {
-            tot = c;
-        } else if (fb == 1) {
-            const f: i32 = if (yv > @as(f32, @floatFromInt(c))) 1 else 0;
-            tot = std.math.clamp(c + delta_i * (2 * f - 1), -127, 127);
-            fw |= @as(u32, @intCast(f)) << sh;
-        } else if (fb == 2) {
+
+    // Hoist the fine-bit mode out of the lane loop. The mode is fixed for the
+    // whole tensor, so this removes a branch and a mode test from every lane
+    // while preserving the exact f32 operation order.
+    switch (fb) {
+        0 => for (0..4) |v| {
+            const c = base[v];
+            const yv = y[v];
+            const tot: i32 = c;
+            if (out_q) |dst| dst[v] = @intCast(tot);
+            const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
+            err += d * d;
+        },
+        1 => {
+            // f_bits == 1 is the hot path (2.5/2.75 bpw). Compute the four
+            // lanes as one NEON-friendly vector, then keep the scalar
+            // left-to-right error accumulation and bit packing so the result
+            // stays bit-identical to the scalar path.
+            const cv: @Vector(4, i32) = @bitCast(base);
+            const yv: @Vector(4, f32) = @bitCast(y.*);
+            const cf: @Vector(4, f32) = @floatFromInt(cv);
+            const zero: @Vector(4, i32) = @splat(0);
+            const one: @Vector(4, i32) = @splat(1);
+            const fv: @Vector(4, i32) = @select(i32, yv > cf, one, zero);
+            const delta_v: @Vector(4, i32) = @splat(delta_i);
+            const lo: @Vector(4, i32) = @splat(-127);
+            const hi: @Vector(4, i32) = @splat(127);
+            const totv: @Vector(4, i32) = @min(
+                @max(cv + delta_v * (fv * @as(@Vector(4, i32), @splat(2)) - one), lo),
+                hi,
+            );
+            const dv: @Vector(4, f32) = @as(@Vector(4, f32), @floatFromInt(totv)) - yv;
+            err = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] + dv[3] * dv[3];
+            fw = @as(u32, @intCast(fv[0])) |
+                (@as(u32, @intCast(fv[1])) << 8) |
+                (@as(u32, @intCast(fv[2])) << 16) |
+                (@as(u32, @intCast(fv[3])) << 24);
+            if (out_q) |dst| {
+                inline for (0..4) |v| dst[v] = @intCast(totv[v]);
+            }
+        },
+        2 => for (0..4) |v| {
+            const sh: u5 = @intCast(8 * v);
+            const c = base[v];
+            const yv = y[v];
             const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / (2.0 * delta_f) + 1.5;
             const r = roundEvenF32(arg);
             const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 3.0));
-            tot = std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
+            const tot: i32 = std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
             fw |= @as(u32, @intCast(f)) << sh;
-        } else if (fb >= 3 and fb <= 4) {
+            if (out_q) |dst| dst[v] = @intCast(tot);
+            const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
+            err += d * d;
+        },
+        3, 4 => {
             const fmax: i32 = (@as(i32, 1) << @intCast(fb)) - 1;
             const bias: i32 = @as(i32, 1) << @intCast(fb - 1);
-            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / delta_f;
-            const r = roundEvenF32(arg);
-            const shifted = r + @as(f32, @floatFromInt(bias));
-            const fc = std.math.clamp(shifted, 0.0, @as(f32, @floatFromInt(fmax)));
-            const f: i32 = @intFromFloat(fc);
-            tot = std.math.clamp(c + delta_i * (f - bias), -127, 127);
-            fw |= @as(u32, @intCast(f)) << sh;
-        } else {
-            unreachable;
-        }
-        if (out_q) |dst| dst[v] = @intCast(tot);
-        const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
-        err += d * d;
+            for (0..4) |v| {
+                const sh: u5 = @intCast(8 * v);
+                const c = base[v];
+                const yv = y[v];
+                const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / delta_f;
+                const r = roundEvenF32(arg);
+                const shifted = r + @as(f32, @floatFromInt(bias));
+                const fc = std.math.clamp(shifted, 0.0, @as(f32, @floatFromInt(fmax)));
+                const f: i32 = @intFromFloat(fc);
+                const tot: i32 = std.math.clamp(c + delta_i * (f - bias), -127, 127);
+                fw |= @as(u32, @intCast(f)) << sh;
+                if (out_q) |dst| dst[v] = @intCast(tot);
+                const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
+                err += d * d;
+            }
+        },
+        else => unreachable,
     }
     return .{ .cost = err, .fw = fw };
 }
