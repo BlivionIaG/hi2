@@ -340,84 +340,116 @@ void kir_hip_hi4_rotate_weights(const Hi4RotateWeightsArgs args) {
 // ---------------------------------------------------------------------------
 // FP32 GEMM: C[m,n] = A[m,k] * B[k,n] (+ C when flags & 1).
 // flags & 2: A is stored row-major [k,m] (logical A^T).
-// 32x32 tile, 16x16 threads each computing 2x2 outputs.
+// flags & 4: B is stored row-major [n,k] (logical B^T).
+// 64x64x32 tile, 16x16 threads each computing 4x4 outputs, coalesced LDS loads.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void kir_hip_hi4_gemm_f32(const Hi4GemmF32Args args) {
-    __shared__ float sA[32][32];
-    __shared__ float sB[32][32];
+    __shared__ float sA[64][33];
+    __shared__ float sB[32][65];
     const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
     const unsigned int tx = tid & 15u;
     const unsigned int ty = tid >> 4;
-    const unsigned int row0 = static_cast<unsigned int>(blockIdx.y) * 32u;
-    const unsigned int col0 = static_cast<unsigned int>(blockIdx.x) * 32u;
-    const bool transpose_left = (args.flags & 2u) != 0u;
+    const unsigned int row0 = static_cast<unsigned int>(blockIdx.y) * 64u;
+    const unsigned int col0 = static_cast<unsigned int>(blockIdx.x) * 64u;
     const bool accumulate = (args.flags & 1u) != 0u;
+    const bool transpose_left = (args.flags & 2u) != 0u;
+    const bool transpose_right = (args.flags & 4u) != 0u;
     HI4_HIP_GLOBAL_CPTR(float) a = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.a_va);
     HI4_HIP_GLOBAL_CPTR(float) b = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.b_va);
     HI4_HIP_GLOBAL_PTR(float) c = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.c_va);
 
-    float acc00 = 0.0f;
-    float acc01 = 0.0f;
-    float acc10 = 0.0f;
-    float acc11 = 0.0f;
+    float c_acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
 
     for (unsigned int p0 = 0u; p0 < args.k; p0 += 32u) {
-        for (unsigned int idx = tid; idx < 1024u; idx += 256u) {
-            const unsigned int r = idx >> 5;
-            const unsigned int cc = idx & 31u;
-            const unsigned int grow = row0 + r;
-            const unsigned int gk = p0 + cc;
-            float av = 0.0f;
-            if (grow < args.m && gk < args.k) {
-                av = transpose_left
+#pragma unroll
+        for (unsigned int idx = tid; idx < 2048u; idx += 256u) {
+            if (!transpose_left) {
+                const unsigned int ar = idx >> 5;
+                const unsigned int ap = idx & 31u;
+                const unsigned int grow = row0 + ar;
+                const unsigned int gk = p0 + ap;
+                sA[ar][ap] = (grow < args.m && gk < args.k)
+                    ? a[static_cast<unsigned long long>(grow) * args.k + gk]
+                    : 0.0f;
+            } else {
+                const unsigned int ap = idx >> 6;
+                const unsigned int ar = idx & 63u;
+                const unsigned int gk = p0 + ap;
+                const unsigned int grow = row0 + ar;
+                sA[ar][ap] = (grow < args.m && gk < args.k)
                     ? a[static_cast<unsigned long long>(gk) * args.m + grow]
-                    : a[static_cast<unsigned long long>(grow) * args.k + gk];
+                    : 0.0f;
             }
-            sA[r][cc] = av;
-            const unsigned int gk2 = p0 + r;
-            const unsigned int gcol = col0 + cc;
-            float bv = 0.0f;
-            if (gk2 < args.k && gcol < args.n) {
-                bv = b[static_cast<unsigned long long>(gk2) * args.n + gcol];
+            if (!transpose_right) {
+                const unsigned int bp = idx >> 6;
+                const unsigned int bc = idx & 63u;
+                const unsigned int gk2 = p0 + bp;
+                const unsigned int gcol = col0 + bc;
+                sB[bp][bc] = (gk2 < args.k && gcol < args.n)
+                    ? b[static_cast<unsigned long long>(gk2) * args.n + gcol]
+                    : 0.0f;
+            } else {
+                const unsigned int bc = idx >> 5;
+                const unsigned int bp = idx & 31u;
+                const unsigned int gcol = col0 + bc;
+                const unsigned int gk2 = p0 + bp;
+                sB[bp][bc] = (gk2 < args.k && gcol < args.n)
+                    ? b[static_cast<unsigned long long>(gcol) * args.k + gk2]
+                    : 0.0f;
             }
-            sB[r][cc] = bv;
         }
         __syncthreads();
 
 #pragma unroll
         for (unsigned int p = 0u; p < 32u; p++) {
-            const float a0 = sA[ty * 2u][p];
-            const float a1 = sA[ty * 2u + 1u][p];
-            const float b0 = sB[p][tx * 2u];
-            const float b1 = sB[p][tx * 2u + 1u];
-            acc00 = a0 * b0 + acc00;
-            acc01 = a0 * b1 + acc01;
-            acc10 = a1 * b0 + acc10;
-            acc11 = a1 * b1 + acc11;
+            const float a0 = sA[ty + 0u][p];
+            const float a1 = sA[ty + 16u][p];
+            const float a2 = sA[ty + 32u][p];
+            const float a3 = sA[ty + 48u][p];
+            const float b0 = sB[p][tx + 0u];
+            const float b1 = sB[p][tx + 16u];
+            const float b2 = sB[p][tx + 32u];
+            const float b3 = sB[p][tx + 48u];
+            c_acc[0][0] = a0 * b0 + c_acc[0][0];
+            c_acc[0][1] = a0 * b1 + c_acc[0][1];
+            c_acc[0][2] = a0 * b2 + c_acc[0][2];
+            c_acc[0][3] = a0 * b3 + c_acc[0][3];
+            c_acc[1][0] = a1 * b0 + c_acc[1][0];
+            c_acc[1][1] = a1 * b1 + c_acc[1][1];
+            c_acc[1][2] = a1 * b2 + c_acc[1][2];
+            c_acc[1][3] = a1 * b3 + c_acc[1][3];
+            c_acc[2][0] = a2 * b0 + c_acc[2][0];
+            c_acc[2][1] = a2 * b1 + c_acc[2][1];
+            c_acc[2][2] = a2 * b2 + c_acc[2][2];
+            c_acc[2][3] = a2 * b3 + c_acc[2][3];
+            c_acc[3][0] = a3 * b0 + c_acc[3][0];
+            c_acc[3][1] = a3 * b1 + c_acc[3][1];
+            c_acc[3][2] = a3 * b2 + c_acc[3][2];
+            c_acc[3][3] = a3 * b3 + c_acc[3][3];
         }
         __syncthreads();
     }
 
-    const unsigned int r0 = row0 + ty * 2u;
-    const unsigned int r1 = r0 + 1u;
-    const unsigned int c0 = col0 + tx * 2u;
-    const unsigned int c1 = c0 + 1u;
-    if (r0 < args.m && c0 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r0) * args.n + c0;
-        c[i] = accumulate ? (c[i] + acc00) : acc00;
-    }
-    if (r0 < args.m && c1 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r0) * args.n + c1;
-        c[i] = accumulate ? (c[i] + acc01) : acc01;
-    }
-    if (r1 < args.m && c0 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r1) * args.n + c0;
-        c[i] = accumulate ? (c[i] + acc10) : acc10;
-    }
-    if (r1 < args.m && c1 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r1) * args.n + c1;
-        c[i] = accumulate ? (c[i] + acc11) : acc11;
+#pragma unroll
+    for (unsigned int i = 0u; i < 4u; i++) {
+        const unsigned int r = row0 + ty + i * 16u;
+        if (r < args.m) {
+#pragma unroll
+            for (unsigned int j = 0u; j < 4u; j++) {
+                const unsigned int cc = col0 + tx + j * 16u;
+                if (cc < args.n) {
+                    const unsigned long long out_i = static_cast<unsigned long long>(r) * args.n + cc;
+                    const float v = c_acc[i][j];
+                    c[out_i] = accumulate ? (c[out_i] + v) : v;
+                }
+            }
+        }
     }
 }
 

@@ -36,6 +36,7 @@ pub const usage =
     \\  --seq-len N        calibration window length (default: 1024)
     \\  --eval-seqs N      held-out eval windows (default: 8)
     \\  --target-bpw F     target bpw for LR selection (default: 3.90)
+    \\  --max-tokens N     truncate tokenized corpus after N tokens (0 = all)
     \\  --seed N           deterministic seed offset (default: 0)
     \\  --lr-scale F       explicit row-scale LR override
     \\  --lr-cb F          LUT learning rate (default: 0.01)
@@ -55,6 +56,7 @@ pub const Options = struct {
     seq_len: usize = 1024,
     eval_seqs: usize = 8,
     target_bpw: f64 = 3.90,
+    max_tokens: usize = 0,
     seed: u64 = 0,
     lr_scale: ?f64 = null,
     lr_cb: f64 = 0.01,
@@ -142,6 +144,9 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "target-bpw") or std.mem.eql(u8, name, "target_bpw")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.target_bpw = std.fmt.parseFloat(f64, v) catch return error.InvalidTargetBpw;
+        } else if (std.mem.eql(u8, name, "max-tokens") or std.mem.eql(u8, name, "max_tokens")) {
+            const v = try optionValue(raw_args, &i, inline_value);
+            opts.max_tokens = std.fmt.parseInt(usize, v, 10) catch return error.InvalidMaxTokens;
         } else if (std.mem.eql(u8, name, "seed")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.seed = std.fmt.parseInt(u64, v, 10) catch return error.InvalidSeed;
@@ -238,6 +243,7 @@ pub fn tokenizeCorpusWindows(
     seq_len: usize,
     eval_seqs: usize,
     min_tokens: usize,
+    max_tokens: usize,
 ) !WindowedCorpus {
     var tok = tokenizer.BpeTokenizer.loadAutoFromDirIo(allocator, io, checkpoint_dir) catch |err| switch (err) {
         error.FileNotFound => return error.MissingTokenizer,
@@ -254,9 +260,10 @@ pub fn tokenizeCorpusWindows(
 
     const all_tokens = try tok.encode(allocator, corpus_bytes, true);
     defer allocator.free(all_tokens);
-    if (all_tokens.len < min_tokens) return error.InsufficientCalibrationTokens;
+    const effective_len = if (max_tokens > 0) @min(all_tokens.len, max_tokens) else all_tokens.len;
+    if (effective_len < min_tokens) return error.InsufficientCalibrationTokens;
 
-    const split = try partitionWindows(all_tokens.len, seq_len, eval_seqs);
+    const split = try partitionWindows(effective_len, seq_len, eval_seqs);
     const used = try std.math.mul(usize, split.window_count, seq_len);
     const tokens = try allocator.dupe(u32, all_tokens[0..used]);
     return .{
@@ -394,6 +401,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         opts.seq_len,
         opts.eval_seqs,
         min_tokens,
+        opts.max_tokens,
     );
     defer corpus.deinit();
     const token_count = corpus.split.window_count * opts.seq_len;
@@ -474,6 +482,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     var expected_exports: usize = 0;
 
     for (0..block_count) |bi| {
+        const block_t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
         var loader = try m5_model.LayerLoader.load(&shell, bi, &overlay);
         defer loader.deinit();
         expected_exports += loader.exportEntryCount();
@@ -493,6 +502,15 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         if (!ql.exported) {
             try loader.commitPatch(&shell, &overlay, &exporter);
         }
+
+        const block_elapsed_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - block_t0)) / 1_000_000_000.0;
+        const eval_s = @as(f64, @floatFromInt(ql.eval_ns)) / 1_000_000_000.0;
+        const train_s = @as(f64, @floatFromInt(ql.train_ns)) / 1_000_000_000.0;
+        const prop_s = @as(f64, @floatFromInt(ql.prop_ns)) / 1_000_000_000.0;
+        std.debug.print(
+            "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
+            .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, eval_s, train_s, prop_s, block_elapsed_s },
+        );
 
         const tmp_s = curr_ptr;
         curr_ptr = next_ptr;
@@ -557,11 +575,13 @@ test "qad_mistral5_run parses args and runs full synthetic Tekken + QAD pipeline
     try testing.expectEqual(@as(usize, 8), def.options.?.eval_seqs);
     try testing.expectApproxEqAbs(@as(f64, 3.90), def.options.?.target_bpw, 1e-12);
 
-    const exp_args = try parseArgs(&.{ "--steps=2", "--seq-len", "4", "--eval-seqs", "1", "--report", "rep.json", "ckpt", "corp", "out" });
+    const exp_args = try parseArgs(&.{ "--steps=2", "--seq-len", "4", "--eval-seqs", "1", "--max-tokens=8", "--report", "rep.json", "ckpt", "corp", "out" });
     try testing.expectEqual(@as(usize, 2), exp_args.options.?.steps);
     try testing.expectEqual(@as(usize, 4), exp_args.options.?.seq_len);
     try testing.expectEqual(@as(usize, 1), exp_args.options.?.eval_seqs);
+    try testing.expectEqual(@as(usize, 8), exp_args.options.?.max_tokens);
     try testing.expectEqualStrings("rep.json", exp_args.options.?.report_path.?);
+    try testing.expectError(error.InvalidMaxTokens, parseArgs(&.{ "--max-tokens", "abc", "a", "b", "c" }));
     try testing.expectError(error.MissingQadMistral5Arguments, parseArgs(&.{"ckpt"}));
     try testing.expectError(error.UnknownQadMistral5Option, parseArgs(&.{ "--nope", "a", "b", "c" }));
 

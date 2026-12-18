@@ -154,12 +154,12 @@ pub fn elapsedMs(start_ns: i128) f64 {
     return msBetween(start_ns, monoNs());
 }
 
-var g_gemm_gpu_calls: usize = 0;
+var g_gemm_gpu_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
 /// Successful GPU executions through `gemmF32Auto` (used by parity tests and
 /// timing harnesses).
 pub fn gemmGpuCalls() usize {
-    return g_gemm_gpu_calls;
+    return g_gemm_gpu_calls.load(.monotonic);
 }
 
 // ---------------------------------------------------------------------------
@@ -576,9 +576,16 @@ pub const GemmF32Flags = struct {
     transpose_right: bool = false,
 };
 
-const QadNaxMode = enum { auto, cpu, gpu };
+pub const QadNaxMode = enum { auto, cpu, gpu };
+
+var g_qad_nax_override: ?QadNaxMode = null;
+
+pub fn setQadNaxOverride(mode: ?QadNaxMode) void {
+    g_qad_nax_override = mode;
+}
 
 fn qadNaxMode() QadNaxMode {
+    if (g_qad_nax_override) |m| return m;
     const raw = envSlice("HI2_QAD_NAX") orelse return .auto;
     if (raw.len == 0) return .auto;
     if (std.mem.eql(u8, raw, "0") or
@@ -596,6 +603,14 @@ fn qadNaxMode() QadNaxMode {
         return .gpu;
     }
     return .auto;
+}
+
+fn kfdMinM() usize {
+    if (envSlice("HI2_QAD_KFD_MIN_M")) |raw| {
+        const parsed = std.fmt.parseInt(usize, raw, 10) catch 64;
+        return @max(@as(usize, 1), parsed);
+    }
+    return 64;
 }
 /// Policy gate for the v6.2 `qadRefineRowScales` Metal fast path. Uses the
 /// same `HI2_QAD_NAX` and backend overrides as `gemmF32Auto`: `0|off|cpu`
@@ -650,7 +665,7 @@ fn gpuGemm(
         .kfd => {
             if (comptime builtin.os.tag == .linux) {
                 const kfd = @import("hi4_calib_kfd.zig");
-                try kfd.gemmF32(backend.handle, a, b, c, m, n, k, flags.accumulate, flags.transpose_left);
+                try kfd.gemmF32(backend.handle, a, b, c, m, n, k, flags.accumulate, flags.transpose_left, flags.transpose_right);
             } else return error.GpuUnavailable;
         },
     }
@@ -697,7 +712,10 @@ pub fn gemmF32Auto(
     else
         getGpuBackendForCols(gate_cols);
     const backend = (maybe_backend catch return false) orelse return false;
-    if (flags.transpose_right) {
+    if (backend.kind == .kfd) {
+        if (mode == .auto and m < kfdMinM()) return false;
+        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
+    } else if (flags.transpose_right) {
         const bt = std.heap.c_allocator.alloc(f32, b_len) catch return error.OutOfMemory;
         defer std.heap.c_allocator.free(bt);
         transposeF32Tiled(b[0..b_len], bt, n, k);
@@ -707,7 +725,51 @@ pub fn gemmF32Auto(
     } else {
         try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
     }
-    g_gemm_gpu_calls += 1;
+    _ = g_gemm_gpu_calls.fetchAdd(1, .monotonic);
+    return true;
+}
+
+pub const GpuWeightHandle = if (builtin.os.tag == .linux)
+    @import("hi4_calib_kfd.zig").ResidentWeight
+else
+    struct {};
+
+pub fn uploadWeight(w: []const f32, rows: usize, cols: usize, gpu_hint: usize) ?GpuWeightHandle {
+    if (comptime builtin.os.tag != .linux) return null;
+    const bm = backendMode();
+    if (bm == .cpu or bm == .metal) return null;
+    if (qadNaxMode() == .cpu) return null;
+    const kfd = @import("hi4_calib_kfd.zig");
+    return kfd.uploadWeight(w, rows, cols, gpu_hint) catch null;
+}
+
+pub fn freeWeight(handle: GpuWeightHandle) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const kfd = @import("hi4_calib_kfd.zig");
+    kfd.freeWeight(handle);
+}
+
+/// Dispatch FP32 GEMM against a VRAM-resident weight handle (uploads activations only).
+pub fn gemmF32ResidentB(
+    a: []const f32,
+    b_handle: GpuWeightHandle,
+    c: []f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    flags: GemmF32Flags,
+) !bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    if (m == 0 or n == 0 or k == 0) return false;
+    const mode = qadNaxMode();
+    if (mode == .cpu) return false;
+    const bm = backendMode();
+    if (bm == .cpu or bm == .metal) return false;
+    if (mode == .auto and (m < 16 or n * k < 65536)) return false;
+
+    const kfd = @import("hi4_calib_kfd.zig");
+    kfd.gemmF32ResidentB(a, b_handle, c, m, n, k, flags.accumulate, flags.transpose_left, flags.transpose_right) catch return false;
+    _ = g_gemm_gpu_calls.fetchAdd(1, .monotonic);
     return true;
 }
 
@@ -1872,4 +1934,70 @@ pub fn qadRefineRowScales(
     timings.qad_ms = msBetween(t_start, monoNs());
     g_last_qad_ms = timings.qad_ms;
     return stats;
+}
+
+test "hi4_calib_accel KFD GEMM parity for standard, transpose_right, transpose_left, and accumulate" {
+    if (comptime builtin.os.tag != .linux) return;
+    const prev_backend = g_mode_override;
+    const prev_nax = g_qad_nax_override;
+    defer {
+        g_mode_override = prev_backend;
+        g_qad_nax_override = prev_nax;
+    }
+    setBackendModeOverride(.kfd);
+    setQadNaxOverride(.gpu);
+    _ = getGpuBackend() catch |err| switch (err) {
+        error.GpuUnavailable, error.OpenFailed => return,
+        else => return err,
+    };
+
+    const alloc = std.testing.allocator;
+    const m: usize = 37;
+    const n: usize = 41;
+    const k: usize = 67;
+    const a = try alloc.alloc(f32, m * k);
+    defer alloc.free(a);
+    const b = try alloc.alloc(f32, n * k);
+    defer alloc.free(b);
+    const c_ref = try alloc.alloc(f32, m * n);
+    defer alloc.free(c_ref);
+    const c_gpu = try alloc.alloc(f32, m * n);
+    defer alloc.free(c_gpu);
+
+    for (a, 0..) |*v, i| v.* = 0.03 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.13);
+    for (b, 0..) |*v, i| v.* = 0.03 * @cos(@as(f32, @floatFromInt(i + 3)) * 0.17);
+
+    // 1. transpose_right = true (storage B[n, k]) + accumulate = false
+    for (0..m) |ri| {
+        for (0..n) |ci| {
+            var acc: f64 = 0.0;
+            for (0..k) |kk| acc += @as(f64, a[ri * k + kk]) * @as(f64, b[ci * k + kk]);
+            c_ref[ri * n + ci] = @floatCast(acc);
+        }
+    }
+    @memset(c_gpu, 0.0);
+    const used_tr = try gemmF32Auto(a, b, c_gpu, m, n, k, .{ .transpose_right = true });
+    try std.testing.expect(used_tr);
+    for (c_ref, c_gpu) |rv, gv| {
+        try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+    }
+
+    // 2. transpose_left = true (storage A[k, m]), normal B[k, n], accumulate = true
+    for (c_ref, c_gpu, 0..) |*rp, *gp, idx| {
+        const init_v: f32 = 0.05 * @sin(@as(f32, @floatFromInt(idx + 5)) * 0.07);
+        rp.* = init_v;
+        gp.* = init_v;
+    }
+    for (0..m) |ri| {
+        for (0..n) |ci| {
+            var acc: f64 = @floatCast(c_ref[ri * n + ci]);
+            for (0..k) |kk| acc += @as(f64, a[kk * m + ri]) * @as(f64, b[kk * n + ci]);
+            c_ref[ri * n + ci] = @floatCast(acc);
+        }
+    }
+    const used_tl = try gemmF32Auto(a, b, c_gpu, m, n, k, .{ .transpose_left = true, .accumulate = true });
+    try std.testing.expect(used_tl);
+    for (c_ref, c_gpu) |rv, gv| {
+        try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+    }
 }

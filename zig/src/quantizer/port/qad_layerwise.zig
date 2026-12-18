@@ -772,10 +772,10 @@ pub fn runLayer(
         }
     }
 
-    const post_val_mse: f32 = if (has_val)
-        try evalMeanMse(hooks, split, num_sequences)
-    else
-        0.0;
+    const post_val_mse: f32 = if (has_val) blk: {
+        if (cfg.steps == 0 or params.len == 0) break :blk base_val_mse;
+        break :blk try evalMeanMse(hooks, split, num_sequences);
+    } else 0.0;
 
     const accepted = if (has_val)
         (std.math.isFinite(post_val_mse) and post_val_mse < base_val_mse)

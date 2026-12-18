@@ -683,6 +683,58 @@ pub const WideWriteGrads = struct {
     }
 };
 
+fn fillWideResidualWriteOut(
+    out: []f32,
+    streams: []const f32,
+    update: []const f32,
+    write_logit: []const f32,
+    retention_logit: []const f32,
+    tokens: usize,
+    num_residuals: usize,
+    dim: usize,
+    max_forget: f32,
+    allocator: Allocator,
+) !void {
+    var w_stack: [16]f64 = undefined;
+    var r_stack: [16]f64 = undefined;
+    var w_heap: ?[]f64 = null;
+    defer if (w_heap) |buf| allocator.free(buf);
+    var r_heap: ?[]f64 = null;
+    defer if (r_heap) |buf| allocator.free(buf);
+
+    const w_fac: []f64 = if (num_residuals <= w_stack.len)
+        w_stack[0..num_residuals]
+    else blk: {
+        w_heap = try allocator.alloc(f64, num_residuals);
+        break :blk w_heap.?;
+    };
+    const r_fac: []f64 = if (num_residuals <= r_stack.len)
+        r_stack[0..num_residuals]
+    else blk: {
+        r_heap = try allocator.alloc(f64, num_residuals);
+        break :blk r_heap.?;
+    };
+
+    const mf = toF64(max_forget);
+    for (0..num_residuals) |s| {
+        w_fac[s] = 2.0 * sigmoidF64(toF64(write_logit[s]));
+        r_fac[s] = 1.0 - mf * sigmoidF64(-toF64(retention_logit[s]));
+    }
+
+    for (0..tokens) |t| {
+        const t_base = t * num_residuals * dim;
+        const urow = update[t * dim ..][0..dim];
+        for (0..num_residuals) |s| {
+            const rf = r_fac[s];
+            const wf = w_fac[s];
+            for (0..dim) |d| {
+                const idx = t_base + s * dim + d;
+                out[idx] = toF32(rf * toF64(streams[idx]) + wf * toF64(urow[d]));
+            }
+        }
+    }
+}
+
 pub fn wideResidualWriteForward(
     allocator: Allocator,
     streams: []const f32,
@@ -711,28 +763,7 @@ pub fn wideResidualWriteForward(
     const rl_copy = try allocator.dupe(f32, retention_logit);
     errdefer allocator.free(rl_copy);
 
-    const w_fac = try allocator.alloc(f64, num_residuals);
-    defer allocator.free(w_fac);
-    const r_fac = try allocator.alloc(f64, num_residuals);
-    defer allocator.free(r_fac);
-    const mf = toF64(max_forget);
-    for (0..num_residuals) |s| {
-        w_fac[s] = 2.0 * sigmoidF64(toF64(write_logit[s]));
-        r_fac[s] = 1.0 - mf * sigmoidF64(-toF64(retention_logit[s]));
-    }
-
-    for (0..tokens) |t| {
-        const t_base = t * num_residuals * dim;
-        const urow = update[t * dim ..][0..dim];
-        for (0..num_residuals) |s| {
-            const rf = r_fac[s];
-            const wf = w_fac[s];
-            for (0..dim) |d| {
-                const idx = t_base + s * dim + d;
-                out[idx] = toF32(rf * toF64(streams[idx]) + wf * toF64(urow[d]));
-            }
-        }
-    }
+    try fillWideResidualWriteOut(out, streams, update, write_logit, retention_logit, tokens, num_residuals, dim, max_forget, allocator);
 
     return .{
         .out = out,
@@ -748,6 +779,30 @@ pub fn wideResidualWriteForward(
             .retention_logit = rl_copy,
         },
     };
+}
+
+/// No-grad variant of wideResidualWriteForward that skips retaining backward cache copies.
+pub fn wideResidualWriteForwardNoGrad(
+    allocator: Allocator,
+    streams: []const f32,
+    update: []const f32,
+    write_logit: []const f32,
+    retention_logit: []const f32,
+    tokens: usize,
+    num_residuals: usize,
+    dim: usize,
+    max_forget: f32,
+) ![]f32 {
+    if (num_residuals == 0 or dim == 0) return error.InvalidShape;
+    if (streams.len != tokens * num_residuals * dim or update.len != tokens * dim or
+        write_logit.len != num_residuals or retention_logit.len != num_residuals)
+    {
+        return error.InvalidShape;
+    }
+    const out = try allocator.alloc(f32, streams.len);
+    errdefer allocator.free(out);
+    try fillWideResidualWriteOut(out, streams, update, write_logit, retention_logit, tokens, num_residuals, dim, max_forget, allocator);
+    return out;
 }
 
 pub fn wideResidualWriteBackward(
@@ -858,6 +913,14 @@ pub const ClampedRelu2Forward = struct {
     }
 };
 
+fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
+    if (!(clamp_scale > 0.0) or !std.math.isFinite(clamp_scale)) return error.InvalidConfig;
+    const cs = toF64(clamp_scale);
+    for (x, out) |v, *o| {
+        o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
+    }
+}
+
 pub fn clampedRelu2Forward(
     allocator: Allocator,
     x: []const f32,
@@ -868,10 +931,7 @@ pub fn clampedRelu2Forward(
     errdefer allocator.free(out);
     const x_copy = try allocator.dupe(f32, x);
     errdefer allocator.free(x_copy);
-    const cs = toF64(clamp_scale);
-    for (x, 0..) |v, i| {
-        out[i] = toF32(clampedRelu2Scalar(toF64(v), cs));
-    }
+    try fillClampedRelu2Out(x, out, clamp_scale);
     return .{
         .out = out,
         .cache = .{
@@ -880,6 +940,19 @@ pub fn clampedRelu2Forward(
             .x = x_copy,
         },
     };
+}
+
+/// No-grad variant of clampedRelu2Forward that avoids allocating/copying `x`.
+pub fn clampedRelu2ForwardNoGrad(
+    allocator: Allocator,
+    x: []const f32,
+    clamp_scale: f32,
+) ![]f32 {
+    if (!(clamp_scale > 0.0) or !std.math.isFinite(clamp_scale)) return error.InvalidConfig;
+    const out = try allocator.alloc(f32, x.len);
+    errdefer allocator.free(out);
+    try fillClampedRelu2Out(x, out, clamp_scale);
+    return out;
 }
 
 pub fn clampedRelu2Backward(
@@ -1135,16 +1208,56 @@ fn sumSqF64(xs: []const f32) f64 {
 }
 
 fn gdpDeltaStepRow(state_row: []f32, kn: []const f64, v_j: f64, decay: f64, beta: f64) void {
-    var dot: f64 = 0.0;
-    for (state_row, kn) |*sr, ki| {
-        const s_dec = toF64(sr.*) * decay;
-        sr.* = toF32(s_dec);
-        dot += s_dec * ki;
+    const V4 = @Vector(4, f64);
+    const V4f32 = @Vector(4, f32);
+    const decay_v: V4 = @splat(decay);
+    var dot_v: V4 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= state_row.len) : (i += 4) {
+        const s_f32: V4f32 = state_row[i..][0..4].*;
+        const s_dec: V4 = @as(V4, @floatCast(s_f32)) * decay_v;
+        const k_v: V4 = kn[i..][0..4].*;
+        const s_out: V4f32 = @floatCast(s_dec);
+        state_row[i..][0..4].* = s_out;
+        dot_v += s_dec * k_v;
     }
-    const delta = v_j - dot;
-    for (state_row, kn) |*sr, ki| {
-        sr.* = toF32(toF64(sr.*) + beta * delta * ki);
+    var dot: f64 = @reduce(.Add, dot_v);
+    while (i < state_row.len) : (i += 1) {
+        const s_dec = toF64(state_row[i]) * decay;
+        state_row[i] = toF32(s_dec);
+        dot += s_dec * kn[i];
     }
+
+    const bd_v: V4 = @splat(beta * (v_j - dot));
+    const bd = beta * (v_j - dot);
+    i = 0;
+    while (i + 4 <= state_row.len) : (i += 4) {
+        const s_f32: V4f32 = state_row[i..][0..4].*;
+        const k_v: V4 = kn[i..][0..4].*;
+        const updated: V4 = @as(V4, @floatCast(s_f32)) + bd_v * k_v;
+        const updated_f32: V4f32 = @floatCast(updated);
+        state_row[i..][0..4].* = updated_f32;
+    }
+    while (i < state_row.len) : (i += 1) {
+        state_row[i] = toF32(toF64(state_row[i]) + bd * kn[i]);
+    }
+}
+
+fn gdpDotRowF64(state_row: []const f32, qn: []const f64) f64 {
+    const V4 = @Vector(4, f64);
+    const V4f32 = @Vector(4, f32);
+    var acc_v: V4 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= state_row.len) : (i += 4) {
+        const s_f32: V4f32 = state_row[i..][0..4].*;
+        const q_v: V4 = qn[i..][0..4].*;
+        acc_v += @as(V4, @floatCast(s_f32)) * q_v;
+    }
+    var acc: f64 = @reduce(.Add, acc_v);
+    while (i < state_row.len) : (i += 1) {
+        acc += toF64(state_row[i]) * qn[i];
+    }
+    return acc;
 }
 
 fn l2NormBackwardAdd(
@@ -1161,6 +1274,187 @@ fn l2NormBackwardAdd(
     for (raw, d_norm, grad_raw_out) |rv, dv, *g| {
         const d_in = scale * (dv * inv - toF64(rv) * dot * inv3);
         g.* = toF32(toF64(g.*) + d_in);
+    }
+}
+
+inline fn gdpStepTokenHead(
+    t: usize,
+    hv: usize,
+    out: []f32,
+    state_head: []f32,
+    y_raw_all: ?[]f32,
+    q_raw: []const f32,
+    k_raw: []const f32,
+    v: []const f32,
+    z: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_w: []const f32,
+    opts: GdpOptions,
+    qn: []f64,
+    kn: []f64,
+    y_head_scratch: []f32,
+) void {
+    const n_qk = opts.n_qk_heads;
+    const n_v = opts.n_v_heads;
+    const d_k = opts.d_k;
+    const d_v = opts.d_v;
+    const hh_n = opts.num_householder;
+    const group = n_v / n_qk;
+    const l2_eps = toF64(opts.l2_eps);
+    const norm_eps = toF64(opts.norm_eps);
+    const q_scale_f = toF64(opts.q_scale);
+    const dv_f: f64 = @floatFromInt(d_v);
+
+    const hk = hv / group;
+    const q_src = q_raw[(t * n_qk + hk) * d_k ..][0..d_k];
+    const inv_q = 1.0 / @sqrt(sumSqF64(q_src) + l2_eps);
+    const c_q = inv_q * q_scale_f;
+    for (q_src, 0..) |val, i| qn[i] = toF64(val) * c_q;
+
+    const x_dt = toF64(a_raw[t * n_v + hv]) + toF64(dt_bias[hv]);
+    const sp = softplusF64(x_dt);
+    const exp_a = @exp(toF64(a_log[hv]));
+    const decay_t = @exp(-exp_a * sp);
+
+    for (0..hh_n) |hh| {
+        const k_src = k_raw[((t * n_qk + hk) * hh_n + hh) * d_k ..][0..d_k];
+        const inv_k = 1.0 / @sqrt(sumSqF64(k_src) + l2_eps);
+        for (k_src, 0..) |val, i| kn[i] = toF64(val) * inv_k;
+
+        const beta = sigmoidF64(toF64(b_raw[(t * n_v + hv) * hh_n + hh]));
+        const decay = if (hh == 0) decay_t else 1.0;
+        const v_base = ((t * n_v + hv) * hh_n + hh) * d_v;
+        for (0..d_v) |j| {
+            const row = j * d_k;
+            gdpDeltaStepRow(state_head[row .. row + d_k], kn, toF64(v[v_base + j]), decay, beta);
+        }
+    }
+
+    const y_base = (t * n_v + hv) * d_v;
+    const y_head: []f32 = if (y_raw_all) |yr| yr[y_base..][0..d_v] else y_head_scratch;
+    for (0..d_v) |j| {
+        const row = j * d_k;
+        y_head[j] = toF32(gdpDotRowF64(state_head[row .. row + d_k], qn));
+    }
+
+    var sq_y: f64 = 0.0;
+    for (0..d_v) |j| {
+        const yv = toF64(y_head[j]);
+        sq_y += yv * yv;
+    }
+    const inv_rms = 1.0 / @sqrt(sq_y / dv_f + norm_eps);
+    const nw_base = hv * d_v;
+    for (0..d_v) |j| {
+        const normed = toF64(y_head[j]) * inv_rms * toF64(norm_w[nw_base + j]);
+        const zv = toF64(z[y_base + j]);
+        out[y_base + j] = toF32(normed * siluF64(zv));
+    }
+}
+
+fn gdpRunTokenLoop(
+    out: []f32,
+    state: []f32,
+    y_raw_all: ?[]f32,
+    checkpoints: ?[]f32,
+    stride: usize,
+    num_chunks: usize,
+    q_raw: []const f32,
+    k_raw: []const f32,
+    v: []const f32,
+    z: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_w: []const f32,
+    opts: GdpOptions,
+    qn: []f64,
+    kn: []f64,
+    y_head_scratch: []f32,
+) void {
+    const T = opts.tokens;
+    const n_v = opts.n_v_heads;
+    const head_state_elems = opts.d_v * opts.d_k;
+    const state_elems = n_v * head_state_elems;
+
+    for (0..T) |t| {
+        for (0..n_v) |hv| {
+            const st_head = state[hv * head_state_elems ..][0..head_state_elems];
+            gdpStepTokenHead(
+                t,
+                hv,
+                out,
+                st_head,
+                y_raw_all,
+                q_raw,
+                k_raw,
+                v,
+                z,
+                a_raw,
+                b_raw,
+                a_log,
+                dt_bias,
+                norm_w,
+                opts,
+                qn,
+                kn,
+                y_head_scratch,
+            );
+        }
+        if (checkpoints) |cp| {
+            if ((t + 1) % stride == 0) {
+                const c = (t + 1) / stride;
+                if (c < num_chunks) {
+                    @memcpy(cp[c * state_elems .. (c + 1) * state_elems], state);
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a single value head `hv` over `t = 0..T`, keeping its `[d_v, d_k]` state L1-resident.
+pub fn gdpForwardNoGradHead(
+    hv: usize,
+    out: []f32,
+    state_head: []f32,
+    q_raw: []const f32,
+    k_raw: []const f32,
+    v: []const f32,
+    z: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_w: []const f32,
+    opts: GdpOptions,
+    qn: []f64,
+    kn: []f64,
+    y_head_scratch: []f32,
+) void {
+    for (0..opts.tokens) |t| {
+        gdpStepTokenHead(
+            t,
+            hv,
+            out,
+            state_head,
+            null,
+            q_raw,
+            k_raw,
+            v,
+            z,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            norm_w,
+            opts,
+            qn,
+            kn,
+            y_head_scratch,
+        );
     }
 }
 
@@ -1241,68 +1535,27 @@ pub fn gdpForward(
     const kn = try allocator.alloc(f64, d_k);
     defer allocator.free(kn);
 
-    const group = n_v / n_qk;
-    const l2_eps = toF64(opts.l2_eps);
-    const norm_eps = toF64(opts.norm_eps);
-    const q_scale_f = toF64(opts.q_scale);
-    const dv_f: f64 = @floatFromInt(d_v);
-
-    for (0..T) |t| {
-        for (0..n_v) |hv| {
-            const hk = hv / group;
-            const q_src = q_copy[(t * n_qk + hk) * d_k ..][0..d_k];
-            const inv_q = 1.0 / @sqrt(sumSqF64(q_src) + l2_eps);
-            const c_q = inv_q * q_scale_f;
-            for (q_src, 0..) |val, i| qn[i] = toF64(val) * c_q;
-
-            const x_dt = toF64(a_copy[t * n_v + hv]) + toF64(dtb_copy[hv]);
-            const sp = softplusF64(x_dt);
-            const exp_a = @exp(toF64(alog_copy[hv]));
-            const decay_t = @exp(-exp_a * sp);
-
-            const st_base = hv * d_v * d_k;
-            for (0..hh_n) |hh| {
-                const k_src = k_copy[((t * n_qk + hk) * hh_n + hh) * d_k ..][0..d_k];
-                const inv_k = 1.0 / @sqrt(sumSqF64(k_src) + l2_eps);
-                for (k_src, 0..) |val, i| kn[i] = toF64(val) * inv_k;
-
-                const beta = sigmoidF64(toF64(b_copy[(t * n_v + hv) * hh_n + hh]));
-                const decay = if (hh == 0) decay_t else 1.0;
-                const v_base = ((t * n_v + hv) * hh_n + hh) * d_v;
-                for (0..d_v) |j| {
-                    const row = st_base + j * d_k;
-                    gdpDeltaStepRow(state[row .. row + d_k], kn, toF64(v_copy[v_base + j]), decay, beta);
-                }
-            }
-
-            const y_base = (t * n_v + hv) * d_v;
-            for (0..d_v) |j| {
-                const row = st_base + j * d_k;
-                var yj: f64 = 0.0;
-                for (0..d_k) |i| yj += toF64(state[row + i]) * qn[i];
-                y_raw[y_base + j] = toF32(yj);
-            }
-
-            var sq_y: f64 = 0.0;
-            for (0..d_v) |j| {
-                const yv = toF64(y_raw[y_base + j]);
-                sq_y += yv * yv;
-            }
-            const inv_rms = 1.0 / @sqrt(sq_y / dv_f + norm_eps);
-            const nw_base = hv * d_v;
-            for (0..d_v) |j| {
-                const normed = toF64(y_raw[y_base + j]) * inv_rms * toF64(nw_copy[nw_base + j]);
-                const zv = toF64(z_copy[y_base + j]);
-                out[y_base + j] = toF32(normed * siluF64(zv));
-            }
-        }
-        if ((t + 1) % stride == 0) {
-            const c = (t + 1) / stride;
-            if (c < num_chunks) {
-                @memcpy(checkpoints[c * state_elems .. (c + 1) * state_elems], state);
-            }
-        }
-    }
+    gdpRunTokenLoop(
+        out,
+        state,
+        y_raw,
+        checkpoints,
+        stride,
+        num_chunks,
+        q_copy,
+        k_copy,
+        v_copy,
+        z_copy,
+        a_copy,
+        b_copy,
+        alog_copy,
+        dtb_copy,
+        nw_copy,
+        opts,
+        qn,
+        kn,
+        &.{},
+    );
     @memcpy(final_state, state);
 
     return .{
@@ -1327,6 +1580,96 @@ pub fn gdpForward(
             .checkpoints = checkpoints,
         },
     };
+}
+
+/// No-grad variant of gdpForward that avoids backward cache copies, checkpoints, and `y_raw`.
+pub fn gdpForwardNoGrad(
+    allocator: Allocator,
+    q_raw: []const f32,
+    k_raw: []const f32,
+    v: []const f32,
+    z: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_w: []const f32,
+    state_init: []const f32,
+    opts: GdpOptions,
+) ![]f32 {
+    if (opts.d_k == 0 or opts.d_v == 0 or opts.n_qk_heads == 0 or opts.n_v_heads == 0 or opts.num_householder == 0) {
+        return error.InvalidShape;
+    }
+    if (opts.n_v_heads % opts.n_qk_heads != 0) return error.InvalidShape;
+    const T = opts.tokens;
+    const n_qk = opts.n_qk_heads;
+    const n_v = opts.n_v_heads;
+    const d_k = opts.d_k;
+    const d_v = opts.d_v;
+    const hh_n = opts.num_householder;
+    const state_elems = n_v * d_v * d_k;
+
+    if (q_raw.len != T * n_qk * d_k) return error.InvalidShape;
+    if (k_raw.len != T * n_qk * hh_n * d_k) return error.InvalidShape;
+    if (v.len != T * n_v * hh_n * d_v) return error.InvalidShape;
+    if (z.len != T * n_v * d_v) return error.InvalidShape;
+    if (a_raw.len != T * n_v) return error.InvalidShape;
+    if (b_raw.len != T * n_v * hh_n) return error.InvalidShape;
+    if (a_log.len != n_v or dt_bias.len != n_v) return error.InvalidShape;
+    if (norm_w.len != n_v * d_v) return error.InvalidShape;
+    if (state_init.len != state_elems) return error.InvalidShape;
+
+    const out = try allocator.alloc(f32, T * n_v * d_v);
+    errdefer allocator.free(out);
+    const head_state_elems = d_v * d_k;
+    const state_head = try allocator.alloc(f32, head_state_elems);
+    defer allocator.free(state_head);
+
+    var qn_stack: [256]f64 = undefined;
+    var kn_stack: [256]f64 = undefined;
+    var y_stack: [256]f32 = undefined;
+    var qn_heap: ?[]f64 = null;
+    defer if (qn_heap) |buf| allocator.free(buf);
+    var kn_heap: ?[]f64 = null;
+    defer if (kn_heap) |buf| allocator.free(buf);
+    var y_heap: ?[]f32 = null;
+    defer if (y_heap) |buf| allocator.free(buf);
+
+    const qn: []f64 = if (d_k <= qn_stack.len) qn_stack[0..d_k] else blk: {
+        qn_heap = try allocator.alloc(f64, d_k);
+        break :blk qn_heap.?;
+    };
+    const kn: []f64 = if (d_k <= kn_stack.len) kn_stack[0..d_k] else blk: {
+        kn_heap = try allocator.alloc(f64, d_k);
+        break :blk kn_heap.?;
+    };
+    const y_head: []f32 = if (d_v <= y_stack.len) y_stack[0..d_v] else blk: {
+        y_heap = try allocator.alloc(f32, d_v);
+        break :blk y_heap.?;
+    };
+
+    for (0..n_v) |hv| {
+        @memcpy(state_head, state_init[hv * head_state_elems ..][0..head_state_elems]);
+        gdpForwardNoGradHead(
+            hv,
+            out,
+            state_head,
+            q_raw,
+            k_raw,
+            v,
+            z,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            norm_w,
+            opts,
+            qn,
+            kn,
+            y_head,
+        );
+    }
+    return out;
 }
 
 pub fn gdpBackward(
@@ -2488,4 +2831,80 @@ test "DSA indexer selection, sparse MQA, and sigmoid top-k routing match finite 
     try checkFiniteDiff(RouteCtx, &rctx, &.{
         .{ .name = "route.logits", .param = &rctx.logits, .analytic = g_logits },
     }, 1e-3, 1e-3);
+}
+
+test "qad_mistral5_ops no-grad forward helpers match cache-producing variants" {
+    const alloc = testing.allocator;
+
+    // 1. wideResidualWriteForwardNoGrad
+    const streams = [_]f32{ 0.3, -0.7, 1.1, -0.2, 0.5, 0.9, -1.3, 0.4 };
+    const update = [_]f32{ -0.4, 0.8, 0.2, -0.6 };
+    const wl = [_]f32{ 0.25, -0.5 };
+    const rl = [_]f32{ 1.5, -1.0 };
+    var ww_ref = try wideResidualWriteForward(alloc, &streams, &update, &wl, &rl, 2, 2, 2, 0.1);
+    defer ww_ref.deinit();
+    const ww_ng = try wideResidualWriteForwardNoGrad(alloc, &streams, &update, &wl, &rl, 2, 2, 2, 0.1);
+    defer alloc.free(ww_ng);
+    for (ww_ref.out, ww_ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
+
+    // 2. clampedRelu2ForwardNoGrad
+    const x = [_]f32{ -2.0, 0.0, 0.5, 4.0, 12.0 };
+    var cr_ref = try clampedRelu2Forward(alloc, &x, 16.0);
+    defer cr_ref.deinit();
+    const cr_ng = try clampedRelu2ForwardNoGrad(alloc, &x, 16.0);
+    defer alloc.free(cr_ng);
+    for (cr_ref.out, cr_ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
+
+    // 3. gdpForwardNoGrad (exercises @Vector(4, f64) with d_k=6 -> 4+2 tail)
+    const T_gdp: usize = 3;
+    const n_qk: usize = 2;
+    const n_v: usize = 2;
+    const d_k: usize = 6;
+    const d_v: usize = 3;
+    const hh_n: usize = 2;
+    var q_buf: [T_gdp * n_qk * d_k]f32 = undefined;
+    var k_buf: [T_gdp * n_qk * hh_n * d_k]f32 = undefined;
+    var v_buf: [T_gdp * n_v * hh_n * d_v]f32 = undefined;
+    var z_buf: [T_gdp * n_v * d_v]f32 = undefined;
+    var a_buf: [T_gdp * n_v]f32 = undefined;
+    var b_buf: [T_gdp * n_v * hh_n]f32 = undefined;
+    var alog_buf: [n_v]f32 = .{ -0.4, -0.7 };
+    var dtb_buf: [n_v]f32 = .{ 0.1, -0.2 };
+    var nw_buf: [n_v * d_v]f32 = undefined;
+    var st0_buf: [n_v * d_v * d_k]f32 = undefined;
+    for (&q_buf, 0..) |*v_p, i| v_p.* = 0.25 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.37);
+    for (&k_buf, 0..) |*v_p, i| v_p.* = 0.22 * @cos(@as(f32, @floatFromInt(i + 2)) * 0.29);
+    for (&v_buf, 0..) |*v_p, i| v_p.* = 0.31 * @sin(@as(f32, @floatFromInt(i + 3)) * 0.41);
+    for (&z_buf, 0..) |*v_p, i| v_p.* = 0.28 * @cos(@as(f32, @floatFromInt(i + 4)) * 0.19);
+    for (&a_buf, 0..) |*v_p, i| v_p.* = 0.15 * @sin(@as(f32, @floatFromInt(i + 5)) * 0.53);
+    for (&b_buf, 0..) |*v_p, i| v_p.* = -0.18 * @cos(@as(f32, @floatFromInt(i + 6)) * 0.61);
+    for (&nw_buf, 0..) |*v_p, i| v_p.* = 0.9 + 0.05 * @sin(@as(f32, @floatFromInt(i + 1)));
+    for (&st0_buf, 0..) |*v_p, i| v_p.* = 0.05 * @cos(@as(f32, @floatFromInt(i + 2)));
+
+    const opts = GdpOptions{
+        .tokens = T_gdp,
+        .n_qk_heads = n_qk,
+        .n_v_heads = n_v,
+        .d_k = d_k,
+        .d_v = d_v,
+        .num_householder = hh_n,
+        .q_scale = 0.4,
+    };
+    var gf_ref = try gdpForward(alloc, &q_buf, &k_buf, &v_buf, &z_buf, &a_buf, &b_buf, &alog_buf, &dtb_buf, &nw_buf, &st0_buf, opts);
+    defer gf_ref.deinit();
+    const gf_ng = try gdpForwardNoGrad(alloc, &q_buf, &k_buf, &v_buf, &z_buf, &a_buf, &b_buf, &alog_buf, &dtb_buf, &nw_buf, &st0_buf, opts);
+    defer alloc.free(gf_ng);
+    for (gf_ref.out, gf_ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
+
+    // 4. gdpForwardNoGradHead direct head-by-head parity
+    var head_out: [T_gdp * n_v * d_v]f32 = undefined;
+    var state_head: [d_v * d_k]f32 = undefined;
+    var qn_head: [d_k]f64 = undefined;
+    var kn_head: [d_k]f64 = undefined;
+    var y_head: [d_v]f32 = undefined;
+    for (0..n_v) |hv| {
+        @memcpy(&state_head, st0_buf[hv * d_v * d_k ..][0 .. d_v * d_k]);
+        gdpForwardNoGradHead(hv, &head_out, &state_head, &q_buf, &k_buf, &v_buf, &z_buf, &a_buf, &b_buf, &alog_buf, &dtb_buf, &nw_buf, opts, &qn_head, &kn_head, &y_head);
+    }
+    for (gf_ref.out, head_out) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
 }

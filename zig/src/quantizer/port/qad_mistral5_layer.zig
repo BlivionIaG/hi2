@@ -22,6 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qad = @import("qad_v6.zig");
+const accel = @import("hi4_calib_accel.zig");
 const hi2_v6 = @import("hi2_v6");
 const cfg_mod = @import("mistral5_config.zig");
 const ops = @import("qad_mistral5_ops.zig");
@@ -186,15 +187,7 @@ fn denseLinearNoAlloc(
     in_dim: usize,
     out_dim: usize,
 ) void {
-    for (0..rows) |r| {
-        const xr = x[r * in_dim ..][0..in_dim];
-        for (0..out_dim) |o| {
-            const wr = w[o * in_dim ..][0..in_dim];
-            var acc: f64 = 0.0;
-            for (0..in_dim) |k| acc += @as(f64, xr[k]) * @as(f64, wr[k]);
-            out[r * out_dim + o] = @floatCast(acc);
-        }
-    }
+    qad.simdGemmTransposeRightRange(x, w, out, null, rows, out_dim, in_dim, 0, out_dim);
 }
 
 fn denseLinearGradXAdd(
@@ -869,7 +862,17 @@ pub const Layer = struct {
     }
 
     pub fn forwardNoGrad(self: *const Layer, allocator: Allocator, streams: []const f32, tokens: usize) ![]f32 {
-        var res = try self.forwardImpl(allocator, streams, tokens, false);
+        return self.forwardNoGradBatch(allocator, streams, 1, tokens);
+    }
+
+    pub fn forwardNoGradBatch(
+        self: *const Layer,
+        allocator: Allocator,
+        streams: []const f32,
+        batch_seqs: usize,
+        seq_len: usize,
+    ) ![]f32 {
+        var res = try self.forwardBatchImpl(allocator, streams, batch_seqs, seq_len, false, false);
         const out = res.out;
         res.out = &.{};
         res.deinit();
@@ -877,7 +880,7 @@ pub const Layer = struct {
     }
 
     pub fn forwardGrad(self: *const Layer, allocator: Allocator, streams: []const f32, tokens: usize) !ForwardResult {
-        return self.forwardImpl(allocator, streams, tokens, true);
+        return self.forwardBatchImpl(allocator, streams, 1, tokens, true, true);
     }
 
     fn forwardQad(qm: *const qad.QadLinear, allocator: Allocator, logical_x: []const f32, tokens: usize, logical_in: usize, want_grad: bool) !struct { out: []f32, res: ?qad.QadForwardResult } {
@@ -913,17 +916,24 @@ pub const Layer = struct {
         }
     }
 
-    fn forwardImpl(
+    fn forwardBatchImpl(
         self: *const Layer,
         allocator: Allocator,
         streams_in: []const f32,
-        tokens: usize,
-        want_grad: bool,
+        batch_seqs: usize,
+        seq_len: usize,
+        want_attn_grad: bool,
+        want_ffn_grad: bool,
     ) !ForwardResult {
         const c = self.cfg;
-        if (tokens == 0 or streams_in.len != tokens * c.wideDim()) return error.InvalidShape;
+        if (batch_seqs == 0 or seq_len == 0) return error.InvalidShape;
+        const tokens = batch_seqs * seq_len;
+        if (streams_in.len != tokens * c.wideDim()) return error.InvalidShape;
+        const want_cache = want_attn_grad or want_ffn_grad;
+        // Single-sequence backward requires full cache when want_attn_grad is set.
+        if (want_attn_grad and batch_seqs != 1) return error.InvalidShape;
 
-        var cache: ?ForwardCache = if (want_grad) .{ .allocator = allocator, .tokens = tokens } else null;
+        var cache: ?ForwardCache = if (want_cache) .{ .allocator = allocator, .tokens = tokens } else null;
         errdefer if (cache) |*cc| cc.deinit();
 
         var cur_streams = try allocator.dupe(f32, streams_in);
@@ -938,7 +948,7 @@ pub const Layer = struct {
             errdefer sr.deinit();
             var sn = try ops.rmsNormForward(allocator, sr.out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
             errdefer sn.deinit();
-            if (want_grad) {
+            if (want_attn_grad) {
                 cache.?.shortcut_read = sr;
                 cache.?.shortcut_norm = sn;
                 shortcut_in_view = cache.?.shortcut_norm.?.out;
@@ -964,21 +974,14 @@ pub const Layer = struct {
 
             switch (c.attn_kind) {
                 .gdp => {
-                    var wq_f = try forwardQad(&self.gdp_wq.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wq_f = try forwardQad(&self.gdp_wq.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wq_f.res) |*r| r.deinit() else allocator.free(wq_f.out);
-                    var wk_f = try forwardQad(&self.gdp_wk.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wk_f = try forwardQad(&self.gdp_wk.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wk_f.res) |*r| r.deinit() else allocator.free(wk_f.out);
-                    var wv_f = try forwardQad(&self.gdp_wv.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wv_f = try forwardQad(&self.gdp_wv.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wv_f.res) |*r| r.deinit() else allocator.free(wv_f.out);
-                    var wg_f = try forwardQad(&self.gdp_wo_gate.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wg_f = try forwardQad(&self.gdp_wo_gate.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wg_f.res) |*r| r.deinit() else allocator.free(wg_f.out);
-
-                    var qc = try ops.causalConv1dSiluForward(allocator, wq_f.out, self.gdp_q_conv1d, tokens, c.gdpQDim(), c.gdp_conv_k);
-                    errdefer qc.deinit();
-                    var kc = try ops.causalConv1dSiluForward(allocator, wk_f.out, self.gdp_k_conv1d, tokens, c.gdpKDim(), c.gdp_conv_k);
-                    errdefer kc.deinit();
-                    var vc = try ops.causalConv1dSiluForward(allocator, wv_f.out, self.gdp_v_conv1d, tokens, c.gdpVDim(), c.gdp_conv_k);
-                    errdefer vc.deinit();
 
                     const a_raw = try allocator.alloc(f32, tokens * c.gdp_n_v_heads);
                     errdefer allocator.free(a_raw);
@@ -988,40 +991,47 @@ pub const Layer = struct {
                     errdefer allocator.free(b_raw);
                     denseLinearNoAlloc(attn_in, self.gdp_w_beta, b_raw, tokens, c.dim, c.gdp_n_v_heads * c.gdp_num_householder);
 
-                    const st0 = try allocator.alloc(f32, c.gdp_n_v_heads * c.gdp_v_head_dim * c.gdp_qk_head_dim);
-                    defer allocator.free(st0);
-                    @memset(st0, 0.0);
+                    if (want_attn_grad) {
+                        var qc = try ops.causalConv1dSiluForward(allocator, wq_f.out, self.gdp_q_conv1d, tokens, c.gdpQDim(), c.gdp_conv_k);
+                        errdefer qc.deinit();
+                        var kc = try ops.causalConv1dSiluForward(allocator, wk_f.out, self.gdp_k_conv1d, tokens, c.gdpKDim(), c.gdp_conv_k);
+                        errdefer kc.deinit();
+                        var vc = try ops.causalConv1dSiluForward(allocator, wv_f.out, self.gdp_v_conv1d, tokens, c.gdpVDim(), c.gdp_conv_k);
+                        errdefer vc.deinit();
 
-                    const q_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(c.gdp_qk_head_dim))));
-                    var gdp_res = try ops.gdpForward(
-                        allocator,
-                        qc.out,
-                        kc.out,
-                        vc.out,
-                        wg_f.out,
-                        a_raw,
-                        b_raw,
-                        self.gdp_a_log,
-                        self.gdp_dt_bias,
-                        self.gdp_o_norm_w,
-                        st0,
-                        .{
-                            .tokens = tokens,
-                            .n_qk_heads = c.gdp_n_qk_heads,
-                            .n_v_heads = c.gdp_n_v_heads,
-                            .d_k = c.gdp_qk_head_dim,
-                            .d_v = c.gdp_v_head_dim,
-                            .num_householder = c.gdp_num_householder,
-                            .q_scale = q_scale,
-                            .norm_eps = c.norm_eps,
-                        },
-                    );
-                    errdefer gdp_res.deinit();
+                        const st0 = try allocator.alloc(f32, c.gdp_n_v_heads * c.gdp_v_head_dim * c.gdp_qk_head_dim);
+                        defer allocator.free(st0);
+                        @memset(st0, 0.0);
 
-                    var wo_f = try forwardQad(&self.gdp_wo.?, allocator, gdp_res.out, tokens, c.gdpVoDim(), want_grad);
-                    errdefer if (wo_f.res) |*r| r.deinit() else allocator.free(wo_f.out);
+                        const q_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(c.gdp_qk_head_dim))));
+                        var gdp_res = try ops.gdpForward(
+                            allocator,
+                            qc.out,
+                            kc.out,
+                            vc.out,
+                            wg_f.out,
+                            a_raw,
+                            b_raw,
+                            self.gdp_a_log,
+                            self.gdp_dt_bias,
+                            self.gdp_o_norm_w,
+                            st0,
+                            .{
+                                .tokens = tokens,
+                                .n_qk_heads = c.gdp_n_qk_heads,
+                                .n_v_heads = c.gdp_n_v_heads,
+                                .d_k = c.gdp_qk_head_dim,
+                                .d_v = c.gdp_v_head_dim,
+                                .num_householder = c.gdp_num_householder,
+                                .q_scale = q_scale,
+                                .norm_eps = c.norm_eps,
+                            },
+                        );
+                        errdefer gdp_res.deinit();
 
-                    if (want_grad) {
+                        var wo_f = try forwardQad(&self.gdp_wo.?, allocator, gdp_res.out, tokens, c.gdpVoDim(), true);
+                        errdefer if (wo_f.res) |*r| r.deinit() else allocator.free(wo_f.out);
+
                         cache.?.gdp_attn = .{
                             .allocator = allocator,
                             .tokens = tokens,
@@ -1039,14 +1049,30 @@ pub const Layer = struct {
                         };
                         attn_out_view = cache.?.gdp_attn.?.wo_res.out;
                     } else {
+                        const gdp_out = try runGdpBatch(
+                            c,
+                            allocator,
+                            wq_f.out,
+                            wk_f.out,
+                            wv_f.out,
+                            wg_f.out,
+                            a_raw,
+                            b_raw,
+                            self.gdp_q_conv1d,
+                            self.gdp_k_conv1d,
+                            self.gdp_v_conv1d,
+                            self.gdp_a_log,
+                            self.gdp_dt_bias,
+                            self.gdp_o_norm_w,
+                            batch_seqs,
+                            seq_len,
+                        );
+                        defer allocator.free(gdp_out);
+                        const wo_f = try forwardQad(&self.gdp_wo.?, allocator, gdp_out, tokens, c.gdpVoDim(), false);
                         attn_out_owned = wo_f.out;
                         attn_out_view = attn_out_owned.?;
-                        gdp_res.deinit();
                         allocator.free(b_raw);
                         allocator.free(a_raw);
-                        vc.deinit();
-                        kc.deinit();
-                        qc.deinit();
                         allocator.free(wg_f.out);
                         allocator.free(wv_f.out);
                         allocator.free(wk_f.out);
@@ -1054,49 +1080,57 @@ pub const Layer = struct {
                     }
                 },
                 .dsa => {
-                    var wq_f = try forwardQad(&self.dsa_wq.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wq_f = try forwardQad(&self.dsa_wq.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wq_f.res) |*r| r.deinit() else allocator.free(wq_f.out);
-                    var wk_f = try forwardQad(&self.dsa_wk.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wk_f = try forwardQad(&self.dsa_wk.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wk_f.res) |*r| r.deinit() else allocator.free(wk_f.out);
-                    var wv_f = try forwardQad(&self.dsa_wv.?, allocator, attn_in, tokens, c.dim, want_grad);
+                    var wv_f = try forwardQad(&self.dsa_wv.?, allocator, attn_in, tokens, c.dim, want_attn_grad);
                     errdefer if (wv_f.res) |*r| r.deinit() else allocator.free(wv_f.out);
 
-                    var idx_opt: ?[]i32 = null;
-                    defer if (idx_opt) |io_slice| allocator.free(io_slice);
-                    if (tokens > c.dsa_idx_topk) {
+                    var idx_q_buf: ?[]f32 = null;
+                    defer if (idx_q_buf) |s| allocator.free(s);
+                    var idx_k_ln: ?ops.LayerNormForward = null;
+                    defer if (idx_k_ln) |*x| x.deinit();
+                    var idx_w_buf: ?[]f32 = null;
+                    defer if (idx_w_buf) |s| allocator.free(s);
+
+                    if (seq_len > c.dsa_idx_topk) {
                         var qin_ln = try ops.layerNormForward(allocator, attn_in, self.dsa_idx_q_input_norm_w, self.dsa_idx_q_input_norm_b, tokens, c.dim, c.dsa_idx_norm_eps);
                         defer qin_ln.deinit();
-                        const idx_q = try forwardQad(&self.dsa_idx_wq_b.?, allocator, qin_ln.out, tokens, c.dim, false);
-                        defer allocator.free(idx_q.out);
-                        const idx_k_raw = try forwardQad(&self.dsa_idx_wk.?, allocator, attn_in, tokens, c.dim, false);
-                        defer allocator.free(idx_k_raw.out);
-                        var idx_k_ln = try ops.layerNormForward(allocator, idx_k_raw.out, self.dsa_idx_k_norm_w, self.dsa_idx_k_norm_b, tokens, c.dsa_idx_head_dim, c.dsa_idx_norm_eps);
-                        defer idx_k_ln.deinit();
-                        const idx_w = try allocator.alloc(f32, tokens * c.dsa_idx_n_heads);
-                        defer allocator.free(idx_w);
-                        denseLinearNoAlloc(attn_in, self.dsa_idx_weights_proj, idx_w, tokens, c.dim, c.dsa_idx_n_heads);
-                        idx_opt = try ops.dsaIndexerSelect(allocator, idx_q.out, idx_k_ln.out, idx_w, tokens, c.dsa_idx_n_heads, c.dsa_idx_head_dim, c.dsa_idx_topk);
+                        const iq = try forwardQad(&self.dsa_idx_wq_b.?, allocator, qin_ln.out, tokens, c.dim, false);
+                        idx_q_buf = iq.out;
+                        const ik_raw = try forwardQad(&self.dsa_idx_wk.?, allocator, attn_in, tokens, c.dim, false);
+                        defer allocator.free(ik_raw.out);
+                        idx_k_ln = try ops.layerNormForward(allocator, ik_raw.out, self.dsa_idx_k_norm_w, self.dsa_idx_k_norm_b, tokens, c.dsa_idx_head_dim, c.dsa_idx_norm_eps);
+                        const iw = try allocator.alloc(f32, tokens * c.dsa_idx_n_heads);
+                        denseLinearNoAlloc(attn_in, self.dsa_idx_weights_proj, iw, tokens, c.dim, c.dsa_idx_n_heads);
+                        idx_w_buf = iw;
                     }
 
-                    var mqa_res = try ops.sparseMqaForward(
-                        allocator,
-                        wq_f.out,
-                        wk_f.out,
-                        wv_f.out,
-                        idx_opt,
-                        tokens,
-                        c.dsa_n_heads,
-                        c.dsa_n_kv_heads,
-                        c.dsa_head_dim,
-                        c.dsa_idx_topk,
-                        null,
-                    );
-                    errdefer mqa_res.deinit();
+                    if (want_attn_grad) {
+                        var idx_opt: ?[]i32 = null;
+                        defer if (idx_opt) |io_slice| allocator.free(io_slice);
+                        if (seq_len > c.dsa_idx_topk) {
+                            idx_opt = try ops.dsaIndexerSelect(allocator, idx_q_buf.?, idx_k_ln.?.out, idx_w_buf.?, seq_len, c.dsa_idx_n_heads, c.dsa_idx_head_dim, c.dsa_idx_topk);
+                        }
+                        var mqa_res = try ops.sparseMqaForward(
+                            allocator,
+                            wq_f.out,
+                            wk_f.out,
+                            wv_f.out,
+                            idx_opt,
+                            seq_len,
+                            c.dsa_n_heads,
+                            c.dsa_n_kv_heads,
+                            c.dsa_head_dim,
+                            c.dsa_idx_topk,
+                            null,
+                        );
+                        errdefer mqa_res.deinit();
 
-                    var wo_f = try forwardQad(&self.dsa_wo.?, allocator, mqa_res.out, tokens, c.dsaQDim(), want_grad);
-                    errdefer if (wo_f.res) |*r| r.deinit() else allocator.free(wo_f.out);
+                        var wo_f = try forwardQad(&self.dsa_wo.?, allocator, mqa_res.out, tokens, c.dsaQDim(), true);
+                        errdefer if (wo_f.res) |*r| r.deinit() else allocator.free(wo_f.out);
 
-                    if (want_grad) {
                         cache.?.dsa_attn = .{
                             .allocator = allocator,
                             .tokens = tokens,
@@ -1108,9 +1142,22 @@ pub const Layer = struct {
                         };
                         attn_out_view = cache.?.dsa_attn.?.wo_res.out;
                     } else {
+                        const mqa_out = try runDsaBatch(
+                            c,
+                            allocator,
+                            wq_f.out,
+                            wk_f.out,
+                            wv_f.out,
+                            idx_q_buf,
+                            if (idx_k_ln) |*kl| kl.out else null,
+                            idx_w_buf,
+                            batch_seqs,
+                            seq_len,
+                        );
+                        defer allocator.free(mqa_out);
+                        const wo_f = try forwardQad(&self.dsa_wo.?, allocator, mqa_out, tokens, c.dsaQDim(), false);
                         attn_out_owned = wo_f.out;
                         attn_out_view = attn_out_owned.?;
-                        mqa_res.deinit();
                         allocator.free(wv_f.out);
                         allocator.free(wk_f.out);
                         allocator.free(wq_f.out);
@@ -1119,26 +1166,38 @@ pub const Layer = struct {
                 .none => unreachable,
             }
 
-            var aw = try ops.wideResidualWriteForward(
-                allocator,
-                cur_streams,
-                attn_out_view,
-                self.attn_write_logit,
-                self.attn_retention_logit,
-                tokens,
-                c.num_residuals,
-                c.dim,
-                c.max_forget,
-            );
-            errdefer aw.deinit();
-            allocator.free(cur_streams);
-            cur_streams = try allocator.dupe(f32, aw.out);
-            if (want_grad) {
+            if (want_attn_grad) {
+                var aw = try ops.wideResidualWriteForward(
+                    allocator,
+                    cur_streams,
+                    attn_out_view,
+                    self.attn_write_logit,
+                    self.attn_retention_logit,
+                    tokens,
+                    c.num_residuals,
+                    c.dim,
+                    c.max_forget,
+                );
+                errdefer aw.deinit();
+                allocator.free(cur_streams);
+                cur_streams = try allocator.dupe(f32, aw.out);
                 cache.?.attn_read = ar;
                 cache.?.attn_norm = an;
                 cache.?.attn_write = aw;
             } else {
-                aw.deinit();
+                const next_streams = try ops.wideResidualWriteForwardNoGrad(
+                    allocator,
+                    cur_streams,
+                    attn_out_view,
+                    self.attn_write_logit,
+                    self.attn_retention_logit,
+                    tokens,
+                    c.num_residuals,
+                    c.dim,
+                    c.max_forget,
+                );
+                allocator.free(cur_streams);
+                cur_streams = next_streams;
                 an.deinit();
                 ar.deinit();
             }
@@ -1158,14 +1217,13 @@ pub const Layer = struct {
 
             switch (c.ffn_kind) {
                 .dense => {
-                    var w1_f = try forwardQad(&self.dense_w1.?, allocator, ffn_in, tokens, c.dim, want_grad);
-                    errdefer if (w1_f.res) |*r| r.deinit() else allocator.free(w1_f.out);
-                    var act_f = try ops.clampedRelu2Forward(allocator, w1_f.out, c.clamp_scale);
-                    errdefer act_f.deinit();
-                    var w2_f = try forwardQad(&self.dense_w2.?, allocator, act_f.out, tokens, c.hidden_dim, want_grad);
-                    errdefer if (w2_f.res) |*r| r.deinit() else allocator.free(w2_f.out);
-
-                    if (want_grad) {
+                    if (want_ffn_grad) {
+                        var w1_f = try forwardQad(&self.dense_w1.?, allocator, ffn_in, tokens, c.dim, true);
+                        errdefer if (w1_f.res) |*r| r.deinit() else allocator.free(w1_f.out);
+                        var act_f = try ops.clampedRelu2Forward(allocator, w1_f.out, c.clamp_scale);
+                        errdefer act_f.deinit();
+                        var w2_f = try forwardQad(&self.dense_w2.?, allocator, act_f.out, tokens, c.hidden_dim, true);
+                        errdefer if (w2_f.res) |*r| r.deinit() else allocator.free(w2_f.out);
                         cache.?.dense_ffn = .{
                             .w1_res = w1_f.res.?,
                             .act_res = act_f,
@@ -1173,19 +1231,33 @@ pub const Layer = struct {
                         };
                         ffn_out_view = cache.?.dense_ffn.?.w2_res.out;
                     } else {
+                        const w1_f = try forwardQad(&self.dense_w1.?, allocator, ffn_in, tokens, c.dim, false);
+                        errdefer allocator.free(w1_f.out);
+                        const act_out = try ops.clampedRelu2ForwardNoGrad(allocator, w1_f.out, c.clamp_scale);
+                        errdefer allocator.free(act_out);
+                        const w2_f = try forwardQad(&self.dense_w2.?, allocator, act_out, tokens, c.hidden_dim, false);
                         ffn_out_owned = w2_f.out;
                         ffn_out_view = ffn_out_owned.?;
-                        act_f.deinit();
+                        allocator.free(act_out);
                         allocator.free(w1_f.out);
                     }
                 },
                 .shortcut_moe => {
                     // Shared expert on ffn_in
-                    var sw1_f = try forwardQad(&self.shared_w1.?, allocator, ffn_in, tokens, c.dim, want_grad);
+                    var sw1_f = try forwardQad(&self.shared_w1.?, allocator, ffn_in, tokens, c.dim, want_ffn_grad);
                     errdefer if (sw1_f.res) |*r| r.deinit() else allocator.free(sw1_f.out);
-                    var sact_f = try ops.clampedRelu2Forward(allocator, sw1_f.out, c.clamp_scale);
-                    errdefer sact_f.deinit();
-                    var sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_f.out, tokens, c.shared_hidden_dim, want_grad);
+                    var sact_cache: ?ops.ClampedRelu2Forward = if (want_ffn_grad)
+                        try ops.clampedRelu2Forward(allocator, sw1_f.out, c.clamp_scale)
+                    else
+                        null;
+                    errdefer if (sact_cache) |*sc| sc.deinit();
+                    const sact_ng: ?[]f32 = if (want_ffn_grad)
+                        null
+                    else
+                        try ops.clampedRelu2ForwardNoGrad(allocator, sw1_f.out, c.clamp_scale);
+                    errdefer if (sact_ng) |sn| allocator.free(sn);
+                    const sact_out = if (sact_cache) |sc| sc.out else sact_ng.?;
+                    var sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_out, tokens, c.shared_hidden_dim, want_ffn_grad);
                     errdefer if (sw2_f.res) |*r| r.deinit() else allocator.free(sw2_f.out);
 
                     // Router on shortcut_in
@@ -1196,7 +1268,7 @@ pub const Layer = struct {
                     errdefer route_f.deinit();
 
                     // Down-project shortcut_in -> [tokens, expert_latent_dim]
-                    var down_f = try forwardQad(&self.routed_down_proj.?, allocator, shortcut_in_view, tokens, c.dim, want_grad);
+                    var down_f = try forwardQad(&self.routed_down_proj.?, allocator, shortcut_in_view, tokens, c.dim, want_ffn_grad);
                     errdefer if (down_f.res) |*r| r.deinit() else allocator.free(down_f.out);
 
                     var routing = try GroupedRouting.build(allocator, route_f.ids, tokens, c.top_k);
@@ -1206,7 +1278,7 @@ pub const Layer = struct {
                     const slot_outputs = try allocator.alloc(f32, tokens * c.top_k * latent_dim);
                     errdefer allocator.free(slot_outputs);
 
-                    const exp_caches: ?[]ExpertStepCache = if (want_grad) try allocator.alloc(ExpertStepCache, routing.groups.len) else null;
+                    const exp_caches: ?[]ExpertStepCache = if (want_ffn_grad) try allocator.alloc(ExpertStepCache, routing.groups.len) else null;
                     errdefer if (exp_caches) |ec| allocator.free(ec);
 
                     try self.runExpertsForward(
@@ -1232,7 +1304,7 @@ pub const Layer = struct {
 
                     var lnorm = try ops.rmsNormForward(allocator, routed_lat, self.routed_expert_norm_w, tokens, latent_dim, c.norm_eps);
                     errdefer lnorm.deinit();
-                    var up_f = try forwardQad(&self.routed_up_proj.?, allocator, lnorm.out, tokens, latent_dim, want_grad);
+                    var up_f = try forwardQad(&self.routed_up_proj.?, allocator, lnorm.out, tokens, latent_dim, want_ffn_grad);
                     errdefer if (up_f.res) |*r| r.deinit() else allocator.free(up_f.out);
 
                     const total_out = try allocator.alloc(f32, tokens * c.dim);
@@ -1243,12 +1315,12 @@ pub const Layer = struct {
                     ffn_out_owned = total_out;
                     ffn_out_view = total_out;
 
-                    if (want_grad) {
+                    if (want_ffn_grad) {
                         cache.?.shortcut_moe = .{
                             .allocator = allocator,
                             .tokens = tokens,
                             .shared_w1_res = sw1_f.res.?,
-                            .shared_act_res = sact_f,
+                            .shared_act_res = sact_cache.?,
                             .shared_w2_res = sw2_f.res.?,
                             .route_res = route_f,
                             .down_res = down_f.res.?,
@@ -1266,34 +1338,51 @@ pub const Layer = struct {
                         allocator.free(down_f.out);
                         route_f.deinit();
                         allocator.free(sw2_f.out);
-                        sact_f.deinit();
+                        allocator.free(sact_ng.?);
                         allocator.free(sw1_f.out);
                     }
                 },
                 .none => unreachable,
             }
 
-            var fw = try ops.wideResidualWriteForward(
-                allocator,
-                cur_streams,
-                ffn_out_view,
-                self.ffn_write_logit,
-                self.ffn_retention_logit,
-                tokens,
-                c.num_residuals,
-                c.dim,
-                c.max_forget,
-            );
-            errdefer fw.deinit();
-            allocator.free(cur_streams);
-            cur_streams = try allocator.dupe(f32, fw.out);
+            if (want_ffn_grad) {
+                var fw = try ops.wideResidualWriteForward(
+                    allocator,
+                    cur_streams,
+                    ffn_out_view,
+                    self.ffn_write_logit,
+                    self.ffn_retention_logit,
+                    tokens,
+                    c.num_residuals,
+                    c.dim,
+                    c.max_forget,
+                );
+                errdefer fw.deinit();
+                allocator.free(cur_streams);
+                cur_streams = try allocator.dupe(f32, fw.out);
 
-            if (want_grad) {
-                cache.?.ffn_read = fr;
-                cache.?.ffn_norm = fn_res;
+                if (want_attn_grad) {
+                    cache.?.ffn_read = fr;
+                    cache.?.ffn_norm = fn_res;
+                } else {
+                    fn_res.deinit();
+                    fr.deinit();
+                }
                 cache.?.ffn_write = fw;
             } else {
-                fw.deinit();
+                const next_streams = try ops.wideResidualWriteForwardNoGrad(
+                    allocator,
+                    cur_streams,
+                    ffn_out_view,
+                    self.ffn_write_logit,
+                    self.ffn_retention_logit,
+                    tokens,
+                    c.num_residuals,
+                    c.dim,
+                    c.max_forget,
+                );
+                allocator.free(cur_streams);
+                cur_streams = next_streams;
                 fn_res.deinit();
                 fr.deinit();
             }
@@ -1319,6 +1408,7 @@ pub const Layer = struct {
         if (n_groups == 0) return;
 
         const Worker = struct {
+            allocator: Allocator,
             layer: *const Layer,
             down_out: []const f32,
             routing: *const GroupedRouting,
@@ -1332,16 +1422,20 @@ pub const Layer = struct {
                 const lc = ctx.layer.cfg;
                 const lat_d = lc.expert_latent_dim;
                 const want_g = ctx.exp_caches != null;
+                var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer scratch.deinit();
+                const scratch_alloc = scratch.allocator();
+
                 while (true) {
                     const gi = ctx.next_group.fetchAdd(1, .monotonic);
                     if (gi >= ctx.routing.groups.len) break;
+                    _ = scratch.reset(.retain_capacity);
                     const grp = ctx.routing.groups[gi];
                     const n = grp.count;
-                    const x_e = ctx.layer.allocator.alloc(f32, n * lat_d) catch |err| {
+                    const x_e = scratch_alloc.alloc(f32, n * lat_d) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.layer.allocator.free(x_e);
                     for (0..n) |j| {
                         const tok = ctx.routing.items[grp.start + j].tok;
                         @memcpy(x_e[j * lat_d ..][0..lat_d], down_outSlice(ctx.down_out, tok, lat_d));
@@ -1349,16 +1443,16 @@ pub const Layer = struct {
                     const w1 = &ctx.layer.experts_w1[grp.expert];
                     const w2 = &ctx.layer.experts_w2[grp.expert];
                     if (want_g) {
-                        var w1_f = forwardQad(w1, ctx.layer.allocator, x_e, n, lat_d, true) catch |err| {
+                        var w1_f = forwardQad(w1, ctx.allocator, x_e, n, lat_d, true) catch |err| {
                             ctx.recordErr(err);
                             return;
                         };
-                        var act_f = ops.clampedRelu2Forward(ctx.layer.allocator, w1_f.res.?.out, lc.clamp_scale) catch |err| {
+                        var act_f = ops.clampedRelu2Forward(ctx.allocator, w1_f.res.?.out, lc.clamp_scale) catch |err| {
                             w1_f.res.?.deinit();
                             ctx.recordErr(err);
                             return;
                         };
-                        var w2_f = forwardQad(w2, ctx.layer.allocator, act_f.out, n, lc.expert_hidden_dim, true) catch |err| {
+                        var w2_f = forwardQad(w2, ctx.allocator, act_f.out, n, lc.expert_hidden_dim, true) catch |err| {
                             act_f.deinit();
                             w1_f.res.?.deinit();
                             ctx.recordErr(err);
@@ -1378,21 +1472,18 @@ pub const Layer = struct {
                             .w2_res = w2_f.res.?,
                         };
                     } else {
-                        const w1_f = forwardQad(w1, ctx.layer.allocator, x_e, n, lat_d, false) catch |err| {
+                        const w1_f = forwardQad(w1, scratch_alloc, x_e, n, lat_d, false) catch |err| {
                             ctx.recordErr(err);
                             return;
                         };
-                        defer ctx.layer.allocator.free(w1_f.out);
-                        var act_f = ops.clampedRelu2Forward(ctx.layer.allocator, w1_f.out, lc.clamp_scale) catch |err| {
+                        const act_out = ops.clampedRelu2ForwardNoGrad(scratch_alloc, w1_f.out, lc.clamp_scale) catch |err| {
                             ctx.recordErr(err);
                             return;
                         };
-                        defer act_f.deinit();
-                        const w2_f = forwardQad(w2, ctx.layer.allocator, act_f.out, n, lc.expert_hidden_dim, false) catch |err| {
+                        const w2_f = forwardQad(w2, scratch_alloc, act_out, n, lc.expert_hidden_dim, false) catch |err| {
                             ctx.recordErr(err);
                             return;
                         };
-                        defer ctx.layer.allocator.free(w2_f.out);
                         for (0..n) |j| {
                             const it = ctx.routing.items[grp.start + j];
                             const dst = ctx.slot_outputs[(it.tok * lc.top_k + it.slot) * lat_d ..][0..lat_d];
@@ -1410,9 +1501,10 @@ pub const Layer = struct {
         };
 
         const want_threads = n_groups >= 8 and routing.items.len >= 32;
-        const cpu_n: usize = if (want_threads) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+        const cpu_n: usize = if (want_threads) @min(@as(usize, 48), std.Thread.getCpuCount() catch 4) else 1;
         const n_workers = @min(cpu_n, n_groups);
         var state = Worker{
+            .allocator = allocator,
             .layer = self,
             .down_out = down_out,
             .routing = routing,
@@ -1437,6 +1529,23 @@ pub const Layer = struct {
         _ = c;
     }
 
+    fn attnAllPlain8(self: *const Layer) bool {
+        return switch (self.cfg.attn_kind) {
+            .gdp => self.gdp_wq.?.isAllPlain8() and
+                self.gdp_wk.?.isAllPlain8() and
+                self.gdp_wv.?.isAllPlain8() and
+                self.gdp_wo_gate.?.isAllPlain8() and
+                self.gdp_wo.?.isAllPlain8(),
+            .dsa => self.dsa_wq.?.isAllPlain8() and
+                self.dsa_wk.?.isAllPlain8() and
+                self.dsa_wv.?.isAllPlain8() and
+                self.dsa_wo.?.isAllPlain8() and
+                self.dsa_idx_wq_b.?.isAllPlain8() and
+                self.dsa_idx_wk.?.isAllPlain8(),
+            .none => true,
+        };
+    }
+
     pub fn backward(
         self: *const Layer,
         allocator: Allocator,
@@ -1444,48 +1553,70 @@ pub const Layer = struct {
         grad_streams_out: []const f32,
         grads: *LayerGrads,
     ) ![]f32 {
+        return (try self.backwardImpl(allocator, cache, grad_streams_out, grads, true)).?;
+    }
+
+    fn backwardImpl(
+        self: *const Layer,
+        allocator: Allocator,
+        cache: *const ForwardCache,
+        grad_streams_out: []const f32,
+        grads: *LayerGrads,
+        want_grad_x: bool,
+    ) !?[]f32 {
         const c = self.cfg;
         const T = cache.tokens;
         if (grad_streams_out.len != T * c.wideDim()) return error.InvalidShape;
 
-        const grad_streams = try allocator.dupe(f32, grad_streams_out);
-        errdefer allocator.free(grad_streams);
-        const grad_shortcut_streams = try allocator.alloc(f32, T * c.wideDim());
-        defer allocator.free(grad_shortcut_streams);
-        @memset(grad_shortcut_streams, 0.0);
+        const need_grad_streams = want_grad_x or !self.attnAllPlain8();
+        const grad_streams: ?[]f32 = if (need_grad_streams) try allocator.dupe(f32, grad_streams_out) else null;
+        errdefer if (grad_streams) |gs| allocator.free(gs);
+        const grad_shortcut_streams: ?[]f32 = if (need_grad_streams and c.ffn_kind == .shortcut_moe)
+            try allocator.alloc(f32, T * c.wideDim())
+        else
+            null;
+        defer if (grad_shortcut_streams) |gss| allocator.free(gss);
+        if (grad_shortcut_streams) |gss| @memset(gss, 0.0);
 
         // 1. FFN backward
         if (c.ffn_kind != .none) {
-            var fw_bw = try ops.wideResidualWriteBackward(allocator, &cache.ffn_write.?.cache, grad_streams);
+            const gs_slice = grad_streams orelse grad_streams_out;
+            var fw_bw = try ops.wideResidualWriteBackward(allocator, &cache.ffn_write.?.cache, gs_slice);
             defer fw_bw.deinit();
-            @memcpy(grad_streams, fw_bw.grad_streams);
+            if (grad_streams) |gs| @memcpy(gs, fw_bw.grad_streams);
             const g_ffn_out = fw_bw.grad_update;
 
-            const g_ffn_in = try allocator.alloc(f32, T * c.dim);
-            defer allocator.free(g_ffn_in);
-            @memset(g_ffn_in, 0.0);
+            const g_ffn_in: ?[]f32 = if (need_grad_streams) try allocator.alloc(f32, T * c.dim) else null;
+            defer if (g_ffn_in) |gfi| allocator.free(gfi);
+            if (g_ffn_in) |gfi| @memset(gfi, 0.0);
 
             switch (c.ffn_kind) {
                 .dense => {
-                    const df = &cache.dense_ffn.?;
-                    const g_act = try allocator.alloc(f32, T * c.hidden_dim);
-                    defer allocator.free(g_act);
-                    try backwardQad(&self.dense_w2.?, allocator, &df.w2_res, g_ffn_out, &grads.dense_w2.?, c.hidden_dim, g_act);
-                    const g_w1_out = try ops.clampedRelu2Backward(allocator, &df.act_res.cache, g_act);
-                    defer allocator.free(g_w1_out);
-                    try backwardQad(&self.dense_w1.?, allocator, &df.w1_res, g_w1_out, &grads.dense_w1.?, c.dim, g_ffn_in);
+                    const dense_plain8 = self.dense_w1.?.isAllPlain8() and self.dense_w2.?.isAllPlain8();
+                    if (need_grad_streams or !dense_plain8) {
+                        const df = &cache.dense_ffn.?;
+                        const g_act = try allocator.alloc(f32, T * c.hidden_dim);
+                        defer allocator.free(g_act);
+                        try backwardQad(&self.dense_w2.?, allocator, &df.w2_res, g_ffn_out, &grads.dense_w2.?, c.hidden_dim, g_act);
+                        const g_w1_out = try ops.clampedRelu2Backward(allocator, &df.act_res.cache, g_act);
+                        defer allocator.free(g_w1_out);
+                        try backwardQad(&self.dense_w1.?, allocator, &df.w1_res, g_w1_out, &grads.dense_w1.?, c.dim, g_ffn_in);
+                    }
                 },
                 .shortcut_moe => {
                     const sm = &cache.shortcut_moe.?;
                     const lat_d = c.expert_latent_dim;
 
-                    // Shared branch
-                    const g_sact = try allocator.alloc(f32, T * c.shared_hidden_dim);
-                    defer allocator.free(g_sact);
-                    try backwardQad(&self.shared_w2.?, allocator, &sm.shared_w2_res, g_ffn_out, &grads.shared_w2.?, c.shared_hidden_dim, g_sact);
-                    const g_sw1 = try ops.clampedRelu2Backward(allocator, &sm.shared_act_res.cache, g_sact);
-                    defer allocator.free(g_sw1);
-                    try backwardQad(&self.shared_w1.?, allocator, &sm.shared_w1_res, g_sw1, &grads.shared_w1.?, c.dim, g_ffn_in);
+                    // Shared branch: skip when both projections are frozen plain8 and upstream grad isn't needed.
+                    const shared_plain8 = self.shared_w1.?.isAllPlain8() and self.shared_w2.?.isAllPlain8();
+                    if (need_grad_streams or !shared_plain8) {
+                        const g_sact = try allocator.alloc(f32, T * c.shared_hidden_dim);
+                        defer allocator.free(g_sact);
+                        try backwardQad(&self.shared_w2.?, allocator, &sm.shared_w2_res, g_ffn_out, &grads.shared_w2.?, c.shared_hidden_dim, g_sact);
+                        const g_sw1 = try ops.clampedRelu2Backward(allocator, &sm.shared_act_res.cache, g_sact);
+                        defer allocator.free(g_sw1);
+                        try backwardQad(&self.shared_w1.?, allocator, &sm.shared_w1_res, g_sw1, &grads.shared_w1.?, c.dim, g_ffn_in);
+                    }
 
                     // Routed branch: up_proj -> latent RMSNorm -> weighted sum -> experts -> down_proj + router
                     const g_lnorm = try allocator.alloc(f32, T * lat_d);
@@ -1496,8 +1627,9 @@ pub const Layer = struct {
                     defer lnorm_bw.deinit();
                     const g_lat = lnorm_bw.grad_x;
 
-                    const g_weights = try allocator.alloc(f32, T * c.top_k);
-                    defer allocator.free(g_weights);
+                    const need_g_down = need_grad_streams or !self.routed_down_proj.?.isAllPlain8();
+                    const g_weights: ?[]f32 = if (need_g_down) try allocator.alloc(f32, T * c.top_k) else null;
+                    defer if (g_weights) |gw| allocator.free(gw);
                     const g_slot_outs = try allocator.alloc(f32, T * c.top_k * lat_d);
                     defer allocator.free(g_slot_outs);
 
@@ -1510,47 +1642,54 @@ pub const Layer = struct {
                             for (0..lat_d) |d| {
                                 const gl = g_lat[t * lat_d + d];
                                 g_so[d] = gl * w;
-                                gw_acc += @as(f64, gl) * @as(f64, s_out[d]);
+                                if (g_weights != null) gw_acc += @as(f64, gl) * @as(f64, s_out[d]);
                             }
-                            g_weights[t * c.top_k + ki] = @floatCast(gw_acc);
+                            if (g_weights) |gw| gw[t * c.top_k + ki] = @floatCast(gw_acc);
                         }
                     }
 
-                    const g_down = try allocator.alloc(f32, T * lat_d);
-                    defer allocator.free(g_down);
-                    @memset(g_down, 0.0);
+                    const g_down: ?[]f32 = if (need_g_down) try allocator.alloc(f32, T * lat_d) else null;
+                    defer if (g_down) |gd| allocator.free(gd);
+                    if (g_down) |gd| @memset(gd, 0.0);
 
                     try self.runExpertsBackward(allocator, sm, g_slot_outs, grads, g_down);
 
-                    const g_shortcut_in = try allocator.alloc(f32, T * c.dim);
-                    defer allocator.free(g_shortcut_in);
-                    try backwardQad(&self.routed_down_proj.?, allocator, &sm.down_res, g_down, &grads.routed_down.?, c.dim, g_shortcut_in);
+                    if (need_g_down) {
+                        const g_shortcut_in: ?[]f32 = if (need_grad_streams) try allocator.alloc(f32, T * c.dim) else null;
+                        defer if (g_shortcut_in) |gsi| allocator.free(gsi);
+                        try backwardQad(&self.routed_down_proj.?, allocator, &sm.down_res, g_down.?, &grads.routed_down.?, c.dim, g_shortcut_in);
 
-                    const g_rlogits = try ops.sigmoidTopkRouteBackward(allocator, &sm.route_res.cache, g_weights);
-                    defer allocator.free(g_rlogits);
-                    denseLinearGradXAdd(g_rlogits, self.router_gate_w, g_shortcut_in, T, c.dim, c.num_experts);
+                        if (g_shortcut_in) |gsi| {
+                            const g_rlogits = try ops.sigmoidTopkRouteBackward(allocator, &sm.route_res.cache, g_weights.?);
+                            defer allocator.free(g_rlogits);
+                            denseLinearGradXAdd(g_rlogits, self.router_gate_w, gsi, T, c.dim, c.num_experts);
 
-                    var sn_bw = try ops.rmsNormBackward(allocator, &cache.shortcut_norm.?.cache, g_shortcut_in);
-                    defer sn_bw.deinit();
-                    var sr_bw = try ops.wideResidualReadBackward(allocator, &cache.shortcut_read.?.cache, sn_bw.grad_x);
-                    defer sr_bw.deinit();
-                    @memcpy(grad_shortcut_streams, sr_bw.grad_streams);
+                            var sn_bw = try ops.rmsNormBackward(allocator, &cache.shortcut_norm.?.cache, gsi);
+                            defer sn_bw.deinit();
+                            var sr_bw = try ops.wideResidualReadBackward(allocator, &cache.shortcut_read.?.cache, sn_bw.grad_x);
+                            defer sr_bw.deinit();
+                            @memcpy(grad_shortcut_streams.?, sr_bw.grad_streams);
+                        }
+                    }
                 },
                 .none => unreachable,
             }
 
-            var fn_bw = try ops.rmsNormBackward(allocator, &cache.ffn_norm.?.cache, g_ffn_in);
-            defer fn_bw.deinit();
-            var fr_bw = try ops.wideResidualReadBackward(allocator, &cache.ffn_read.?.cache, fn_bw.grad_x);
-            defer fr_bw.deinit();
-            addSliceInPlace(grad_streams, fr_bw.grad_streams);
+            if (need_grad_streams) {
+                var fn_bw = try ops.rmsNormBackward(allocator, &cache.ffn_norm.?.cache, g_ffn_in.?);
+                defer fn_bw.deinit();
+                var fr_bw = try ops.wideResidualReadBackward(allocator, &cache.ffn_read.?.cache, fn_bw.grad_x);
+                defer fr_bw.deinit();
+                addSliceInPlace(grad_streams.?, fr_bw.grad_streams);
+            }
         }
 
-        // 2. Attention backward
-        if (c.attn_kind != .none) {
-            var aw_bw = try ops.wideResidualWriteBackward(allocator, &cache.attn_write.?.cache, grad_streams);
+        // 2. Attention backward (skipped entirely when !want_grad_x and all attn projections are frozen plain8).
+        if (c.attn_kind != .none and need_grad_streams) {
+            const gs = grad_streams.?;
+            var aw_bw = try ops.wideResidualWriteBackward(allocator, &cache.attn_write.?.cache, gs);
             defer aw_bw.deinit();
-            @memcpy(grad_streams, aw_bw.grad_streams);
+            @memcpy(gs, aw_bw.grad_streams);
             const g_attn_out = aw_bw.grad_update;
 
             const g_attn_in = try allocator.alloc(f32, T * c.dim);
@@ -1613,11 +1752,11 @@ pub const Layer = struct {
             defer an_bw.deinit();
             var ar_bw = try ops.wideResidualReadBackward(allocator, &cache.attn_read.?.cache, an_bw.grad_x);
             defer ar_bw.deinit();
-            addSliceInPlace(grad_streams, ar_bw.grad_streams);
+            addSliceInPlace(gs, ar_bw.grad_streams);
         }
 
-        if (c.ffn_kind == .shortcut_moe) {
-            addSliceInPlace(grad_streams, grad_shortcut_streams);
+        if (grad_shortcut_streams) |gss| {
+            addSliceInPlace(grad_streams.?, gss);
         }
         return grad_streams;
     }
@@ -1628,7 +1767,7 @@ pub const Layer = struct {
         sm: *const ShortcutMoeCache,
         g_slot_outs: []const f32,
         grads: *LayerGrads,
-        g_down: []f32,
+        g_down: ?[]f32,
     ) !void {
         const c = self.cfg;
         const lat_d = c.expert_latent_dim;
@@ -1637,15 +1776,16 @@ pub const Layer = struct {
 
         // Per-group input grad buffer so workers never collide on g_down.
         const total_items = sm.routing.items.len;
-        const slot_g_in = try allocator.alloc(f32, total_items * lat_d);
-        defer allocator.free(slot_g_in);
+        const slot_g_in: ?[]f32 = if (g_down != null) try allocator.alloc(f32, total_items * lat_d) else null;
+        defer if (slot_g_in) |sgi| allocator.free(sgi);
 
         const Worker = struct {
+            allocator: Allocator,
             layer: *const Layer,
             sm: *const ShortcutMoeCache,
             g_slot_outs: []const f32,
             grads: *LayerGrads,
-            slot_g_in: []f32,
+            slot_g_in: ?[]f32,
             next_group: std.atomic.Value(usize),
             first_err: ?anyerror = null,
             err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -1653,40 +1793,42 @@ pub const Layer = struct {
             fn run(ctx: *@This()) void {
                 const lc = ctx.layer.cfg;
                 const ld = lc.expert_latent_dim;
+                var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer scratch.deinit();
+                const scratch_alloc = scratch.allocator();
+
                 while (true) {
                     const gi = ctx.next_group.fetchAdd(1, .monotonic);
                     if (gi >= ctx.sm.expert_caches.len) break;
+                    _ = scratch.reset(.retain_capacity);
                     const ec = &ctx.sm.expert_caches[gi];
                     const n = ec.count;
-                    const g_out_e = ctx.layer.allocator.alloc(f32, n * ld) catch |err| {
+                    const g_out_e = scratch_alloc.alloc(f32, n * ld) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.layer.allocator.free(g_out_e);
                     for (0..n) |j| {
                         const it = ctx.sm.routing.items[ec.start + j];
                         @memcpy(g_out_e[j * ld ..][0..ld], ctx.g_slot_outs[(it.tok * lc.top_k + it.slot) * ld ..][0..ld]);
                     }
-                    const g_act = ctx.layer.allocator.alloc(f32, n * lc.expert_hidden_dim) catch |err| {
+                    const g_act = scratch_alloc.alloc(f32, n * lc.expert_hidden_dim) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.layer.allocator.free(g_act);
 
                     const w1 = &ctx.layer.experts_w1[ec.expert];
                     const w2 = &ctx.layer.experts_w2[ec.expert];
                     const eg = &ctx.grads.experts[ec.expert];
-                    backwardQad(w2, ctx.layer.allocator, &ec.w2_res, g_out_e, &eg.w2, lc.expert_hidden_dim, g_act) catch |err| {
+                    backwardQad(w2, scratch_alloc, &ec.w2_res, g_out_e, &eg.w2, lc.expert_hidden_dim, g_act) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    const g_w1_out = ops.clampedRelu2Backward(ctx.layer.allocator, &ec.act_res.cache, g_act) catch |err| {
+                    const g_w1_out = ops.clampedRelu2Backward(scratch_alloc, &ec.act_res.cache, g_act) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.layer.allocator.free(g_w1_out);
-                    const gx_e = ctx.slot_g_in[ec.start * ld ..][0 .. n * ld];
-                    backwardQad(w1, ctx.layer.allocator, &ec.w1_res, g_w1_out, &eg.w1, ld, gx_e) catch |err| {
+                    const gx_e: ?[]f32 = if (ctx.slot_g_in) |sgi| sgi[ec.start * ld ..][0 .. n * ld] else null;
+                    backwardQad(w1, scratch_alloc, &ec.w1_res, g_w1_out, &eg.w1, ld, gx_e) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
@@ -1701,9 +1843,10 @@ pub const Layer = struct {
         };
 
         const want_threads = n_groups >= 8 and total_items >= 32;
-        const cpu_n: usize = if (want_threads) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+        const cpu_n: usize = if (want_threads) @min(@as(usize, 48), std.Thread.getCpuCount() catch 4) else 1;
         const n_workers = @min(cpu_n, n_groups);
         var state = Worker{
+            .allocator = allocator,
             .layer = self,
             .sm = sm,
             .g_slot_outs = g_slot_outs,
@@ -1726,10 +1869,13 @@ pub const Layer = struct {
         }
         if (state.first_err) |err| return err;
 
-        for (sm.routing.items, 0..) |it, idx| {
-            const dst = g_down[it.tok * lat_d ..][0..lat_d];
-            const src = slot_g_in[idx * lat_d ..][0..lat_d];
-            for (0..lat_d) |d| dst[d] += src[d];
+        if (g_down) |gd| {
+            const sgi = slot_g_in.?;
+            for (sm.routing.items, 0..) |it, idx| {
+                const dst = gd[it.tok * lat_d ..][0..lat_d];
+                const src = sgi[idx * lat_d ..][0..lat_d];
+                for (0..lat_d) |d| dst[d] += src[d];
+            }
         }
     }
 
@@ -1742,14 +1888,41 @@ pub const Layer = struct {
         loss_scale: f32,
         grads: *LayerGrads,
     ) !f32 {
-        var fwd = try self.forwardGrad(allocator, streams, tokens);
+        return self.lossAndBackwardBatch(allocator, streams, target_streams, 1, tokens, loss_scale, grads);
+    }
+
+    pub fn lossAndBackwardBatch(
+        self: *const Layer,
+        allocator: Allocator,
+        streams: []const f32,
+        target_streams: []const f32,
+        batch_seqs: usize,
+        seq_len: usize,
+        loss_scale: f32,
+        grads: *LayerGrads,
+    ) !f32 {
+        if (batch_seqs == 0 or seq_len == 0) return error.InvalidShape;
+        const wdim = self.cfg.wideDim();
+        if (batch_seqs > 1 and !self.attnAllPlain8()) {
+            const seq_elems = seq_len * wdim;
+            const per_seq_scale = loss_scale / @as(f32, @floatFromInt(batch_seqs));
+            var mse_sum: f64 = 0.0;
+            for (0..batch_seqs) |b| {
+                const s_slice = streams[b * seq_elems ..][0..seq_elems];
+                const t_slice = target_streams[b * seq_elems ..][0..seq_elems];
+                const m = try self.lossAndBackwardBatch(allocator, s_slice, t_slice, 1, seq_len, per_seq_scale, grads);
+                mse_sum += @as(f64, m);
+            }
+            return @floatCast(mse_sum / @as(f64, @floatFromInt(batch_seqs)));
+        }
+
+        var fwd = try self.forwardBatchImpl(allocator, streams, batch_seqs, seq_len, false, true);
         defer fwd.deinit();
         const mse = try qad.mseLoss(fwd.out, target_streams);
         const grad_out = try allocator.alloc(f32, fwd.out.len);
         defer allocator.free(grad_out);
         try qad.mseLossGrad(fwd.out, target_streams, loss_scale, grad_out);
-        const gx = try self.backward(allocator, &fwd.cache.?, grad_out, grads);
-        allocator.free(gx);
+        _ = try self.backwardImpl(allocator, &fwd.cache.?, grad_out, grads, false);
         return mse;
     }
 
@@ -1785,6 +1958,8 @@ pub const DenseLinear = struct {
     outer_svh: bool,
     weight: []f32,
     row_scale: []f32,
+    /// Non-owning handle borrowed from `QadLinear` (outlives `TeacherLayer`).
+    borrowed_gpu_weight: ?accel.GpuWeightHandle = null,
 
     pub fn initFromQad(allocator: Allocator, qm: *const qad.QadLinear) !DenseLinear {
         const weight = try allocator.alloc(f32, qm.rows * qm.cols);
@@ -1806,6 +1981,7 @@ pub const DenseLinear = struct {
             .outer_svh = qm.outer_svh,
             .weight = weight,
             .row_scale = rs,
+            .borrowed_gpu_weight = if (qm.idx6_u8 == null) qm.gpu_weight else null,
         };
     }
 
@@ -1832,8 +2008,31 @@ pub const DenseLinear = struct {
         defer allocator.free(x_rot);
         try qad.rotActivationInPlace(x_rot, tokens, self.cols, self.col_seed, self.col_off, @intCast(self.rot_in));
 
+        var used_gpu = false;
+        if (self.borrowed_gpu_weight) |gw| {
+            used_gpu = accel.gemmF32ResidentB(
+                x_rot,
+                gw,
+                out,
+                tokens,
+                self.rows,
+                self.cols,
+                .{ .transpose_right = true },
+            ) catch false;
+        }
+        if (!used_gpu) {
+            used_gpu = accel.gemmF32Auto(
+                x_rot,
+                self.weight,
+                out,
+                tokens,
+                self.rows,
+                self.cols,
+                .{ .transpose_right = true },
+            ) catch false;
+        }
         const work_elems = tokens * self.rows * self.cols;
-        if (work_elems >= 2_000_000 and self.rows >= 64) {
+        if (!used_gpu and work_elems >= 2_000_000 and self.rows >= 64) {
             const Ctx = struct {
                 x_rot: []const f32,
                 weight: []const f32,
@@ -1847,19 +2046,11 @@ pub const DenseLinear = struct {
                         const r0 = ctx.next_row.fetchAdd(16, .monotonic);
                         if (r0 >= ctx.rows) break;
                         const r1 = @min(ctx.rows, r0 + 16);
-                        for (0..ctx.tokens) |t| {
-                            const xr = ctx.x_rot[t * ctx.cols ..][0..ctx.cols];
-                            for (r0..r1) |r| {
-                                const wr = ctx.weight[r * ctx.cols ..][0..ctx.cols];
-                                var acc: f32 = 0.0;
-                                for (0..ctx.cols) |k| acc += xr[k] * wr[k];
-                                ctx.out[t * ctx.rows + r] = acc;
-                            }
-                        }
+                        qad.simdGemmTransposeRightRange(ctx.x_rot, ctx.weight, ctx.out, null, ctx.tokens, ctx.rows, ctx.cols, r0, r1);
                     }
                 }
             };
-            const cpu_n = @min(@as(usize, 16), std.Thread.getCpuCount() catch 4);
+            const cpu_n = @min(@as(usize, 48), std.Thread.getCpuCount() catch 4);
             var ctx = Ctx{
                 .x_rot = x_rot,
                 .weight = self.weight,
@@ -1882,16 +2073,8 @@ pub const DenseLinear = struct {
                 if (spawned == 0) ctx.run();
                 for (threads[0..spawned]) |th| th.join();
             }
-        } else {
-            for (0..tokens) |t| {
-                const xr = x_rot[t * self.cols ..][0..self.cols];
-                for (0..self.rows) |r| {
-                    const wr = self.weight[r * self.cols ..][0..self.cols];
-                    var acc: f32 = 0.0;
-                    for (0..self.cols) |k| acc += xr[k] * wr[k];
-                    out[t * self.rows + r] = acc;
-                }
-            }
+        } else if (!used_gpu) {
+            qad.simdGemmTransposeRightRange(x_rot, self.weight, out, null, tokens, self.rows, self.cols, 0, self.rows);
         }
 
         if (self.outer_svh) {
@@ -2083,8 +2266,20 @@ pub const TeacherLayer = struct {
     }
 
     pub fn forward(self: *const TeacherLayer, allocator: Allocator, streams_in: []const f32, tokens: usize) ![]f32 {
+        return self.forwardBatch(allocator, streams_in, 1, tokens);
+    }
+
+    pub fn forwardBatch(
+        self: *const TeacherLayer,
+        allocator: Allocator,
+        streams_in: []const f32,
+        batch_seqs: usize,
+        seq_len: usize,
+    ) ![]f32 {
         const c = self.cfg;
-        if (tokens == 0 or streams_in.len != tokens * c.wideDim()) return error.InvalidShape;
+        if (batch_seqs == 0 or seq_len == 0) return error.InvalidShape;
+        const tokens = batch_seqs * seq_len;
+        if (streams_in.len != tokens * c.wideDim()) return error.InvalidShape;
 
         var cur_streams = try allocator.dupe(f32, streams_in);
         errdefer allocator.free(cur_streams);
@@ -2117,36 +2312,33 @@ pub const TeacherLayer = struct {
                     const g_proj = try self.gdp_wo_gate.?.forwardLogical(allocator, attn_in, tokens, c.dim);
                     defer allocator.free(g_proj);
 
-                    var qc = try ops.causalConv1dSiluForward(allocator, q_proj, self.gdp_q_conv1d, tokens, c.gdpQDim(), c.gdp_conv_k);
-                    defer qc.deinit();
-                    var kc = try ops.causalConv1dSiluForward(allocator, k_proj, self.gdp_k_conv1d, tokens, c.gdpKDim(), c.gdp_conv_k);
-                    defer kc.deinit();
-                    var vc = try ops.causalConv1dSiluForward(allocator, v_proj, self.gdp_v_conv1d, tokens, c.gdpVDim(), c.gdp_conv_k);
-                    defer vc.deinit();
-
                     const a_raw = try allocator.alloc(f32, tokens * c.gdp_n_v_heads);
                     defer allocator.free(a_raw);
                     denseLinearNoAlloc(attn_in, self.gdp_w_decay, a_raw, tokens, c.dim, c.gdp_n_v_heads);
                     const b_raw = try allocator.alloc(f32, tokens * c.gdp_n_v_heads * c.gdp_num_householder);
                     defer allocator.free(b_raw);
                     denseLinearNoAlloc(attn_in, self.gdp_w_beta, b_raw, tokens, c.dim, c.gdp_n_v_heads * c.gdp_num_householder);
-                    const st0 = try allocator.alloc(f32, c.gdp_n_v_heads * c.gdp_v_head_dim * c.gdp_qk_head_dim);
-                    defer allocator.free(st0);
-                    @memset(st0, 0.0);
 
-                    const q_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(c.gdp_qk_head_dim))));
-                    var gdp_res = try ops.gdpForward(allocator, qc.out, kc.out, vc.out, g_proj, a_raw, b_raw, self.gdp_a_log, self.gdp_dt_bias, self.gdp_o_norm_w, st0, .{
-                        .tokens = tokens,
-                        .n_qk_heads = c.gdp_n_qk_heads,
-                        .n_v_heads = c.gdp_n_v_heads,
-                        .d_k = c.gdp_qk_head_dim,
-                        .d_v = c.gdp_v_head_dim,
-                        .num_householder = c.gdp_num_householder,
-                        .q_scale = q_scale,
-                        .norm_eps = c.norm_eps,
-                    });
-                    defer gdp_res.deinit();
-                    break :blk try self.gdp_wo.?.forwardLogical(allocator, gdp_res.out, tokens, c.gdpVoDim());
+                    const gdp_out = try runGdpBatch(
+                        c,
+                        allocator,
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        g_proj,
+                        a_raw,
+                        b_raw,
+                        self.gdp_q_conv1d,
+                        self.gdp_k_conv1d,
+                        self.gdp_v_conv1d,
+                        self.gdp_a_log,
+                        self.gdp_dt_bias,
+                        self.gdp_o_norm_w,
+                        batch_seqs,
+                        seq_len,
+                    );
+                    defer allocator.free(gdp_out);
+                    break :blk try self.gdp_wo.?.forwardLogical(allocator, gdp_out, tokens, c.gdpVoDim());
                 },
                 .dsa => blk: {
                     const q_proj = try self.dsa_wq.?.forwardLogical(allocator, attn_in, tokens, c.dim);
@@ -2156,34 +2348,46 @@ pub const TeacherLayer = struct {
                     const v_proj = try self.dsa_wv.?.forwardLogical(allocator, attn_in, tokens, c.dim);
                     defer allocator.free(v_proj);
 
-                    var idx_opt: ?[]i32 = null;
-                    defer if (idx_opt) |io_slice| allocator.free(io_slice);
-                    if (tokens > c.dsa_idx_topk) {
+                    var idx_q_buf: ?[]f32 = null;
+                    defer if (idx_q_buf) |s| allocator.free(s);
+                    var idx_k_ln: ?ops.LayerNormForward = null;
+                    defer if (idx_k_ln) |*x| x.deinit();
+                    var idx_w_buf: ?[]f32 = null;
+                    defer if (idx_w_buf) |s| allocator.free(s);
+
+                    if (seq_len > c.dsa_idx_topk) {
                         var qin_ln = try ops.layerNormForward(allocator, attn_in, self.dsa_idx_q_input_norm_w, self.dsa_idx_q_input_norm_b, tokens, c.dim, c.dsa_idx_norm_eps);
                         defer qin_ln.deinit();
-                        const idx_q = try self.dsa_idx_wq_b.?.forwardLogical(allocator, qin_ln.out, tokens, c.dim);
-                        defer allocator.free(idx_q);
+                        idx_q_buf = try self.dsa_idx_wq_b.?.forwardLogical(allocator, qin_ln.out, tokens, c.dim);
                         const idx_k_raw = try self.dsa_idx_wk.?.forwardLogical(allocator, attn_in, tokens, c.dim);
                         defer allocator.free(idx_k_raw);
-                        var idx_k_ln = try ops.layerNormForward(allocator, idx_k_raw, self.dsa_idx_k_norm_w, self.dsa_idx_k_norm_b, tokens, c.dsa_idx_head_dim, c.dsa_idx_norm_eps);
-                        defer idx_k_ln.deinit();
-                        const idx_w = try allocator.alloc(f32, tokens * c.dsa_idx_n_heads);
-                        defer allocator.free(idx_w);
-                        denseLinearNoAlloc(attn_in, self.dsa_idx_weights_proj, idx_w, tokens, c.dim, c.dsa_idx_n_heads);
-                        idx_opt = try ops.dsaIndexerSelect(allocator, idx_q, idx_k_ln.out, idx_w, tokens, c.dsa_idx_n_heads, c.dsa_idx_head_dim, c.dsa_idx_topk);
+                        idx_k_ln = try ops.layerNormForward(allocator, idx_k_raw, self.dsa_idx_k_norm_w, self.dsa_idx_k_norm_b, tokens, c.dsa_idx_head_dim, c.dsa_idx_norm_eps);
+                        const iw = try allocator.alloc(f32, tokens * c.dsa_idx_n_heads);
+                        denseLinearNoAlloc(attn_in, self.dsa_idx_weights_proj, iw, tokens, c.dim, c.dsa_idx_n_heads);
+                        idx_w_buf = iw;
                     }
-                    var mqa_res = try ops.sparseMqaForward(allocator, q_proj, k_proj, v_proj, idx_opt, tokens, c.dsa_n_heads, c.dsa_n_kv_heads, c.dsa_head_dim, c.dsa_idx_topk, null);
-                    defer mqa_res.deinit();
-                    break :blk try self.dsa_wo.?.forwardLogical(allocator, mqa_res.out, tokens, c.dsaQDim());
+                    const mqa_out = try runDsaBatch(
+                        c,
+                        allocator,
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        idx_q_buf,
+                        if (idx_k_ln) |*kl| kl.out else null,
+                        idx_w_buf,
+                        batch_seqs,
+                        seq_len,
+                    );
+                    defer allocator.free(mqa_out);
+                    break :blk try self.dsa_wo.?.forwardLogical(allocator, mqa_out, tokens, c.dsaQDim());
                 },
                 .none => unreachable,
             };
             defer allocator.free(attn_out);
 
-            var aw = try ops.wideResidualWriteForward(allocator, cur_streams, attn_out, self.attn_write_logit, self.attn_retention_logit, tokens, c.num_residuals, c.dim, c.max_forget);
-            defer aw.deinit();
+            const next_streams = try ops.wideResidualWriteForwardNoGrad(allocator, cur_streams, attn_out, self.attn_write_logit, self.attn_retention_logit, tokens, c.num_residuals, c.dim, c.max_forget);
             allocator.free(cur_streams);
-            cur_streams = try allocator.dupe(f32, aw.out);
+            cur_streams = next_streams;
         }
 
         if (c.ffn_kind != .none) {
@@ -2197,16 +2401,16 @@ pub const TeacherLayer = struct {
                 .dense => blk: {
                     const h1 = try self.dense_w1.?.forwardLogical(allocator, ffn_in, tokens, c.dim);
                     defer allocator.free(h1);
-                    var act = try ops.clampedRelu2Forward(allocator, h1, c.clamp_scale);
-                    defer act.deinit();
-                    break :blk try self.dense_w2.?.forwardLogical(allocator, act.out, tokens, c.hidden_dim);
+                    const act = try ops.clampedRelu2ForwardNoGrad(allocator, h1, c.clamp_scale);
+                    defer allocator.free(act);
+                    break :blk try self.dense_w2.?.forwardLogical(allocator, act, tokens, c.hidden_dim);
                 },
                 .shortcut_moe => blk: {
                     const s1 = try self.shared_w1.?.forwardLogical(allocator, ffn_in, tokens, c.dim);
                     defer allocator.free(s1);
-                    var sact = try ops.clampedRelu2Forward(allocator, s1, c.clamp_scale);
-                    defer sact.deinit();
-                    const s2 = try self.shared_w2.?.forwardLogical(allocator, sact.out, tokens, c.shared_hidden_dim);
+                    const sact = try ops.clampedRelu2ForwardNoGrad(allocator, s1, c.clamp_scale);
+                    defer allocator.free(sact);
+                    const s2 = try self.shared_w2.?.forwardLogical(allocator, sact, tokens, c.shared_hidden_dim);
                     defer allocator.free(s2);
 
                     const shortcut_in = shortcut_in_owned.?;
@@ -2248,10 +2452,9 @@ pub const TeacherLayer = struct {
             };
             defer allocator.free(ffn_out);
 
-            var fw = try ops.wideResidualWriteForward(allocator, cur_streams, ffn_out, self.ffn_write_logit, self.ffn_retention_logit, tokens, c.num_residuals, c.dim, c.max_forget);
-            defer fw.deinit();
+            const next_streams = try ops.wideResidualWriteForwardNoGrad(allocator, cur_streams, ffn_out, self.ffn_write_logit, self.ffn_retention_logit, tokens, c.num_residuals, c.dim, c.max_forget);
             allocator.free(cur_streams);
-            cur_streams = try allocator.dupe(f32, fw.out);
+            cur_streams = next_streams;
         }
 
         return cur_streams;
@@ -2268,6 +2471,7 @@ pub const TeacherLayer = struct {
         if (n_groups == 0) return;
 
         const Worker = struct {
+            allocator: Allocator,
             teacher: *const TeacherLayer,
             down_out: []const f32,
             routing: *const GroupedRouting,
@@ -2279,35 +2483,36 @@ pub const TeacherLayer = struct {
             fn run(ctx: *@This()) void {
                 const lc = ctx.teacher.cfg;
                 const lat_d = lc.expert_latent_dim;
+                var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer scratch.deinit();
+                const scratch_alloc = scratch.allocator();
+
                 while (true) {
                     const gi = ctx.next_group.fetchAdd(1, .monotonic);
                     if (gi >= ctx.routing.groups.len) break;
+                    _ = scratch.reset(.retain_capacity);
                     const grp = ctx.routing.groups[gi];
                     const n = grp.count;
-                    const x_e = ctx.teacher.allocator.alloc(f32, n * lat_d) catch |err| {
+                    const x_e = scratch_alloc.alloc(f32, n * lat_d) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.teacher.allocator.free(x_e);
                     for (0..n) |j| {
                         const tok = ctx.routing.items[grp.start + j].tok;
                         @memcpy(x_e[j * lat_d ..][0..lat_d], ctx.down_out[tok * lat_d ..][0..lat_d]);
                     }
-                    const h1 = ctx.teacher.experts_w1[grp.expert].forwardLogical(ctx.teacher.allocator, x_e, n, lat_d) catch |err| {
+                    const h1 = ctx.teacher.experts_w1[grp.expert].forwardLogical(scratch_alloc, x_e, n, lat_d) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.teacher.allocator.free(h1);
-                    var act = ops.clampedRelu2Forward(ctx.teacher.allocator, h1, lc.clamp_scale) catch |err| {
+                    const act_out = ops.clampedRelu2ForwardNoGrad(scratch_alloc, h1, lc.clamp_scale) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer act.deinit();
-                    const h2 = ctx.teacher.experts_w2[grp.expert].forwardLogical(ctx.teacher.allocator, act.out, n, lc.expert_hidden_dim) catch |err| {
+                    const h2 = ctx.teacher.experts_w2[grp.expert].forwardLogical(scratch_alloc, act_out, n, lc.expert_hidden_dim) catch |err| {
                         ctx.recordErr(err);
                         return;
                     };
-                    defer ctx.teacher.allocator.free(h2);
                     for (0..n) |j| {
                         const it = ctx.routing.items[grp.start + j];
                         const dst = ctx.slot_outputs[(it.tok * lc.top_k + it.slot) * lat_d ..][0..lat_d];
@@ -2324,9 +2529,10 @@ pub const TeacherLayer = struct {
         };
 
         const want_threads = n_groups >= 8 and routing.items.len >= 32;
-        const cpu_n: usize = if (want_threads) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+        const cpu_n: usize = if (want_threads) @min(@as(usize, 48), std.Thread.getCpuCount() catch 4) else 1;
         const n_workers = @min(cpu_n, n_groups);
         var state = Worker{
+            .allocator = allocator,
             .teacher = self,
             .down_out = down_out,
             .routing = routing,
@@ -2477,4 +2683,589 @@ test "qad_mistral5_layer synthetic GDP+MoE, DSA+MoE, and Dense FFN backward fini
             try testing.expect(last_loss < loss0);
         }
     }
+}
+
+test "qad_mistral5_layer lossAndBackward matches full backward parameter gradients on plain8+MoE block" {
+    const alloc = testing.allocator;
+    const lc = LayerConfig{
+        .block_index = 5,
+        .src_layer_index = 5,
+        .attn_kind = .dsa,
+        .ffn_kind = .shortcut_moe,
+        .dim = 128,
+        .hidden_dim = 128,
+        .dsa_n_heads = 2,
+        .dsa_n_kv_heads = 1,
+        .dsa_head_dim = 64,
+        .dsa_idx_n_heads = 2,
+        .dsa_idx_head_dim = 64,
+        .dsa_idx_topk = 4,
+        .num_experts = 2,
+        .top_k = 1,
+        .routed_scale = 3.16,
+        .expert_hidden_dim = 128,
+        .shared_hidden_dim = 128,
+        .expert_latent_dim = 128,
+    };
+    var layer = try Layer.initSynthetic(alloc, lc, 0xCAFE);
+    defer layer.deinit();
+    for (layer.experts_w1) |*m| {
+        for (m.scale_mult) |*s| s.* = 1.15;
+    }
+    for (layer.experts_w2) |*m| {
+        for (m.scale_mult) |*s| s.* = 0.90;
+    }
+
+    const tokens: usize = 4;
+    const streams = try alloc.alloc(f32, tokens * lc.wideDim());
+    defer alloc.free(streams);
+    for (streams, 0..) |*v, i| v.* = 0.2 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.31);
+
+    const target = try layer.teacherTarget(alloc, streams, tokens);
+    defer alloc.free(target);
+
+    var grads_full = try layer.makeGrads(alloc);
+    defer grads_full.deinit();
+    grads_full.zero();
+    var fwd = try layer.forwardGrad(alloc, streams, tokens);
+    defer fwd.deinit();
+    const grad_out = try alloc.alloc(f32, fwd.out.len);
+    defer alloc.free(grad_out);
+    try qad.mseLossGrad(fwd.out, target, 0.25, grad_out);
+    const gx = try layer.backward(alloc, &fwd.cache.?, grad_out, &grads_full);
+    alloc.free(gx);
+
+    var grads_fast = try layer.makeGrads(alloc);
+    defer grads_fast.deinit();
+    grads_fast.zero();
+    _ = try layer.lossAndBackward(alloc, streams, target, tokens, 0.25, &grads_fast);
+
+    var sum_diff_sq: f64 = 0.0;
+    var sum_ref_sq: f64 = 0.0;
+    for (0..lc.num_experts) |e| {
+        for (grads_full.experts[e].w1.scale_mult, grads_fast.experts[e].w1.scale_mult) |a, b| {
+            const d: f64 = @as(f64, a) - @as(f64, b);
+            sum_diff_sq += d * d;
+            sum_ref_sq += @as(f64, a) * @as(f64, a);
+        }
+        for (grads_full.experts[e].w2.scale_mult, grads_fast.experts[e].w2.scale_mult) |a, b| {
+            const d: f64 = @as(f64, a) - @as(f64, b);
+            sum_diff_sq += d * d;
+            sum_ref_sq += @as(f64, a) * @as(f64, a);
+        }
+    }
+    const rel_l2 = @sqrt(sum_diff_sq / @max(sum_ref_sq, 1e-18));
+    // forwardNoGrad factors dx out of the FP32 GEMM whereas forwardGrad pre-multiplies dx (~4e-6 ULP drift).
+    try testing.expect(rel_l2 <= 1e-5);
+}
+
+fn runGdpBatch(
+    c: LayerConfig,
+    allocator: Allocator,
+    q_proj: []const f32,
+    k_proj: []const f32,
+    v_proj: []const f32,
+    g_proj: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    q_conv1d: []const f32,
+    k_conv1d: []const f32,
+    v_conv1d: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    o_norm_w: []const f32,
+    batch_seqs: usize,
+    seq_len: usize,
+) ![]f32 {
+    const qd = c.gdpQDim();
+    const kd = c.gdpKDim();
+    const vd = c.gdpVDim();
+    const vod = c.gdpVoDim();
+    const nvh = c.gdp_n_v_heads;
+    const nhh = c.gdp_num_householder;
+    const q_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(c.gdp_qk_head_dim))));
+    const gdp_out = try allocator.alloc(f32, batch_seqs * seq_len * vod);
+    errdefer allocator.free(gdp_out);
+
+    const q_conv_all = try allocator.alloc(f32, batch_seqs * seq_len * qd);
+    defer allocator.free(q_conv_all);
+    const k_conv_all = try allocator.alloc(f32, batch_seqs * seq_len * kd);
+    defer allocator.free(k_conv_all);
+    const v_conv_all = try allocator.alloc(f32, batch_seqs * seq_len * vd);
+    defer allocator.free(v_conv_all);
+
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+
+    // Phase 1: causal depthwise conv1d + SiLU across sequences
+    const ConvState = struct {
+        c: LayerConfig,
+        allocator: Allocator,
+        q_proj: []const f32,
+        k_proj: []const f32,
+        v_proj: []const f32,
+        q_conv1d: []const f32,
+        k_conv1d: []const f32,
+        v_conv1d: []const f32,
+        q_conv_all: []f32,
+        k_conv_all: []f32,
+        v_conv_all: []f32,
+        batch_seqs: usize,
+        seq_len: usize,
+        qd: usize,
+        kd: usize,
+        vd: usize,
+        next_b: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_err: ?anyerror = null,
+
+        fn run(st: *@This()) void {
+            var scratch = std.heap.ArenaAllocator.init(st.allocator);
+            defer scratch.deinit();
+            const scratch_alloc = scratch.allocator();
+            while (true) {
+                const b = st.next_b.fetchAdd(1, .monotonic);
+                if (b >= st.batch_seqs) break;
+                _ = scratch.reset(.retain_capacity);
+                const T = st.seq_len;
+                const qc = ops.causalConv1dSiluForward(scratch_alloc, st.q_proj[b * T * st.qd ..][0 .. T * st.qd], st.q_conv1d, T, st.qd, st.c.gdp_conv_k) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                @memcpy(st.q_conv_all[b * T * st.qd ..][0 .. T * st.qd], qc.out);
+                const kc = ops.causalConv1dSiluForward(scratch_alloc, st.k_proj[b * T * st.kd ..][0 .. T * st.kd], st.k_conv1d, T, st.kd, st.c.gdp_conv_k) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                @memcpy(st.k_conv_all[b * T * st.kd ..][0 .. T * st.kd], kc.out);
+                const vc = ops.causalConv1dSiluForward(scratch_alloc, st.v_proj[b * T * st.vd ..][0 .. T * st.vd], st.v_conv1d, T, st.vd, st.c.gdp_conv_k) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                @memcpy(st.v_conv_all[b * T * st.vd ..][0 .. T * st.vd], vc.out);
+            }
+        }
+
+        fn recordErr(st: *@This(), err: anyerror) void {
+            while (st.err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+            defer st.err_lock.store(0, .release);
+            if (st.first_err == null) st.first_err = err;
+        }
+    };
+
+    var conv_st = ConvState{
+        .c = c,
+        .allocator = allocator,
+        .q_proj = q_proj,
+        .k_proj = k_proj,
+        .v_proj = v_proj,
+        .q_conv1d = q_conv1d,
+        .k_conv1d = k_conv1d,
+        .v_conv1d = v_conv1d,
+        .q_conv_all = q_conv_all,
+        .k_conv_all = k_conv_all,
+        .v_conv_all = v_conv_all,
+        .batch_seqs = batch_seqs,
+        .seq_len = seq_len,
+        .qd = qd,
+        .kd = kd,
+        .vd = vd,
+    };
+    const conv_workers = if (batch_seqs <= 1) 1 else @min(@min(batch_seqs, @as(usize, 6)), cpu_n);
+    if (conv_workers <= 1) {
+        conv_st.run();
+    } else {
+        const threads = try allocator.alloc(std.Thread, conv_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        for (0..conv_workers) |wi| {
+            threads[wi] = std.Thread.spawn(.{}, ConvState.run, .{&conv_st}) catch break;
+            spawned += 1;
+        }
+        if (spawned == 0) conv_st.run();
+        for (threads[0..spawned]) |th| th.join();
+    }
+    if (conv_st.first_err) |err| return err;
+
+    // Phase 2: head-parallel L1-resident GDP recurrence across independent `(b, hv)` pairs
+    const total_heads = batch_seqs * nvh;
+    const State = struct {
+        c: LayerConfig,
+        allocator: Allocator,
+        q_conv_all: []const f32,
+        k_conv_all: []const f32,
+        v_conv_all: []const f32,
+        g_proj: []const f32,
+        a_raw: []const f32,
+        b_raw: []const f32,
+        a_log: []const f32,
+        dt_bias: []const f32,
+        o_norm_w: []const f32,
+        gdp_out: []f32,
+        seq_len: usize,
+        qd: usize,
+        kd: usize,
+        vd: usize,
+        vod: usize,
+        nvh: usize,
+        nhh: usize,
+        total_heads: usize,
+        q_scale: f32,
+        next_head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_err: ?anyerror = null,
+
+        fn run(st: *@This()) void {
+            const d_k = st.c.gdp_qk_head_dim;
+            const d_v = st.c.gdp_v_head_dim;
+            const state_head = st.allocator.alloc(f32, d_v * d_k) catch |err| {
+                st.recordErr(err);
+                return;
+            };
+            defer st.allocator.free(state_head);
+
+            var qn_stack: [256]f64 = undefined;
+            var kn_stack: [256]f64 = undefined;
+            var y_stack: [256]f32 = undefined;
+            var qn_heap: ?[]f64 = null;
+            defer if (qn_heap) |buf| st.allocator.free(buf);
+            var kn_heap: ?[]f64 = null;
+            defer if (kn_heap) |buf| st.allocator.free(buf);
+            var y_heap: ?[]f32 = null;
+            defer if (y_heap) |buf| st.allocator.free(buf);
+
+            const qn: []f64 = if (d_k <= qn_stack.len) qn_stack[0..d_k] else blk: {
+                qn_heap = st.allocator.alloc(f64, d_k) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                break :blk qn_heap.?;
+            };
+            const kn: []f64 = if (d_k <= kn_stack.len) kn_stack[0..d_k] else blk: {
+                kn_heap = st.allocator.alloc(f64, d_k) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                break :blk kn_heap.?;
+            };
+            const y_head: []f32 = if (d_v <= y_stack.len) y_stack[0..d_v] else blk: {
+                y_heap = st.allocator.alloc(f32, d_v) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                break :blk y_heap.?;
+            };
+
+            const T = st.seq_len;
+            const opts = ops.GdpOptions{
+                .tokens = T,
+                .n_qk_heads = st.c.gdp_n_qk_heads,
+                .n_v_heads = st.c.gdp_n_v_heads,
+                .d_k = d_k,
+                .d_v = d_v,
+                .num_householder = st.c.gdp_num_householder,
+                .q_scale = st.q_scale,
+                .norm_eps = st.c.norm_eps,
+            };
+
+            while (true) {
+                const idx = st.next_head.fetchAdd(1, .monotonic);
+                if (idx >= st.total_heads) break;
+                const b = idx / st.nvh;
+                const hv = idx % st.nvh;
+                @memset(state_head, 0.0);
+                ops.gdpForwardNoGradHead(
+                    hv,
+                    st.gdp_out[b * T * st.vod ..][0 .. T * st.vod],
+                    state_head,
+                    st.q_conv_all[b * T * st.qd ..][0 .. T * st.qd],
+                    st.k_conv_all[b * T * st.kd ..][0 .. T * st.kd],
+                    st.v_conv_all[b * T * st.vd ..][0 .. T * st.vd],
+                    st.g_proj[b * T * st.vod ..][0 .. T * st.vod],
+                    st.a_raw[b * T * st.nvh ..][0 .. T * st.nvh],
+                    st.b_raw[b * T * st.nvh * st.nhh ..][0 .. T * st.nvh * st.nhh],
+                    st.a_log,
+                    st.dt_bias,
+                    st.o_norm_w,
+                    opts,
+                    qn,
+                    kn,
+                    y_head,
+                );
+            }
+        }
+
+        fn recordErr(st: *@This(), err: anyerror) void {
+            while (st.err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+            defer st.err_lock.store(0, .release);
+            if (st.first_err == null) st.first_err = err;
+        }
+    };
+
+    var st = State{
+        .c = c,
+        .allocator = allocator,
+        .q_conv_all = q_conv_all,
+        .k_conv_all = k_conv_all,
+        .v_conv_all = v_conv_all,
+        .g_proj = g_proj,
+        .a_raw = a_raw,
+        .b_raw = b_raw,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .o_norm_w = o_norm_w,
+        .gdp_out = gdp_out,
+        .seq_len = seq_len,
+        .qd = qd,
+        .kd = kd,
+        .vd = vd,
+        .vod = vod,
+        .nvh = nvh,
+        .nhh = nhh,
+        .total_heads = total_heads,
+        .q_scale = q_scale,
+    };
+    const cap: usize = if (batch_seqs >= 8) 6 else @min(@as(usize, 48), cpu_n);
+    const n_workers = if (total_heads <= 1) 1 else @min(total_heads, cap);
+    if (n_workers <= 1) {
+        st.run();
+    } else {
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        for (0..n_workers) |wi| {
+            threads[wi] = std.Thread.spawn(.{}, State.run, .{&st}) catch break;
+            spawned += 1;
+        }
+        if (spawned == 0) st.run();
+        for (threads[0..spawned]) |th| th.join();
+    }
+    if (st.first_err) |err| return err;
+    return gdp_out;
+}
+
+fn runDsaBatch(
+    c: LayerConfig,
+    allocator: Allocator,
+    q_proj: []const f32,
+    k_proj: []const f32,
+    v_proj: []const f32,
+    idx_q: ?[]const f32,
+    idx_k: ?[]const f32,
+    idx_w: ?[]const f32,
+    batch_seqs: usize,
+    seq_len: usize,
+) ![]f32 {
+    const qd = c.dsaQDim();
+    const kd = c.dsa_n_kv_heads * c.dsa_head_dim;
+    const vd = kd;
+    const mqa_out = try allocator.alloc(f32, batch_seqs * seq_len * qd);
+    errdefer allocator.free(mqa_out);
+
+    const State = struct {
+        c: LayerConfig,
+        allocator: Allocator,
+        q_proj: []const f32,
+        k_proj: []const f32,
+        v_proj: []const f32,
+        idx_q: ?[]const f32,
+        idx_k: ?[]const f32,
+        idx_w: ?[]const f32,
+        mqa_out: []f32,
+        batch_seqs: usize,
+        seq_len: usize,
+        qd: usize,
+        kd: usize,
+        vd: usize,
+        next_b: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_err: ?anyerror = null,
+
+        fn run(st: *@This()) void {
+            const iq_dim = st.c.dsa_idx_n_heads * st.c.dsa_idx_head_dim;
+            var scratch = std.heap.ArenaAllocator.init(st.allocator);
+            defer scratch.deinit();
+            const scratch_alloc = scratch.allocator();
+
+            while (true) {
+                const b = st.next_b.fetchAdd(1, .monotonic);
+                if (b >= st.batch_seqs) break;
+                _ = scratch.reset(.retain_capacity);
+                const T = st.seq_len;
+                var idx_opt: ?[]i32 = null;
+                if (T > st.c.dsa_idx_topk) {
+                    idx_opt = ops.dsaIndexerSelect(
+                        scratch_alloc,
+                        st.idx_q.?[b * T * iq_dim ..][0 .. T * iq_dim],
+                        st.idx_k.?[b * T * st.c.dsa_idx_head_dim ..][0 .. T * st.c.dsa_idx_head_dim],
+                        st.idx_w.?[b * T * st.c.dsa_idx_n_heads ..][0 .. T * st.c.dsa_idx_n_heads],
+                        T,
+                        st.c.dsa_idx_n_heads,
+                        st.c.dsa_idx_head_dim,
+                        st.c.dsa_idx_topk,
+                    ) catch |err| {
+                        st.recordErr(err);
+                        return;
+                    };
+                }
+                const mr = ops.sparseMqaForward(
+                    scratch_alloc,
+                    st.q_proj[b * T * st.qd ..][0 .. T * st.qd],
+                    st.k_proj[b * T * st.kd ..][0 .. T * st.kd],
+                    st.v_proj[b * T * st.vd ..][0 .. T * st.vd],
+                    idx_opt,
+                    T,
+                    st.c.dsa_n_heads,
+                    st.c.dsa_n_kv_heads,
+                    st.c.dsa_head_dim,
+                    st.c.dsa_idx_topk,
+                    null,
+                ) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                @memcpy(st.mqa_out[b * T * st.qd ..][0 .. T * st.qd], mr.out);
+            }
+        }
+
+        fn recordErr(st: *@This(), err: anyerror) void {
+            while (st.err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+            defer st.err_lock.store(0, .release);
+            if (st.first_err == null) st.first_err = err;
+        }
+    };
+
+    var st = State{
+        .c = c,
+        .allocator = allocator,
+        .q_proj = q_proj,
+        .k_proj = k_proj,
+        .v_proj = v_proj,
+        .idx_q = idx_q,
+        .idx_k = idx_k,
+        .idx_w = idx_w,
+        .mqa_out = mqa_out,
+        .batch_seqs = batch_seqs,
+        .seq_len = seq_len,
+        .qd = qd,
+        .kd = kd,
+        .vd = vd,
+    };
+    const n_workers = if (batch_seqs <= 1) 1 else @min(@min(batch_seqs, @as(usize, 6)), std.Thread.getCpuCount() catch 4);
+    if (n_workers <= 1) {
+        st.run();
+    } else {
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        for (0..n_workers) |wi| {
+            threads[wi] = std.Thread.spawn(.{}, State.run, .{&st}) catch break;
+            spawned += 1;
+        }
+        if (spawned == 0) st.run();
+        for (threads[0..spawned]) |th| th.join();
+    }
+    if (st.first_err) |err| return err;
+    return mqa_out;
+}
+
+test "qad_mistral5_layer batched forwardNoGradBatch and lossAndBackwardBatch match single-sequence loop" {
+    const alloc = testing.allocator;
+    const lc = LayerConfig{
+        .block_index = 6,
+        .src_layer_index = 6,
+        .attn_kind = .gdp,
+        .ffn_kind = .shortcut_moe,
+        .dim = 128,
+        .hidden_dim = 128,
+        .gdp_n_qk_heads = 2,
+        .gdp_n_v_heads = 2,
+        .gdp_qk_head_dim = 64,
+        .gdp_v_head_dim = 64,
+        .gdp_conv_k = 4,
+        .gdp_num_householder = 3,
+        .num_experts = 2,
+        .top_k = 1,
+        .routed_scale = 3.16,
+        .expert_hidden_dim = 128,
+        .shared_hidden_dim = 128,
+        .expert_latent_dim = 128,
+    };
+    var layer = try Layer.initSynthetic(alloc, lc, 0xBEEF);
+    defer layer.deinit();
+    for (layer.experts_w1) |*m| {
+        for (m.scale_mult) |*s| s.* = 1.12;
+    }
+    for (layer.experts_w2) |*m| {
+        for (m.scale_mult) |*s| s.* = 0.88;
+    }
+    var teacher = try layer.makeTeacher(alloc);
+    defer teacher.deinit();
+
+    const batch_seqs: usize = 2;
+    const seq_len: usize = 4;
+    const seq_elems = seq_len * lc.wideDim();
+    const streams = try alloc.alloc(f32, batch_seqs * seq_elems);
+    defer alloc.free(streams);
+    for (streams, 0..) |*v, i| v.* = 0.18 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.29);
+
+    // 1. Compare TeacherLayer.forwardBatch vs loop
+    const t_batch = try teacher.forwardBatch(alloc, streams, batch_seqs, seq_len);
+    defer alloc.free(t_batch);
+    for (0..batch_seqs) |b| {
+        const t_single = try teacher.forward(alloc, streams[b * seq_elems ..][0..seq_elems], seq_len);
+        defer alloc.free(t_single);
+        for (t_single, t_batch[b * seq_elems ..][0..seq_elems]) |a, bb| {
+            try testing.expectApproxEqAbs(a, bb, 1e-5);
+        }
+    }
+
+    // 2. Compare Layer.forwardNoGradBatch vs loop
+    const s_batch = try layer.forwardNoGradBatch(alloc, streams, batch_seqs, seq_len);
+    defer alloc.free(s_batch);
+    for (0..batch_seqs) |b| {
+        const s_single = try layer.forwardNoGrad(alloc, streams[b * seq_elems ..][0..seq_elems], seq_len);
+        defer alloc.free(s_single);
+        for (s_single, s_batch[b * seq_elems ..][0..seq_elems]) |a, bb| {
+            try testing.expectApproxEqAbs(a, bb, 1e-5);
+        }
+    }
+
+    // 3. Compare lossAndBackwardBatch vs looping single-sequence lossAndBackward
+    var grads_loop = try layer.makeGrads(alloc);
+    defer grads_loop.deinit();
+    grads_loop.zero();
+    var mse_loop: f64 = 0.0;
+    for (0..batch_seqs) |b| {
+        const m = try layer.lossAndBackward(
+            alloc,
+            streams[b * seq_elems ..][0..seq_elems],
+            t_batch[b * seq_elems ..][0..seq_elems],
+            seq_len,
+            0.5,
+            &grads_loop,
+        );
+        mse_loop += @as(f64, m) * 0.5;
+    }
+
+    var grads_batched = try layer.makeGrads(alloc);
+    defer grads_batched.deinit();
+    grads_batched.zero();
+    const mse_batched = try layer.lossAndBackwardBatch(alloc, streams, t_batch, batch_seqs, seq_len, 1.0, &grads_batched);
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(mse_loop)), mse_batched, 1e-5);
+
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..lc.num_experts) |e| {
+        for (grads_loop.experts[e].w1.scale_mult, grads_batched.experts[e].w1.scale_mult) |a, bb| {
+            const d: f64 = @as(f64, a) - @as(f64, bb);
+            diff_sq += d * d;
+            ref_sq += @as(f64, a) * @as(f64, a);
+        }
+        for (grads_loop.experts[e].w2.scale_mult, grads_batched.experts[e].w2.scale_mult) |a, bb| {
+            const d: f64 = @as(f64, a) - @as(f64, bb);
+            diff_sq += d * d;
+            ref_sq += @as(f64, a) * @as(f64, a);
+        }
+    }
+    try testing.expect(@sqrt(diff_sq / @max(ref_sq, 1e-18)) <= 1e-5);
 }

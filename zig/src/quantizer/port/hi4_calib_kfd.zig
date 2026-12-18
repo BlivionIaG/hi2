@@ -142,18 +142,55 @@ const KernelSet = struct {
     gptq_update: KernelDesc,
 };
 
-const KfdCtx = struct {
-    aql: *kfd_aql.KfdAql,
-    device: HalDevice,
-    queue: QueueHandle,
-    signal: Signal,
-    kernels: KernelSet,
+const MAX_POOL_GPUS: usize = 8;
+const GFX1030_TARGET: u32 = 100300;
+
+const GpuSlot = struct {
+    gpu_idx: u32 = 0,
+    queue: QueueHandle = undefined,
+    signal: Signal = undefined,
+    kernels: KernelSet = undefined,
     buf_a: ?GpuBuf = null,
     buf_b: ?GpuBuf = null,
     buf_c: ?GpuBuf = null,
+    lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    active: bool = false,
+
+    fn acquireLock(self: *GpuSlot) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn tryLock(self: *GpuSlot) bool {
+        return self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) == null;
+    }
+
+    fn releaseLock(self: *GpuSlot) void {
+        self.lock.store(0, .release);
+    }
 };
 
-var g_ctx: ?*KfdCtx = null;
+const KfdPool = struct {
+    aql: *kfd_aql.KfdAql,
+    device: HalDevice,
+    num_gpus: usize,
+    slots: [MAX_POOL_GPUS]GpuSlot = @splat(.{}),
+    rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+var g_pool: ?*KfdPool = null;
+var g_init_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+
+fn lockInit() void {
+    while (g_init_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockInit() void {
+    g_init_lock.store(0, .release);
+}
 
 fn envSlice(name: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
@@ -171,6 +208,7 @@ fn loadModule(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: HalDevice,
+    dev_idx: u32,
 ) !ModuleHandle {
     const env_path = envSlice("HI2_HI4_KFD_HSACO") orelse envSlice("HIX2_HI4_KFD_HSACO");
     if (env_path) |path| {
@@ -182,9 +220,9 @@ fn loadModule(
                 .limited(64 * 1024 * 1024),
             );
             defer allocator.free(elf);
-            return try device.loadHsaco(0, elf);
+            return try device.loadHsaco(dev_idx, elf);
         }
-        return try device.loadHsacoFile(allocator, io, 0, path, HSACO_FILE);
+        return try device.loadHsacoFile(allocator, io, dev_idx, path, HSACO_FILE);
     }
 
     var path_buf: [512]u8 = undefined;
@@ -197,7 +235,7 @@ fn loadModule(
     };
     var last_err: ?anyerror = null;
     for (cwd_dirs) |dir| {
-        if (device.loadHsacoFile(allocator, io, 0, dir, HSACO_FILE)) |mod| {
+        if (device.loadHsacoFile(allocator, io, dev_idx, dir, HSACO_FILE)) |mod| {
             return mod;
         } else |err| {
             last_err = err;
@@ -215,7 +253,7 @@ fn loadModule(
         };
         for (rel_dirs) |rel| {
             const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ exe_dir, rel }) catch continue;
-            if (device.loadHsacoFile(allocator, io, 0, joined, HSACO_FILE)) |mod| {
+            if (device.loadHsacoFile(allocator, io, dev_idx, joined, HSACO_FILE)) |mod| {
                 return mod;
             } else |err| {
                 last_err = err;
@@ -225,84 +263,211 @@ fn loadModule(
     return last_err orelse error.GpuUnavailable;
 }
 
-fn initCtx() !*KfdCtx {
+fn readSysfsSmallZ(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    const linux = std.os.linux;
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const rrc = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(rrc) != .SUCCESS) return null;
+    return buf[0..@intCast(rrc)];
+}
+
+fn parsePropU32(text: []const u8, key: []const u8) ?u32 {
+    var it = std.mem.tokenizeAny(u8, text, "\n\r");
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, key)) continue;
+        const rest = trimmed[key.len..];
+        if (rest.len == 0 or (rest[0] != ' ' and rest[0] != '\t')) continue;
+        const val_str = std.mem.trim(u8, rest, " \t");
+        return std.fmt.parseInt(u32, val_str, 10) catch null;
+    }
+    return null;
+}
+
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+fn countMatchingGfx1030Nodes() usize {
+    var count: usize = 0;
+    var path_buf: [128]u8 = undefined;
+    var id_buf: [64]u8 = undefined;
+    var prop_buf: [4096]u8 = undefined;
+    for (0..32) |node| {
+        const gp = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/gpu_id", .{node}) catch continue;
+        const gid_raw = readSysfsSmallZ(gp.ptr, &id_buf) orelse continue;
+        const gid = std.fmt.parseInt(u32, std.mem.trim(u8, gid_raw, " \t\r\n"), 10) catch continue;
+        if (gid == 0) continue;
+
+        const pp = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/properties", .{node}) catch continue;
+        const props = readSysfsSmallZ(pp.ptr, &prop_buf) orelse continue;
+        const gfx = parsePropU32(props, "gfx_target_version") orelse continue;
+        if (gfx == GFX1030_TARGET) {
+            count += 1;
+            if (count == MAX_POOL_GPUS) break;
+        }
+    }
+    return count;
+}
+
+fn discoverGpuList(out: *[MAX_POOL_GPUS]u32) !usize {
+    if (envSlice("HI2_KFD_GPUS")) |csv| {
+        var count: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, csv, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t");
+            if (trimmed.len == 0) continue;
+            if (count >= MAX_POOL_GPUS) return error.InvalidGpu;
+            out[count] = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidGpu;
+            count += 1;
+        }
+        if (count == 0) return error.InvalidGpu;
+        return count;
+    }
+    const n = countMatchingGfx1030Nodes();
+    if (n == 0) return error.GpuUnavailable;
+    for (0..n) |i| out[i] = @intCast(i);
+    return n;
+}
+
+fn initPool() !*KfdPool {
     const allocator = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+    var gpu_buf: [MAX_POOL_GPUS]u32 = undefined;
+    const n_gpus = try discoverGpuList(&gpu_buf);
+    const gpu_slice = gpu_buf[0..n_gpus];
+
     const aql = try kfd_aql.KfdAql.createWithArch(allocator, "gfx1030");
     const device = aql.halHandle();
     errdefer device.deinit();
 
-    const gpu_list = [_]u32{0};
-    const topo: TopologyInfo = try device.initDevices(&gpu_list);
-    if (topo.num_gpus != 1) return error.InvalidGpu;
+    const topo: TopologyInfo = try device.initDevices(gpu_slice);
+    if (topo.num_gpus != n_gpus) return error.InvalidGpu;
 
-    const queue = try device.createQueue(0, @as(QueuePriority, .high));
-    errdefer device.destroyQueue(queue);
-    const signal = try device.allocSignal(0);
-    errdefer device.freeSignal(0, signal);
-
-    const module = try loadModule(allocator, io, device);
-    const kernels = KernelSet{
-        .rotate_hessian = try checkKernel(try device.getKernel(module, KERNEL_ROTATE_HESSIAN)),
-        .transpose_f64 = try checkKernel(try device.getKernel(module, KERNEL_TRANSPOSE_F64)),
-        .rotate_weights = try checkKernel(try device.getKernel(module, KERNEL_ROTATE_WEIGHTS)),
-        .gemm_f32 = try checkKernel(try device.getKernel(module, KERNEL_GEMM_F32)),
-        .group_search = try checkKernel(try device.getKernel(module, KERNEL_GROUP_SEARCH)),
-        .gptq_update = try checkKernel(try device.getKernel(module, KERNEL_GPTQ_UPDATE)),
-    };
-
-    const ctx = try allocator.create(KfdCtx);
-    ctx.* = .{
+    const pool = try allocator.create(KfdPool);
+    errdefer allocator.destroy(pool);
+    pool.* = .{
         .aql = aql,
         .device = device,
-        .queue = queue,
-        .signal = signal,
-        .kernels = kernels,
+        .num_gpus = n_gpus,
     };
-    return ctx;
+    errdefer {
+        for (0..n_gpus) |si| {
+            const slot = &pool.slots[si];
+            if (!slot.active) continue;
+            if (slot.buf_a) |b| pool.device.freeMem(b);
+            if (slot.buf_b) |b| pool.device.freeMem(b);
+            if (slot.buf_c) |b| pool.device.freeMem(b);
+            pool.device.freeSignal(slot.gpu_idx, slot.signal);
+            pool.device.destroyQueue(slot.queue);
+            slot.active = false;
+        }
+    }
+
+    for (0..n_gpus) |si| {
+        const dev_idx: u32 = @intCast(si);
+        const queue = try device.createQueue(dev_idx, @as(QueuePriority, .high));
+        errdefer device.destroyQueue(queue);
+        const signal = try device.allocSignal(dev_idx);
+        errdefer device.freeSignal(dev_idx, signal);
+
+        const module = try loadModule(allocator, io, device, dev_idx);
+        const kernels = KernelSet{
+            .rotate_hessian = try checkKernel(try device.getKernel(module, KERNEL_ROTATE_HESSIAN)),
+            .transpose_f64 = try checkKernel(try device.getKernel(module, KERNEL_TRANSPOSE_F64)),
+            .rotate_weights = try checkKernel(try device.getKernel(module, KERNEL_ROTATE_WEIGHTS)),
+            .gemm_f32 = try checkKernel(try device.getKernel(module, KERNEL_GEMM_F32)),
+            .group_search = try checkKernel(try device.getKernel(module, KERNEL_GROUP_SEARCH)),
+            .gptq_update = try checkKernel(try device.getKernel(module, KERNEL_GPTQ_UPDATE)),
+        };
+
+        pool.slots[si] = .{
+            .gpu_idx = dev_idx,
+            .queue = queue,
+            .signal = signal,
+            .kernels = kernels,
+            .active = true,
+        };
+    }
+
+    return pool;
 }
 
 pub fn acquire(mode: AcquireMode) !?*anyopaque {
-    if (g_ctx) |ctx| return @ptrCast(ctx);
-    const ctx = initCtx() catch |err| {
+    if (@atomicLoad(?*KfdPool, &g_pool, .acquire)) |pool| return @ptrCast(pool);
+    lockInit();
+    defer unlockInit();
+    if (@atomicLoad(?*KfdPool, &g_pool, .acquire)) |pool| return @ptrCast(pool);
+    const pool = initPool() catch |err| {
         if (mode == .required) return err;
         return null;
     };
-    g_ctx = ctx;
-    return @ptrCast(ctx);
+    @atomicStore(?*KfdPool, &g_pool, pool, .release);
+    return @ptrCast(pool);
 }
 
-fn ctxFromHandle(handle: *anyopaque) *KfdCtx {
+fn poolFromHandle(handle: *anyopaque) *KfdPool {
     return @ptrCast(@alignCast(handle));
 }
 
+pub fn activeGpuCount() usize {
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return 0;
+    return pool.num_gpus;
+}
+
+fn acquireSlot(pool: *KfdPool) *GpuSlot {
+    const n = pool.num_gpus;
+    const start = pool.rr_cursor.fetchAdd(1, .monotonic) % n;
+    for (0..n) |off| {
+        const idx = (start + off) % n;
+        if (pool.slots[idx].tryLock()) return &pool.slots[idx];
+    }
+    const slot = &pool.slots[start];
+    slot.acquireLock();
+    return slot;
+}
+
 fn dispatch(
-    ctx: *KfdCtx,
+    pool: *KfdPool,
+    slot: *GpuSlot,
     kernel: KernelDesc,
     grid: [3]u32,
     block: [3]u32,
     args: anytype,
 ) !void {
-    try ctx.device.submitKernel(
-        ctx.queue,
+    try pool.device.submitKernel(
+        slot.queue,
         kernel,
         grid,
         block,
         0,
         std.mem.asBytes(&args),
-        &ctx.signal,
+        &slot.signal,
     );
-    try ctx.device.waitSignal(ctx.queue, &ctx.signal, DISPATCH_TIMEOUT_NS);
+    try pool.device.waitSignal(slot.queue, &slot.signal, DISPATCH_TIMEOUT_NS);
 }
 
-fn ensureBuf(ctx: *KfdCtx, slot: *?GpuBuf, bytes: usize) !GpuBuf {
-    if (slot.*) |buf| {
-        if (buf.size >= bytes) return buf;
-        ctx.device.freeMem(buf);
-        slot.* = null;
+fn ensureBuf(pool: *KfdPool, slot: *GpuSlot, buf_slot: *?GpuBuf, bytes: usize, kind: MemKind) !GpuBuf {
+    if (buf_slot.*) |buf| {
+        if (buf.size >= bytes and (buf.kind == kind or (kind == .host_vram_bar and buf.kind == .host_pinned))) {
+            return buf;
+        }
+        pool.device.freeMem(buf);
+        buf_slot.* = null;
     }
-    const buf = try ctx.device.allocMem(0, @max(bytes, 4096), @as(MemKind, .host_pinned));
-    slot.* = buf;
+    const alloc_bytes = @max(bytes, 4096);
+    const buf = if (kind == .host_vram_bar)
+        pool.device.allocMem(slot.gpu_idx, alloc_bytes, kind) catch
+            try pool.device.allocMem(slot.gpu_idx, alloc_bytes, @as(MemKind, .host_pinned))
+    else
+        try pool.device.allocMem(slot.gpu_idx, alloc_bytes, kind);
+    buf_slot.* = buf;
     return buf;
 }
 
@@ -322,6 +487,92 @@ fn bytesOfF64(ptr: [*]f64, len: usize) []u8 {
     return std.mem.sliceAsBytes(ptr[0..len]);
 }
 
+pub const ResidentWeight = struct {
+    slot_idx: usize,
+    buf: GpuBuf,
+    rows: usize,
+    cols: usize,
+};
+
+pub fn uploadWeight(
+    w: []const f32,
+    rows: usize,
+    cols: usize,
+    gpu_hint: usize,
+) !?ResidentWeight {
+    if (rows == 0 or cols == 0) return null;
+    const elems = std.math.mul(usize, rows, cols) catch return error.InvalidShape;
+    if (w.len < elems) return error.InvalidShape;
+    const raw = (acquire(.auto) catch return null) orelse return null;
+    const pool = poolFromHandle(raw);
+    if (pool.num_gpus == 0) return null;
+    const slot_idx = gpu_hint % pool.num_gpus;
+    const slot = &pool.slots[slot_idx];
+    if (!slot.active) return null;
+    slot.acquireLock();
+    defer slot.releaseLock();
+
+    const bytes = std.math.mul(usize, elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const alloc_bytes = @max(bytes, 4096);
+    const buf = pool.device.allocMem(slot.gpu_idx, alloc_bytes, @as(MemKind, .host_vram_bar)) catch return null;
+    pool.device.copyH2D(buf, 0, bytesOfConstF32(w.ptr, elems)) catch {
+        pool.device.freeMem(buf);
+        return null;
+    };
+    return ResidentWeight{
+        .slot_idx = slot_idx,
+        .buf = buf,
+        .rows = rows,
+        .cols = cols,
+    };
+}
+
+pub fn freeWeight(rw: ResidentWeight) void {
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return;
+    if (rw.slot_idx >= pool.num_gpus) return;
+    const slot = &pool.slots[rw.slot_idx];
+    if (!slot.active) return;
+    slot.acquireLock();
+    defer slot.releaseLock();
+    pool.device.freeMem(rw.buf);
+}
+
+fn gemmF32SlotWithVAs(
+    pool: *KfdPool,
+    slot: *GpuSlot,
+    a_va: u64,
+    b_va: u64,
+    bc: GpuBuf,
+    c: []f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    ec: usize,
+    accumulate: bool,
+    transpose_left: bool,
+    transpose_right: bool,
+) !void {
+    if (accumulate) {
+        try pool.device.copyH2D(bc, 0, bytesOfF32(c.ptr, ec));
+    }
+    const flags: u32 = (if (accumulate) @as(u32, 1) else 0) |
+        (if (transpose_left) @as(u32, 2) else 0) |
+        (if (transpose_right) @as(u32, 4) else 0);
+    const args = GemmF32Args{
+        .a_va = a_va,
+        .b_va = b_va,
+        .c_va = bc.va,
+        .m = @intCast(m),
+        .n = @intCast(n),
+        .k = @intCast(k),
+        .flags = flags,
+    };
+    const grid_x = (@as(u32, @intCast(n)) + 63) / 64;
+    const grid_y = (@as(u32, @intCast(m)) + 63) / 64;
+    try dispatch(pool, slot, slot.kernels.gemm_f32, .{ grid_x, grid_y, 1 }, .{ 256, 1, 1 }, args);
+    try pool.device.copyD2H(bytesOfF32(c.ptr, ec), bc, 0);
+}
+
 pub fn gemmF32(
     handle: *anyopaque,
     a: []const f32,
@@ -332,35 +583,54 @@ pub fn gemmF32(
     k: usize,
     accumulate: bool,
     transpose_left: bool,
+    transpose_right: bool,
 ) !void {
-    const ctx = ctxFromHandle(handle);
+    const pool = poolFromHandle(handle);
     if (m == 0 or n == 0 or k == 0) return error.InvalidShape;
     const ea = std.math.mul(usize, m, k) catch return error.InvalidShape;
     const eb = std.math.mul(usize, k, n) catch return error.InvalidShape;
     const ec = std.math.mul(usize, m, n) catch return error.InvalidShape;
-    const ba = try ensureBuf(ctx, &ctx.buf_a, ea * @sizeOf(f32));
-    const bb = try ensureBuf(ctx, &ctx.buf_b, eb * @sizeOf(f32));
-    const bc = try ensureBuf(ctx, &ctx.buf_c, ec * @sizeOf(f32));
-    try ctx.device.copyH2D(ba, 0, bytesOfConstF32(a.ptr, ea));
-    try ctx.device.copyH2D(bb, 0, bytesOfConstF32(b.ptr, eb));
-    if (accumulate) {
-        try ctx.device.copyH2D(bc, 0, bytesOfF32(c.ptr, ec));
-    }
-    const flags: u32 = (if (accumulate) @as(u32, 1) else 0) |
-        (if (transpose_left) @as(u32, 2) else 0);
-    const args = GemmF32Args{
-        .a_va = ba.va,
-        .b_va = bb.va,
-        .c_va = bc.va,
-        .m = @intCast(m),
-        .n = @intCast(n),
-        .k = @intCast(k),
-        .flags = flags,
-    };
-    const grid_x = (@as(u32, @intCast(n)) + 31) / 32;
-    const grid_y = (@as(u32, @intCast(m)) + 31) / 32;
-    try dispatch(ctx, ctx.kernels.gemm_f32, .{ grid_x, grid_y, 1 }, .{ 256, 1, 1 }, args);
-    try ctx.device.copyD2H(bytesOfF32(c.ptr, ec), bc, 0);
+
+    const slot = acquireSlot(pool);
+    defer slot.releaseLock();
+
+    const ba = try ensureBuf(pool, slot, &slot.buf_a, ea * @sizeOf(f32), .host_vram_bar);
+    const bb = try ensureBuf(pool, slot, &slot.buf_b, eb * @sizeOf(f32), .host_vram_bar);
+    const bc = try ensureBuf(pool, slot, &slot.buf_c, ec * @sizeOf(f32), .host_pinned);
+    try pool.device.copyH2D(ba, 0, bytesOfConstF32(a.ptr, ea));
+    try pool.device.copyH2D(bb, 0, bytesOfConstF32(b.ptr, eb));
+    try gemmF32SlotWithVAs(pool, slot, ba.va, bb.va, bc, c, m, n, k, ec, accumulate, transpose_left, transpose_right);
+}
+
+pub fn gemmF32ResidentB(
+    a: []const f32,
+    b_res: ResidentWeight,
+    c: []f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    accumulate: bool,
+    transpose_left: bool,
+    transpose_right: bool,
+) !void {
+    if (m == 0 or n == 0 or k == 0) return error.InvalidShape;
+    const ea = std.math.mul(usize, m, k) catch return error.InvalidShape;
+    const eb = std.math.mul(usize, k, n) catch return error.InvalidShape;
+    const ec = std.math.mul(usize, m, n) catch return error.InvalidShape;
+    const b_elems = std.math.mul(usize, b_res.rows, b_res.cols) catch return error.InvalidShape;
+    if (b_elems != eb or a.len < ea or c.len < ec) return error.InvalidShape;
+
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return error.GpuUnavailable;
+    if (b_res.slot_idx >= pool.num_gpus) return error.InvalidGpu;
+    const slot = &pool.slots[b_res.slot_idx];
+    if (!slot.active) return error.GpuUnavailable;
+    slot.acquireLock();
+    defer slot.releaseLock();
+
+    const ba = try ensureBuf(pool, slot, &slot.buf_a, ea * @sizeOf(f32), .host_vram_bar);
+    const bc = try ensureBuf(pool, slot, &slot.buf_c, ec * @sizeOf(f32), .host_pinned);
+    try pool.device.copyH2D(ba, 0, bytesOfConstF32(a.ptr, ea));
+    try gemmF32SlotWithVAs(pool, slot, ba.va, b_res.buf.va, bc, c, m, n, k, ec, accumulate, transpose_left, transpose_right);
 }
 
 pub fn rotateHessianF64(
@@ -371,13 +641,18 @@ pub fn rotateHessianF64(
     col_off: u32,
     out: []f64,
 ) !void {
-    const ctx = ctxFromHandle(handle);
+    const pool = poolFromHandle(handle);
     if (cols == 0 or cols % 128 != 0) return error.InvalidShape;
     const elems = std.math.mul(usize, cols, cols) catch return error.InvalidShape;
     const bytes = elems * @sizeOf(f64);
-    const ba = try ensureBuf(ctx, &ctx.buf_a, bytes);
-    const bb = try ensureBuf(ctx, &ctx.buf_b, bytes);
-    try ctx.device.copyH2D(ba, 0, bytesOfConstF64(in.ptr, elems));
+    const slot = &pool.slots[0];
+    slot.acquireLock();
+    defer slot.releaseLock();
+
+    const ba = try ensureBuf(pool, slot, &slot.buf_a, bytes, .host_vram_bar);
+    const bb = try ensureBuf(pool, slot, &slot.buf_b, bytes, .host_vram_bar);
+    const bc = try ensureBuf(pool, slot, &slot.buf_c, bytes, .host_pinned);
+    try pool.device.copyH2D(ba, 0, bytesOfConstF64(in.ptr, elems));
 
     const rot_args = RotateHessianArgs{
         .in_va = 0,
@@ -400,18 +675,18 @@ pub fn rotateHessianF64(
     var ra = rot_args;
     ra.in_va = ba.va;
     ra.out_va = bb.va;
-    try dispatch(ctx, ctx.kernels.rotate_hessian, rot_grid, .{ 128, 1, 1 }, ra);
+    try dispatch(pool, slot, slot.kernels.rotate_hessian, rot_grid, .{ 128, 1, 1 }, ra);
     var ta = trans_args;
     ta.src_va = bb.va;
     ta.dst_va = ba.va;
-    try dispatch(ctx, ctx.kernels.transpose_f64, trans_grid, .{ 256, 1, 1 }, ta);
+    try dispatch(pool, slot, slot.kernels.transpose_f64, trans_grid, .{ 256, 1, 1 }, ta);
     ra.in_va = ba.va;
     ra.out_va = bb.va;
-    try dispatch(ctx, ctx.kernels.rotate_hessian, rot_grid, .{ 128, 1, 1 }, ra);
+    try dispatch(pool, slot, slot.kernels.rotate_hessian, rot_grid, .{ 128, 1, 1 }, ra);
     ta.src_va = bb.va;
-    ta.dst_va = ba.va;
-    try dispatch(ctx, ctx.kernels.transpose_f64, trans_grid, .{ 256, 1, 1 }, ta);
-    try ctx.device.copyD2H(bytesOfF64(out.ptr, elems), ba, 0);
+    ta.dst_va = bc.va;
+    try dispatch(pool, slot, slot.kernels.transpose_f64, trans_grid, .{ 256, 1, 1 }, ta);
+    try pool.device.copyD2H(bytesOfF64(out.ptr, elems), bc, 0);
 
     // Match the reference symmetric average 0.5 * (M + M^T).
     for (0..cols) |i| {
@@ -435,14 +710,18 @@ pub fn rotateWeightsF32(
     seed: u32,
     col_off: u32,
 ) !void {
-    const ctx = ctxFromHandle(handle);
+    const pool = poolFromHandle(handle);
     if (rows == 0 or cols == 0 or cols % 128 != 0) return error.InvalidShape;
     const elems = std.math.mul(usize, rows, cols) catch return error.InvalidShape;
-    const bsrc = try ensureBuf(ctx, &ctx.buf_a, elems * @sizeOf(f32));
-    const bscale = try ensureBuf(ctx, &ctx.buf_b, rows * @sizeOf(f32));
-    const bdst = try ensureBuf(ctx, &ctx.buf_c, elems * @sizeOf(f32));
-    try ctx.device.copyH2D(bsrc, 0, bytesOfConstF32(src.ptr, elems));
-    try ctx.device.copyH2D(bscale, 0, bytesOfConstF32(row_scale.ptr, rows));
+    const slot = &pool.slots[0];
+    slot.acquireLock();
+    defer slot.releaseLock();
+
+    const bsrc = try ensureBuf(pool, slot, &slot.buf_a, elems * @sizeOf(f32), .host_vram_bar);
+    const bscale = try ensureBuf(pool, slot, &slot.buf_b, rows * @sizeOf(f32), .host_vram_bar);
+    const bdst = try ensureBuf(pool, slot, &slot.buf_c, elems * @sizeOf(f32), .host_pinned);
+    try pool.device.copyH2D(bsrc, 0, bytesOfConstF32(src.ptr, elems));
+    try pool.device.copyH2D(bscale, 0, bytesOfConstF32(row_scale.ptr, rows));
     const args = RotateWeightsArgs{
         .src_va = bsrc.va,
         .row_scale_va = bscale.va,
@@ -453,12 +732,13 @@ pub fn rotateWeightsF32(
         .col_off = col_off,
     };
     const grid_x: u32 = @intCast((cols / 128) * rows);
-    try dispatch(ctx, ctx.kernels.rotate_weights, .{ grid_x, 1, 1 }, .{ 128, 1, 1 }, args);
-    try ctx.device.copyD2H(bytesOfF32(dst.ptr, elems), bdst, 0);
+    try dispatch(pool, slot, slot.kernels.rotate_weights, .{ grid_x, 1, 1 }, .{ 128, 1, 1 }, args);
+    try pool.device.copyD2H(bytesOfF32(dst.ptr, elems), bdst, 0);
 }
 
 const GptqCtx = struct {
-    ctx: *KfdCtx,
+    pool: *KfdPool,
+    slot: *GpuSlot,
     rows: usize,
     cols: usize,
     group: usize,
@@ -472,12 +752,12 @@ const GptqCtx = struct {
 };
 
 fn freeGptqCtx(g: *GptqCtx) void {
-    if (g.work) |b| g.ctx.device.freeMem(b);
-    if (g.hgg) |b| g.ctx.device.freeMem(b);
-    if (g.q_buf) |b| g.ctx.device.freeMem(b);
-    if (g.e_buf) |b| g.ctx.device.freeMem(b);
-    if (g.scale_buf) |b| g.ctx.device.freeMem(b);
-    if (g.p_buf) |b| g.ctx.device.freeMem(b);
+    if (g.work) |b| g.pool.device.freeMem(b);
+    if (g.hgg) |b| g.pool.device.freeMem(b);
+    if (g.q_buf) |b| g.pool.device.freeMem(b);
+    if (g.e_buf) |b| g.pool.device.freeMem(b);
+    if (g.scale_buf) |b| g.pool.device.freeMem(b);
+    if (g.p_buf) |b| g.pool.device.freeMem(b);
     std.heap.page_allocator.destroy(g);
 }
 
@@ -488,13 +768,15 @@ pub fn gptqCreate(
     work: []const f32,
     hgg: []const f32,
 ) !*anyopaque {
-    const ctx = g_ctx orelse return error.GpuUnavailable;
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return error.GpuUnavailable;
+    const slot = &pool.slots[0];
     if (rows == 0 or cols == 0 or group == 0 or group > 32 or cols % group != 0)
         return error.InvalidShape;
     const allocator = std.heap.page_allocator;
     const g = try allocator.create(GptqCtx);
     g.* = .{
-        .ctx = ctx,
+        .pool = pool,
+        .slot = slot,
         .rows = rows,
         .cols = cols,
         .group = group,
@@ -507,14 +789,17 @@ pub fn gptqCreate(
     const hgg_elems = std.math.mul(usize, std.math.mul(usize, ng, group) catch return error.InvalidShape, group) catch return error.InvalidShape;
     if (work.len < work_elems or hgg.len < hgg_elems) return error.InvalidShape;
 
-    g.work = try ctx.device.allocMem(0, work_elems * @sizeOf(f32), @as(MemKind, .host_pinned));
-    try ctx.device.copyH2D(g.work.?, 0, bytesOfConstF32(work.ptr, work_elems));
-    g.hgg = try ctx.device.allocMem(0, hgg_elems * @sizeOf(f32), @as(MemKind, .host_pinned));
-    try ctx.device.copyH2D(g.hgg.?, 0, bytesOfConstF32(hgg.ptr, hgg_elems));
+    slot.acquireLock();
+    defer slot.releaseLock();
+
+    g.work = try pool.device.allocMem(slot.gpu_idx, work_elems * @sizeOf(f32), @as(MemKind, .host_pinned));
+    try pool.device.copyH2D(g.work.?, 0, bytesOfConstF32(work.ptr, work_elems));
+    g.hgg = try pool.device.allocMem(slot.gpu_idx, hgg_elems * @sizeOf(f32), @as(MemKind, .host_pinned));
+    try pool.device.copyH2D(g.hgg.?, 0, bytesOfConstF32(hgg.ptr, hgg_elems));
     const q_bytes = rows * group;
-    g.q_buf = try ctx.device.allocMem(0, q_bytes, @as(MemKind, .host_pinned));
-    g.e_buf = try ctx.device.allocMem(0, q_bytes * @sizeOf(f32), @as(MemKind, .host_pinned));
-    g.scale_buf = try ctx.device.allocMem(0, rows * @sizeOf(f32), @as(MemKind, .host_pinned));
+    g.q_buf = try pool.device.allocMem(slot.gpu_idx, q_bytes, @as(MemKind, .host_pinned));
+    g.e_buf = try pool.device.allocMem(slot.gpu_idx, q_bytes * @sizeOf(f32), @as(MemKind, .host_pinned));
+    g.scale_buf = try pool.device.allocMem(slot.gpu_idx, rows * @sizeOf(f32), @as(MemKind, .host_pinned));
     return @ptrCast(g);
 }
 
@@ -560,9 +845,11 @@ pub fn gptqSearch(
         .has_h = 1,
     };
     const blocks: u32 = @intCast((g.rows + 7) / 8);
-    try dispatch(g.ctx, g.ctx.kernels.group_search, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, args);
-    try g.ctx.device.copyD2H(std.mem.sliceAsBytes(out_q), g.q_buf.?, 0);
-    try g.ctx.device.copyD2H(std.mem.sliceAsBytes(out_scale), g.scale_buf.?, 0);
+    g.slot.acquireLock();
+    defer g.slot.releaseLock();
+    try dispatch(g.pool, g.slot, g.slot.kernels.group_search, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, args);
+    try g.pool.device.copyD2H(std.mem.sliceAsBytes(out_q), g.q_buf.?, 0);
+    try g.pool.device.copyD2H(std.mem.sliceAsBytes(out_scale), g.scale_buf.?, 0);
 }
 
 pub fn gptqUpdate(
@@ -576,8 +863,10 @@ pub fn gptqUpdate(
     if (width == 0) return;
     const elems = std.math.mul(usize, width, g.group) catch return error.InvalidShape;
     if (p_cols.len < elems) return error.InvalidShape;
-    const bp = try ensureBuf(g.ctx, &g.p_buf, elems * @sizeOf(f32));
-    try g.ctx.device.copyH2D(bp, 0, bytesOfConstF32(p_cols.ptr, elems));
+    g.slot.acquireLock();
+    defer g.slot.releaseLock();
+    const bp = try ensureBuf(g.pool, g.slot, &g.p_buf, elems * @sizeOf(f32), .host_pinned);
+    try g.pool.device.copyH2D(bp, 0, bytesOfConstF32(p_cols.ptr, elems));
     const args = GptqUpdateArgs{
         .work_va = g.work.?.va,
         .e_va = g.e_buf.?.va,
@@ -593,8 +882,9 @@ pub fn gptqUpdate(
     const tiles_x: u32 = @intCast((width + 15) / 16);
     const tiles_y: u32 = @intCast((g.rows + 15) / 16);
     try dispatch(
-        g.ctx,
-        g.ctx.kernels.gptq_update,
+        g.pool,
+        g.slot,
+        g.slot.kernels.gptq_update,
         .{ tiles_x * tiles_y, 1, 1 },
         .{ 256, 1, 1 },
         args,
@@ -602,21 +892,33 @@ pub fn gptqUpdate(
 }
 
 pub fn deinit() void {
-    if (g_ctx) |ctx| {
-        if (ctx.buf_a) |b| ctx.device.freeMem(b);
-        if (ctx.buf_b) |b| ctx.device.freeMem(b);
-        if (ctx.buf_c) |b| ctx.device.freeMem(b);
-        ctx.device.freeSignal(0, ctx.signal);
-        ctx.device.destroyQueue(ctx.queue);
-        ctx.device.deinit();
-        g_ctx = null;
+    lockInit();
+    defer unlockInit();
+    if (@atomicLoad(?*KfdPool, &g_pool, .acquire)) |pool| {
+        for (0..pool.num_gpus) |si| {
+            const slot = &pool.slots[si];
+            if (!slot.active) continue;
+            if (slot.buf_a) |b| pool.device.freeMem(b);
+            if (slot.buf_b) |b| pool.device.freeMem(b);
+            if (slot.buf_c) |b| pool.device.freeMem(b);
+            pool.device.freeSignal(slot.gpu_idx, slot.signal);
+            pool.device.destroyQueue(slot.queue);
+            slot.active = false;
+        }
+        pool.device.deinit();
+        std.heap.page_allocator.destroy(pool);
+        @atomicStore(?*KfdPool, &g_pool, null, .release);
     }
 }
 
 test "kfd backend compiles and exposes calibration surface" {
     if (builtin.os.tag != .linux) return;
     _ = &acquire;
+    _ = &activeGpuCount;
     _ = &gemmF32;
+    _ = &uploadWeight;
+    _ = &freeWeight;
+    _ = &gemmF32ResidentB;
     _ = &rotateHessianF64;
     _ = &rotateWeightsF32;
     _ = &gptqCreate;
@@ -624,4 +926,51 @@ test "kfd backend compiles and exposes calibration surface" {
     _ = &gptqSearch;
     _ = &gptqUpdate;
     _ = &deinit;
+}
+
+test "kfd resident weight forward and backward GEMM parity" {
+    if (builtin.os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    const rows: usize = 71;
+    const cols: usize = 67;
+    const m: usize = 19;
+
+    const w = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(w);
+    for (w, 0..) |*v, i| v.* = 0.04 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.19);
+
+    const rw = (try uploadWeight(w, rows, cols, 0)) orelse return;
+    defer freeWeight(rw);
+
+    // Forward: C[m, rows] = X[m, cols] * W[rows, cols]^T (transpose_right = true)
+    const x = try alloc.alloc(f32, m * cols);
+    defer alloc.free(x);
+    for (x, 0..) |*v, i| v.* = 0.05 * @cos(@as(f32, @floatFromInt(i + 2)) * 0.11);
+    const y_gpu = try alloc.alloc(f32, m * rows);
+    defer alloc.free(y_gpu);
+    @memset(y_gpu, 0.0);
+    try gemmF32ResidentB(x, rw, y_gpu, m, rows, cols, false, false, true);
+    for (0..m) |ri| {
+        for (0..rows) |ci| {
+            var acc: f64 = 0.0;
+            for (0..cols) |kk| acc += @as(f64, x[ri * cols + kk]) * @as(f64, w[ci * cols + kk]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), y_gpu[ri * rows + ci], 1e-4);
+        }
+    }
+
+    // Backward grad_x: dX[m, cols] = G[m, rows] * W[rows, cols] (transpose_right = false)
+    const g = try alloc.alloc(f32, m * rows);
+    defer alloc.free(g);
+    for (g, 0..) |*v, i| v.* = 0.03 * @sin(@as(f32, @floatFromInt(i + 7)) * 0.23);
+    const gx_gpu = try alloc.alloc(f32, m * cols);
+    defer alloc.free(gx_gpu);
+    @memset(gx_gpu, 0.0);
+    try gemmF32ResidentB(g, rw, gx_gpu, m, cols, rows, false, false, false);
+    for (0..m) |ri| {
+        for (0..cols) |ci| {
+            var acc: f64 = 0.0;
+            for (0..rows) |kk| acc += @as(f64, g[ri * rows + kk]) * @as(f64, w[kk * cols + ci]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), gx_gpu[ri * cols + ci], 1e-4);
+        }
+    }
 }
