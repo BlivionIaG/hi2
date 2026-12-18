@@ -114,7 +114,7 @@ static __device__ __attribute__((always_inline)) __hip_dim3 __hip_block_idx(void
 }
 #define threadIdx (__hip_thread_idx())
 #define blockIdx (__hip_block_idx())
-#define __syncthreads() __builtin_amdgcn_s_barrier()
+#define __syncthreads() asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
 EOF
 
 mkdir -p "${OUT_DIR}"

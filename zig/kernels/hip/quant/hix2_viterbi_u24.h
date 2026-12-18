@@ -56,16 +56,19 @@ static_assert(kHix2ViterbiMinWavesPerSimd <= static_cast<uint32_t>(kTargetArch.m
 
 // Static LDS footprint of one workgroup (bytes). Must fit the target budget.
 static constexpr uint32_t kHix2ViterbiLdsBytes =
-    kHix2ViterbiTileElems * 4u +              // s_y
-    kHix2ViterbiCand * 8u +                   // s_key
-    kHix2ViterbiCand * 4u +                   // s_meta
-    kHix2ViterbiSteps * kHix2ViterbiBeam +    // s_prev (u8)
-    kHix2ViterbiSteps * kHix2ViterbiBeam * 2u + // s_br (u16)
-    kHix2ViterbiSteps * 2u +                  // s_win (u16)
-    kHix2ViterbiSteps * 4u +                  // s_fw (u32)
-    4u;                                       // s_s0
+    kHix2ViterbiTileElems * 4u +                    // s_y
+    256u * 4u +                                     // s_e0
+    kHix2ViterbiCand * 4u +                         // s_c
+    kHix2ViterbiCand * 4u +                         // s_sm
+    kHix2ViterbiSteps * kHix2ViterbiBeam * 3u +     // s_prev (u8) + s_br (u16) for KS >= 10
+    16u * 4u +                                      // s_edge
+    kHix2ViterbiSteps * 2u +                        // s_win (u16)
+    kHix2ViterbiSteps * 4u +                        // s_fw (u32)
+    4u;                                             // s_s0
 static_assert(kHix2ViterbiLdsBytes <= static_cast<uint32_t>(kTargetArch.lds_per_cu_bytes),
               "HIX2 Viterbi LDS exceeds target budget");
+static_assert(kHix2ViterbiLdsBytes <= 32768u,
+              "HIX2 Viterbi LDS must allow 2 workgroups per CU (8 waves/SIMD)");
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #define HIX2_VITERBI_GPTR(T) T __attribute__((address_space(1))) *
@@ -280,62 +283,238 @@ __device__ __forceinline__ float kir_viterbi_u24_eval_cost(
         win, k0, k1, y0, y1, y2, y3, q0, q1, q2, q3, fw);
 }
 
-__device__ __forceinline__ void kir_viterbi_u24_bitonic(
-    uint64_t* key,
-    uint32_t* meta,
+// Lower bound used to skip branches: lane 0's error depends only on the low
+// byte of the window (the low byte of win * k0 and win * k1 depends only on
+// the low byte of win). Same arithmetic as lane 0 of eval_step; E0_GUARD
+// absorbs any last-bit difference. Since every lane error is >= 0 and float
+// addition is monotone, pc + s_e0[win & 255] <= pc + eval_step(win), so a
+// branch with pc + s_e0 >= c1 cannot change the thread's top two.
+static constexpr float kHix2ViterbiE0Guard = 1.0f - 1.0f / 4096.0f;
+
+template <uint32_t FAM, uint32_t FB, uint32_t DELTA>
+__device__ __forceinline__ float kir_viterbi_u24_lane0_err(
+    uint32_t x,
+    uint32_t k0,
+    uint32_t k1,
+    float y0) {
+    const uint32_t x0 = x & 0xFFu;
+    const uint32_t a = x0 * k0;
+    uint32_t b = 0u;
+    if constexpr (FAM == 1u) {
+        b = x0 * k1;
+    }
+    const int32_t base0 = kir_viterbi_u24_base<FAM, 0u>(a, b);
+    uint32_t fw = 0u;
+    int32_t q0 = 0;
+    return kir_viterbi_u24_lane<FB, DELTA, 0u, false>(base0, y0, fw, q0);
+}
+
+// Sort element: c = cost bits, sm = (is_c1 << 31) | (state << MW) | meta.
+// state needs 24 - KS bits and meta 7 + KS bits, so (state, meta) fits 31
+// bits and bit 31 preserves c0 vs c1 provenance for exact tie parity with
+// hi2_v62. Invalid candidates (state 0xFFFFFFFF, cost +inf) store STATE_MASK;
+// they still order after every finite-cost entry, keep cost +inf through
+// dedup, and are skipped by the next step (cost >= 1e29).
+template <uint32_t STATE_MASK, uint32_t MW, uint32_t IS_C1>
+__device__ __forceinline__ uint32_t kir_viterbi_u24_sm_make(uint32_t state, uint32_t meta) {
+    return (IS_C1 << 31u) | ((state & STATE_MASK) << MW) | meta;
+}
+
+template <uint32_t STATE_MASK, uint32_t MW>
+__device__ __forceinline__ uint32_t kir_viterbi_u24_sm_state(uint32_t sm) {
+    return (sm >> MW) & STATE_MASK;
+}
+
+template <uint32_t META_MASK>
+__device__ __forceinline__ uint32_t kir_viterbi_u24_sm_meta(uint32_t sm) {
+    return sm & META_MASK;
+}
+
+// Same predicate as hi2_v62.zig selectTopUnique / sortTopFull:
+// state pass orders by (state, cost, is_c1, prev, hsel) to keep the earliest
+// cands[0..511] entry on equal (state, cost); cost pass orders by (cost, state).
+template <bool BY_COST, uint32_t STATE_MASK, uint32_t MW, uint32_t KS>
+__device__ __forceinline__ bool kir_viterbi_u24_el_is_gt(
+    uint32_t oc,
+    uint32_t osm,
+    uint32_t tc,
+    uint32_t tsm) {
+    if constexpr (BY_COST) {
+        const float fc = __builtin_bit_cast(float, oc);
+        const float ft = __builtin_bit_cast(float, tc);
+        if (fc != ft) return fc > ft;
+        return kir_viterbi_u24_sm_state<STATE_MASK, MW>(osm) >
+            kir_viterbi_u24_sm_state<STATE_MASK, MW>(tsm);
+    } else {
+        const uint32_t so = kir_viterbi_u24_sm_state<STATE_MASK, MW>(osm);
+        const uint32_t st = kir_viterbi_u24_sm_state<STATE_MASK, MW>(tsm);
+        if (so != st) return so > st;
+        if (oc != tc) return oc > tc;
+        const uint32_t c1o = osm >> 31u;
+        const uint32_t c1t = tsm >> 31u;
+        if (c1o != c1t) return c1o > c1t;
+        const uint32_t po = osm & 0x7Fu;
+        const uint32_t pt = tsm & 0x7Fu;
+        if (po != pt) return po > pt;
+        const uint32_t ho = (osm >> (6u + KS)) & 1u;
+        const uint32_t ht = (tsm >> (6u + KS)) & 1u;
+        return ho > ht;
+    }
+}
+
+// One compare/swap stage of the 512-way bitonic network for the element with
+// global index `idx`. Its partner idx ^ j lives in the same register slot of
+// wave32 lane (lane ^ lane_mask). Both lanes of a pair evaluate the
+// identical lower-index comparison, so the result (including ties) equals
+// the original LDS network.
+template <bool BY_COST, uint32_t STATE_MASK, uint32_t MW, uint32_t KS>
+__device__ __forceinline__ void kir_viterbi_u24_lane_cx(
+    uint32_t& c,
+    uint32_t& sm,
+    uint32_t idx,
+    uint32_t j,
+    uint32_t k,
+    uint32_t lane_mask) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+    const int src_addr = static_cast<int>((lane ^ lane_mask) << 2u);
+    const uint32_t pc = static_cast<uint32_t>(
+        __builtin_amdgcn_ds_bpermute(src_addr, static_cast<int>(c)));
+    const uint32_t psm = static_cast<uint32_t>(
+        __builtin_amdgcn_ds_bpermute(src_addr, static_cast<int>(sm)));
+    const bool owner = ((idx & j) == 0u);
+    const bool up = ((idx & k) == 0u);
+    const bool gt = owner ? kir_viterbi_u24_el_is_gt<BY_COST, STATE_MASK, MW, KS>(c, sm, pc, psm)
+                          : kir_viterbi_u24_el_is_gt<BY_COST, STATE_MASK, MW, KS>(pc, psm, c, sm);
+    const bool sw = (gt == up);
+    c = sw ? pc : c;
+    sm = sw ? psm : sm;
+}
+
+// Transposed element layout for the j = 32/64/128 stages: index bits 5..7
+// sit in lane bits 0..2, so those stages are wave32 bpermute shuffles too.
+__device__ __forceinline__ uint32_t kir_viterbi_u24_sort_idx_t(uint32_t tid, uint32_t h) {
+    const uint32_t lane = tid & 31u;
+    return (h << 8u) | ((lane & 7u) << 5u) | ((lane >> 3u) & 3u) | ((tid >> 5u) << 2u);
+}
+
+// Register-resident 512-way bitonic sort with the same compare/swap network
+// and tie behavior as the original LDS sort. Thread tid holds global
+// elements tid (c0/s0) and tid + 256 (c1/s1) on entry and exit.
+// s_c/s_sm are scratch for the two layout transposes per k >= 64; the caller
+// orders earlier reads of them with a barrier.
+template <bool BY_COST, uint32_t STATE_MASK, uint32_t MW, uint32_t KS>
+__device__ __forceinline__ void kir_viterbi_u24_sort512(
+    uint32_t& c0,
+    uint32_t& s0,
+    uint32_t& c1,
+    uint32_t& s1,
+    uint32_t* s_c,
+    uint32_t* s_sm,
     uint32_t tid) {
+    const uint32_t n0 = tid;
+    const uint32_t n1 = tid + 256u;
+    const uint32_t t0 = kir_viterbi_u24_sort_idx_t(tid, 0u);
+    const uint32_t t1 = kir_viterbi_u24_sort_idx_t(tid, 1u);
     for (uint32_t k = 2u; k <= kHix2ViterbiCand; k <<= 1u) {
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-#pragma unroll
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t idx = tid + h * kHix2ViterbiThreads;
-                const uint32_t i = idx ^ j;
-                if (i > idx) {
-                    const bool up = ((idx & k) == 0u);
-                    const bool gt = key[idx] > key[i];
-                    if (gt == up) {
-                        const uint64_t tk = key[idx];
-                        key[idx] = key[i];
-                        key[i] = tk;
-                        const uint32_t tm = meta[idx];
-                        meta[idx] = meta[i];
-                        meta[i] = tm;
-                    }
-                }
+        uint32_t j = k >> 1u;
+        if (j == 256u) {
+            // Partner is the thread's own second element.
+            const bool up = ((n0 & k) == 0u);
+            const bool gt = kir_viterbi_u24_el_is_gt<BY_COST, STATE_MASK, MW, KS>(c0, s0, c1, s1);
+            if (gt == up) {
+                const uint32_t tc = c0;
+                c0 = c1;
+                c1 = tc;
+                const uint32_t ts = s0;
+                s0 = s1;
+                s1 = ts;
             }
+            j >>= 1u;
+        }
+        if (j >= 32u) {
+            s_c[n0] = c0;
+            s_c[n1] = c1;
+            s_sm[n0] = s0;
+            s_sm[n1] = s1;
             __syncthreads();
+            c0 = s_c[t0];
+            c1 = s_c[t1];
+            s0 = s_sm[t0];
+            s1 = s_sm[t1];
+            for (; j >= 32u; j >>= 1u) {
+                kir_viterbi_u24_lane_cx<BY_COST, STATE_MASK, MW, KS>(c0, s0, t0, j, k, j >> 5u);
+                kir_viterbi_u24_lane_cx<BY_COST, STATE_MASK, MW, KS>(c1, s1, t1, j, k, j >> 5u);
+            }
+            // Each slot is read by exactly one thread per layout, so the
+            // write-back needs no barrier before it.
+            s_c[t0] = c0;
+            s_c[t1] = c1;
+            s_sm[t0] = s0;
+            s_sm[t1] = s1;
+            __syncthreads();
+            c0 = s_c[n0];
+            c1 = s_c[n1];
+            s0 = s_sm[n0];
+            s1 = s_sm[n1];
+        }
+        for (; j > 0u; j >>= 1u) {
+            kir_viterbi_u24_lane_cx<BY_COST, STATE_MASK, MW, KS>(c0, s0, n0, j, k, j);
+            kir_viterbi_u24_lane_cx<BY_COST, STATE_MASK, MW, KS>(c1, s1, n1, j, k, j);
         }
     }
 }
 
-__device__ __forceinline__ void kir_viterbi_u24_bitonic_cost(
-    uint64_t* key,
-    uint32_t* meta,
+// Mark every element whose state equals its predecessor's (sorted by
+// (state, cost), so the first copy has the lowest cost) with cost +inf.
+// Wave32 edges cross through s_edge.
+template <uint32_t STATE_MASK, uint32_t MW>
+__device__ __forceinline__ void kir_viterbi_u24_dedup_states(
+    uint32_t& c0,
+    uint32_t s0,
+    uint32_t& c1,
+    uint32_t s1,
+    uint32_t* s_edge,
     uint32_t tid) {
-    for (uint32_t k = 2u; k <= kHix2ViterbiCand; k <<= 1u) {
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-#pragma unroll
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t idx = tid + h * kHix2ViterbiThreads;
-                const uint32_t i = idx ^ j;
-                if (i > idx) {
-                    const bool up = ((idx & k) == 0u);
-                    const bool gt = kir_viterbi_u24_key_cost(key[idx]) >
-                        kir_viterbi_u24_key_cost(key[i]);
-                    if (gt == up) {
-                        const uint64_t tk = key[idx];
-                        key[idx] = key[i];
-                        key[i] = tk;
-                        const uint32_t tm = meta[idx];
-                        meta[idx] = meta[i];
-                        meta[i] = tm;
-                    }
-                }
-            }
-            __syncthreads();
-        }
+    const uint32_t lane = tid & 31u;
+    const uint32_t w = tid >> 5u;
+    const uint32_t st_a = kir_viterbi_u24_sm_state<STATE_MASK, MW>(s0);
+    const uint32_t st_b = kir_viterbi_u24_sm_state<STATE_MASK, MW>(s1);
+    const uint32_t prev_lane = (lane - 1u) & 31u;
+    const int up_addr = static_cast<int>(prev_lane << 2u);
+    const uint32_t up_a = static_cast<uint32_t>(
+        __builtin_amdgcn_ds_bpermute(up_addr, static_cast<int>(st_a)));
+    const uint32_t up_b = static_cast<uint32_t>(
+        __builtin_amdgcn_ds_bpermute(up_addr, static_cast<int>(st_b)));
+    if (lane == 31u) {
+        s_edge[w] = st_a;
+        s_edge[8u + w] = st_b;
     }
+    __syncthreads();
+    bool dup_a = false;
+    bool dup_b;
+    if (lane != 0u) {
+        dup_a = (st_a == up_a);
+        dup_b = (st_b == up_b);
+    } else {
+        if (w > 0u) {
+            dup_a = (st_a == s_edge[w - 1u]);
+        }
+        dup_b = (st_b == ((w > 0u) ? s_edge[8u + w - 1u] : s_edge[7u]));
+    }
+    if (dup_a) c0 = 0x7F800000u;
+    if (dup_b) c1 = 0x7F800000u;
 }
+
+template <bool Packed>
+struct KirViterbiBtStorage {
+    uint16_t bt[kHix2ViterbiSteps * kHix2ViterbiBeam];
+};
+
+template <>
+struct KirViterbiBtStorage<false> {
+    uint8_t prev[kHix2ViterbiSteps * kHix2ViterbiBeam];
+    uint16_t br[kHix2ViterbiSteps * kHix2ViterbiBeam];
+};
 
 template <uint32_t KS, uint32_t NW, uint32_t FAM, uint32_t FB, uint32_t DELTA>
 struct KirViterbiU24Spec {
@@ -348,6 +527,8 @@ struct KirViterbiU24Spec {
     static constexpr uint32_t kHalfN = kBranchN / 2u;
     static constexpr uint32_t kWc = (64u * KS + 31u) / 32u;
     static constexpr uint32_t kStateMask = (1u << (24u - KS)) - 1u;
+    static constexpr uint32_t kMw = 7u + KS;
+    static constexpr uint32_t kMetaMask = (1u << kMw) - 1u;
 
     static_assert(KS >= 6u && KS <= 12u, "HIX2 Viterbi u24 supports KS 6..12");
     static_assert(FAM == 0u || FAM == 1u || FAM == 3u || FAM == 4u,
@@ -368,6 +549,8 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
     constexpr uint32_t HALF_N = Spec::kHalfN;
     constexpr uint32_t WC = Spec::kWc;
     constexpr uint32_t STATE_MASK = Spec::kStateMask;
+    constexpr uint32_t MW = Spec::kMw;
+    constexpr uint32_t META_MASK = Spec::kMetaMask;
 
     const uint32_t tile = static_cast<uint32_t>(blockIdx.x);
     if (tile >= args.num_tiles) {
@@ -376,10 +559,11 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
 
     __shared__ __attribute__((aligned(16))) float s_y[kHix2ViterbiTileElems];
-    __shared__ __attribute__((aligned(16))) uint64_t s_key[kHix2ViterbiCand];
-    __shared__ __attribute__((aligned(16))) uint32_t s_meta[kHix2ViterbiCand];
-    __shared__ __attribute__((aligned(16))) uint8_t s_prev[kHix2ViterbiSteps * kHix2ViterbiBeam];
-    __shared__ __attribute__((aligned(16))) uint16_t s_br[kHix2ViterbiSteps * kHix2ViterbiBeam];
+    __shared__ __attribute__((aligned(16))) float s_e0[256];
+    __shared__ __attribute__((aligned(16))) uint32_t s_c[kHix2ViterbiCand];
+    __shared__ __attribute__((aligned(16))) uint32_t s_sm[kHix2ViterbiCand];
+    __shared__ __attribute__((aligned(16))) KirViterbiBtStorage<(KS <= 9u)> s_bt_store;
+    __shared__ __attribute__((aligned(16))) uint32_t s_edge[16];
     __shared__ __attribute__((aligned(16))) uint16_t s_win[kHix2ViterbiSteps];
     __shared__ __attribute__((aligned(16))) uint32_t s_fw[(FB > 0u) ? kHix2ViterbiSteps : 1u];
     __shared__ uint32_t s_s0;
@@ -390,6 +574,12 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
         reinterpret_cast<HIX2_VITERBI_GPTR(uint32_t)>(args.words_va);
 
     s_y[tid] = src[tile * kHix2ViterbiTileElems + tid];
+    s_e0[tid] = kir_viterbi_u24_lane0_err<FAM, FB, DELTA>(
+                    tid,
+                    kir_viterbi_u24_k0(0u),
+                    kir_viterbi_u24_k1(0u),
+                    src[tile * kHix2ViterbiTileElems]) *
+        kHix2ViterbiE0Guard;
     if (tid == 0u) {
         s_s0 = 0u;
     }
@@ -431,7 +621,9 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
 
             uint64_t cur_key = 0ull;
             if (t > 0u) {
-                cur_key = s_key[tid >> 1u];
+                cur_key = kir_viterbi_u24_key_make(
+                    kir_viterbi_u24_sm_state<STATE_MASK, MW>(s_sm[tid >> 1u]),
+                    __builtin_bit_cast(float, s_c[tid >> 1u]));
                 __syncthreads();
             }
 
@@ -495,6 +687,9 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
                             continue;
                         }
                         const uint32_t win = ((ps << KS) | branch) & 0xFFFFFFu;
+                        if (pc + s_e0[win & 0xFFu] >= c1) {
+                            continue;
+                        }
                         const float tot = pc + kir_viterbi_u24_eval_cost<FAM, FB, DELTA>(
                             win, k0, k1, y0, y1, y2, y3);
                         const uint32_t nst = win & STATE_MASK;
@@ -515,48 +710,47 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
                 }
             }
 
-            s_key[tid] = kir_viterbi_u24_key_make(st0, c0);
-            s_meta[tid] = mt0;
-            s_key[tid + kHix2ViterbiThreads] = kir_viterbi_u24_key_make(st1, c1);
-            s_meta[tid + kHix2ViterbiThreads] = mt1;
-            __syncthreads();
+            uint32_t ca = __builtin_bit_cast(uint32_t, c0);
+            uint32_t sa = kir_viterbi_u24_sm_make<STATE_MASK, MW, 0u>(st0, mt0);
+            uint32_t cb = __builtin_bit_cast(uint32_t, c1);
+            uint32_t sb = kir_viterbi_u24_sm_make<STATE_MASK, MW, 1u>(st1, mt1);
+            kir_viterbi_u24_sort512<false, STATE_MASK, MW, KS>(ca, sa, cb, sb, s_c, s_sm, tid);
+            kir_viterbi_u24_dedup_states<STATE_MASK, MW>(ca, sa, cb, sb, s_edge, tid);
+            kir_viterbi_u24_sort512<true, STATE_MASK, MW, KS>(ca, sa, cb, sb, s_c, s_sm, tid);
 
-            kir_viterbi_u24_bitonic(s_key, s_meta, tid);
-
-            const uint32_t st_a = kir_viterbi_u24_key_state(s_key[tid]);
-            const uint32_t st_b =
-                kir_viterbi_u24_key_state(s_key[tid + kHix2ViterbiThreads]);
-            bool dup_a = false;
-            if (tid > 0u) {
-                dup_a = (st_a == kir_viterbi_u24_key_state(s_key[tid - 1u]));
+            // Slots 0..BEAM-1 now hold the beam for the next step; slot tid
+            // is this thread's own transpose slot, so no barrier is needed.
+            if (tid < kHix2ViterbiBeam) {
+                s_c[tid] = ca;
+                s_sm[tid] = sa;
             }
-            const bool dup_b =
-                (st_b ==
-                 kir_viterbi_u24_key_state(s_key[tid + kHix2ViterbiThreads - 1u]));
-            __syncthreads();
-            if (dup_a) {
-                s_key[tid] = kir_viterbi_u24_key_make(st_a, inf);
-            }
-            if (dup_b) {
-                s_key[tid + kHix2ViterbiThreads] =
-                    kir_viterbi_u24_key_make(st_b, inf);
-            }
-            __syncthreads();
-
-            kir_viterbi_u24_bitonic_cost(s_key, s_meta, tid);
-
             if (pass == 1u && tid < kHix2ViterbiBeam) {
-                const uint32_t meta = s_meta[tid];
-                s_prev[t * kHix2ViterbiBeam + tid] =
-                    static_cast<uint8_t>(kir_viterbi_u24_meta_prev(meta));
-                s_br[t * kHix2ViterbiBeam + tid] =
-                    static_cast<uint16_t>(kir_viterbi_u24_meta_branch(meta));
+                const uint32_t ma = kir_viterbi_u24_sm_meta<META_MASK>(sa);
+                if constexpr (KS <= 9u) {
+                    s_bt_store.bt[t * kHix2ViterbiBeam + tid] = static_cast<uint16_t>(ma);
+                } else {
+                    s_bt_store.prev[t * kHix2ViterbiBeam + tid] =
+                        static_cast<uint8_t>(kir_viterbi_u24_meta_prev(ma));
+                    s_bt_store.br[t * kHix2ViterbiBeam + tid] =
+                        static_cast<uint16_t>(kir_viterbi_u24_meta_branch(ma));
+                }
+            }
+            {
+                // s_e0 is read only during this step's branch loop, which
+                // every thread has left (sort barriers), so refresh it here.
+                const uint32_t nt = (t + 1u) & 63u;
+                s_e0[tid] = kir_viterbi_u24_lane0_err<FAM, FB, DELTA>(
+                                tid,
+                                kir_viterbi_u24_k0(nt & 3u),
+                                kir_viterbi_u24_k1(nt & 3u),
+                                s_y[nt * 4u]) *
+                    kHix2ViterbiE0Guard;
             }
             __syncthreads();
         }
 
         if (pass == 0u && tid == 0u) {
-            s_s0 = kir_viterbi_u24_key_state(s_key[0]) & STATE_MASK;
+            s_s0 = kir_viterbi_u24_sm_state<STATE_MASK, MW>(s_sm[0]);
         }
         __syncthreads();
     }
@@ -565,8 +759,15 @@ __device__ __forceinline__ void kir_viterbi_u24_run(const Hix2ViterbiU24Args& ar
         uint32_t cur = 0u;
         for (int t = static_cast<int>(kHix2ViterbiSteps) - 1; t >= 0; --t) {
             const uint32_t ut = static_cast<uint32_t>(t);
-            s_win[ut] = s_br[ut * kHix2ViterbiBeam + cur];
-            cur = static_cast<uint32_t>(s_prev[ut * kHix2ViterbiBeam + cur]);
+            if constexpr (KS <= 9u) {
+                const uint32_t bt = static_cast<uint32_t>(
+                    s_bt_store.bt[ut * kHix2ViterbiBeam + cur]);
+                s_win[ut] = static_cast<uint16_t>(kir_viterbi_u24_meta_branch(bt));
+                cur = kir_viterbi_u24_meta_prev(bt);
+            } else {
+                s_win[ut] = s_bt_store.br[ut * kHix2ViterbiBeam + cur];
+                cur = static_cast<uint32_t>(s_bt_store.prev[ut * kHix2ViterbiBeam + cur]);
+            }
         }
     }
     __syncthreads();

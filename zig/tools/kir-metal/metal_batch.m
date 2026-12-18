@@ -331,7 +331,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     // batch is shared by map codecs, so its cid descriptor may name a
     // codec-specific kernel that this library does not contain.
     const char *kernel_name = spec->kernel_name;
-    if (strstr(path, "viterbi_u24_generic.metal") != NULL) {
+    if (strstr(path, "viterbi_u24_generic.metal") != NULL && spec->fam != 6u) {
         kernel_name = "kir_metal_viterbi_u24_generic";
     }
     id<MTLFunction> fn = [lib newFunctionWithName:

@@ -10,7 +10,7 @@ has one HI2 format, **HI2 v6.2**, plus the companion **Hi4** W4A4 format.
 flowchart LR
     S["HF/MXFP4 source<br/>body-only view"] --> P["PTQ encode<br/>quantize-model --qad 0"]
     P --> C["HI2 v6.2 checkpoint<br/>per-expert exact widths<br/>attn/shared plain8"]
-    C --> Q["Layer-wise QAD<br/>qad-dsv41"]
+    C --> Q["Layer-wise QAD<br/>qad-dsv41 / qad-mistral5"]
     K["Calibration corpus<br/>>=524,288 MoE tokens"] --> Q
     Q --> R["QAD output + qad.json report"]
     R --> V["Verifier: coverage, codecs, qad=true"]
@@ -22,7 +22,7 @@ flowchart LR
 - **Allocation:** routing + sensitivity -> per-expert widths. The 2.8 file
   target is a 2.737 routed-expert mean with plain8 non-expert lanes.
 - **Production order:** PTQ (`--qad 0 --allow-nonproduction`), then
-  `qad-dsv41`; `quantize-model --qad 1` is only a row-scale PTQ finalizer.
+  `qad-dsv41` / `qad-mistral5`; `quantize-model --qad 1` is only a row-scale PTQ finalizer.
 - **Calibration floor:** 524,288 MoE tokens; dense floor 262,144. Real
   tokenized text, not generated tokens.
 - **QAD defaults:** 200 steps/layer, batch 4, val 8, window 2048, RFS-Act
@@ -47,7 +47,12 @@ rules; see [specs/hi4-v0.md](specs/hi4-v0.md) and
 | `zig/src/quantizer/port/qad_dsv41_model.zig` | Checkpoint load/capture/export and teacher snapshots |
 | `zig/src/quantizer/port/qad_dsv41_run.zig` | `qad-dsv41` orchestration, windows, layer loop, report |
 | `zig/tools/quantizer/expert_plan.zig` | Per-expert width allocation |
-| `zig/tools/quantizer/main.zig` | CLI: `quantize-model`, `expert-plan`, `qad-dsv41`, `verify` |
+| `zig/src/loader/safetensors_shards.zig` | Multi-shard streaming (`model.safetensors*` and `consolidated.safetensors*`) |
+| `zig/src/loader/tokenizer.zig` | HF BPE + Tekken v15 (`tekken.json`) tokenizer |
+| `zig/src/quantizer/port/mistral5_config.zig` | Mistral-5-Nano `params.json` parser, 3.90 bpw normative v6.2 planner, HF `config.json` synth |
+| `zig/src/quantizer/port/qad_mistral5_*.zig` | Mistral-5-Nano GDP/DSA/Wide-Residual/Shortcut-MoE layerwise QAD (`qad-mistral5`) |
+| `zig/tools/quantizer/kfd_backend.zig` / `kfd_encoder.zig` | Direct `/dev/kfd` AQL HAL (`gfx1030`-filtered multi-GPU worker pool via `--gpus`) |
+| `zig/tools/quantizer/main.zig` | CLI: `quantize-model`, `expert-plan`, `qad-dsv41`, `qad-mistral5`, `verify-model` |
 | `zig/src/loader/hi2_v6.zig` | v6.2 codec table and checkpoint validation |
 | `zig/src/loader/hi2_v6_profiles.zig` | v6.2 codec set and version parsing |
 
