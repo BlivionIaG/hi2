@@ -3,12 +3,12 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const is_macos = target.result.os.tag == .macos;
     const metal_default = b.option(
         bool,
         "metal",
         "Enable Metal batch Viterbi by default on macOS CLI builds",
-    ) orelse false;
-    const is_macos = target.result.os.tag == .macos;
+    ) orelse is_macos;
     const is_linux = target.result.os.tag == .linux;
     const build_options = b.addOptions();
     build_options.addOption(bool, "metal_available", is_macos);
