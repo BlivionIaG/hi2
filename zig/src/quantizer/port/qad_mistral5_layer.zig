@@ -3061,43 +3061,43 @@ fn runDsaBatch(
     const mqa_out = try allocator.alloc(f32, batch_seqs * seq_len * qd);
     errdefer allocator.free(mqa_out);
 
-    const State = struct {
-        c: LayerConfig,
-        allocator: Allocator,
-        q_proj: []const f32,
-        k_proj: []const f32,
-        v_proj: []const f32,
-        idx_q: ?[]const f32,
-        idx_k: ?[]const f32,
-        idx_w: ?[]const f32,
-        mqa_out: []f32,
-        batch_seqs: usize,
-        seq_len: usize,
-        qd: usize,
-        kd: usize,
-        vd: usize,
-        next_b: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-        first_err: ?anyerror = null,
+    const cpu_n = std.Thread.getCpuCount() catch 4;
 
-        fn run(st: *@This()) void {
-            const iq_dim = st.c.dsa_idx_n_heads * st.c.dsa_idx_head_dim;
-            var scratch = std.heap.ArenaAllocator.init(st.allocator);
-            defer scratch.deinit();
-            const scratch_alloc = scratch.allocator();
+    // Phase 1: indexer selection per sequence only when seq_len > topk.
+    const idx_all = try allocator.alloc(?[]i32, batch_seqs);
+    defer {
+        for (idx_all) |opt| {
+            if (opt) |s| allocator.free(s);
+        }
+        allocator.free(idx_all);
+    }
+    @memset(idx_all, null);
 
-            while (true) {
-                const b = st.next_b.fetchAdd(1, .monotonic);
-                if (b >= st.batch_seqs) break;
-                _ = scratch.reset(.retain_capacity);
+    if (seq_len > c.dsa_idx_topk and batch_seqs > 0) {
+        const IdxState = struct {
+            c: LayerConfig,
+            allocator: Allocator,
+            idx_q: []const f32,
+            idx_k: []const f32,
+            idx_w: []const f32,
+            idx_all: []?[]i32,
+            batch_seqs: usize,
+            seq_len: usize,
+            next_b: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+            first_err: ?anyerror = null,
+
+            fn run(st: *@This()) void {
                 const T = st.seq_len;
-                var idx_opt: ?[]i32 = null;
-                if (T > st.c.dsa_idx_topk) {
-                    idx_opt = ops.dsaIndexerSelect(
-                        scratch_alloc,
-                        st.idx_q.?[b * T * iq_dim ..][0 .. T * iq_dim],
-                        st.idx_k.?[b * T * st.c.dsa_idx_head_dim ..][0 .. T * st.c.dsa_idx_head_dim],
-                        st.idx_w.?[b * T * st.c.dsa_idx_n_heads ..][0 .. T * st.c.dsa_idx_n_heads],
+                const iq_dim = st.c.dsa_idx_n_heads * st.c.dsa_idx_head_dim;
+                while (true) {
+                    const b = st.next_b.fetchAdd(1, .monotonic);
+                    if (b >= st.batch_seqs) break;
+                    st.idx_all[b] = ops.dsaIndexerSelect(
+                        st.allocator,
+                        st.idx_q[b * T * iq_dim ..][0 .. T * iq_dim],
+                        st.idx_k[b * T * st.c.dsa_idx_head_dim ..][0 .. T * st.c.dsa_idx_head_dim],
+                        st.idx_w[b * T * st.c.dsa_idx_n_heads ..][0 .. T * st.c.dsa_idx_n_heads],
                         T,
                         st.c.dsa_idx_n_heads,
                         st.c.dsa_idx_head_dim,
@@ -3107,23 +3107,93 @@ fn runDsaBatch(
                         return;
                     };
                 }
-                const mr = ops.sparseMqaForward(
+            }
+
+            fn recordErr(st: *@This(), err: anyerror) void {
+                while (st.err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+                defer st.err_lock.store(0, .release);
+                if (st.first_err == null) st.first_err = err;
+            }
+        };
+
+        var idx_st = IdxState{
+            .c = c,
+            .allocator = allocator,
+            .idx_q = idx_q.?,
+            .idx_k = idx_k.?,
+            .idx_w = idx_w.?,
+            .idx_all = idx_all,
+            .batch_seqs = batch_seqs,
+            .seq_len = seq_len,
+        };
+        const idx_workers = if (batch_seqs <= 1) 1 else @min(@min(batch_seqs, @as(usize, 6)), cpu_n);
+        if (idx_workers <= 1) {
+            idx_st.run();
+        } else {
+            const threads = try allocator.alloc(std.Thread, idx_workers);
+            defer allocator.free(threads);
+            var spawned: usize = 0;
+            for (0..idx_workers) |wi| {
+                threads[wi] = std.Thread.spawn(.{}, IdxState.run, .{&idx_st}) catch break;
+                spawned += 1;
+            }
+            if (spawned == 0) idx_st.run();
+            for (threads[0..spawned]) |th| th.join();
+        }
+        if (idx_st.first_err) |err| return err;
+    }
+
+    // Phase 2: parallelize across independent `(b, h)` pairs using tiled SIMD head kernel.
+    const nh = c.dsa_n_heads;
+    const total_heads = batch_seqs * nh;
+    const State = struct {
+        c: LayerConfig,
+        allocator: Allocator,
+        q_proj: []const f32,
+        k_proj: []const f32,
+        v_proj: []const f32,
+        idx_all: []const ?[]i32,
+        mqa_out: []f32,
+        seq_len: usize,
+        nh: usize,
+        total_heads: usize,
+        qd: usize,
+        kd: usize,
+        vd: usize,
+        next_head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_err: ?anyerror = null,
+
+        fn run(st: *@This()) void {
+            var scratch = std.heap.ArenaAllocator.init(st.allocator);
+            defer scratch.deinit();
+            const scratch_alloc = scratch.allocator();
+            const T = st.seq_len;
+
+            while (true) {
+                const idx = st.next_head.fetchAdd(1, .monotonic);
+                if (idx >= st.total_heads) break;
+                _ = scratch.reset(.retain_capacity);
+                const b = idx / st.nh;
+                const h = idx % st.nh;
+                ops.sparseMqaForwardNoGradHead(
                     scratch_alloc,
                     st.q_proj[b * T * st.qd ..][0 .. T * st.qd],
                     st.k_proj[b * T * st.kd ..][0 .. T * st.kd],
                     st.v_proj[b * T * st.vd ..][0 .. T * st.vd],
-                    idx_opt,
+                    st.idx_all[b],
+                    st.mqa_out[b * T * st.qd ..][0 .. T * st.qd],
                     T,
-                    st.c.dsa_n_heads,
+                    st.nh,
                     st.c.dsa_n_kv_heads,
                     st.c.dsa_head_dim,
                     st.c.dsa_idx_topk,
+                    h,
                     null,
                 ) catch |err| {
                     st.recordErr(err);
                     return;
                 };
-                @memcpy(st.mqa_out[b * T * st.qd ..][0 .. T * st.qd], mr.out);
             }
         }
 
@@ -3140,17 +3210,17 @@ fn runDsaBatch(
         .q_proj = q_proj,
         .k_proj = k_proj,
         .v_proj = v_proj,
-        .idx_q = idx_q,
-        .idx_k = idx_k,
-        .idx_w = idx_w,
+        .idx_all = idx_all,
         .mqa_out = mqa_out,
-        .batch_seqs = batch_seqs,
         .seq_len = seq_len,
+        .nh = nh,
+        .total_heads = total_heads,
         .qd = qd,
         .kd = kd,
         .vd = vd,
     };
-    const n_workers = if (batch_seqs <= 1) 1 else @min(@min(batch_seqs, @as(usize, 6)), std.Thread.getCpuCount() catch 4);
+    const cap: usize = if (batch_seqs >= 8) 6 else @min(@as(usize, 48), cpu_n);
+    const n_workers = if (total_heads <= 1) 1 else @min(total_heads, cap);
     if (n_workers <= 1) {
         st.run();
     } else {

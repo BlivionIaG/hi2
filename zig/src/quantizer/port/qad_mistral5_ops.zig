@@ -2138,6 +2138,16 @@ pub fn sparseMqaForward(
     const sel_s = try allocator.alloc(usize, @max(max_cand, 1));
     defer allocator.free(sel_s);
 
+    var acc_stack: [512]f64 = undefined;
+    var acc_heap: ?[]f64 = null;
+    defer if (acc_heap) |buf| allocator.free(buf);
+    const acc_buf: []f64 = if (head_dim <= acc_stack.len) acc_stack[0..head_dim] else blk: {
+        acc_heap = try allocator.alloc(f64, head_dim);
+        break :blk acc_heap.?;
+    };
+    const V4 = @Vector(4, f64);
+    const V4f32 = @Vector(4, f32);
+
     for (0..tokens) |t| {
         var n_sel: usize = 0;
         if (topk_indices) |idx| {
@@ -2182,14 +2192,24 @@ pub fn sparseMqaForward(
             const inv_sum = 1.0 / sum_exp;
             for (0..n_sel) |ci| scores[ci] *= inv_sum;
 
-            for (0..head_dim) |d| {
-                var acc: f64 = 0.0;
-                for (0..n_sel) |ci| {
-                    const s = sel_s[ci];
-                    acc += scores[ci] * toF64(v[(s * n_kv_heads + kvh) * head_dim + d]);
+            @memset(acc_buf, 0.0);
+            for (0..n_sel) |ci| {
+                const s = sel_s[ci];
+                const p = scores[ci];
+                const pv: V4 = @splat(p);
+                const vrow = v[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                var d: usize = 0;
+                while (d + 4 <= head_dim) : (d += 4) {
+                    const vf32: V4f32 = vrow[d..][0..4].*;
+                    const vf64: V4 = @floatCast(vf32);
+                    const av: V4 = acc_buf[d..][0..4].*;
+                    acc_buf[d..][0..4].* = @mulAdd(V4, pv, vf64, av);
                 }
-                orow[d] = toF32(acc);
+                while (d < head_dim) : (d += 1) {
+                    acc_buf[d] += p * toF64(vrow[d]);
+                }
             }
+            for (0..head_dim) |d| orow[d] = toF32(acc_buf[d]);
         }
     }
 
@@ -2209,6 +2229,289 @@ pub fn sparseMqaForward(
             .indices = idx_copy,
         },
     };
+}
+
+inline fn vecDotF32(a: []const f32, b: []const f32) f32 {
+    const V8f32 = @Vector(8, f32);
+    var dot_v: V8f32 = @splat(0.0);
+    var d: usize = 0;
+    while (d + 8 <= a.len) : (d += 8) {
+        const av: V8f32 = a[d..][0..8].*;
+        const bv: V8f32 = b[d..][0..8].*;
+        dot_v = @mulAdd(V8f32, av, bv, dot_v);
+    }
+    var sum: f32 = @reduce(.Add, dot_v);
+    while (d < a.len) : (d += 1) {
+        sum += a[d] * b[d];
+    }
+    return sum;
+}
+
+/// No-grad single-head sparse/causal MQA forward using 8-query tiling and SIMD dot/PV.
+/// Writes directly into head `h` of `out` (`[tokens, n_heads, head_dim]`).
+pub fn sparseMqaForwardNoGradHead(
+    allocator: Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    topk_indices: ?[]const i32,
+    out: []f32,
+    tokens: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    topk: usize,
+    h: usize,
+    scale_override: ?f32,
+) !void {
+    if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or n_heads % n_kv_heads != 0 or h >= n_heads) {
+        return error.InvalidShape;
+    }
+    if (q.len != tokens * n_heads * head_dim or
+        out.len != q.len or
+        k.len != tokens * n_kv_heads * head_dim or
+        v.len != k.len)
+    {
+        return error.InvalidShape;
+    }
+    if (topk_indices) |idx| {
+        if (idx.len != tokens * topk) return error.InvalidShape;
+    }
+    if (tokens == 0) return;
+
+    const scale_f32: f32 = scale_override orelse @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim))));
+    const scale_f64 = toF64(scale_f32);
+    const kvh = h / (n_heads / n_kv_heads);
+    const V8f32 = @Vector(8, f32);
+
+    if (topk_indices) |idx| {
+        const scores = try allocator.alloc(f64, @max(topk, 1));
+        defer allocator.free(scores);
+        const probs = try allocator.alloc(f32, @max(topk, 1));
+        defer allocator.free(probs);
+        const sel_s = try allocator.alloc(usize, @max(topk, 1));
+        defer allocator.free(sel_s);
+
+        var acc_stack: [512]f32 = undefined;
+        var acc_heap: ?[]f32 = null;
+        defer if (acc_heap) |buf| allocator.free(buf);
+        const acc: []f32 = if (head_dim <= acc_stack.len) acc_stack[0..head_dim] else blk: {
+            acc_heap = try allocator.alloc(f32, head_dim);
+            break :blk acc_heap.?;
+        };
+
+        for (0..tokens) |t| {
+            var n_sel: usize = 0;
+            for (0..topk) |ki| {
+                const raw_s = idx[t * topk + ki];
+                if (raw_s >= 0 and @as(usize, @intCast(raw_s)) <= t) {
+                    sel_s[n_sel] = @intCast(raw_s);
+                    n_sel += 1;
+                }
+            }
+            const orow = out[(t * n_heads + h) * head_dim ..][0..head_dim];
+            if (n_sel == 0) {
+                @memset(orow, 0.0);
+                continue;
+            }
+            const qrow = q[(t * n_heads + h) * head_dim ..][0..head_dim];
+            var max_sc: f64 = -std.math.inf(f64);
+            for (0..n_sel) |ci| {
+                const s = sel_s[ci];
+                const krow = k[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                const sc = @as(f64, vecDotF32(qrow, krow)) * scale_f64;
+                scores[ci] = sc;
+                if (sc > max_sc) max_sc = sc;
+            }
+            var sum_exp: f64 = 0.0;
+            for (0..n_sel) |ci| {
+                const p = @exp(scores[ci] - max_sc);
+                scores[ci] = p;
+                sum_exp += p;
+            }
+            const inv_sum = 1.0 / sum_exp;
+            for (0..n_sel) |ci| probs[ci] = @floatCast(scores[ci] * inv_sum);
+
+            @memset(acc, 0.0);
+            for (0..n_sel) |ci| {
+                const s = sel_s[ci];
+                const p = probs[ci];
+                const pv: V8f32 = @splat(p);
+                const vrow = v[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                var d: usize = 0;
+                while (d + 8 <= head_dim) : (d += 8) {
+                    const vv: V8f32 = vrow[d..][0..8].*;
+                    const av: V8f32 = acc[d..][0..8].*;
+                    acc[d..][0..8].* = @mulAdd(V8f32, pv, vv, av);
+                }
+                while (d < head_dim) : (d += 1) {
+                    acc[d] += p * vrow[d];
+                }
+            }
+            @memcpy(orow, acc);
+        }
+        return;
+    }
+
+    // Dense causal path: reuse K/V loads across QB=8 query tokens in L1.
+    const QB: usize = 8;
+    const scores_flat = try allocator.alloc(f64, QB * tokens);
+    defer allocator.free(scores_flat);
+    const probs_flat = try allocator.alloc(f32, QB * tokens);
+    defer allocator.free(probs_flat);
+
+    var acc_stack: [QB * 512]f32 = undefined;
+    var acc_heap: ?[]f32 = null;
+    defer if (acc_heap) |buf| allocator.free(buf);
+    const acc: []f32 = if (head_dim <= 512) acc_stack[0 .. QB * head_dim] else blk: {
+        acc_heap = try allocator.alloc(f32, QB * head_dim);
+        break :blk acc_heap.?;
+    };
+
+    var t0: usize = 0;
+    while (t0 < tokens) : (t0 += QB) {
+        const tb = @min(QB, tokens - t0);
+        const max_s = t0 + tb;
+
+        if (tb == QB) {
+            var qptrs: [QB][]const f32 = undefined;
+            inline for (0..QB) |bi| {
+                qptrs[bi] = q[((t0 + bi) * n_heads + h) * head_dim ..][0..head_dim];
+            }
+            for (0..max_s) |s| {
+                const krow = k[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                var dots: [QB]V8f32 = @splat(@as(V8f32, @splat(0.0)));
+                var d: usize = 0;
+                while (d + 8 <= head_dim) : (d += 8) {
+                    const kv: V8f32 = krow[d..][0..8].*;
+                    inline for (0..QB) |bi| {
+                        const qv: V8f32 = qptrs[bi][d..][0..8].*;
+                        dots[bi] = @mulAdd(V8f32, qv, kv, dots[bi]);
+                    }
+                }
+                var tails: [QB]f32 = @splat(0.0);
+                while (d < head_dim) : (d += 1) {
+                    const ks = krow[d];
+                    inline for (0..QB) |bi| tails[bi] += qptrs[bi][d] * ks;
+                }
+                inline for (0..QB) |bi| {
+                    const dot_f32 = @reduce(.Add, dots[bi]) + tails[bi];
+                    scores_flat[bi * max_s + s] = @as(f64, dot_f32) * scale_f64;
+                }
+            }
+        } else {
+            var qptrs_tail: [QB][]const f32 = undefined;
+            for (0..tb) |bi| {
+                qptrs_tail[bi] = q[((t0 + bi) * n_heads + h) * head_dim ..][0..head_dim];
+            }
+            for (0..max_s) |s| {
+                const krow = k[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                for (0..tb) |bi| {
+                    const dot_f32 = vecDotF32(qptrs_tail[bi], krow);
+                    scores_flat[bi * max_s + s] = @as(f64, dot_f32) * scale_f64;
+                }
+            }
+        }
+
+        for (0..tb) |bi| {
+            const valid_len = t0 + bi + 1;
+            const srow = scores_flat[bi * max_s ..][0..max_s];
+            const prow = probs_flat[bi * max_s ..][0..max_s];
+            var max_sc: f64 = -std.math.inf(f64);
+            for (srow[0..valid_len]) |sc| {
+                if (sc > max_sc) max_sc = sc;
+            }
+            var sum_exp: f64 = 0.0;
+            for (0..valid_len) |s| {
+                const p = @exp(srow[s] - max_sc);
+                srow[s] = p;
+                sum_exp += p;
+            }
+            const inv_sum = 1.0 / sum_exp;
+            for (0..valid_len) |s| {
+                prow[s] = @floatCast(srow[s] * inv_sum);
+            }
+            @memset(prow[valid_len..max_s], 0.0);
+        }
+
+        @memset(acc[0 .. tb * head_dim], 0.0);
+        if (tb == QB) {
+            for (0..max_s) |s| {
+                const vrow = v[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                var p_vecs: [QB]V8f32 = undefined;
+                var p_scals: [QB]f32 = undefined;
+                inline for (0..QB) |bi| {
+                    const ps = probs_flat[bi * max_s + s];
+                    p_scals[bi] = ps;
+                    p_vecs[bi] = @splat(ps);
+                }
+                var d: usize = 0;
+                while (d + 8 <= head_dim) : (d += 8) {
+                    const vv: V8f32 = vrow[d..][0..8].*;
+                    inline for (0..QB) |bi| {
+                        const a_slice = acc[bi * head_dim + d ..][0..8];
+                        const av: V8f32 = a_slice.*;
+                        a_slice.* = @mulAdd(V8f32, p_vecs[bi], vv, av);
+                    }
+                }
+                while (d < head_dim) : (d += 1) {
+                    const vs = vrow[d];
+                    inline for (0..QB) |bi| {
+                        acc[bi * head_dim + d] += p_scals[bi] * vs;
+                    }
+                }
+            }
+        } else {
+            for (0..max_s) |s| {
+                const vrow = v[(s * n_kv_heads + kvh) * head_dim ..][0..head_dim];
+                for (0..tb) |bi| {
+                    const p = probs_flat[bi * max_s + s];
+                    if (p == 0.0) continue;
+                    const pv: V8f32 = @splat(p);
+                    const arow = acc[bi * head_dim ..][0..head_dim];
+                    var d: usize = 0;
+                    while (d + 8 <= head_dim) : (d += 8) {
+                        const vv: V8f32 = vrow[d..][0..8].*;
+                        const av: V8f32 = arow[d..][0..8].*;
+                        arow[d..][0..8].* = @mulAdd(V8f32, pv, vv, av);
+                    }
+                    while (d < head_dim) : (d += 1) {
+                        arow[d] += p * vrow[d];
+                    }
+                }
+            }
+        }
+
+        for (0..tb) |bi| {
+            const orow = out[((t0 + bi) * n_heads + h) * head_dim ..][0..head_dim];
+            @memcpy(orow, acc[bi * head_dim ..][0..head_dim]);
+        }
+    }
+}
+
+/// No-grad sparse/causal MQA forward over all heads (calls `sparseMqaForwardNoGradHead`).
+pub fn sparseMqaForwardNoGrad(
+    allocator: Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    topk_indices: ?[]const i32,
+    tokens: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    topk: usize,
+    scale_override: ?f32,
+) ![]f32 {
+    if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or n_heads % n_kv_heads != 0) {
+        return error.InvalidShape;
+    }
+    const out = try allocator.alloc(f32, q.len);
+    errdefer allocator.free(out);
+    for (0..n_heads) |h| {
+        try sparseMqaForwardNoGradHead(allocator, q, k, v, topk_indices, out, tokens, n_heads, n_kv_heads, head_dim, topk, h, scale_override);
+    }
+    return out;
 }
 
 pub fn sparseMqaBackward(
@@ -2907,4 +3210,69 @@ test "qad_mistral5_ops no-grad forward helpers match cache-producing variants" {
         gdpForwardNoGradHead(hv, &head_out, &state_head, &q_buf, &k_buf, &v_buf, &z_buf, &a_buf, &b_buf, &alog_buf, &dtb_buf, &nw_buf, opts, &qn_head, &kn_head, &y_head);
     }
     for (gf_ref.out, head_out) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
+
+    // 5. sparseMqaForwardNoGrad parity:
+    // (a) dense causal non-multiple-of-8 tokens (exercises QB=8 fast path + tb<8 tail)
+    {
+        const T_mqa: usize = 19;
+        const nh: usize = 4;
+        const nkvh: usize = 1;
+        const hd: usize = 64;
+        var qm: [T_mqa * nh * hd]f32 = undefined;
+        var km: [T_mqa * nkvh * hd]f32 = undefined;
+        var vm: [T_mqa * nkvh * hd]f32 = undefined;
+        for (&qm, 0..) |*vp, i| vp.* = 0.25 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.13);
+        for (&km, 0..) |*vp, i| vp.* = 0.25 * @cos(@as(f32, @floatFromInt(i + 2)) * 0.17);
+        for (&vm, 0..) |*vp, i| vp.* = 0.35 * @sin(@as(f32, @floatFromInt(i + 3)) * 0.11);
+        var ref = try sparseMqaForward(alloc, &qm, &km, &vm, null, T_mqa, nh, nkvh, hd, 2048, null);
+        defer ref.deinit();
+        const ng = try sparseMqaForwardNoGrad(alloc, &qm, &km, &vm, null, T_mqa, nh, nkvh, hd, 2048, null);
+        defer alloc.free(ng);
+        for (ref.out, ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+    }
+
+    // (b) dense causal non-multiple-of-8 head_dim (exercises SIMD remainder loop)
+    {
+        const T_mqa: usize = 11;
+        const nh: usize = 2;
+        const nkvh: usize = 1;
+        const hd: usize = 13;
+        var qm: [T_mqa * nh * hd]f32 = undefined;
+        var km: [T_mqa * nkvh * hd]f32 = undefined;
+        var vm: [T_mqa * nkvh * hd]f32 = undefined;
+        for (&qm, 0..) |*vp, i| vp.* = 0.3 * @sin(@as(f32, @floatFromInt(i + 5)) * 0.29);
+        for (&km, 0..) |*vp, i| vp.* = 0.3 * @cos(@as(f32, @floatFromInt(i + 7)) * 0.23);
+        for (&vm, 0..) |*vp, i| vp.* = 0.4 * @sin(@as(f32, @floatFromInt(i + 9)) * 0.31);
+        var ref = try sparseMqaForward(alloc, &qm, &km, &vm, null, T_mqa, nh, nkvh, hd, 2048, null);
+        defer ref.deinit();
+        const ng = try sparseMqaForwardNoGrad(alloc, &qm, &km, &vm, null, T_mqa, nh, nkvh, hd, 2048, null);
+        defer alloc.free(ng);
+        for (ref.out, ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+    }
+
+    // (c) sparse path with explicit topk_indices
+    {
+        const T_mqa: usize = 10;
+        const nh: usize = 4;
+        const nkvh: usize = 2;
+        const hd: usize = 16;
+        const topk_mqa: usize = 4;
+        var qm: [T_mqa * nh * hd]f32 = undefined;
+        var km: [T_mqa * nkvh * hd]f32 = undefined;
+        var vm: [T_mqa * nkvh * hd]f32 = undefined;
+        var idxm: [T_mqa * topk_mqa]i32 = undefined;
+        for (&qm, 0..) |*vp, i| vp.* = 0.2 * @sin(@as(f32, @floatFromInt(i + 1)) * 0.41);
+        for (&km, 0..) |*vp, i| vp.* = 0.2 * @cos(@as(f32, @floatFromInt(i + 2)) * 0.37);
+        for (&vm, 0..) |*vp, i| vp.* = 0.3 * @sin(@as(f32, @floatFromInt(i + 3)) * 0.19);
+        for (0..T_mqa) |t| {
+            for (0..topk_mqa) |ki| {
+                idxm[t * topk_mqa + ki] = if (ki <= t) @intCast(t - ki) else -1;
+            }
+        }
+        var ref = try sparseMqaForward(alloc, &qm, &km, &vm, &idxm, T_mqa, nh, nkvh, hd, topk_mqa, null);
+        defer ref.deinit();
+        const ng = try sparseMqaForwardNoGrad(alloc, &qm, &km, &vm, &idxm, T_mqa, nh, nkvh, hd, topk_mqa, null);
+        defer alloc.free(ng);
+        for (ref.out, ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+    }
 }
