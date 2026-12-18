@@ -87,108 +87,140 @@ static inline void lane_cx(thread uint& c, thread uint& sm, uint idx,
     const uint psm = simd_shuffle_xor(sm, lane_mask);
     const bool owner = ((idx & j) == 0u);
     const bool up = ((idx & k) == 0u);
-    const bool gt = owner ? el_is_gt<BY_COST>(c, sm, pc, psm)
-                          : el_is_gt<BY_COST>(pc, psm, c, sm);
+    const uint lc = owner ? c : pc;
+    const uint lsm = owner ? sm : psm;
+    const uint hc = owner ? pc : c;
+    const uint hsm = owner ? psm : sm;
+    const bool gt = el_is_gt<BY_COST>(lc, lsm, hc, hsm);
     const bool sw = (gt == up);
     c = sw ? pc : c;
     sm = sw ? psm : sm;
 }
 
-// Transposed element layout for the j = 32/64/128 stages: index bits 5..7
-// sit in lane bits 0..2, so those stages are simdgroup shuffles too.
+// Sort layouts. Pair layout P: thread tid holds elements 2*tid (c0/s0) and
+// 2*tid+1 (c1/s1): index bit 0 is the register slot, bits 1..5 the
+// simdgroup lane, bits 6..8 the simdgroup. Transposed layout T: bit 8 is
+// the register slot, bits 6..7 lane bits 0..1, bits 0..2 lane bits 2..4 and
+// bits 3..5 the simdgroup. The j = 1 stages (P) and j = 256 (T) are
+// in-register; j = 2..32 (P) and 64..128 (T) are simdgroup shuffles.
 static inline uint sort_idx_t(uint tid, uint h) {
     const uint lane = tid & 31u;
-    return (h << 8u) | ((lane & 7u) << 5u) | ((lane >> 3u) & 3u) | ((tid >> 5u) << 2u);
+    return (h << 8u) | ((lane & 3u) << 6u) | ((lane >> 2u) & 7u) | ((tid >> 5u) << 3u);
+}
+
+// Compare/swap of a pair held by one thread: lo has the lower index.
+// Same decision as lane_cx makes on both sides of a shuffle pair.
+template <bool BY_COST>
+static inline void reg_cx(thread uint& c0, thread uint& s0, thread uint& c1, thread uint& s1,
+                          uint lo_idx, uint k) {
+    const bool up = ((lo_idx & k) == 0u);
+    const bool gt = el_is_gt<BY_COST>(c0, s0, c1, s1);
+    if (gt == up) {
+        const uint tc = c0;
+        c0 = c1;
+        c1 = tc;
+        const uint ts = s0;
+        s0 = s1;
+        s1 = ts;
+    }
+}
+
+// Thread tid holds element tid (c0) and tid + 256 (c1) on entry (the
+// candidate order of the branch loop) and elements 2*tid, 2*tid+1 on exit.
+// The caller orders earlier reads of s_c/s_sm with a barrier.
+static inline void to_pair_layout(thread uint& c0, thread uint& s0, thread uint& c1, thread uint& s1,
+                                  threadgroup uint* s_c, threadgroup uint* s_sm, uint tid) {
+    s_c[tid] = c0;
+    s_c[tid + 256u] = c1;
+    s_sm[tid] = s0;
+    s_sm[tid + 256u] = s1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    c0 = s_c[2u * tid];
+    c1 = s_c[2u * tid + 1u];
+    s0 = s_sm[2u * tid];
+    s1 = s_sm[2u * tid + 1u];
 }
 
 // Register-resident 512-way bitonic sort with the same compare/swap network
-// and tie behavior as the original threadgroup-memory sort. Thread tid holds
-// global elements tid (c0/s0) and tid + 256 (c1/s1) on entry and exit.
-// s_c/s_sm are scratch for the two layout transposes per k >= 64; the caller
-// orders earlier reads of them with a barrier.
-template <bool BY_COST>
+// and tie behavior as the original threadgroup-memory sort, in layout P on
+// entry and exit. s_c/s_sm are scratch for the P <-> T transposes; each slot
+// is read and rewritten by one thread per layout. With TOP, only elements
+// 0..BEAM-1 are valid on exit: in the last merge the upper half never moves
+// below 256 after j = 256, nor 128..255 below 128 after j = 128, so those
+// compare/swaps are skipped and elements 0..127 see the identical network.
+template <bool BY_COST, bool TOP>
 static void sort512(thread uint& c0, thread uint& s0, thread uint& c1, thread uint& s1,
                     threadgroup uint* s_c, threadgroup uint* s_sm, uint tid) {
-    const uint n0 = tid;
-    const uint n1 = tid + 256u;
+    const uint e0 = 2u * tid;
+    const uint e1 = e0 + 1u;
     const uint t0 = sort_idx_t(tid, 0u);
-    const uint t1 = sort_idx_t(tid, 1u);
+    const uint t1 = t0 + 256u;
+    _Pragma("clang loop unroll(full)")
     for (uint k = 2u; k <= CAND; k <<= 1) {
+        const bool top = TOP && (k == CAND);
         uint j = k >> 1;
-        if (j == 256u) {
-            // Partner is the thread's own second element.
-            const bool up = ((n0 & k) == 0u);
-            const bool gt = el_is_gt<BY_COST>(c0, s0, c1, s1);
-            if (gt == up) {
-                const uint tc = c0;
-                c0 = c1;
-                c1 = tc;
-                const uint ts = s0;
-                s0 = s1;
-                s1 = ts;
-            }
-            j >>= 1;
-        }
-        if (j >= 32u) {
-            s_c[n0] = c0;
-            s_c[n1] = c1;
-            s_sm[n0] = s0;
-            s_sm[n1] = s1;
+        if (j >= 64u) {
+            s_c[e0] = c0;
+            s_c[e1] = c1;
+            s_sm[e0] = s0;
+            s_sm[e1] = s1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             c0 = s_c[t0];
             c1 = s_c[t1];
             s0 = s_sm[t0];
             s1 = s_sm[t1];
-            for (; j >= 32u; j >>= 1) {
-                lane_cx<BY_COST>(c0, s0, t0, j, k, (ushort)(j >> 5u));
-                lane_cx<BY_COST>(c1, s1, t1, j, k, (ushort)(j >> 5u));
+            if (j == 256u) {
+                reg_cx<BY_COST>(c0, s0, c1, s1, t0, k);
+                j >>= 1;
             }
-            // Each slot is read by exactly one thread per layout, so the
-            // write-back needs no barrier before it.
+            _Pragma("clang loop unroll(full)")
+            for (; j >= 64u; j >>= 1) {
+                lane_cx<BY_COST>(c0, s0, t0, j, k, (ushort)(j >> 6u));
+                if (!top) lane_cx<BY_COST>(c1, s1, t1, j, k, (ushort)(j >> 6u));
+            }
             s_c[t0] = c0;
-            s_c[t1] = c1;
             s_sm[t0] = s0;
-            s_sm[t1] = s1;
+            if (!top) {
+                s_c[t1] = c1;
+                s_sm[t1] = s1;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            c0 = s_c[n0];
-            c1 = s_c[n1];
-            s0 = s_sm[n0];
-            s1 = s_sm[n1];
+            c0 = s_c[e0];
+            c1 = s_c[e1];
+            s0 = s_sm[e0];
+            s1 = s_sm[e1];
         }
-        for (; j > 0u; j >>= 1) {
-            lane_cx<BY_COST>(c0, s0, n0, j, k, (ushort)j);
-            lane_cx<BY_COST>(c1, s1, n1, j, k, (ushort)j);
+        if (!top || tid < BEAM / 2u) {
+            _Pragma("clang loop unroll(full)")
+            for (; j >= 2u; j >>= 1) {
+                lane_cx<BY_COST>(c0, s0, e0, j, k, (ushort)(j >> 1u));
+                lane_cx<BY_COST>(c1, s1, e1, j, k, (ushort)(j >> 1u));
+            }
+            reg_cx<BY_COST>(c0, s0, c1, s1, e0, k);
         }
     }
 }
 
 // Mark every element whose state equals its predecessor's (sorted by
 // (state, cost), so the first copy has the lowest cost) with cost +inf.
-// Simdgroup edges cross through s_edge.
+// Layout P: element 2*tid's predecessor is thread tid-1's second element.
 static inline void dedup_states(thread uint& c0, uint s0, thread uint& c1, uint s1,
                                 threadgroup uint* s_edge, uint tid) {
     const uint lane = tid & 31u;
     const uint w = tid >> 5u;
     const uint st_a = sm_state(s0);
     const uint st_b = sm_state(s1);
-    const uint up_a = simd_shuffle_up(st_a, (ushort)1);
     const uint up_b = simd_shuffle_up(st_b, (ushort)1);
-    if (lane == 31u) {
-        s_edge[w] = st_a;
-        s_edge[8u + w] = st_b;
-    }
+    if (lane == 31u) s_edge[w] = st_b;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bool dup_a = false;
-    bool dup_b;
     if (lane != 0u) {
-        dup_a = (st_a == up_a);
-        dup_b = (st_b == up_b);
-    } else {
-        if (w > 0u) dup_a = (st_a == s_edge[w - 1u]);
-        dup_b = (st_b == ((w > 0u) ? s_edge[8u + w - 1u] : s_edge[7u]));
+        dup_a = (st_a == up_b);
+    } else if (w > 0u) {
+        dup_a = (st_a == s_edge[w - 1u]);
     }
     if (dup_a) c0 = 0x7F800000u;
-    if (dup_b) c1 = 0x7F800000u;
+    if (st_b == st_a) c1 = 0x7F800000u;
 }
 
 kernel void kir_metal_viterbi_u24_k2p5(
@@ -372,24 +404,33 @@ kernel void kir_metal_viterbi_u24_k2p5(
             uint sa = sm_make(st0, mt0);
             uint cb = as_type<uint>(c1);
             uint sb = sm_make(st1, mt1);
-            sort512<false>(ca, sa, cb, sb, s_c, s_sm, tid);
+            to_pair_layout(ca, sa, cb, sb, s_c, s_sm, tid);
+            sort512<false, false>(ca, sa, cb, sb, s_c, s_sm, tid);
             dedup_states(ca, sa, cb, sb, s_edge, tid);
-            sort512<true>(ca, sa, cb, sb, s_c, s_sm, tid);
+            sort512<true, true>(ca, sa, cb, sb, s_c, s_sm, tid);
 
-            // Slots 0..BEAM-1 now hold the beam for the next step; slot tid
-            // is this thread's own transpose slot, so no barrier is needed.
-            if (tid < BEAM) {
-                s_c[tid] = ca;
-                s_sm[tid] = sa;
-            }
-            if (pass == 1u && tid < BEAM) {
-                const uint ma = sm_meta(sa);
+            // Elements 0..BEAM-1 (threads 0..BEAM/2-1) are the beam for the
+            // next step; slots 2*tid and 2*tid+1 are this thread's own
+            // transpose slots, so no barrier is needed.
+            if (tid < BEAM / 2u) {
+                const uint e = 2u * tid;
+                s_c[e] = ca;
+                s_sm[e] = sa;
+                s_c[e + 1u] = cb;
+                s_sm[e + 1u] = sb;
+                if (pass == 1u) {
+                    const uint ma = sm_meta(sa);
+                    const uint mb = sm_meta(sb);
 #if KIR_KS <= 9
-                s_bt[t * BEAM + tid] = (ushort)ma;
+                    s_bt[t * BEAM + e] = (ushort)ma;
+                    s_bt[t * BEAM + e + 1u] = (ushort)mb;
 #else
-                s_prev[t * BEAM + tid] = (uchar)meta_prev(ma);
-                s_br[t * BEAM + tid] = (ushort)meta_branch(ma);
+                    s_prev[t * BEAM + e] = (uchar)meta_prev(ma);
+                    s_br[t * BEAM + e] = (ushort)meta_branch(ma);
+                    s_prev[t * BEAM + e + 1u] = (uchar)meta_prev(mb);
+                    s_br[t * BEAM + e + 1u] = (ushort)meta_branch(mb);
 #endif
+                }
             }
             {
                 const uint nt = (t + 1u) & 63u;
