@@ -64,6 +64,104 @@ fn stepCost(win: u32, k0: u32, y: *const [4]f32, q: ?*[4]i8) f32 {
 }
 
 fn sortTop(cands: []Candidate) void {
+    if (selectTopUnique(cands)) return;
+    sortTopFull(cands);
+}
+
+/// Exact fast path for `sortTopFull` when only the first MAX_BEAM entries are
+/// consumed (both Viterbi callers read `cands[0..MAX_BEAM]`).
+///
+/// The full routine keeps, per state, the candidate with the smallest key
+/// (ties: earliest index, both sorts are stable), demotes the rest to +inf,
+/// then stably sorts by cost. Its first MAX_BEAM entries are therefore the
+/// finite per-state survivors ordered by (cost, state) whenever at least
+/// MAX_BEAM finite survivors exist. Costs that are negative or NaN, states
+/// that do not fit the packed key, or too few survivors fall back to the full
+/// routine, so the result is identical in every case.
+fn selectTopUnique(cands: []Candidate) bool {
+    std.debug.assert(cands.len == MAX_CAND);
+    const HASH_BITS = 10;
+    const EMPTY: u16 = 0xFFFF;
+    var slot_idx: [1 << HASH_BITS]u16 = @splat(EMPTY);
+    var slot_state: [1 << HASH_BITS]u32 = undefined;
+    var survivors: [MAX_CAND]u16 = undefined;
+    var n_surv: usize = 0;
+
+    for (cands, 0..) |c, i| {
+        const bits: u32 = @truncate(c.key);
+        if (bits >= 0x7F80_0000) {
+            if (bits == 0x7F80_0000) continue; // +inf never reaches the beam head
+            return false; // NaN or negative cost: keep the reference ordering
+        }
+        const st = stateOf(c.key);
+        if (st >= (1 << 23)) return false;
+        var h: u32 = (st *% 0x9E37_79B1) >> (32 - HASH_BITS);
+        while (true) : (h = (h + 1) & ((1 << HASH_BITS) - 1)) {
+            const si = slot_idx[h];
+            if (si == EMPTY) {
+                slot_idx[h] = @intCast(i);
+                slot_state[h] = st;
+                survivors[n_surv] = @intCast(h);
+                n_surv += 1;
+                break;
+            }
+            if (slot_state[h] == st) {
+                // Strict `<`: equal keys keep the earlier index (stable sort).
+                if (c.key < cands[si].key) slot_idx[h] = @intCast(i);
+                break;
+            }
+        }
+    }
+    if (n_surv < MAX_BEAM) return false;
+
+    // Distinct states make (cost bits, state) a strict total order; the index
+    // rides in the low bits only to recover the candidate.
+    var packed_keys: [MAX_CAND]u64 = undefined;
+    for (survivors[0..n_surv], 0..) |h, j| {
+        const i = slot_idx[h];
+        const c = cands[i];
+        packed_keys[j] = ((c.key & 0xFFFF_FFFF) << 32) |
+            (@as(u64, stateOf(c.key)) << 9) | i;
+    }
+    const keys = packed_keys[0..n_surv];
+    selectSmallest(keys, MAX_BEAM);
+    std.sort.pdq(u64, keys[0..MAX_BEAM], {}, std.sort.asc(u64));
+
+    var top: [MAX_BEAM]Candidate = undefined;
+    for (keys[0..MAX_BEAM], 0..) |k, j| top[j] = cands[@intCast(k & 0x1FF)];
+    @memcpy(cands[0..MAX_BEAM], &top);
+    return true;
+}
+
+/// Reorder `keys` (distinct values) so its first `k` entries are the `k`
+/// smallest, in unspecified order (Lomuto quickselect, median-of-three).
+fn selectSmallest(keys: []u64, k: usize) void {
+    var lo: usize = 0;
+    var hi: usize = keys.len;
+    while (hi - lo > 16) {
+        const mid = lo + (hi - lo) / 2;
+        const a = keys[lo];
+        const b = keys[mid];
+        const c = keys[hi - 1];
+        const p: usize = if ((a < b) == (b < c)) mid else if ((b < a) == (a < c)) lo else hi - 1;
+        std.mem.swap(u64, &keys[p], &keys[hi - 1]);
+        const pv = keys[hi - 1];
+        var store: usize = lo;
+        for (lo..hi - 1) |i| {
+            if (keys[i] < pv) {
+                std.mem.swap(u64, &keys[i], &keys[store]);
+                store += 1;
+            }
+        }
+        std.mem.swap(u64, &keys[store], &keys[hi - 1]);
+        // keys[lo..store] < pv == keys[store] < keys[store+1..hi]
+        if (k == store or k == store + 1) return;
+        if (k < store) hi = store else lo = store + 1;
+    }
+    std.sort.insertion(u64, keys[lo..hi], {}, std.sort.asc(u64));
+}
+
+fn sortTopFull(cands: []Candidate) void {
     // First pass: state-major so equal states become adjacent.
     std.mem.sort(Candidate, cands, {}, lessThan);
 
@@ -1771,6 +1869,110 @@ fn evalGenericStep(
     return .{ .cost = err, .fw = fw };
 }
 
+/// Squared error of one lane with base value `c`, bit-identical to the lane
+/// term of the matching `evalGenericStep` arm (same f32 ops, same order).
+fn genericLaneErr(fb: u32, c: i32, yv: f32, delta_i: i32, delta_f: f32) f32 {
+    const tot: i32 = switch (fb) {
+        0 => c,
+        1 => blk: {
+            const f: i32 = if (yv > @as(f32, @floatFromInt(c))) 1 else 0;
+            break :blk std.math.clamp(c + delta_i * (f * 2 - 1), -127, 127);
+        },
+        2 => blk: {
+            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / (2.0 * delta_f) + 1.5;
+            const r = roundEvenF32(arg);
+            const f: i32 = @intFromFloat(std.math.clamp(r, 0.0, 3.0));
+            break :blk std.math.clamp(c + delta_i * (2 * f - 3), -127, 127);
+        },
+        3, 4 => blk: {
+            const fmax: i32 = (@as(i32, 1) << @intCast(fb)) - 1;
+            const bias: i32 = @as(i32, 1) << @intCast(fb - 1);
+            const arg: f32 = (yv - @as(f32, @floatFromInt(c))) / delta_f;
+            const r = roundEvenF32(arg);
+            const shifted = r + @as(f32, @floatFromInt(bias));
+            const fc = std.math.clamp(shifted, 0.0, @as(f32, @floatFromInt(fmax)));
+            const f: i32 = @intFromFloat(fc);
+            break :blk std.math.clamp(c + delta_i * (f - bias), -127, 127);
+        },
+        else => unreachable,
+    };
+    const d: f32 = @as(f32, @floatFromInt(tot)) - yv;
+    return d * d;
+}
+
+/// Offset of IH4S lane values (-30..30) inside a 256-entry LUT row.
+const IH4S_LUT_OFF: i32 = 32;
+
+/// Per-step lane-error tables for the generic search loop.
+///
+/// The step cost in `evalGenericStep` is a left-to-right f32 sum of four
+/// per-lane squared errors, and each lane depends only on its base value and
+/// the step target. TRI/P3SUM/P4SUM derive a lane's base value from one byte
+/// of `a = win * k0`, so `byte[v][x]` is that lane's error for byte `x`. IH4S
+/// combines a byte of `a` and of `b = win * k1`, so its rows are indexed by
+/// the lane value plus IH4S_LUT_OFF instead. `cost` sums the same four f32
+/// values in the same order, so it is bit-identical to
+/// `evalGenericStep(...).cost`.
+const GenericStepLut = struct {
+    row: [4][256]f32,
+
+    fn build(
+        self: *GenericStepLut,
+        comptime ih4s: bool,
+        fb: u32,
+        byte_base: *const [256]i32,
+        c_min: i32,
+        c_max: i32,
+        y: *const [4]f32,
+        delta_i: i32,
+        delta_f: f32,
+    ) void {
+        for (0..4) |v| {
+            if (ih4s) {
+                var c: i32 = -30;
+                while (c <= 30) : (c += 1) {
+                    self.row[v][@intCast(c + IH4S_LUT_OFF)] =
+                        genericLaneErr(fb, c, y[v], delta_i, delta_f);
+                }
+            } else {
+                var by_c: [512]f32 = undefined;
+                var c: i32 = c_min;
+                while (c <= c_max) : (c += 1) {
+                    by_c[@intCast(c + 256)] = genericLaneErr(fb, c, y[v], delta_i, delta_f);
+                }
+                for (0..256) |x| self.row[v][x] = by_c[@intCast(byte_base[x] + 256)];
+            }
+        }
+    }
+
+    inline fn cost(self: *const GenericStepLut, comptime ih4s: bool, win: u32, k0m: u32, k1m: u32) f32 {
+        const a: u32 = win *% k0m;
+        const idx: u32 = if (ih4s) blk: {
+            const b: u32 = win *% k1m;
+            const pos = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F);
+            const neg = (b & 0x0F0F0F0F) + ((b >> 4) & 0x0F0F0F0F);
+            // Per byte: pos + 32 - neg lies in 2..62, so no carry or borrow
+            // crosses a byte boundary.
+            break :blk (pos +% 0x2020_2020) -% neg;
+        } else a;
+        return self.row[0][idx & 0xFF] + self.row[1][(idx >> 8) & 0xFF] +
+            self.row[2][(idx >> 16) & 0xFF] + self.row[3][idx >> 24];
+    }
+};
+
+/// Base lane value for each byte of `a`, for the byte-indexed families.
+fn genericByteBase(spec: v6.V6CodeSpec, ca: *const [8]i8, cb: *const [8]i8, out: *[256]i32) void {
+    for (0..256) |x| {
+        out[x] = switch (spec.fam) {
+            v6.FAM_U24_TRI => @as(i32, @intCast(x >> 4)) - @as(i32, @intCast(x & 15)),
+            v6.FAM_U24_P3SUM => @as(i32, ca[(x >> 5) & 7]) + @as(i32, cb[(x >> 1) & 7]),
+            v6.FAM_U24_P4SUM => @as(i32, v6.DEFAULT_CB4_A[(x >> 4) & 15]) +
+                @as(i32, v6.DEFAULT_CB4_B[x & 15]),
+            else => 0,
+        };
+    }
+}
+
 fn encodeGenericTile(
     allocator: std.mem.Allocator,
     cid: u8,
@@ -1783,7 +1985,19 @@ fn encodeGenericTile(
     _ = cid;
     if (!genericCodecSupported(spec)) return error.UnsupportedCodec;
     if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
+    if (spec.fam == v6.FAM_U24_IH4S) {
+        return encodeGenericTileImpl(true, spec, target, q_out, words_out);
+    }
+    return encodeGenericTileImpl(false, spec, target, q_out, words_out);
+}
 
+fn encodeGenericTileImpl(
+    comptime ih4s: bool,
+    spec: v6.V6CodeSpec,
+    target: *const [256]f32,
+    q_out: *[256]i8,
+    words_out: []u32,
+) !void {
     const ca = v6.scaleCb3Table(v6.DEFAULT_CB3_A, spec.cb_pct);
     const cb = v6.scaleCb3Table(v6.DEFAULT_CB3_B, spec.cb_pct);
 
@@ -1796,6 +2010,18 @@ fn encodeGenericTile(
     const wc: usize = (@as(usize, 64) * ks + 31) / 32;
     const n_fine: usize = 8 * @as(usize, spec.f_bits);
     if (wc + n_fine != words_out.len) return error.InvalidHi2V6TileWords;
+
+    var byte_base: [256]i32 = undefined;
+    genericByteBase(spec, &ca, &cb, &byte_base);
+    var c_min: i32 = byte_base[0];
+    var c_max: i32 = byte_base[0];
+    for (byte_base) |c| {
+        c_min = @min(c_min, c);
+        c_max = @max(c_max, c);
+    }
+    const delta_i: i32 = @intCast(spec.delta);
+    const delta_f: f32 = @floatFromInt(spec.delta);
+    var lut: GenericStepLut = undefined;
 
     var cur: [MAX_BEAM]u64 = undefined;
     var cands: [MAX_CAND]Candidate = undefined;
@@ -1837,17 +2063,21 @@ fn encodeGenericTile(
                 cands[i] = .{ .key = keyOf(0xFFFF_FFFF, std.math.inf(f32)), .meta = 0 };
             }
 
+            lut.build(ih4s, spec.f_bits, &byte_base, c_min, c_max, &y, delta_i, delta_f);
+            const k0m = k0 & 0xFF_FFFF;
+            const k1m = k1 & 0xFF_FFFF;
+
             if (t == 0) {
                 if (ks <= 8) {
                     for (0..@min(n_branches, 256)) |bi| {
                         const branch: u32 = @intCast(bi);
                         if ((branch & req_mask) != req_val) continue;
                         const win: u32 = ((start_state << @intCast(ks)) | branch) & 0xFF_FFFF;
-                        const res = evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null);
+                        const cost = lut.cost(ih4s, win, k0m, k1m);
                         const meta = packMeta(0, branch);
                         const idx = branch;
-                        if (res.cost < costOf(cands[idx].key)) {
-                            cands[idx] = .{ .key = keyOf(win & state_mask, res.cost), .meta = meta };
+                        if (cost < costOf(cands[idx].key)) {
+                            cands[idx] = .{ .key = keyOf(win & state_mask, cost), .meta = meta };
                         }
                     }
                 } else {
@@ -1863,7 +2093,7 @@ fn encodeGenericTile(
                             const branch: u32 = (@as(u32, @intCast(k)) << 8) | @as(u32, @intCast(tid));
                             if ((branch & req_mask) != req_val) continue;
                             const win: u32 = ((start_state << @intCast(ks)) | branch) & 0xFF_FFFF;
-                            const tot = evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null).cost;
+                            const tot = lut.cost(ih4s, win, k0m, k1m);
                             const nst = win & state_mask;
                             const meta = packMeta(0, branch);
                             if (tot < c0) {
@@ -1903,7 +2133,7 @@ fn encodeGenericTile(
                             const branch: u32 = @intCast(branch_raw);
                             if ((branch & req_mask) != req_val) continue;
                             const win: u32 = ((ps << @intCast(ks)) | branch) & 0xFF_FFFF;
-                            const tot = pc + evalGenericStep(spec, &ca, &cb, win, k0, k1, &y, null).cost;
+                            const tot = pc + lut.cost(ih4s, win, k0m, k1m);
                             const nst = win & state_mask;
                             const meta = packMeta(prev_idx, branch);
                             if (tot < c0) {
@@ -2135,6 +2365,72 @@ test "generic fine codecs decode to encoder q with finite MSE" {
         try std.testing.expect(std.math.isFinite(mse));
         try std.testing.expect(mse < 16.0);
     }
+}
+
+test "selectTopUnique matches the full two-pass beam sort" {
+    var prng = std.Random.DefaultPrng.init(0x70b);
+    const rand = prng.random();
+    var fast_hits: usize = 0;
+    for (0..400) |round| {
+        // Few states and few distinct costs force duplicate states, equal
+        // keys and cost ties; some +inf entries mimic empty slots.
+        const n_states: u32 = 96 + @as(u32, @intCast(round % 5)) * 100;
+        const n_costs: u32 = if (round % 3 == 0) 4 else 1000;
+        var ref: [MAX_CAND]Candidate = undefined;
+        for (&ref, 0..) |*c, i| {
+            const inf = rand.uintLessThan(u32, 10) == 0;
+            const cost: f32 = if (inf) std.math.inf(f32) else @floatFromInt(rand.uintLessThan(u32, n_costs));
+            const st: u32 = if (inf and rand.boolean()) 0xFFFF_FFFF else rand.uintLessThan(u32, n_states);
+            c.* = .{ .key = keyOf(st, cost), .meta = @intCast(i) };
+        }
+        var fast = ref;
+        sortTopFull(&ref);
+        if (selectTopUnique(&fast)) {
+            fast_hits += 1;
+            for (0..MAX_BEAM) |i| {
+                try std.testing.expectEqual(ref[i].key, fast[i].key);
+                try std.testing.expectEqual(ref[i].meta, fast[i].meta);
+            }
+        }
+    }
+    try std.testing.expect(fast_hits > 100);
+}
+
+test "generic Viterbi golden bytes are stable across optimizations" {
+    // Hash of words + q for every generic codec over tie-heavy and random
+    // tiles, recorded from the pre-LUT reference implementation. Any change
+    // here means encoded bytes changed.
+    const allocator = std.testing.allocator;
+    const cids = [_]u8{ 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28, 29, 34, 35, 36, 37, 38 };
+    var prng = std.Random.DefaultPrng.init(0x5eed_62);
+    const rand = prng.random();
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (cids) |cid| {
+        const spec = try v6.codeSpec(cid);
+        for (0..4) |kind| {
+            var target: [256]f32 = undefined;
+            for (&target) |*x| {
+                const g = rand.floatNorm(f32);
+                x.* = switch (kind) {
+                    0 => g * 5.196,
+                    1 => g * 40.0,
+                    2 => @round(g * 3.0),
+                    else => 0.0,
+                };
+            }
+            var q: [256]i8 = undefined;
+            var words: [64]u32 = undefined;
+            try encodeGenericTile(allocator, cid, spec, &target, &q, words[0..spec.n_words]);
+            for (std.mem.sliceAsBytes(words[0..spec.n_words])) |b| {
+                h = (h ^ b) *% 0x0000_0100_0000_01b3;
+            }
+            for (q) |b| h = (h ^ @as(u8, @bitCast(b))) *% 0x0000_0100_0000_01b3;
+        }
+    }
+    std.testing.expectEqual(@as(u64, 0xc6fa54880371c79d), h) catch |e| {
+        std.debug.print("generic golden hash = 0x{x}\n", .{h});
+        return e;
+    };
 }
 
 test "ladder scalar codecs 9/10/19/20/23-29 match wire decode" {
