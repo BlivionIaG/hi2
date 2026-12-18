@@ -149,20 +149,29 @@ pub const LayerConfig = struct {
     }
 };
 
+const PaddedInput = struct {
+    data: []const f32,
+    owned: ?[]f32,
+
+    fn deinit(self: PaddedInput, allocator: Allocator) void {
+        if (self.owned) |buf| allocator.free(buf);
+    }
+};
+
 fn padMatrixInput(
     allocator: Allocator,
     src: []const f32,
     tokens: usize,
     logical_cols: usize,
     padded_cols: usize,
-) ![]f32 {
-    if (logical_cols == padded_cols) return try allocator.dupe(f32, src);
+) !PaddedInput {
+    if (logical_cols == padded_cols) return .{ .data = src, .owned = null };
     const out = try allocator.alloc(f32, tokens * padded_cols);
     for (0..tokens) |t| {
         @memcpy(out[t * padded_cols ..][0..logical_cols], src[t * logical_cols ..][0..logical_cols]);
         @memset(out[t * padded_cols + logical_cols ..][0 .. padded_cols - logical_cols], 0.0);
     }
-    return out;
+    return .{ .data = out, .owned = out };
 }
 
 fn sliceGradCols(dst: []f32, padded_grad: []const f32, tokens: usize, logical_cols: usize, padded_cols: usize) void {
@@ -1089,12 +1098,12 @@ pub const Layer = struct {
 
     fn forwardQad(qm: *const qad.QadLinear, allocator: Allocator, logical_x: []const f32, tokens: usize, logical_in: usize, want_grad: bool) !struct { out: []f32, res: ?qad.QadForwardResult } {
         const padded = try padMatrixInput(allocator, logical_x, tokens, logical_in, qm.cols);
-        defer allocator.free(padded);
+        defer padded.deinit(allocator);
         if (want_grad) {
-            const res = try qm.forwardGrad(allocator, padded, tokens);
+            const res = try qm.forwardGrad(allocator, padded.data, tokens);
             return .{ .out = res.out, .res = res };
         } else {
-            const out = try qm.forwardNoGrad(allocator, padded, tokens);
+            const out = try qm.forwardNoGrad(allocator, padded.data, tokens);
             return .{ .out = out, .res = null };
         }
     }
@@ -1148,27 +1157,38 @@ pub const Layer = struct {
         defer if (shortcut_in_owned) |s| allocator.free(s);
         var shortcut_in_view: []const f32 = &.{};
         if (c.ffn_kind == .shortcut_moe) {
-            var sr = try ops.wideResidualReadForward(allocator, streams_in, self.shortcut_read_logit, tokens, c.num_residuals, c.dim);
-            errdefer sr.deinit();
-            var sn = try ops.rmsNormForward(allocator, sr.out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
-            errdefer sn.deinit();
             if (want_attn_grad) {
+                var sr = try ops.wideResidualReadForward(allocator, streams_in, self.shortcut_read_logit, tokens, c.num_residuals, c.dim);
+                errdefer sr.deinit();
+                var sn = try ops.rmsNormForward(allocator, sr.out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
+                errdefer sn.deinit();
                 cache.?.shortcut_read = sr;
                 cache.?.shortcut_norm = sn;
                 shortcut_in_view = cache.?.shortcut_norm.?.out;
             } else {
+                const sr_out = try ops.wideResidualReadForwardNoGrad(allocator, streams_in, self.shortcut_read_logit, tokens, c.num_residuals, c.dim);
+                defer allocator.free(sr_out);
+                var sn = try ops.rmsNormForward(allocator, sr_out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
+                defer sn.deinit();
                 shortcut_in_owned = try allocator.dupe(f32, sn.out);
                 shortcut_in_view = shortcut_in_owned.?;
-                sn.deinit();
-                sr.deinit();
             }
         }
 
         // Mixer step
         if (c.attn_kind != .none) {
-            var ar = try ops.wideResidualReadForward(allocator, cur_streams, self.attn_read_logit, tokens, c.num_residuals, c.dim);
-            errdefer ar.deinit();
-            var an = try ops.rmsNormForward(allocator, ar.out, self.attn_norm_w, tokens, c.dim, c.norm_eps);
+            var ar_cache: ?ops.WideReadForward = if (want_attn_grad)
+                try ops.wideResidualReadForward(allocator, cur_streams, self.attn_read_logit, tokens, c.num_residuals, c.dim)
+            else
+                null;
+            errdefer if (ar_cache) |*x| x.deinit();
+            var ar_ng: ?[]f32 = if (want_attn_grad)
+                null
+            else
+                try ops.wideResidualReadForwardNoGrad(allocator, cur_streams, self.attn_read_logit, tokens, c.num_residuals, c.dim);
+            defer if (ar_ng) |s| allocator.free(s);
+            const ar_out = if (ar_cache) |ac| ac.out else ar_ng.?;
+            var an = try ops.rmsNormForward(allocator, ar_out, self.attn_norm_w, tokens, c.dim, c.norm_eps);
             errdefer an.deinit();
             const attn_in = an.out;
 
@@ -1385,7 +1405,7 @@ pub const Layer = struct {
                 errdefer aw.deinit();
                 allocator.free(cur_streams);
                 cur_streams = try allocator.dupe(f32, aw.out);
-                cache.?.attn_read = ar;
+                cache.?.attn_read = ar_cache.?;
                 cache.?.attn_norm = an;
                 cache.?.attn_write = aw;
             } else {
@@ -1403,15 +1423,27 @@ pub const Layer = struct {
                 allocator.free(cur_streams);
                 cur_streams = next_streams;
                 an.deinit();
-                ar.deinit();
+                if (ar_ng) |s| {
+                    allocator.free(s);
+                    ar_ng = null;
+                }
             }
         }
 
         // FFN / Shortcut Latent MoE step
         if (c.ffn_kind != .none) {
-            var fr = try ops.wideResidualReadForward(allocator, cur_streams, self.ffn_read_logit, tokens, c.num_residuals, c.dim);
-            errdefer fr.deinit();
-            var fn_res = try ops.rmsNormForward(allocator, fr.out, self.ffn_norm_w, tokens, c.dim, c.norm_eps);
+            var fr_cache: ?ops.WideReadForward = if (want_attn_grad)
+                try ops.wideResidualReadForward(allocator, cur_streams, self.ffn_read_logit, tokens, c.num_residuals, c.dim)
+            else
+                null;
+            errdefer if (fr_cache) |*x| x.deinit();
+            var fr_ng: ?[]f32 = if (want_attn_grad)
+                null
+            else
+                try ops.wideResidualReadForwardNoGrad(allocator, cur_streams, self.ffn_read_logit, tokens, c.num_residuals, c.dim);
+            defer if (fr_ng) |s| allocator.free(s);
+            const fr_out = if (fr_cache) |fc| fc.out else fr_ng.?;
+            var fn_res = try ops.rmsNormForward(allocator, fr_out, self.ffn_norm_w, tokens, c.dim, c.norm_eps);
             errdefer fn_res.deinit();
             const ffn_in = fn_res.out;
 
@@ -1570,11 +1602,14 @@ pub const Layer = struct {
                 cur_streams = try allocator.dupe(f32, fw.out);
 
                 if (want_attn_grad) {
-                    cache.?.ffn_read = fr;
+                    cache.?.ffn_read = fr_cache.?;
                     cache.?.ffn_norm = fn_res;
                 } else {
                     fn_res.deinit();
-                    fr.deinit();
+                    if (fr_ng) |s| {
+                        allocator.free(s);
+                        fr_ng = null;
+                    }
                 }
                 cache.?.ffn_write = fw;
             } else {
@@ -1592,7 +1627,10 @@ pub const Layer = struct {
                 allocator.free(cur_streams);
                 cur_streams = next_streams;
                 fn_res.deinit();
-                fr.deinit();
+                if (fr_ng) |s| {
+                    allocator.free(s);
+                    fr_ng = null;
+                }
             }
         }
 
@@ -2201,10 +2239,10 @@ pub const DenseLinear = struct {
         allow_inner_threads: bool,
     ) ![]f32 {
         const padded = try padMatrixInput(allocator, logical_x, tokens, logical_in, self.cols);
-        defer allocator.free(padded);
+        defer padded.deinit(allocator);
         const out = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(out);
-        try self.forwardWithThreads(allocator, padded, tokens, out, allow_inner_threads);
+        try self.forwardWithThreads(allocator, padded.data, tokens, out, allow_inner_threads);
         return out;
     }
 
@@ -2505,17 +2543,17 @@ pub const TeacherLayer = struct {
         var shortcut_in_owned: ?[]f32 = null;
         defer if (shortcut_in_owned) |s| allocator.free(s);
         if (c.ffn_kind == .shortcut_moe) {
-            var sr = try ops.wideResidualReadForward(allocator, streams_in, self.shortcut_read_logit, tokens, c.num_residuals, c.dim);
-            defer sr.deinit();
-            var sn = try ops.rmsNormForward(allocator, sr.out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
+            const sr_out = try ops.wideResidualReadForwardNoGrad(allocator, streams_in, self.shortcut_read_logit, tokens, c.num_residuals, c.dim);
+            defer allocator.free(sr_out);
+            var sn = try ops.rmsNormForward(allocator, sr_out, self.shortcut_pre_norm_w, tokens, c.dim, c.norm_eps);
             defer sn.deinit();
             shortcut_in_owned = try allocator.dupe(f32, sn.out);
         }
 
         if (c.attn_kind != .none) {
-            var ar = try ops.wideResidualReadForward(allocator, cur_streams, self.attn_read_logit, tokens, c.num_residuals, c.dim);
-            defer ar.deinit();
-            var an = try ops.rmsNormForward(allocator, ar.out, self.attn_norm_w, tokens, c.dim, c.norm_eps);
+            const ar_out = try ops.wideResidualReadForwardNoGrad(allocator, cur_streams, self.attn_read_logit, tokens, c.num_residuals, c.dim);
+            defer allocator.free(ar_out);
+            var an = try ops.rmsNormForward(allocator, ar_out, self.attn_norm_w, tokens, c.dim, c.norm_eps);
             defer an.deinit();
             const attn_in = an.out;
 
@@ -2609,9 +2647,9 @@ pub const TeacherLayer = struct {
         }
 
         if (c.ffn_kind != .none) {
-            var fr = try ops.wideResidualReadForward(allocator, cur_streams, self.ffn_read_logit, tokens, c.num_residuals, c.dim);
-            defer fr.deinit();
-            var fn_res = try ops.rmsNormForward(allocator, fr.out, self.ffn_norm_w, tokens, c.dim, c.norm_eps);
+            const fr_out = try ops.wideResidualReadForwardNoGrad(allocator, cur_streams, self.ffn_read_logit, tokens, c.num_residuals, c.dim);
+            defer allocator.free(fr_out);
+            var fn_res = try ops.rmsNormForward(allocator, fr_out, self.ffn_norm_w, tokens, c.dim, c.norm_eps);
             defer fn_res.deinit();
             const ffn_in = fn_res.out;
 

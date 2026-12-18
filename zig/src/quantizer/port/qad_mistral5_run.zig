@@ -20,6 +20,7 @@
 //!     -Mutil=src/util/util.zig
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const tokenizer = @import("tokenizer");
 const qad = @import("qad_v6.zig");
@@ -385,7 +386,20 @@ fn writeReportJson(
     try writeBytesFile(io, path, out.written());
 }
 
+fn tuneLinuxAllocator() void {
+    if (comptime builtin.os.tag == .linux and builtin.abi.isGnu()) {
+        const c_malloc = struct {
+            extern "c" fn mallopt(param: c_int, value: c_int) c_int;
+        };
+        const M_TRIM_THRESHOLD: c_int = -1;
+        const M_MMAP_THRESHOLD: c_int = -3;
+        _ = c_malloc.mallopt(M_MMAP_THRESHOLD, 256 * 1024 * 1024);
+        _ = c_malloc.mallopt(M_TRIM_THRESHOLD, -1);
+    }
+}
+
 pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSummary {
+    tuneLinuxAllocator();
     try validateOptions(opts);
     const lr_scale: f32 = if (opts.lr_scale) |lr|
         @floatCast(lr)

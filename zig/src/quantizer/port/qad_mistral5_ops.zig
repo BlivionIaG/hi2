@@ -543,6 +543,78 @@ pub const WideReadGrads = struct {
     }
 };
 
+fn fillWideResidualReadOut(
+    out: []f32,
+    streams: []const f32,
+    read_logit: []const f32,
+    tokens: usize,
+    num_residuals: usize,
+    dim: usize,
+    allocator: Allocator,
+) !void {
+    var fac_stack: [16]f64 = undefined;
+    var fac_heap: ?[]f64 = null;
+    defer if (fac_heap) |buf| allocator.free(buf);
+    const factors: []f64 = if (num_residuals <= fac_stack.len)
+        fac_stack[0..num_residuals]
+    else blk: {
+        fac_heap = try allocator.alloc(f64, num_residuals);
+        break :blk fac_heap.?;
+    };
+    for (0..num_residuals) |s| factors[s] = sigmoidF64(toF64(read_logit[s]));
+
+    const Worker = struct {
+        out: []f32,
+        streams: []const f32,
+        factors: []const f64,
+        tokens: usize,
+        num_residuals: usize,
+        dim: usize,
+        next_t: std.atomic.Value(usize),
+
+        fn run(st: *@This()) void {
+            while (true) {
+                const t0 = st.next_t.fetchAdd(16, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 16);
+                for (t0..t1) |t| {
+                    const t_base = t * st.num_residuals * st.dim;
+                    for (0..st.dim) |d| {
+                        var acc: f64 = 0.0;
+                        for (0..st.num_residuals) |s| {
+                            acc += st.factors[s] * toF64(st.streams[t_base + s * st.dim + d]);
+                        }
+                        st.out[t * st.dim + d] = toF32(acc);
+                    }
+                }
+            }
+        }
+    };
+
+    var st = Worker{
+        .out = out,
+        .streams = streams,
+        .factors = factors,
+        .tokens = tokens,
+        .num_residuals = num_residuals,
+        .dim = dim,
+        .next_t = std.atomic.Value(usize).init(0),
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (tokens * dim < 1_048_576 or tokens < 32 or cpu_n <= 1) {
+        st.run();
+        return;
+    }
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cpu_n - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+        spawned += 1;
+    }
+    st.run();
+    for (threads[0..spawned]) |th| th.join();
+}
+
 pub fn wideResidualReadForward(
     allocator: Allocator,
     streams: []const f32,
@@ -562,20 +634,7 @@ pub fn wideResidualReadForward(
     const logit_copy = try allocator.dupe(f32, read_logit);
     errdefer allocator.free(logit_copy);
 
-    const factors = try allocator.alloc(f64, num_residuals);
-    defer allocator.free(factors);
-    for (0..num_residuals) |s| factors[s] = sigmoidF64(toF64(read_logit[s]));
-
-    for (0..tokens) |t| {
-        const t_base = t * num_residuals * dim;
-        for (0..dim) |d| {
-            var acc: f64 = 0.0;
-            for (0..num_residuals) |s| {
-                acc += factors[s] * toF64(streams[t_base + s * dim + d]);
-            }
-            out[t * dim + d] = toF32(acc);
-        }
-    }
+    try fillWideResidualReadOut(out, streams, read_logit, tokens, num_residuals, dim, allocator);
 
     return .{
         .out = out,
@@ -588,6 +647,25 @@ pub fn wideResidualReadForward(
             .read_logit = logit_copy,
         },
     };
+}
+
+/// No-grad variant of wideResidualReadForward that avoids duplicating `streams` and `read_logit`.
+pub fn wideResidualReadForwardNoGrad(
+    allocator: Allocator,
+    streams: []const f32,
+    read_logit: []const f32,
+    tokens: usize,
+    num_residuals: usize,
+    dim: usize,
+) ![]f32 {
+    if (num_residuals == 0 or dim == 0) return error.InvalidShape;
+    if (streams.len != tokens * num_residuals * dim or read_logit.len != num_residuals) {
+        return error.InvalidShape;
+    }
+    const out = try allocator.alloc(f32, tokens * dim);
+    errdefer allocator.free(out);
+    try fillWideResidualReadOut(out, streams, read_logit, tokens, num_residuals, dim, allocator);
+    return out;
 }
 
 pub fn wideResidualReadBackward(
@@ -721,18 +799,62 @@ fn fillWideResidualWriteOut(
         r_fac[s] = 1.0 - mf * sigmoidF64(-toF64(retention_logit[s]));
     }
 
-    for (0..tokens) |t| {
-        const t_base = t * num_residuals * dim;
-        const urow = update[t * dim ..][0..dim];
-        for (0..num_residuals) |s| {
-            const rf = r_fac[s];
-            const wf = w_fac[s];
-            for (0..dim) |d| {
-                const idx = t_base + s * dim + d;
-                out[idx] = toF32(rf * toF64(streams[idx]) + wf * toF64(urow[d]));
+    const Worker = struct {
+        out: []f32,
+        streams: []const f32,
+        update: []const f32,
+        w_fac: []const f64,
+        r_fac: []const f64,
+        tokens: usize,
+        num_residuals: usize,
+        dim: usize,
+        next_t: std.atomic.Value(usize),
+
+        fn run(st: *@This()) void {
+            while (true) {
+                const t0 = st.next_t.fetchAdd(16, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 16);
+                for (t0..t1) |t| {
+                    const t_base = t * st.num_residuals * st.dim;
+                    const urow = st.update[t * st.dim ..][0..st.dim];
+                    for (0..st.num_residuals) |s| {
+                        const rf = st.r_fac[s];
+                        const wf = st.w_fac[s];
+                        for (0..st.dim) |d| {
+                            const idx = t_base + s * st.dim + d;
+                            st.out[idx] = toF32(rf * toF64(st.streams[idx]) + wf * toF64(urow[d]));
+                        }
+                    }
+                }
             }
         }
+    };
+
+    var st = Worker{
+        .out = out,
+        .streams = streams,
+        .update = update,
+        .w_fac = w_fac,
+        .r_fac = r_fac,
+        .tokens = tokens,
+        .num_residuals = num_residuals,
+        .dim = dim,
+        .next_t = std.atomic.Value(usize).init(0),
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (tokens * num_residuals * dim < 1_048_576 or tokens < 32 or cpu_n <= 1) {
+        st.run();
+        return;
     }
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cpu_n - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+        spawned += 1;
+    }
+    st.run();
+    for (threads[0..spawned]) |th| th.join();
 }
 
 pub fn wideResidualWriteForward(
@@ -2738,37 +2860,105 @@ pub fn sigmoidTopkRouteForward(
     const ids_cache = try allocator.alloc(u32, tokens * top_k);
     errdefer allocator.free(ids_cache);
 
-    const ranked = try allocator.alloc(RankedExpert, num_experts);
-    defer allocator.free(ranked);
-
     const rscale = toF64(routed_scale);
-    for (0..tokens) |t| {
-        const lrow = logits[t * num_experts ..][0..num_experts];
-        const srow = scores[t * num_experts ..][0..num_experts];
-        for (0..num_experts) |e| {
-            const sc = sigmoidF64(toF64(lrow[e]));
-            srow[e] = toF32(sc);
-            const b = if (biases) |bs| toF64(bs[e]) else 0.0;
-            ranked[e] = .{ .idx = e, .sel_score = sc + b };
-        }
-        std.mem.sort(RankedExpert, ranked, {}, struct {
-            fn lt(_: void, a: RankedExpert, b: RankedExpert) bool {
-                if (a.sel_score != b.sel_score) return a.sel_score > b.sel_score;
-                return a.idx < b.idx;
+    const Worker = struct {
+        allocator: Allocator,
+        logits: []const f32,
+        biases: ?[]const f32,
+        scores: []f32,
+        ids_out: []u32,
+        ids_cache: []u32,
+        weights: []f32,
+        tokens: usize,
+        num_experts: usize,
+        top_k: usize,
+        rscale: f64,
+        next_t: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_err: ?anyerror = null,
+
+        fn run(st: *@This()) void {
+            var ranked_stack: [1024]RankedExpert = undefined;
+            var ranked_heap: ?[]RankedExpert = null;
+            defer if (ranked_heap) |buf| st.allocator.free(buf);
+            const ranked: []RankedExpert = if (st.num_experts <= ranked_stack.len)
+                ranked_stack[0..st.num_experts]
+            else blk: {
+                ranked_heap = st.allocator.alloc(RankedExpert, st.num_experts) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                break :blk ranked_heap.?;
+            };
+
+            while (true) {
+                const t0 = st.next_t.fetchAdd(16, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 16);
+                for (t0..t1) |t| {
+                    const lrow = st.logits[t * st.num_experts ..][0..st.num_experts];
+                    const srow = st.scores[t * st.num_experts ..][0..st.num_experts];
+                    for (0..st.num_experts) |e| {
+                        const sc = sigmoidF64(toF64(lrow[e]));
+                        srow[e] = toF32(sc);
+                        const b = if (st.biases) |bs| toF64(bs[e]) else 0.0;
+                        ranked[e] = .{ .idx = e, .sel_score = sc + b };
+                    }
+                    std.mem.sort(RankedExpert, ranked, {}, struct {
+                        fn lt(_: void, a: RankedExpert, b: RankedExpert) bool {
+                            if (a.sel_score != b.sel_score) return a.sel_score > b.sel_score;
+                            return a.idx < b.idx;
+                        }
+                    }.lt);
+                    var sum_sel: f64 = 0.0;
+                    for (0..st.top_k) |ki| {
+                        const e = ranked[ki].idx;
+                        st.ids_out[t * st.top_k + ki] = @intCast(e);
+                        st.ids_cache[t * st.top_k + ki] = @intCast(e);
+                        sum_sel += toF64(srow[e]);
+                    }
+                    for (0..st.top_k) |ki| {
+                        const sc = toF64(srow[@as(usize, st.ids_out[t * st.top_k + ki])]);
+                        st.weights[t * st.top_k + ki] = if (sum_sel > 0.0) toF32((sc / sum_sel) * st.rscale) else 0.0;
+                    }
+                }
             }
-        }.lt);
-        var sum_sel: f64 = 0.0;
-        for (0..top_k) |ki| {
-            const e = ranked[ki].idx;
-            ids_out[t * top_k + ki] = @intCast(e);
-            ids_cache[t * top_k + ki] = @intCast(e);
-            sum_sel += toF64(srow[e]);
         }
-        for (0..top_k) |ki| {
-            const sc = toF64(srow[@as(usize, ids_out[t * top_k + ki])]);
-            weights[t * top_k + ki] = if (sum_sel > 0.0) toF32((sc / sum_sel) * rscale) else 0.0;
+
+        fn recordErr(st: *@This(), err: anyerror) void {
+            while (st.err_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+            defer st.err_lock.store(0, .release);
+            if (st.first_err == null) st.first_err = err;
         }
+    };
+
+    var st = Worker{
+        .allocator = allocator,
+        .logits = logits,
+        .biases = biases,
+        .scores = scores,
+        .ids_out = ids_out,
+        .ids_cache = ids_cache,
+        .weights = weights,
+        .tokens = tokens,
+        .num_experts = num_experts,
+        .top_k = top_k,
+        .rscale = rscale,
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (tokens < 128 or cpu_n <= 1) {
+        st.run();
+    } else {
+        var threads: [24]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..cpu_n - 1) |_| {
+            threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+            spawned += 1;
+        }
+        st.run();
+        for (threads[0..spawned]) |th| th.join();
     }
+    if (st.first_err) |err| return err;
 
     return .{
         .ids = ids_out,
@@ -3321,5 +3511,16 @@ test "qad_mistral5_ops no-grad forward helpers match cache-producing variants" {
         const ng = try sparseMqaForwardNoGrad(alloc, &qm, &km, &vm, &idxm, T_mqa, nh, nkvh, hd, topk_mqa, null);
         defer alloc.free(ng);
         for (ref.out, ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+    }
+
+    // 6. wideResidualReadForwardNoGrad parity
+    {
+        const wr_streams = [_]f32{ 0.3, -0.7, 1.1, -0.2, 0.5, 0.9, -1.3, 0.4 };
+        const wr_rl = [_]f32{ 0.75, -1.25 };
+        var wr_ref = try wideResidualReadForward(alloc, &wr_streams, &wr_rl, 2, 2, 2);
+        defer wr_ref.deinit();
+        const wr_ng = try wideResidualReadForwardNoGrad(alloc, &wr_streams, &wr_rl, 2, 2, 2);
+        defer alloc.free(wr_ng);
+        for (wr_ref.out, wr_ng) |a, b| try testing.expectApproxEqAbs(a, b, 1e-6);
     }
 }
