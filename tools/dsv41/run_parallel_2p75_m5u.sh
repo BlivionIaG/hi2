@@ -34,6 +34,7 @@ SHARD_BYTES="8589934592" # 8 GiB tensor payload budget per output shard
 BPW_MAP=""
 WORKERS=4
 TARGET_BPW="${TARGET_BPW:-2.75}"
+METAL_WORKERS="${METAL_WORKERS:-4}"
 MODE="symlink"
 VERIFY_ONLY=0
 FORCE_SOURCE=0
@@ -483,6 +484,9 @@ fi
 
 # Step 4: run N quantize-model workers concurrently into group staging dirs.
 export HI2_METAL="${HI2_METAL:-1}"
+if [ "$METAL_WORKERS" -gt "$WORKERS" ]; then
+  die "METAL_WORKERS=$METAL_WORKERS exceeds WORKERS=$WORKERS"
+fi
 export HI2_METAL_MSL="$MSL_GENERIC"
 export HI2_METAL_PREPROCESS_MSL="$MSL_PREPROCESS"
 
@@ -503,9 +507,14 @@ while [ "$i" -lt "$WORKERS" ]; do
     continue
   fi
   echo "encode: launching worker group-$tag (log: $log)"
+  if [ "$i" -lt "$METAL_WORKERS" ]; then
+    group_metal=1
+  else
+    group_metal=0
+  fi
   (
     cd "$REPO_ROOT/zig/tools/quantizer"
-    "$QUANTIZER" quantize-model \
+    HI2_METAL="$group_metal" "$QUANTIZER" quantize-model \
       "$group_dir" "$group_dir/config.json" \
       "$out_dir" "$out_dir/config.json" \
       --format v6.2 --target-bpw "$TARGET_BPW" --qad 0 --allow-nonproduction --blk-k 0 \
