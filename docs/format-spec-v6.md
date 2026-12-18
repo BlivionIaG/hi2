@@ -432,9 +432,12 @@ End-to-end `A8 pertok` (`v_dot4c_i32_i8` `sdot4`) ablation across `14` arms in [
 
 1. **Outer `svh` + `A8`-aware asymmetric Block-LDLQ (`GPTAQ`) delivers `-18.51` PPL at zero runtime cost:** Moving row scaling outside `H_out` (`b1`: `56.4381 -> 50.4396` PPL, KL `0.727267 -> 0.654921`) and shifting targets toward `G = X_clean^T X_a8` (`b2`: `-> 37.9259` PPL, KL `0.590530`, Top-1 `66.34%`) beats Part A's best unhealed `2.01 bpw` arm (`46.1278` PPL) by `-8.20` PPL with zero QAD and zero decode/prefill overhead.
 2. **Clean `A8` `RFS-Act` (`A=0.06`) mixed-domain QAD sets a new `<= 2.5 bpw` Pareto frontier:** Fixing `clip_ratio=1.0`, removing `suh`, training only `scale_mult + norm` (`lr=5e-4`) plus `CB3_A/B` (`lr=1e-2` via 256-stripe backward, `2.55x` faster than 64-bucket `scatter_add_`) drops `2.01 bpw` `u24_tri_k2` (`c1`) to **`29.1939` PPL / `0.510034` KL / `68.44%` Top-1** (matching `3.01 bpw` scalar `HI2 v5.0` `29.2716` PPL), while `u24_p3sum_k2` (`c2`) achieves the best `2.01 bpw` KL (**`0.497137`**) and Top-1 (**`68.98%`**). At `2.4429 bpw`, `c4` hits **`23.9685` PPL / `0.308556` KL / `74.67%` Top-1** (beating `3.51 bpw` scalar `HI2 v5.0` `27.5667` PPL by `-3.60` PPL).
-3. **Bitrate-adaptive QAD policy (`<= 2.75 bpw` vs `>= 3.0 bpw`):** Clean `RFS-Act` QAD (`lr=5e-4`) is mandatory at `<= 2.75 bpw`. At `>= 3.0 bpw`, PTQ alone is already near-BF16 (`v6_3.0bpw` `u24_tri_f1_k3`: `22.4543` PPL / `0.155964` KL / `82.32%` Top-1; `c5` `u24_p3sum_k3` PTQ: **`0.149334` KL / `82.41%` Top-1**), whereas `lr=5e-4` + `CB3` QAD (`c5`) traded chat KL (`0.149334 -> 0.185536`) for Wiki PPL (`26.6849 -> 23.4683`); `>= 3.0 bpw` deployments should use `PTQ`-only or low-LR (`<= 1e-4`) `scale_mult + norm` healing.
+3. **Bitrate-adaptive QAD policy (`<= 2.75 bpw` vs `>= 3.0 bpw`):** Clean `RFS-Act` QAD (`lr=5e-4`) is mandatory at `<= 2.75 bpw`. At `>= 3.0 bpw`, PTQ alone is already near-BF16 (`v6_3.0bpw` `u24_tri_f1_k3`: `22.4543` PPL / `0.155964` KL / `82.32%` Top-1; `c5` `u24_p3sum_k3` PTQ: **`0.149334` KL / `82.41%` Top-1**), whereas `lr=5e-4` + `CB3` QAD (`c5`) traded chat KL (`0.149334 -> 0.185536`) for Wiki PPL (`26.6849 -> 23.4683`); at `>= 3.0 bpw`, use low-LR (`<= 1e-4`) `scale_mult + norm` QAD for production. `PTQ`-only is a research/evaluation baseline only.
+
 4. **Tight `A8 pertok` (`sdot4`) vs `A16` parity across every QAD arm:** Post-QAD `A8 pertok` stays within `0.002%–0.14%` of `A16` (`c1`: `0.12%`, `c2`: `0.09%`, `c4`: `0.10%`, `c5`: `0.002%`).
 5. **Dropping `sink_revsmooth`, `rot256+MagR`, trainable `suh`, and noisy `clip_ratio` `(1-g)` backward is critical:** Compared against legacy Part B (`b7`/`b8`), the clean `b2` stack improved `2.01 bpw` QAD by `-4.10` PPL (`33.2978 -> 29.1939`) and `-24.5%` KL (`0.675498 -> 0.510034`), and `2.44 bpw` QAD by `-1.62` PPL (`25.5862 -> 23.9685`) and `-34.1%` KL (`0.468558 -> 0.308556`).
+
+**Production policy.** The 3.0 PTQ numbers above are a research/evaluation baseline, not a waiver from QAD. Production checkpoints require mixed-domain QAD; `--no-qad`, data-free PTQ, `--allow-short-calib`, and QAD `fast` are non-conformant and cannot pass promotion (`usage.md`, `getting-started.md`, §7).
 
 ### 4.4 Suite A / B2 / C (`4.25–8.0 bpw` Cold-HBM2 & Closed-Loop `LFM3-1.7B` `A8 pertok` Frontier)
 
@@ -635,4 +638,19 @@ granularity `0.25 / n_rt` (0.0007 bpw at `n_rt = 384`).
    cuts KL 54.5 % vs `plain6`; `u24_p4sum_f5` at 7.0 beats `plain7`. They remain
    registered as the cheapest-decode options and can be forced explicitly;
    `plain8` is the 8.0 endpoint (int8 floor, 0 unpack ops).
+
+### 9.2 QAD policy for v6.2
+
+- **QAD is mandatory at `<= 2.75 bpw`.** Use clean layer-wise `RFS-Act` QAD
+  with `lr=5e-4`; `--no-qad`, data-free PTQ, `--allow-short-calib`, and QAD
+  `fast` are non-conformant for production.
+- **At `>= 3.0 bpw`**, production uses low-LR (`<=1e-4`) `scale_mult + norm`
+  QAD. PTQ-only is a research/evaluation baseline.
+- **Final-KL is overruled for v6.2.** It is legacy v4.1 work; do not include it
+  in v6.2 schedules, budgets, or recipes.
+- QAD is fused into the streaming `quantize` run. There is no standalone
+  post-hoc QAD command; a `--no-qad` workdir cannot be resumed with QAD.
+- Calibration must be real, licensed, deduplicated text with a fixed hash.
+  OpenRouter or other inference APIs can filter/curate it, but their outputs
+  are synthetic, not a source of real data.
 

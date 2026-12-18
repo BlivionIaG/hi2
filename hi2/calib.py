@@ -23,18 +23,19 @@ from pathlib import Path
 CHARS_PER_TOKEN = 4  # the estimate when no tokenizer is given
 MIN_DOC_CHARS = 2000  # blocks of a .txt file are grouped up to this size
 
-# Normative HI2 v4.1+ / v5 calibration budgets and hard floors.
+# Normative HI2 v4.1+ / v5 / v6.2 calibration budgets and hard floors.
 # <= 32k (32,768) calibration tokens is refused by default because sparse MoE
 # experts and activation Hessians are under-sampled (e.g. 41.3% expert starvation
-# measured on 512-expert Hy4-flash at 32k tokens).
-DEFAULT_CALIB_SEQS = 128
+# measured on 512-expert Hy4-flash at 32k tokens). Production QAD uses the higher
+# dense/MoE floors below; PTQ-only research paths keep the base floors.
+DEFAULT_CALIB_SEQS = 256
 DEFAULT_SEQ_LEN = 2048
-DEFAULT_CALIB_TOKENS = DEFAULT_CALIB_SEQS * DEFAULT_SEQ_LEN  # 262,144 (256k)
+DEFAULT_CALIB_TOKENS = DEFAULT_CALIB_SEQS * DEFAULT_SEQ_LEN  # 524,288 (512k)
 MIN_CALIB_TOKENS_DENSE = 65_536  # 64k strict floor (refuses <= 32k)
 MIN_CALIB_TOKENS_MOE = 131_072  # 128k strict floor for routed/fused MoE models
-RECOMMENDED_CALIB_TOKENS_LARGE_MOE = (
-    524_288  # >= 512k recommended for >= 256-expert MoEs / QAD
-)
+MIN_QAD_CALIB_TOKENS_DENSE = 262_144  # 256k floor for production dense QAD
+MIN_QAD_CALIB_TOKENS_MOE = 524_288  # 512k floor for production routed/fused MoE QAD
+RECOMMENDED_CALIB_TOKENS_LARGE_MOE = MIN_QAD_CALIB_TOKENS_MOE
 
 _EXPERT_COUNT_KEYS = (
     "n_routed_experts",
@@ -67,9 +68,16 @@ def is_moe_model(config: dict | None, *, fused_expert_tensors: int = 0) -> bool:
     return bool(isinstance(config, dict) and config.get("model_type") == "hy_v4_flash")
 
 
-def min_calib_tokens(*, is_moe: bool = False) -> int:
+def min_calib_tokens(*, is_moe: bool = False, qad: bool = False) -> int:
     """Return the minimum conformant calibration token count for dense or MoE models."""
+    if qad:
+        return min_qad_calib_tokens(is_moe=is_moe)
     return MIN_CALIB_TOKENS_MOE if is_moe else MIN_CALIB_TOKENS_DENSE
+
+
+def min_qad_calib_tokens(*, is_moe: bool = False) -> int:
+    """Return the production QAD calibration floor for dense or MoE models."""
+    return MIN_QAD_CALIB_TOKENS_MOE if is_moe else MIN_QAD_CALIB_TOKENS_DENSE
 
 
 def validate_calib_budget(
@@ -77,21 +85,25 @@ def validate_calib_budget(
     *,
     is_moe: bool = False,
     allow_short_calib: bool = False,
+    qad: bool = False,
 ) -> int:
     """Enforce the HI2 minimum calibration token budget unless explicitly bypassed."""
-    required = min_calib_tokens(is_moe=is_moe)
+    required = min_calib_tokens(is_moe=is_moe, qad=qad)
     if not allow_short_calib and calib_tokens < required:
         kind = "MoE" if is_moe else "dense"
+        mode = "QAD " if qad else ""
         raise ValueError(
-            f"calibration budget of {calib_tokens:,} tokens is below the HI2 {kind} "
-            f"minimum of {required:,} tokens (<= 32k calibration is refused by spec "
-            "because it under-samples activations and starves routed MoE experts). "
-            f"Build a larger mixed-domain corpus with `hi2 calib` (default 540,672 "
-            f"tokens across >=2 domains) and use at least {DEFAULT_CALIB_SEQS}x"
-            f"{DEFAULT_SEQ_LEN} ({DEFAULT_CALIB_TOKENS:,} tokens; >=524,288 recommended "
-            "for high-expert MoEs or QAD). Pass --allow-short-calib "
-            "(allow_short_calib=True) only for quick smoke tests "
-            "(NOT recommended / non-conformant for production checkpoints)."
+            f"calibration budget of {calib_tokens:,} tokens is below the HI2 "
+            f"{mode}{kind} minimum of {required:,} tokens (<= 32k calibration is "
+            "refused by spec because it under-samples activations and starves routed "
+            f"MoE experts). Build a larger mixed-domain corpus with `hi2 calib` "
+            f"(default {DEFAULT_CALIB_TOKENS:,} tokens across >=2 domains) and use at "
+            f"least {DEFAULT_CALIB_SEQS}x{DEFAULT_SEQ_LEN} ({DEFAULT_CALIB_TOKENS:,} "
+            f"tokens; production QAD floors are {MIN_QAD_CALIB_TOKENS_DENSE:,} dense / "
+            f"{MIN_QAD_CALIB_TOKENS_MOE:,} MoE). Pass --allow-short-calib with "
+            "--allow-nonproduction (allow_short_calib=True, allow_nonproduction=True) "
+            "only for quick smoke tests (NOT recommended / non-conformant for "
+            "production checkpoints)."
         )
     return required
 
@@ -107,7 +119,7 @@ def assess_v5_standard_compliance(
     qad_ste_latents: bool,
 ) -> dict[str, object]:
     """Assess conformance with the HI2 v5.0 production quality standard."""
-    required_min = min_calib_tokens(is_moe=is_moe) if calibrated else 0
+    required_min = min_calib_tokens(is_moe=is_moe, qad=qad_enabled) if calibrated else 0
     calib_floor_ok = bool(
         calibrated
         and calib_tokens >= required_min

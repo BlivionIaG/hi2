@@ -1,5 +1,12 @@
 # HI2 quantization-aware distillation (QAD)
 
+> **Legacy v4.1 only. This is not the v6.2 QAD document.** The timings,
+> recipes, and final-KL results below are v4.1 evidence and must not be used
+> for v6.2. For v6.2 QAD, see
+> [`format-spec-v6.md`](format-spec-v6.md) §9.2 and
+> [`usage.md`](usage.md). Final-KL is legacy v4.1 work and is **not part of the
+> v6.2 plan**.
+
 Tool-side distillation stage for **HI2 v4.1** ([`format-spec-v4.md`](format-spec-v4.md),
 implemented in [`hi2/qad_v4.py`](../hi2/qad_v4.py) and
 [`hi2/qad_looped_v4.py`](../hi2/qad_looped_v4.py)).
@@ -239,21 +246,27 @@ the served greedy-token score described after the table.
 | HI2 3.0 bpw, PTQ + QAD `fast` (no final phase) | 0.09012–0.09373 | 0.28846–0.29469 | 88.8 % / 85.3 % | 0.901 / 0.863 |
 | HI2 3.0 bpw, PTQ + QAD `default` + final phase | **0.05934** | **0.18372** | **90.8 % / 86.7 %** | **0.918 / 0.874** |
 
-**The answer is yes.** The default recipe improves both texts against PTQ: docs KLD −39 %,
-mix KLD −15 %, top-1 and EAR up on both. The `fast` recipe's mix regression (+36 %) was the
-missing final phase, not the layer-wise QAD: the final phase took the held-out KL from 0.4122
-to 0.2427 (−41.1 %) in 200 steps (7.85 h, teacher pass 0 s), and both `fast` runs skipped it.
+**The answer is yes for the `default` checkpoint, but the attribution is not clean.** The
+default recipe improves both texts against PTQ: docs KLD −39 %, mix KLD −15 %, top-1 and EAR
+up on both. The final phase itself took the held-out KL from 0.4122 to 0.2427 (−41.1 %) in
+200 steps (7.85 h, teacher pass 0 s).
 
-1. **The final phase is the lever the layer-wise phase is not.** The layer-wise nMSE moved
-   within 5 % of the previous runs while the mix KLD did not; the final phase's held-out KL
-   moved 41 % and the mix KLD moved with it. At 27B, budget the final phase (about 8 h on four
-   V620s) before any more layer-wise steps: the 247 min of layer training plus the 471 min of
-   the final phase is the run that works.
+That is **not an isolated final-on/off A/B**: the `fast` rows skipped final but also used about
+a third of the steps, bf16 buffers in one run, and a different GPU count; the `default` row
+uses 300 steps/layer plus final. The within-run final-phase KL gain is real, but the claim that
+the final phase alone caused the whole default-vs-fast gap is unproven. Treat final-KL as
+promising and optional, not a proven requirement.
+
+1. **The final phase is the leading hypothesis, not an isolated result.** The layer-wise nMSE
+   moved within 5 % of the previous runs while the mix KLD did not; the default+final
+   checkpoint's held-out KL moved 41 % and the mix KLD moved with it. At 27B, budget the final
+   phase (about 8 h on four V620s) as an A/B after layer-wise QAD, not as a proven requirement.
 2. **The layer-wise nMSE still does not predict the end-to-end KLD.** It did not at the fast
    runs and it did not here; the final phase's held-out KL is the proxy that did.
-3. **The docs text and the mix text now agree.** The QAD helps on both; the `fast` checkpoint
-   helped the docs text and hurt the mix text because its phase 3k was skipped, not because
-   the two texts disagree.
+3. **The docs text and the mix text now agree for the default checkpoint.** The QAD helps on
+   both; the `fast` checkpoint helped the docs text and hurt the mix text, but that run also
+   used fewer steps, different buffers and a different GPU count, so the final-KL skip is not
+   the only candidate cause.
 
 **What the new checkpoint now has** (measured 2026-10-31): its own row in the teacher-forced
 domain mean log-probability gap table and its own column in the task-suite table.

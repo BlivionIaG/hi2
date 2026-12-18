@@ -64,11 +64,16 @@ def encode_one_v6(
     device: str,
 ) -> HI2V6Tensor:
     """Encode one tensor on ``device``; returns CPU-resident fields."""
-    if device != "cpu":
-        torch.cuda.set_device(torch.device(device))
     dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+    elif dev.type not in ("cpu", "mps"):
+        raise ValueError(f"unsupported encode device {device}")
     w_f = w_cpu.to(dev, torch.float32)
-    h = h_cpu.to(dev) if h_cpu is not None else None
+    if h_cpu is not None:
+        h = (h_cpu.float() if dev.type == "mps" else h_cpu).to(dev)
+    else:
+        h = None
     h_diag = h.diagonal().float() if h is not None else None
     w_rot = rot_1d(w_f, tile=rot_in)
     if fmt_ver in (FORMAT_VERSION_V62, FORMAT_VERSION_V63):

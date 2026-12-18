@@ -141,7 +141,7 @@ measurements below).
 
 ## With QAD (merged with the QAD branch)
 
-QAD (`docs/qad.md`) is on by default when calibration text is given;
+QAD (v6.2 policy: `docs/format-spec-v6.md` §9.2; legacy v4.1: `docs/qad.md`) is on by default when calibration text is given;
 `--no-qad` gives the PTQ flow measured below. Its PTQ initialisation (the encode each
 layer starts from) goes through the same machinery: statistics and Hessians are read with
 `cache.StatsView` (from the cache, or from the workdir with `--no-cache`), each Sigma is

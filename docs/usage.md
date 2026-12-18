@@ -178,7 +178,9 @@ hi2 quantize MODEL OUT --target-bpw 3.5 --devices cpu                           
 “Final” in `--final-kl` means the last **training** phase, not final quality
 evaluation. Internal validation selects training states. After training, run
 `quality` on independent final-test text to accept or reject the published
-checkpoint. QAD can improve or worsen that result. Details are in [qad.md](qad.md).
+checkpoint. QAD can improve or worsen that result. The `--final-kl` flag is legacy v4.1
+and is not part of the v6.2 plan. For v6.2 QAD see
+[format-spec-v6.md](format-spec-v6.md) §9.2; [qad.md](qad.md) is legacy v4.1 only.
 
 ## Mixture-of-experts models
 
@@ -233,6 +235,12 @@ The identity fields answer different questions:
 `run.json` and the published `hi2_run.json` record `run_id` and `attempt_id`.
 Use `status WORKDIR` for the run record and `jobs status JOB_ID` for the job.
 A successful older attempt does not prove that the current job completed.
+
+QAD is part of the streaming `quantize` run, not a standalone post-processing
+command. The resume fingerprint includes the QAD settings, so a `--no-qad`
+workdir cannot be resumed with QAD; a QAD run started from an existing PTQ
+checkpoint needs an explicit QAD-refine mode, which is not in the current CLI.
+QAD also needs the unquantized teacher outputs, not just the quantized weights.
 
 When the code that produces a cache entry changes, raise `STATS_VERSION`,
 `TABLES_VERSION`, or `PROBE_VERSION` in `hi2/cache.py`. See [speed.md](speed.md).

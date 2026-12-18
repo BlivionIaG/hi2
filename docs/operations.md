@@ -60,7 +60,9 @@ be shared. Do not assume a single layerwise memory model applies to every phase.
   entries, not all working/output disk. Original per-workdir Hessians were larger.
 * Historical one-V620 QAD measurements report about 15 GiB process RAM/1.4 GiB
   GPU peak at 0.8B and 46 GiB/6.0 GiB at 4B during layer-wise training. They do
-  not bound probe, final-KL or evaluation memory ([qad.md](qad.md)).
+  not bound probe, final-KL (legacy v4.1 only) or evaluation memory
+  ([qad.md](qad.md) is v4.1 history; v6.2 policy is in
+  [format-spec-v6.md](format-spec-v6.md) §9.2).
 * The completed 27B `default` run on four V620s took **247 minutes layer-wise +
   470.8 minutes final-KL**. Saved teacher head inputs were about 10.3 GiB. These
   are distinct from the compressed 15 GiB checkpoint.

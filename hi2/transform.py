@@ -30,6 +30,8 @@ import math
 
 import torch
 
+from .numerics import high_precision, work_dtype
+
 TILE = 128
 SEED_COL = 0x12345678
 SEED_ROW = 0x9E3779B9
@@ -112,7 +114,7 @@ def rot_2d(
     if rows % TILE or cols % TILE:
         raise ValueError(f"N={rows}, K={cols} must be multiples of {TILE}")
     rt, ct = rows // TILE, cols // TILE
-    work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
+    work = work_dtype(w)
     z = w.to(work).reshape(rt, TILE, ct, TILE)
     dl = torch.tensor(
         [
@@ -199,7 +201,7 @@ def rot_1d(
     if cols % tile:
         raise ValueError(f"K={cols} must be a multiple of {tile}")
     ct = cols // tile
-    work = w.dtype if w.dtype in (torch.float32, torch.float64) else torch.float64
+    work = work_dtype(w)
     z = w.to(work).reshape(*w.shape[:-1], ct, tile)
     dr = _col_signs(ct, col_seed, col_off, work, w.device, tile=tile)
     z = torch.matmul(z * dr, _h_cached(tile, work, str(w.device)))
@@ -270,7 +272,7 @@ def rot_activation(
     k = x.shape[-1]
     if k % tile:
         raise ValueError(f"K={k} must be a multiple of {tile}")
-    work = x.dtype if x.dtype in (torch.float32, torch.float64) else torch.float64
+    work = work_dtype(x)
     ct = k // tile
     y = x.to(work).reshape(*x.shape[:-1], ct, tile)
     dr = _col_signs(ct, col_seed, col_off, work, x.device, tile=tile)
@@ -289,7 +291,7 @@ def unrot_output(
     n = y.shape[-1]
     if n % tile:
         raise ValueError(f"N={n} must be a multiple of {tile}")
-    work = y.dtype if y.dtype in (torch.float32, torch.float64) else torch.float64
+    work = work_dtype(y)
     rt = n // tile
     z = y.to(work).reshape(*y.shape[:-1], rt, tile)
     dl = _col_signs(rt, row_seed, row_off, work, y.device, tile=tile)
@@ -302,14 +304,14 @@ def block_rms(w: torch.Tensor) -> torch.Tensor:
     rows, cols = w.shape[-2], w.shape[-1]
     if rows % TILE or cols % TILE:
         raise ValueError(f"N={rows}, K={cols} must be multiples of {TILE}")
-    f = w.detach().to(torch.float64)
+    f = w.detach().to(high_precision(w.device))
     f = f.reshape(rows // TILE, TILE, cols // TILE, TILE)
     return f.pow(2).mean(dim=(1, 3)).sqrt().to(torch.float32)
 
 
 def kurtosis(x: torch.Tensor) -> float:
     """Excess kurtosis; should fall to ~0 for a Gaussianised tile."""
-    f = x.detach().to(torch.float64).flatten()
+    f = x.detach().to(high_precision(x.device)).flatten()
     f = f - f.mean()
     var = (f * f).mean()
     if float(var) == 0.0:

@@ -24,11 +24,13 @@ _ALLOWED_V6_PROFILES = ("fast", "quality")
 _ALLOWED_ROT_IN_V5 = {128, 256, 512}
 _ALLOWED_ROT_OUT_V5 = {1, 128}
 _ALLOWED_ROW_TABLE_MODES_V5 = {"none", "int8row", "packedrow"}
-SUPPORTED_FORMAT_VERSIONS = ("5.0", "6.1", "6.2", "6.3")
+SUPPORTED_FORMAT_VERSIONS = ("5.0", "6.2")
+_LEGACY_READ_FORMAT_VERSIONS = ("6.0", "6.1")
+_FORMAT_VERSION_ALIASES = {"6.3": "6.2"}
 
 
 def config_dict(rc) -> dict:
-    """Serialize HI2 v5.0 / v6.1 run settings into JSON-compatible data."""
+    """Serialize HI2 v5.0 / v6.2 run settings into JSON-compatible data."""
 
     def encode(value):
         if isinstance(value, Path):
@@ -73,15 +75,24 @@ def config_from_dict(document: dict, overrides: dict | None = None):
         values["calib"] = (
             [Path(p) for p in value] if isinstance(value, list) else Path(value)
         )
-    if values.get("bits") is not None:
-        raw_bits = values["bits"]
-        fmt_ver = str(values.get("format_version") or "6.1")
+    if values.get("format_version") is not None:
+        raw_version = values["format_version"]
+        fmt_ver = "6.2" if raw_version == "6.3" else raw_version
         if fmt_ver not in SUPPORTED_FORMAT_VERSIONS:
             raise ValueError(
-                f"unsupported HI2 format_version {fmt_ver!r}; "
-                f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
+                f"unsupported writer HI2 format_version {raw_version!r}; "
+                f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)} "
+                f"(v6.0/v6.1 are legacy read-only profiles; 6.3 normalizes to 6.2)"
             )
-        allowed_bits = _ALLOWED_V6_BITS if fmt_ver == "6.1" else _ALLOWED_V5_BITS
+        values["format_version"] = fmt_ver
+    if values.get("bits") is not None:
+        raw_bits = values["bits"]
+        fmt_ver = str(values.get("format_version") or "6.2")
+        allowed_bits = (
+            _ALLOWED_V6_BITS
+            if fmt_ver in ("6.0", "6.1", "6.2", "6.3")
+            else _ALLOWED_V5_BITS
+        )
         if (
             not isinstance(raw_bits, (list, tuple))
             or not raw_bits
@@ -132,6 +143,33 @@ def cuda_device_count() -> int:
     return torch.cuda.device_count()
 
 
+def mps_available() -> bool:
+    """True when PyTorch can use Apple Metal (MPS) on this host."""
+    import torch
+
+    return bool(torch.backends.mps.is_available())
+
+
+def mps_device_name() -> str:
+    """Best-effort label for the Apple GPU; MPS exposes no device name API."""
+    import platform
+    import subprocess
+
+    if platform.system() != "Darwin":
+        return "Apple GPU (MPS)"
+    try:
+        chip = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout.strip()
+    except Exception:
+        chip = ""
+    return f"{chip} (MPS)" if chip else "Apple GPU (MPS)"
+
+
 def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
     """Resolve all fallbacks before either planning or allocating compute work."""
     import regex
@@ -180,12 +218,25 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
     _positive("max_shard_mb", rc.max_shard_mb)
     if not isinstance(rc.max_shard_mb, int) or isinstance(rc.max_shard_mb, bool):
         raise ValueError("max_shard_mb must be an integer")
+    if rc.format_version in _LEGACY_READ_FORMAT_VERSIONS:
+        raise ValueError(
+            f"unsupported writer format_version {rc.format_version!r}: "
+            "HI2 v6.0/v6.1 are legacy read-only profiles; write format_version "
+            "'6.2' (or '5.0'; '6.3' normalizes to '6.2')"
+        )
+    if rc.format_version == "6.3":
+        rc.format_version = "6.2"
     if rc.format_version not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
             f"unsupported HI2 format_version {rc.format_version!r}; "
-            f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)}"
+            f"expected one of {sorted(SUPPORTED_FORMAT_VERSIONS)} "
+            f"(v6.0/v6.1 are legacy read-only profiles; 6.3 normalizes to 6.2)"
         )
-    if rc.format_version in ("6.1", "6.2", "6.3"):
+    if not isinstance(rc.allow_nonproduction, bool):
+        raise ValueError("allow_nonproduction must be a boolean")
+    if not isinstance(rc.qad, bool):
+        raise ValueError("qad must be a boolean")
+    if rc.format_version == "6.2":
         if rc.codebook in ("gauss_lm", "gauss_lm_i8"):
             rc.codebook = "u24_trellis"
         if rc.codebook != "u24_trellis":
@@ -219,6 +270,21 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             raise ValueError(f"rot_in must be in {sorted(_ALLOWED_ROT_IN_V5)}")
         if isinstance(rc.rot_out, bool) or rc.rot_out not in _ALLOWED_ROT_OUT_V5:
             raise ValueError(f"rot_out must be in {sorted(_ALLOWED_ROT_OUT_V5)}")
+        if rc.blk_k is not None:
+            if (
+                isinstance(rc.blk_k, bool)
+                or not isinstance(rc.blk_k, int)
+                or rc.blk_k < 0
+            ):
+                raise ValueError("blk_k must be a nonnegative integer or None")
+            if rc.blk_k and rc.blk_k % rc.rot_in != 0:
+                raise ValueError(
+                    f"blk_k={rc.blk_k} must be a positive multiple of rot_in={rc.rot_in}"
+                )
+        elif float(rc.target_bpw) >= 3.0:
+            rc.blk_k = int(rc.rot_in)
+        else:
+            rc.blk_k = 0
         if rc.row_table_quant not in _ALLOWED_ROW_TABLE_MODES_V5:
             raise ValueError(
                 f"row_table_quant must be in {sorted(_ALLOWED_ROW_TABLE_MODES_V5)}"
@@ -263,7 +329,7 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             or rc.expert_protect_bpw is not None
         ):
             raise ValueError(
-                "plain6_include / tier6_include / qad_manifest / v6.1 options require --format-version 6.1"
+                "plain6_include / tier6_include / qad_manifest / v6.2 options require --format-version 6.2"
             )
     _positive("target_bpw", rc.target_bpw)
     if rc.bits is not None:
@@ -338,22 +404,65 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             if index >= cuda_device_count():
                 raise RuntimeError(f"requested accelerator is unavailable: {value}")
             device = torch.device("cuda", index)
+        elif device.type == "mps":
+            if not mps_available():
+                raise RuntimeError(
+                    f"requested accelerator is unavailable: {value} "
+                    "(PyTorch MPS is not available on this host)"
+                )
+            # MPS exposes one logical device; normalise mps:N to mps.
+            device = torch.device("mps")
         elif device.type != "cpu":
-            raise ValueError(f"unsupported quantizer device {value}; use cpu or cuda:N")
+            raise ValueError(
+                f"unsupported quantizer device {value}; use cpu, cuda:N, or mps"
+            )
         devices.append(str(device))
+    if any(torch.device(d).type == "mps" for d in devices) and len(devices) > 1:
+        raise ValueError("MPS exposes one device; pass a single --devices mps")
     rc.devices = devices
 
+    production = not rc.allow_nonproduction
+    if production:
+        violations = []
+        if rc.calib is None:
+            violations.append(
+                "missing calibration (--calib) runs data-free nearest PTQ only"
+            )
+        if not rc.qad:
+            violations.append(
+                "qad=False (--no-qad) is PTQ-only; production requires QAD"
+            )
+        if rc.qad_steps <= 0:
+            violations.append(
+                "qad_steps must be > 0 for production QAD (PTQ-only is non-production)"
+            )
+        if rc.allow_short_calib:
+            violations.append(
+                "--allow-short-calib is not permitted for production checkpoints"
+            )
+        if rc.v6_profile == "fast":
+            violations.append(
+                "v6_profile='fast' is not permitted for production checkpoints; "
+                "use v6_profile='quality'"
+            )
+        if violations:
+            raise ValueError(
+                "production HI2 quantization rejected non-production settings: "
+                + "; ".join(violations)
+                + ". Pass --allow-nonproduction (allow_nonproduction=True) only for "
+                "research/smoke runs (NOT recommended for production checkpoints)"
+            )
     calibrated = rc.calib is not None
     if not calibrated:
         log(
-            "warning: data-free quantization (no --calib) uses nearest rounding only; "
-            "quick mode is NOT recommended for production checkpoints"
+            "warning: non-production data-free quantization (no --calib) uses nearest "
+            "rounding only; quick mode is NOT recommended for production checkpoints"
         )
         if rc.qad:
-            log("warning: no calibration; QAD falls back to PTQ only")
+            log("warning: no calibration; QAD falls back to PTQ only (non-production)")
     elif not rc.qad:
         log(
-            "warning: PTQ-only mode (--no-qad) skips QAD distillation; "
+            "warning: non-production PTQ-only mode (--no-qad) skips QAD distillation; "
             "quick/fast mode is NOT recommended for production quality checkpoints"
         )
 
@@ -377,12 +486,13 @@ def resolve_config(rc, log=lambda message: None, *, check_ownership=True):
             calib_tokens,
             is_moe=is_moe,
             allow_short_calib=rc.allow_short_calib,
+            qad=bool(rc.qad and rc.qad_steps > 0),
         )
         if rc.allow_short_calib and calib_tokens < required:
             log(
                 f"warning: allow_short_calib enabled with {calib_tokens:,} tokens "
-                f"(< {required:,} minimum); quick/smoke-test only, NOT recommended "
-                "and non-conformant for production HI2 checkpoints"
+                f"(< {required:,} minimum); non-production quick/smoke-test only, "
+                "NOT recommended and non-conformant for production HI2 checkpoints"
             )
     rc._resource_estimates = resource_estimates(rc)
     from .runtime import check_run_ownership
@@ -556,12 +666,27 @@ def doctor() -> dict:
         import torch
 
         info["torch_backend"] = (
-            "rocm" if torch.version.hip else "cuda" if torch.version.cuda else "cpu"
+            "rocm"
+            if torch.version.hip
+            else "cuda"
+            if torch.version.cuda
+            else "mps"
+            if mps_available()
+            else "cpu"
         )
-        info["devices"] = [
-            {"index": i, "name": torch.cuda.get_device_name(i)}
-            for i in range(cuda_device_count())
-        ]
+        if not cuda_device_count() and mps_available():
+            info["devices"] = [
+                {"index": 0, "name": mps_device_name(), "backend": "mps"}
+            ]
+        else:
+            info["devices"] = [
+                {
+                    "index": i,
+                    "name": torch.cuda.get_device_name(i),
+                    "backend": info["torch_backend"],
+                }
+                for i in range(cuda_device_count())
+            ]
         info["cpu_available"] = True
         info["fused_kernel"] = {
             "compiler": shutil.which("hipcc"),

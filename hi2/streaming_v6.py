@@ -127,6 +127,7 @@ from .streaming_common import (
     _SourceEntry,
 )
 from .transform import SEED_COL, SEED_ROW, rot_1d
+from .numerics import high_precision
 
 
 def _malloc_trim() -> None:
@@ -2316,7 +2317,7 @@ def quantize_streaming_v6(
                                                 dtype=torch.float64,
                                                 device=w_dev,
                                             )
-                                        h_acc_w[gid] += gram_f32.to(torch.float64)
+                                        h_acc_w[gid] += gram_f32.to(high_precision(w_dev))
                                         dense_xq_a8[gid] = xq_a8
                                     n_tok_w[gid] = n_tok_w.get(gid, 0) + int(
                                         xq_r.shape[0]
@@ -2356,10 +2357,10 @@ def quantize_streaming_v6(
                                     if gid not in g_acc_w:
                                         g_acc_w[gid] = torch.zeros(
                                             (k_dim, k_dim),
-                                            dtype=torch.float64,
+                                            dtype=high_precision(w_dev),
                                             device=w_dev,
                                         )
-                                    g_acc_w[gid] += (xc_r.T @ xq_a8).to(torch.float64)
+                                    g_acc_w[gid] += (xc_r.T @ xq_a8).to(high_precision(w_dev))
                                 x_c_w.clear()
                                 dense_xq_a8.clear()
                             for bce in batched_calib:
@@ -2562,8 +2563,10 @@ def quantize_streaming_v6(
                 ck = (gid, eff_damp, use_g)
                 prep = dense_prep_cache.get(ck)
                 if prep is None:
-                    h_d = stager.to_device(h_cpu, dev)
-                    g_d = stager.to_device(g_cpu, dev) if g_cpu is not None else None
+                    h_src = h_cpu.float() if dev.type == "mps" else h_cpu
+                    g_src = g_cpu.float() if (g_cpu is not None and dev.type == "mps") else g_cpu
+                    h_d = stager.to_device(h_src, dev)
+                    g_d = stager.to_device(g_src, dev) if g_src is not None else None
                     prep = prepare_hessian_bundle_v6(
                         h_d, damp_frac=eff_damp, g_cq_rot=g_d
                     )
@@ -2674,8 +2677,9 @@ def quantize_streaming_v6(
                         ckey = (f"__avg_{pname}", edamp)
                         pr = hess_cache_w.get(ckey)
                         if pr is None:
+                            avg_src = avg_cpu.float() if w_dev.type == "mps" else avg_cpu
                             pr = prepare_hessian_bundle_v6(
-                                stager.to_device(avg_cpu, w_dev), damp_frac=edamp
+                                stager.to_device(avg_src, w_dev), damp_frac=edamp
                             )
                             hess_cache_w[ckey] = pr
                         return pr, pr.h64_f32.diagonal(), edamp
@@ -2683,8 +2687,11 @@ def quantize_streaming_v6(
                     ckey = (gid_e, edamp)
                     pr = local_cache.get(ckey)
                     if pr is None:
+                        h_src = h_rot_by_group[gid_e]
+                        if w_dev.type == "mps":
+                            h_src = h_src.float()
                         pr = prepare_hessian_bundle_v6(
-                            stager.to_device(h_rot_by_group[gid_e], w_dev),
+                            stager.to_device(h_src, w_dev),
                             damp_frac=edamp,
                         )
                         local_cache[ckey] = pr

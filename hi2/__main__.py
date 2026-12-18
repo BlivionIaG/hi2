@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
 """``hi2 quantize|verify|eval|quality|export-dense|export-portable|size|calib|cache`` (or ``python -m hi2``).
 
-``quantize`` runs HI2 v6.1 quantization by default (``u24_trellis`` + ``blk_k=128``
-block scales + ``1D FWHT-128``, GPTQ when calibrated, and layer-wise QAD by default
-when calibration text is given; ``--no-qad`` for PTQ only). ``--format-version 5.0``
-selects HI2 v5.0 (scalar A8).
+``quantize`` writes HI2 v6.2 by default (``u24_trellis`` + strip rate allocation +
+``1D FWHT-128`` + GPTQ + layer-wise QAD). Production defaults use ``quality`` code
+selection, 256x2048 = 524,288 calibration tokens, and QAD; ``--allow-nonproduction``
+is required for fast/no-QAD/data-free/short-calibration research and smoke runs.
+``--format-version 5.0`` selects HI2 v5.0 (scalar A8). HI2 v6.0/v6.1 are legacy
+read-only profiles; ``6.3`` normalizes to ``6.2``.
 """
 
 import argparse
@@ -18,8 +20,9 @@ from pathlib import Path
 
 from .calib import (
     DEFAULT_CALIB_SEQS,
+    DEFAULT_CALIB_TOKENS,
     DEFAULT_SEQ_LEN,
-    MIN_CALIB_TOKENS_DENSE,
+    MIN_QAD_CALIB_TOKENS_DENSE,
     validate_calib_budget,
 )
 
@@ -112,14 +115,17 @@ def _add_quantize_args(
         default=None,
         help=(
             "per-module target bpw overrides, 'regex=bpw[,regex=bpw]'; "
-            "first match wins; put specific rules first (v6.1/v6.2)"
+            "first match wins; put specific rules first (v6.2)"
         ),
     )
     common.add_argument(
         "--format-version",
-        choices=("5.0", "6.1", "6.2", "6.3"),
-        default="6.1",
-        help="HI2 checkpoint format version (6.1 default = v6 u24-trellis + blk128; 5.0 = v5-A8)",
+        choices=("5.0", "6.2", "6.3"),
+        default="6.2",
+        help=(
+            "HI2 checkpoint format version (6.2 default = v6.2; 6.3 normalizes to "
+            "6.2; 5.0 = v5-A8; v6.0/v6.1 are legacy read-only profiles)"
+        ),
     )
     common.add_argument(
         "--mode",
@@ -176,7 +182,7 @@ def _add_quantize_args(
         "--codebook",
         choices=("u24_trellis", "gauss_lm_i8", "gauss_lm"),
         default=None,
-        help="centroid codebook table (defaults to u24_trellis for v6.1, gauss_lm_i8 for v5.0)",
+        help="centroid codebook table (defaults to u24_trellis for v6.2, gauss_lm_i8 for v5.0)",
     )
     common.add_argument(
         "--bits",
@@ -211,52 +217,68 @@ def _add_quantize_args(
     common.add_argument(
         "--v6-profile",
         choices=("fast", "quality"),
-        default="fast",
-        help="v6.0 u24-trellis code schedule profile (fast = 1..2-VALU u24 LUTs; quality = L16/L24 mixed)",
+        default="quality",
+        help=(
+            "v6.2 code schedule profile (quality default; fast is non-production "
+            "and requires --allow-nonproduction)"
+        ),
+    )
+    common.add_argument(
+        "--allow-nonproduction",
+        action="store_true",
+        default=False,
+        help=(
+            "explicitly allow non-production settings: --no-qad/PTQ-only, data-free "
+            "PTQ without --calib, --allow-short-calib, and --v6-profile fast; "
+            "NOT recommended for production checkpoints"
+        ),
     )
     common.add_argument(
         "--plain6-include",
         default=None,
-        help="v6.0 regex matching linear projections to pin to plain6 (6-bit signed int6)",
+        help="v6.2 regex matching linear projections to pin to plain6 (6-bit signed int6)",
     )
     common.add_argument(
         "--tier6-include",
         default=None,
-        help="v6.0 regex matching linear projections to pin to 6.0 bpw trellis (u24_p3sum_f4/u24_p4sum_f4)",
+        help="v6.2 regex matching linear projections to pin to 6.0 bpw trellis (u24_p3sum_f4/u24_p4sum_f4)",
     )
     common.add_argument(
         "--plain8-include",
         default=None,
-        help="v5.0/v6.0 regex matching sensitive linear projections to pin to plain8 (8-bit direct int8)",
+        help="v5.0/v6.2 regex matching sensitive linear projections to pin to plain8 (8-bit direct int8)",
     )
     common.add_argument(
         "--qad-manifest",
         action="store_true",
-        help="v6.0/v6.1 emit qheal manifest alongside checkpoint when in-memory QAD runs",
+        help="v6.2 emit qheal manifest alongside checkpoint when in-memory QAD runs",
     )
     common.add_argument(
         "--blk-k",
         type=int,
         default=None,
-        help="v6.1 per-block scale group size along K (default: rot_in when --format-version 6.1)",
+        help=(
+            "v6.2 per-block scale group size along K (default auto: off at <=2.5 bpw, "
+            "on at >=3.0 bpw; explicit value overrides, must be a multiple of --rot-in)"
+        ),
     )
     common.add_argument(
         "--moe-down-bpw",
         type=float,
         default=None,
-        help="v6.0/v6.1 optional target bpw override for MoE down_proj / w2",
+        help="v6.2 optional target bpw override for MoE down_proj / w2",
     )
     common.add_argument(
         "--expert-protect-frac",
         type=float,
         default=0.0,
-        help="v6.0/v6.1 fraction of top sensitive experts per layer to promote to higher bpw",
+        help="v6.2 fraction of top sensitive experts per layer to promote to higher bpw",
     )
     common.add_argument(
         "--expert-protect-bpw",
         type=float,
         default=None,
-        help="v6.0/v6.1 target bpw for promoted experts gate/up_proj (default: min(8.0, target_bpw + 0.5))",
+        help="v6.2 target bpw for promoted experts gate/up_proj (default: min(8.0, target_bpw + 0.5))",
     )
     common.add_argument(
         "--row-table-quant",
@@ -280,19 +302,21 @@ def _add_quantize_args(
         "--calib",
         default=None,
         help=".txt or text-field .jsonl (comma-separated for multiple files). "
-        "Prefer a mixed-domain corpus built with `hi2 calib` (>=64k dense / >=128k MoE). "
-        "Omitting --calib runs quick data-free nearest PTQ (NOT recommended for production)",
+        "Production QAD needs >=262,144 dense / >=524,288 MoE tokens; prefer a "
+        "mixed-domain corpus built with `hi2 calib`. Omitting --calib runs data-free "
+        "nearest PTQ and requires --allow-nonproduction (NOT recommended for production)",
     )
     common.add_argument(
         "--dry-run",
         action="store_true",
-        help="check inputs and print the v4.1 plan without quantizing",
+        help="check inputs and print the resolved plan without quantizing",
     )
     common.add_argument(
         "--devices",
         default="auto",
-        help="auto uses every visible GPU, else CPU; cpu, cuda:0, or cuda:0,cuda:1 "
-        "(HIP on ROCm). Narrow auto with HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES",
+        help="auto uses the visible accelerator, else CPU; cpu, cuda:0, cuda:0,cuda:1 "
+        "(HIP on ROCm), or mps (Apple Metal). Narrow CUDA auto with "
+        "HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES",
     )
     common.add_argument(
         "--device",
@@ -312,9 +336,9 @@ def _add_quantize_args(
         "--qad",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="distill every layer after PTQ when calibrated (recommended); "
-        "--no-qad = quick PTQ-only fallback (NOT recommended for production quality). "
-        "Data-free runs fall back to PTQ",
+        help="distill every layer after PTQ when calibrated (mandatory in production); "
+        "--no-qad = PTQ-only fallback, requires --allow-nonproduction and is NOT "
+        "recommended for production quality",
     )
 
     data = parser.add_argument_group("calibration, refinement and evaluation")
@@ -323,7 +347,8 @@ def _add_quantize_args(
         type=int,
         default=DEFAULT_CALIB_SEQS,
         help="calibration sequences of --seq-len tokens "
-        "(default 128x2048 = 262,144; <64k dense / <128k MoE refused)",
+        "(default 256x2048 = 524,288; production QAD floors: 262,144 dense / "
+        "524,288 MoE; below requires --allow-short-calib + --allow-nonproduction)",
     )
     data.add_argument(
         "--calib-samples",
@@ -339,8 +364,9 @@ def _add_quantize_args(
         "--allow-short-calib",
         action="store_true",
         default=False,
-        help="allow calibration budgets below the 64k dense / 128k MoE floor "
-        "(quick smoke tests only; NOT recommended / non-conformant for production checkpoints)",
+        help="allow calibration budgets below the QAD floors (262,144 dense / "
+        "524,288 MoE, or PTQ floors); requires --allow-nonproduction and is for "
+        "quick smoke tests only (NOT recommended / non-conformant for production)",
     )
     data.add_argument(
         "--cache-dir",
@@ -503,14 +529,30 @@ def cache_command(a) -> dict:
 
 
 def resolve_devices(spec: str) -> list[str]:
-    """``auto`` = every visible GPU (narrow it with HIP_VISIBLE_DEVICES /
-    CUDA_VISIBLE_DEVICES), else the CPU; otherwise a comma-separated list."""
+    """``auto`` = the visible accelerator, else CPU; otherwise a comma list.
+
+    ``auto`` returns ``mps`` on Apple Metal, ``cuda:N`` on CUDA/ROCm, and
+    ``cpu`` when no accelerator is visible. Narrow CUDA auto with
+    ``HIP_VISIBLE_DEVICES`` / ``CUDA_VISIBLE_DEVICES``; MPS has one device.
+    """
     if spec != "auto":
         return [d for d in spec.split(",") if d]
     import torch
 
-    n = torch.accelerator.device_count() if torch.accelerator.is_available() else 0
-    return [f"cuda:{i}" for i in range(n)] or ["cpu"]
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and acc.is_available():
+        current = acc.current_accelerator()
+        if current is not None:
+            if current.type == "mps":
+                return ["mps"]
+            return [f"{current.type}:{i}" for i in range(acc.device_count())] or [
+                "cpu"
+            ]
+    if torch.cuda.is_available():
+        return [f"cuda:{i}" for i in range(torch.cuda.device_count())] or ["cpu"]
+    if torch.backends.mps.is_available():
+        return ["mps"]
+    return ["cpu"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -518,15 +560,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
         prog="hi2",
         formatter_class=_HelpFormatter,
-        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v6.1 (default) or v5.0, then verify or evaluate.",
+        description="Prepare calibration data, plan and quantize HF checkpoints to HI2 v6.2 (default) or v5.0, then verify or evaluate.",
         epilog=(
             "Start here:\n"
             "  hi2 calib calib.txt corpus.jsonl --holdout heldout.txt\n"
             "  hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
-            "  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
-            "  hi2 quantize MODEL OUT --devices cpu  # data-free PTQ\n\n"
-            "Calibrated quantization enables GPTQ + layer-wise QAD by default;\n"
-            "--no-qad selects PTQ only. Auto devices means every visible GPU, else CPU.\n"
+            "  hi2 quantize MODEL OUT --calib calib.txt --devices cuda:0\n"
+            "  hi2 quantize MODEL OUT --allow-nonproduction --no-qad --devices cuda:0\n\n"
+            "Production quantization uses HI2 v6.2, v6_profile=quality, 256x2048 =\n"
+            "524,288 calibration tokens, and layer-wise QAD. PTQ-only (--no-qad),\n"
+            "data-free runs, --allow-short-calib, and --v6-profile fast are non-production\n"
+            "and require --allow-nonproduction. HI2 v6.0/v6.1 remain readable legacy\n"
+            "profiles; 6.3 normalizes to 6.2. Auto devices means every visible GPU, else CPU.\n"
             "Recovery: rerun the same command with the same workdir; do not change the\n"
             "recipe when reusing resume state. See docs/usage.md and COMMAND --help.\n"
             "--json emits one versioned result/error object; logs always go to stderr.\n"
@@ -569,21 +614,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = command(
         "quantize",
-        "HF checkpoint -> HI2 checkpoint (v6.1 default; --format-version 5.0 selects v5-A8)",
+        "HF checkpoint -> HI2 checkpoint (v6.2 default; --format-version 5.0 selects v5-A8; v6.0/v6.1 are read-only legacy)",
     )
     _add_quantize_args(q, is_alias=False)
     q.epilog = (
-        f"Default cost: --devices {q.get_default('devices')} selects every visible GPU,\n"
-        f"else CPU. Calibrated runs request QAD={q.get_default('qad')} by default.\n"
-        "Data-free runs use nearest-rounding PTQ; --no-qad keeps calibrated runs PTQ-only.\n"
-        "Quick/fast modes (--allow-short-calib, --no-qad, data-free PTQ, QAD fast preset)\n"
-        "are NOT recommended for production checkpoints; use mixed-domain calibration\n"
-        "(>=256k tokens) + QAD.\n\n"
-        "Plan:      hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
-        "PTQ only:  hi2 quantize MODEL OUT --calib calib.txt --no-qad --devices cuda:0\n"
-        "Data-free: hi2 quantize MODEL OUT --devices cpu\n"
+        f"Defaults: --format-version {q.get_default('format_version')}, "
+        f"--v6-profile {q.get_default('v6_profile')}, --qad={q.get_default('qad')}, "
+        f"--calib-seqs {q.get_default('calib_seqs')} x --seq-len "
+        f"{q.get_default('seq_len')} = {DEFAULT_CALIB_TOKENS:,} tokens.\n"
+        f"Default cost: --devices {q.get_default('devices')} selects the visible GPU,\n"
+        "else CPU. Production requires calibration, QAD, quality profile, and the QAD\n"
+        "calibration floors (262,144 dense / 524,288 MoE). PTQ-only (--no-qad),\n"
+        "data-free runs, --allow-short-calib, and --v6-profile fast are non-production\n"
+        "and require --allow-nonproduction (NOT recommended for production checkpoints).\n\n"
+        "Plan:       hi2 quantize MODEL OUT --calib calib.txt --dry-run\n"
+        "Production: hi2 quantize MODEL OUT --calib calib.txt --devices cuda:0\n"
+        "PTQ only:   hi2 quantize MODEL OUT --calib calib.txt --no-qad --allow-nonproduction\n"
+        "Apple Metal: hi2 quantize MODEL OUT --devices mps\n"
+        "Data-free:  hi2 quantize MODEL OUT --allow-nonproduction --devices cpu\n"
         "Recovery: rerun the same command and workdir; cached/completed work is reused.\n"
-        "Examples: docs/usage.md and docs/qad.md."
+        "Examples: docs/usage.md and docs/format-spec-v6.md."
     )
 
     h4 = command(
@@ -691,16 +741,18 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument(
         "--tokens",
         type=int,
-        default=540_672,
-        help="target calibration tokens (default 540,672 mixed-domain; "
-        "<65,536 refused unless --allow-short-calib)",
+        default=DEFAULT_CALIB_TOKENS,
+        help=f"target calibration tokens (default {DEFAULT_CALIB_TOKENS:,} mixed-domain; "
+        "<262,144 refused unless --allow-short-calib; production QAD floors are "
+        "262,144 dense / 524,288 MoE)",
     )
     k.add_argument(
         "--allow-short-calib",
         action="store_true",
         default=False,
-        help="allow --tokens below the 65,536-token production calibration floor "
-        "(quick smoke tests / eval splits only; NOT recommended for production calibration)",
+        help="allow --tokens below the 65,536-token floor (quick smoke tests / eval "
+        "splits only; NOT recommended for production calibration; production QAD "
+        "needs 262,144 dense / 524,288 MoE tokens)",
     )
     k.add_argument(
         "--tokenizer",
@@ -768,11 +820,11 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("path", type=Path)
     vspec = command(
         "verify-spec",
-        "run normative HI2 v6.1 / v5.0 conformance vectors and optional checkpoint / --plant-fault check",
+        "run normative HI2 v6.2 / v6.1 / v6.0 / v5.0 conformance vectors and optional checkpoint / --plant-fault check",
     )
     vspec.add_argument(
         "--format-version",
-        choices=("5.0", "6.1", "6.2", "6.3"),
+        choices=("5.0", "6.0", "6.1", "6.2", "6.3"),
         default=None,
         help="spec conformance version (defaults to checkpoint's format_version or 6.1)",
     )
@@ -780,7 +832,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=Path,
         default=None,
-        help="optional HI2 v5.0 / v6.0 / v6.1 checkpoint directory to validate against wire spec + SHA-256 manifest",
+        help="optional HI2 v5.0 / v6.0 / v6.1 / v6.2 / v6.3 checkpoint directory to validate against wire spec + SHA-256 manifest",
     )
     vspec.add_argument(
         "--plant-fault",
@@ -903,6 +955,8 @@ def dispatch_command(a) -> dict:
                     "5.0",
                     "6.0",
                     "6.1",
+                    "6.2",
+                    "6.3",
                 ):
                     spec_ver = str(qc["format_version"])
         if spec_ver is None and a.plant_fault in {
@@ -1014,8 +1068,10 @@ def dispatch_command(a) -> dict:
         inputs.extend(p for p in (a.tokenizer, a.chat_template_file) if p is not None)
         outputs = [a.out] + ([a.holdout] if a.holdout is not None else [])
         check_output_paths(inputs=inputs, outputs=outputs)
-        if not a.allow_short_calib and a.tokens < MIN_CALIB_TOKENS_DENSE:
-            validate_calib_budget(a.tokens, is_moe=False, allow_short_calib=False)
+        if not a.allow_short_calib and a.tokens < MIN_QAD_CALIB_TOKENS_DENSE:
+            validate_calib_budget(
+                a.tokens, is_moe=False, allow_short_calib=False, qad=True
+            )
         if len(sources) < 2:
             progress(
                 "warning: single-source calibration input; mix at least 2 domains "
@@ -1140,7 +1196,9 @@ def dispatch_command(a) -> dict:
         calib = [Path(p) for p in str(a.calib).split(",") if p] if a.calib else None
         cache_dir = None if a.no_cache else (a.cache_dir or default_root())
         codebook = a.codebook or (
-            "u24_trellis" if a.format_version in ("6.1", "6.2", "6.3") else "gauss_lm_i8"
+            "u24_trellis"
+            if a.format_version in ("6.0", "6.1", "6.2", "6.3")
+            else "gauss_lm_i8"
         )
         rc = RunConfig(
             src=a.src,
@@ -1171,6 +1229,7 @@ def dispatch_command(a) -> dict:
             calib_seqs=a.calib_seqs,
             seq_len=a.seq_len,
             allow_short_calib=a.allow_short_calib,
+            allow_nonproduction=a.allow_nonproduction,
             qad=a.qad,
             qad_mode=a.qad_mode,
             qad_layers=a.qad_layers,

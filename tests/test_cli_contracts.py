@@ -476,6 +476,7 @@ def _ptq_args(source, dst):
         "--devices",
         "cpu",
         "--no-qad",
+        "--allow-nonproduction",
         "--no-sensitivity",
         "--no-verify",
         "--no-cache",
@@ -502,22 +503,40 @@ def test_cpu_quantize_logs_are_separate_and_size_keeps_human_table(cli_model, tm
     assert verified["checked"] > 0
 
 
-def test_cli_defaults_to_v61_supports_v5_and_rejects_removed_versions(
+def test_cli_defaults_to_v62_supports_v5_and_rejects_removed_versions(
     cli_model, tmp_path
 ):
-    q61 = _result(
+    q62 = _result(
         _cli(
             "quantize",
             cli_model,
             tmp_path / "a",
             "--devices",
             "cpu",
+            "--allow-nonproduction",
             "--dry-run",
             "--json",
         )
     )
-    assert q61["format_version"] == "6.1"
-    assert q61["config"]["codebook"] == "u24_trellis"
+    assert q62["format_version"] == "6.2"
+    assert q62["config"]["codebook"] == "u24_trellis"
+
+    q63 = _result(
+        _cli(
+            "quantize",
+            cli_model,
+            tmp_path / "b63",
+            "--format-version",
+            "6.3",
+            "--devices",
+            "cpu",
+            "--allow-nonproduction",
+            "--dry-run",
+            "--json",
+        )
+    )
+    assert q63["format_version"] == "6.2"
+    assert q63["config"]["codebook"] == "u24_trellis"
 
     q50 = _result(
         _cli(
@@ -528,6 +547,7 @@ def test_cli_defaults_to_v61_supports_v5_and_rejects_removed_versions(
             "5.0",
             "--devices",
             "cpu",
+            "--allow-nonproduction",
             "--dry-run",
             "--json",
         )
@@ -540,6 +560,7 @@ def test_cli_defaults_to_v61_supports_v5_and_rejects_removed_versions(
         ("restack", tmp_path / "a", tmp_path / "d"),
         ("quantize", cli_model, tmp_path / "e", "--format-version", "4.1", "--dry-run"),
         ("quantize", cli_model, tmp_path / "f", "--format-version", "6.0", "--dry-run"),
+        ("quantize", cli_model, tmp_path / "g", "--format-version", "6.1", "--dry-run"),
     ):
         assert _cli(*bad_args, no_torch=True).returncode != 0
 
@@ -578,7 +599,7 @@ def test_calibrated_cli_runs_qad_by_default_and_honors_no_qad(
     manifest = json.loads((work / "run.json").read_text())
     report = json.loads((output / "hi2v6_report.json").read_text())
     assert manifest["state"] == "succeeded"
-    assert res["format_version"] == "6.1"
+    assert res["format_version"] == "6.2"
     if disabled:
         assert report["quantization_config"]["qad"] is False
         assert report["qad_summary"]["ran"] is False
@@ -592,7 +613,7 @@ def test_cli_quantize_help_and_calib_floor_refuses_32k_and_marks_quick_not_recom
 ):
     help_proc = _cli("quantize", "--help", no_torch=True)
     assert help_proc.returncode == 0
-    assert "128" in help_proc.stdout
+    assert "256" in help_proc.stdout
     assert "2048" in help_proc.stdout
     assert "--allow-short-calib" in help_proc.stdout
     assert "NOT recommended" in help_proc.stdout
@@ -666,6 +687,7 @@ def test_cli_quantize_help_and_calib_floor_refuses_32k_and_marks_quick_not_recom
         "--seq-len",
         "2048",
         "--allow-short-calib",
+        "--allow-nonproduction",
         "--devices",
         "cpu",
         "--dry-run",

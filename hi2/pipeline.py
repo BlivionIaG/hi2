@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""HI2 quantization orchestrator (v6.1 default, v5.0 supported): config, planning, and run lifecycle."""
+"""HI2 quantization orchestrator (v6.2 default, v5.0 supported): config, planning, and run lifecycle."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,7 +9,7 @@ import regex as re
 
 from .calib import DEFAULT_CALIB_SEQS, DEFAULT_SEQ_LEN, min_calib_tokens
 from .checkpoint import DEFAULT_EXCLUDE, open_source, source_map
-from .format_v6 import FORMAT_VERSION_V61
+from .format_v6 import FORMAT_VERSION_V62
 from .moe import fused_expert_logical_names, is_fused_expert_tensor
 from .runtime import SCHEMA_VERSION, RunSession, atomic_file
 from .streaming_common import default_bits_v5
@@ -17,13 +17,13 @@ from .streaming_common import default_bits_v5
 
 @dataclass
 class RunConfig:
-    """Typed, recipe-serializable configuration for HI2 v5.0 / v6.1 quantization."""
+    """Typed, recipe-serializable configuration for HI2 v5.0 / v6.2 quantization."""
 
     src: Path
     dst: Path
     workdir: Path | None = None
     cache_dir: Path | None = None
-    format_version: str = FORMAT_VERSION_V61
+    format_version: str = FORMAT_VERSION_V62
     mode: str = "auto"
     model_dtype: str = "auto"
     trust_remote_code: bool = False
@@ -47,6 +47,7 @@ class RunConfig:
     calib_seqs: int = DEFAULT_CALIB_SEQS
     seq_len: int = DEFAULT_SEQ_LEN
     allow_short_calib: bool = False
+    allow_nonproduction: bool = False
     qad: bool = True
     qad_mode: str = "auto"
     qad_layers: str | None = None
@@ -77,7 +78,7 @@ class RunConfig:
     exclude: str = DEFAULT_EXCLUDE
     rot_in: int = 128
     rot_out: int = 1
-    v6_profile: str = "fast"
+    v6_profile: str = "quality"
     v62_candidates: str | None = None
     encode_devices: str | None = None
     qad_seq_len: int | None = None
@@ -92,6 +93,10 @@ class RunConfig:
     moe_down_bpw: float | None = None
     expert_protect_frac: float = 0.0
     expert_protect_bpw: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.format_version == "6.3":
+            self.format_version = "6.2"
 
 
 def calib_paths(value: Path | list[Path] | tuple[Path, ...] | str) -> list[Path]:
@@ -251,7 +256,7 @@ def plan(rc: RunConfig, log=print) -> dict:
     )
     if resolved.bpw_map or resolved.trust_remote_code:
         exec_mode = "inmemory"
-    will_qad = bool(resolved.qad and calibrated)
+    will_qad = bool(resolved.qad and calibrated and resolved.qad_steps > 0)
     is_moe = bool(
         resolved._checkpoint_info.get("is_moe")
         or resolved._input_facts.get("fused_expert_tensors", 0) > 0
@@ -274,7 +279,7 @@ def plan(rc: RunConfig, log=print) -> dict:
         "format_version": resolved.format_version,
         **(
             {"v6_profile": resolved.v6_profile}
-            if resolved.format_version == "6.1"
+            if resolved.format_version in ("6.0", "6.1", "6.2", "6.3")
             else {}
         ),
         "codebook": resolved.codebook,
@@ -287,8 +292,12 @@ def plan(rc: RunConfig, log=print) -> dict:
         "calib_tokens_requested": (
             resolved.calib_seqs * resolved.seq_len if calibrated else 0
         ),
-        "min_calib_tokens": min_calib_tokens(is_moe=is_moe) if calibrated else 0,
+        "min_calib_tokens": min_calib_tokens(is_moe=is_moe, qad=will_qad)
+        if calibrated
+        else 0,
         "allow_short_calib": resolved.allow_short_calib,
+        "allow_nonproduction": resolved.allow_nonproduction,
+        "blk_k": resolved.blk_k,
         "qad": will_qad,
         "devices": list(resolved.devices),
         "layers": resolved._checkpoint_info.get("layers"),
@@ -308,7 +317,7 @@ def plan(rc: RunConfig, log=print) -> dict:
 
 
 def run(rc: RunConfig, log=print) -> dict:
-    """Execute HI2 v5.0 / v6.1 quantization + optional QAD under run-ownership locks."""
+    """Execute HI2 v5.0 / v6.2 quantization + QAD under run-ownership locks."""
     from .service import output_paths, resolve_config, run_identity
 
     resolved = resolve_config(rc, log=log)

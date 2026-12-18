@@ -27,7 +27,7 @@ flowchart LR
     A["Local model + calibration text"] --> B["Transform & collect<br/>FWHT + Hessian"]
     B --> C["Allocate<br/>2/3/4/8-bit blocks under --target-bpw"]
     C --> D["Encode<br/>gauss_lm_i8 + GPTQ + refine"]
-    D --> E["Distill<br/>layer-wise / looped QAD + optional final-KL"]
+    D --> E["Distill<br/>layer-wise QAD (v6.x; final-KL is legacy v4.1 only)"]
     E --> F["hi2v6_* / hi2v5_* checkpoint<br/>(quant_method: hi2)"]
     F --> G["vllm-rdna<br/>u24_trellis / A8 sdot4"]
 ```
@@ -76,7 +76,7 @@ hi2 eval MODEL OUT --text heldout.txt
 | Understand the pipeline | [architecture.md](docs/architecture.md) |
 | See measured quality and speed | [results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [moe.md](docs/moe.md) |
-| Learn about QAD | [qad.md](docs/qad.md) |
+| Learn about v6.2 QAD | [format-spec-v6.md §9.2](docs/format-spec-v6.md), [usage.md](docs/usage.md); [qad.md](docs/qad.md) is legacy v4.1 only |
 | Learn about the cache and speed | [speed.md](docs/speed.md) |
 | Find the script that made a number | [experiments/README.md](experiments/README.md) |
 

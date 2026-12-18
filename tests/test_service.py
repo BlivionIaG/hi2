@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the hi2 project
-"""Consumer-visible CPU planning, artifact ownership and recovery contracts (HI2 v5.0 / v6.1)."""
+"""Consumer-visible CPU planning, artifact ownership and recovery contracts (HI2 v5.0 / v6.2)."""
 
 import dataclasses
 import json
@@ -57,6 +57,7 @@ def configuration(source, tmp_path, **kwargs):
         qad=False,
         use_sensitivity=False,
         verify=True,
+        allow_nonproduction=True,
     )
     values.update(kwargs)
     return RunConfig(**values)
@@ -65,7 +66,7 @@ def configuration(source, tmp_path, **kwargs):
 def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
     rc = configuration(source, tmp_path)
     result = plan(rc, log=lambda _: None)
-    assert result["format_version"] == "6.1"
+    assert result["format_version"] == "6.2"
     assert result["rounding"] == "nearest"
     assert result["target_bpw"] == 3.5
     assert result["bits"] == [11]
@@ -86,6 +87,7 @@ def test_plan_resolves_data_free_defaults_without_writes(source, tmp_path):
         {"format_version": "4.0"},
         {"format_version": "4.1"},
         {"format_version": "6.0"},
+        {"format_version": "6.1"},
     ],
 )
 def test_invalid_plan_rejected_before_work(source, tmp_path, changes):

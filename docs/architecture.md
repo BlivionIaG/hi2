@@ -1,10 +1,14 @@
-# How hi2 works (HI2 v5.0, v6.0 and v4.1 architecture)
+# How hi2 works (HI2 v5.0, v6.0/v6.2 and legacy v4.1 architecture)
+
+> **Scope:** the v4.1 stages below are retained as legacy architecture history.
+> They are **not** the v6.2 QAD policy or the v6.2 pipeline. For v6.2, see
+> [`format-spec-v6.md`](format-spec-v6.md) §9 and §9.2 and
+> [`usage.md`](usage.md). The current CLI default is v6.1, not v4.1.
 
 `hi2` converts an eligible Hugging Face checkpoint (`K % 128 == 0` on target linear
-layers) into a compact HI2 checkpoint (`quant_method: "hi2"`). The default CLI path
-emits **HI2 v4.1** (`hi2v4_*`); `--format-version 5.0` emits the current **HI2 v5.0**
-(`hi2v5_*`) format, and `--format-version 6.0` emits **HI2 v6.0** (`hi2v6_*`).
-The v4.1 stages below also describe the shared pipeline:
+layers) into a compact HI2 checkpoint (`quant_method: "hi2"`). The v4.1 stages below
+are legacy; `--format-version 5.0` emits **HI2 v5.0** (`hi2v5_*`), and
+`--format-version 6.0`/`6.2` emits **HI2 v6.x** (`hi2v6_*`):
 
 1. **Collect & Transform** (`transform.py`, `hessian.py`, `encode_v4.py`): apply
    `1D FWHT-128` (`SEED_COL = 0x12345678`) to every 128-wide column tile and, when

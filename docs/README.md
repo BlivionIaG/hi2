@@ -37,7 +37,7 @@ they do not replace current help or guarantee installation compatibility.
 | [format-spec-v5.md](format-spec-v5.md) | **Supported fast scalar-A8 specification** (`--format-version 5.0`; native runtime in `vllm-rdna` `#265`/`#268`) for HI2 v5.0 (`hi2v5_*` integer-native `sdot4`/`v_dot2` + `plain8`, `int8row`/`packedrow`, wider `rot_in`/selective `rot_out`, closed-loop GPTQ/QAD & `--plant-fault` conformance) |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints (`hi2/inkling_source.py`) used via `checkpoint.source_map` / `open_source` |
-| [qad.md](qad.md) | Quantization-aware distillation (QAD), keep-best gating, and final logit-KL behavior |
+| [qad.md](qad.md) | **Legacy v4.1 only:** QAD, keep-best gating, and final logit-KL history. Not v6.2. For v6.2 QAD see [format-spec-v6.md](format-spec-v6.md) §9.2 and [usage.md](usage.md). |
 | [speed.md](speed.md) | Cache identities, GPU/CPU behavior, and encoding cost |
 | [results.md](results.md) | Model/corpus-specific numerical, task and runtime results |
 | [design-notes.md](design-notes.md) | Rotation and comparisons with GGUF/EXL3 |

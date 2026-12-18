@@ -79,6 +79,7 @@ def test_calibrated_v61_qad_end_to_end(tiny, tmp_path):
         calib_seqs=2,
         seq_len=16,
         allow_short_calib=True,
+        allow_nonproduction=True,
         target_bpw=3.5,
         qad=True,
         qad_steps=4,
@@ -88,11 +89,11 @@ def test_calibrated_v61_qad_end_to_end(tiny, tmp_path):
         verify=True,
     )
     rep = run(rc, log=lambda *_: None)
-    assert rep["format_version"] == "6.1"
+    assert rep["format_version"] == "6.2"
     assert rep["quantized_layers"] == 14
     cfgj = json.loads((rc.dst / "config.json").read_text())
     assert cfgj["quantization_config"]["quant_method"] == "hi2"
-    assert cfgj["quantization_config"]["format_version"] == "6.1"
+    assert cfgj["quantization_config"]["format_version"] == "6.2"
     assert cfgj["quantization_config"]["rounding"] == "ldlq"
     assert cfgj["quantization_config"]["qad"] is True
     assert verify_checkpoint(rc.src, rc.dst, 5, log=lambda *_: None)["checked"] == 5
@@ -111,6 +112,7 @@ def test_more_bits_means_less_logit_error(tiny, tmp_path):
             calib_seqs=2,
             seq_len=16,
             allow_short_calib=True,
+            allow_nonproduction=True,
             target_bpw=bpw,
             qad=False,
             use_sensitivity=False,
@@ -131,6 +133,7 @@ def test_data_free_v61_run(tiny, tmp_path):
         qad=False,
         use_sensitivity=False,
         verify=True,
+        allow_nonproduction=True,
     )
     rep = run(rc, log=lambda *_: None)
     assert rep["quantized_layers"] == 14
@@ -175,7 +178,7 @@ def test_run_config_defaults_and_calib_floor_and_qad_fast_warning(tiny, tmp_path
 
     src, _, calib, _ = tiny
     defaults = RunConfig(src=src, dst=tmp_path / "out-def")
-    assert defaults.calib_seqs == 128
+    assert defaults.calib_seqs == 256
     assert defaults.seq_len == 2048
     assert defaults.allow_short_calib is False
 
@@ -193,22 +196,22 @@ def test_run_config_defaults_and_calib_floor_and_qad_fast_warning(tiny, tmp_path
                 )
             )
 
-    # Dense 64k budget passes plan() even before full execution.
+    # Dense 256k QAD budget passes plan() even before full execution.
     dense_plan = plan(
         RunConfig(
             src=src,
-            dst=tmp_path / "out-64k",
-            workdir=tmp_path / "work-64k",
+            dst=tmp_path / "out-256k",
+            workdir=tmp_path / "work-256k",
             calib=calib,
-            calib_seqs=32,
+            calib_seqs=128,
             seq_len=2048,
         )
     )
-    assert dense_plan["calib_tokens_requested"] == 65_536
-    assert dense_plan["min_calib_tokens"] == 65_536
+    assert dense_plan["calib_tokens_requested"] == 262_144
+    assert dense_plan["min_calib_tokens"] == 262_144
     assert dense_plan["allow_short_calib"] is False
 
-    # Adding MoE metadata raises the required floor to 128k (64k must fail).
+    # Adding MoE metadata raises the required floor to 512k (256k must fail).
     cfg_file = src / "config.json"
     orig_cfg = cfg_file.read_text()
     try:
@@ -219,24 +222,25 @@ def test_run_config_defaults_and_calib_floor_and_qad_fast_warning(tiny, tmp_path
             plan(
                 RunConfig(
                     src=src,
-                    dst=tmp_path / "out-moe-64k",
-                    workdir=tmp_path / "work-moe-64k",
+                    dst=tmp_path / "out-moe-256k",
+                    workdir=tmp_path / "work-moe-256k",
                     calib=calib,
-                    calib_seqs=32,
+                    calib_seqs=128,
                     seq_len=2048,
                 )
             )
         moe_plan = plan(
             RunConfig(
                 src=src,
-                dst=tmp_path / "out-moe-128k",
-                workdir=tmp_path / "work-moe-128k",
+                dst=tmp_path / "out-moe-512k",
+                workdir=tmp_path / "work-moe-512k",
                 calib=calib,
-                calib_seqs=64,
+                calib_seqs=256,
                 seq_len=2048,
             )
         )
-        assert moe_plan["min_calib_tokens"] == 131_072
+        assert moe_plan["calib_tokens_requested"] == 524_288
+        assert moe_plan["min_calib_tokens"] == 524_288
     finally:
         cfg_file.write_text(orig_cfg)
 

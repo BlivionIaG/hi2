@@ -42,6 +42,7 @@ from .format_v6 import (
 from .hip_ext import get_viterbi_v6
 from .moe import is_moe_w13_name
 from .transform import SEED_COL, SEED_ROW, rot_1d, rot_rows_1d, unrot_rows_1d
+from .numerics import high_precision
 
 _K0_CACHE: dict[torch.device, torch.Tensor] = {}
 _K1_CACHE: dict[torch.device, torch.Tensor] = {}
@@ -76,11 +77,16 @@ def resolve_role_rot_v6(
 
 
 def prepare_hessian_inv_v6(hess: torch.Tensor, damp_frac: float = 0.01) -> torch.Tensor:
-    """Compute FP64 upper-triangular Cholesky factor ``U`` of damped inverse Hessian."""
+    """Compute the upper-triangular Cholesky factor of the damped inverse Hessian.
+
+    Uses float64 where available.  Apple MPS has no float64, so the same solve
+    runs in float32 there; the damping ladder below still guards conditioning.
+    """
     k = hess.shape[0]
-    h64 = 0.5 * (hess.to(torch.float64) + hess.to(torch.float64).T)
+    prec = high_precision(hess.device)
+    h64 = 0.5 * (hess.to(prec) + hess.to(prec).T)
     diag_mean = h64.diag().mean().clamp(min=1e-6)
-    eye = torch.eye(k, dtype=torch.float64, device=hess.device)
+    eye = torch.eye(k, dtype=prec, device=hess.device)
     for mult in (1.0, 2.0, 5.0, 10.0, 50.0, 200.0):
         h_reg = h64 + (damp_frac * mult * diag_mean) * eye
         try:
@@ -113,7 +119,8 @@ def prepare_hessian_bundle_v6(
 ) -> PreparedHessianV6:
     """Precompute damped Cholesky, Block-LDLQ Schur blocks, and optional GPTAQ matrix."""
     k = int(h_q_rot.shape[0])
-    h64 = h_q_rot.to(dtype=torch.float64)
+    prec = high_precision(h_q_rot.device)
+    h64 = h_q_rot.to(dtype=prec)
     u_hinv = prepare_hessian_inv_v6(h64, damp_frac=damp_frac)
     p_blocks = tuple(
         torch.linalg.solve_triangular(
@@ -125,7 +132,7 @@ def prepare_hessian_bundle_v6(
     )
     gptaq_mat: torch.Tensor | None = None
     if g_cq_rot is not None:
-        g64 = g_cq_rot.to(device=h64.device, dtype=torch.float64)
+        g64 = g_cq_rot.to(device=h64.device, dtype=high_precision(h64.device))
         u_asym = prepare_hessian_inv_v6(h64, damp_frac=asym_damp_frac)
         h_inv_reg = u_asym.T @ u_asym
         gptaq_mat = (g64 - h64) @ h_inv_reg
@@ -236,10 +243,10 @@ def _pack_u24_words_cpu(
     ks_c = spec.ks_c
     wc = (64 * ks_c + 31) // 32
     bc = 64 * ks_c
-    words = torch.zeros((m, spec.n_words), dtype=torch.int64)
+    words = torch.zeros((m, spec.n_words), dtype=torch.int64, device=win_branch.device)
 
     for w_idx in range(wc):
-        wval = torch.zeros(m, dtype=torch.int64)
+        wval = torch.zeros(m, dtype=torch.int64, device=win_branch.device)
         for bit in range(32):
             pos = w_idx * 32 + bit
             if pos >= bc:
@@ -252,13 +259,13 @@ def _pack_u24_words_cpu(
     fb = spec.f_bits
     if fb == 1:
         for fw_idx in range(8):
-            wval = torch.zeros(m, dtype=torch.int64)
+            wval = torch.zeros(m, dtype=torch.int64, device=win_branch.device)
             for s in range(8):
                 wval |= (win_fpack[:, fw_idx * 8 + s] & 0x01010101) << s
             words[:, wc + fw_idx] = wval
     elif fb == 2:
         for fw_idx in range(16):
-            wval = torch.zeros(m, dtype=torch.int64)
+            wval = torch.zeros(m, dtype=torch.int64, device=win_branch.device)
             for s in range(4):
                 wval |= (win_fpack[:, fw_idx * 4 + s] & 0x03030303) << (2 * s)
             words[:, wc + fw_idx] = wval
@@ -271,7 +278,7 @@ def _pack_u24_words_cpu(
         n_grp_words = fb
         fmask = (1 << fb) - 1
         for grp in range(8):
-            w_grp = [torch.zeros(m, dtype=torch.int64) for _ in range(n_grp_words)]
+            w_grp = [torch.zeros(m, dtype=torch.int64, device=win_branch.device) for _ in range(n_grp_words)]
             for k_step in range(8):
                 fw = win_fpack[:, grp * 8 + k_step]
                 bit_off = k_step * fb
@@ -293,8 +300,9 @@ def _pack_u24_words_cpu(
 def _cpu_encode_u24_tiles(
     spec: V6CodeSpec, targets: torch.Tensor, *, beam: int = 16
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Vectorized CPU tail-biting beam Viterbi fallback guaranteeing exact bitstream closure."""
-    t_cpu = targets.detach().cpu().float()
+    """Vectorized tail-biting beam Viterbi (CPU or Metal/MPS)."""
+    dev = targets.device if targets.device.type != "cpu" else torch.device("cpu")
+    t_cpu = targets.detach().to(dev).float()
     m = t_cpu.shape[0]
     ks_c = spec.ks_c
     m_bits = 24 - ks_c
@@ -304,21 +312,21 @@ def _cpu_encode_u24_tiles(
     n_branches = 1 << ks_c
     y_steps = t_cpu.reshape(m, 64, 4)
 
-    s0 = torch.zeros(m, dtype=torch.int64)
-    win_br = torch.zeros((m, 64), dtype=torch.int64)
-    win_fp = torch.zeros((m, 64), dtype=torch.int64)
+    s0 = torch.zeros(m, dtype=torch.int64, device=dev)
+    win_br = torch.zeros((m, 64), dtype=torch.int64, device=dev)
+    win_fp = torch.zeros((m, 64), dtype=torch.int64, device=dev)
 
     for p_idx in range(2):
-        cur_cost = torch.full((m, beam), 1e30, dtype=torch.float32)
+        cur_cost = torch.full((m, beam), 1e30, dtype=torch.float32, device=dev)
         cur_cost[:, 0] = 0.0
         cur_state = s0[:, None].expand(m, beam).clone()
-        hist_prev = torch.zeros((m, 64, beam), dtype=torch.int64)
-        hist_br = torch.zeros((m, 64, beam), dtype=torch.int64)
-        hist_fp = torch.zeros((m, 64, beam), dtype=torch.int64)
+        hist_prev = torch.zeros((m, 64, beam), dtype=torch.int64, device=dev)
+        hist_br = torch.zeros((m, 64, beam), dtype=torch.int64, device=dev)
+        hist_fp = torch.zeros((m, 64, beam), dtype=torch.int64, device=dev)
 
         for t in range(64):
             req_mask = 0
-            req_val = torch.zeros(m, dtype=torch.int64)
+            req_val = torch.zeros(m, dtype=torch.int64, device=dev)
             if p_idx == 1 and t >= 64 - n_close:
                 for j in range(ks_c):
                     pos = t * ks_c + j
@@ -340,7 +348,7 @@ def _cpu_encode_u24_tiles(
             cand_br_list = []
             cand_fp_list = []
             for b0 in range(0, n_branches, b_chunk):
-                b_vec = torch.arange(b0, b0 + b_chunk, dtype=torch.int64)
+                b_vec = torch.arange(b0, b0 + b_chunk, dtype=torch.int64, device=dev)
                 win = ((ps[:, :, None] << ks_c) | b_vec[None, None, :]) & 0xFFFFFF
                 win_flat = win.reshape(m, -1)
                 step_err, step_fp = _eval_u24_step_cpu(
@@ -352,7 +360,7 @@ def _cpu_encode_u24_tiles(
                 if req_mask:
                     ok = (b_vec[None, :] & req_mask) == req_val[:, None]
                     ok_full = ok[:, None, :].expand(m, n_prev, b_chunk).reshape(m, -1)
-                    tot = torch.where(ok_full, tot, torch.tensor(1e30))
+                    tot = torch.where(ok_full, tot, torch.tensor(1e30, device=dev))
 
                 k_keep = min(beam, tot.shape[1])
                 top_c, top_i = torch.topk(tot, k=k_keep, dim=1, largest=False)
@@ -380,7 +388,7 @@ def _cpu_encode_u24_tiles(
                 eq = st_sorted[:, :, None] == st_sorted[:, None, :]
                 lower = torch.tril(eq, diagonal=-1)
                 dup = lower.any(dim=-1)
-            c_dedup = torch.where(dup, torch.tensor(1e30), c_sorted)
+            c_dedup = torch.where(dup, torch.tensor(1e30, device=dev), c_sorted)
             top_c2, top_i2 = torch.topk(c_dedup, k=beam, dim=1, largest=False)
             pick = order.gather(1, top_i2)
 
@@ -393,8 +401,8 @@ def _cpu_encode_u24_tiles(
         if p_idx == 0:
             s0 = cur_state[:, 0] & state_mask
         else:
-            cur = torch.zeros(m, dtype=torch.int64)
-            m_arange = torch.arange(m, dtype=torch.int64)
+            cur = torch.zeros(m, dtype=torch.int64, device=dev)
+            m_arange = torch.arange(m, dtype=torch.int64, device=dev)
             for t in range(63, -1, -1):
                 win_br[:, t] = hist_br[m_arange, t, cur]
                 win_fp[:, t] = hist_fp[m_arange, t, cur]
@@ -424,6 +432,8 @@ def encode_u24_tiles_v6(
             spec.hip_mode_id, targets.contiguous().float(), q_i8, words
         )
         return q_i8, words
+    if targets.device.type == "mps":
+        return _cpu_encode_u24_tiles(spec, targets)
     q_cpu, w_cpu = _cpu_encode_u24_tiles(spec, targets)
     return q_cpu.to(targets.device), w_cpu.to(targets.device)
 
@@ -644,7 +654,7 @@ def allocate_v6_codes_v62(
             d = d * hw[None, :]
         errs.append((d * d).reshape(n_rt, TILE_H_V6 * k).sum(dim=1))
     err = torch.stack(errs)  # [C, n_rt]
-    bpw = torch.tensor([s.bpw for s in specs], dtype=torch.float64, device=dev)
+    bpw = torch.tensor([s.bpw for s in specs], dtype=high_precision(dev), device=dev)
     cids = torch.tensor([s.code_id for s in specs], dtype=torch.uint8, device=dev)
 
     if n_rt == 1 or float((bpw.max() - bpw.min()).item()) < 1e-9:
@@ -659,12 +669,12 @@ def allocate_v6_codes_v62(
     e_scale = (err.max() - err.min()).clamp_min(1e-12)
     b_scale = (bpw.max() - bpw.min()).clamp_min(1e-12)
     lams = e_scale / b_scale * torch.logspace(
-        -3.0, 3.0, 129, device=dev, dtype=torch.float64
+        -3.0, 3.0, 129, device=dev, dtype=high_precision(dev)
     )
     best_score = float("inf")
     best_pick: torch.Tensor | None = None
     for lam in lams:
-        cost = err.to(torch.float64) + lam * bpw[:, None]
+        cost = err.to(high_precision(dev)) + lam * bpw[:, None]
         pick = cost.argmin(dim=0)  # [n_rt]
         mbpw = float(bpw[pick].mean().item())
         score = abs(mbpw - float(target_bpw))
@@ -742,6 +752,7 @@ def _encode_plain_slab(
     w_work = w_slab.clone()
     q_slab = torch.empty((m_r, 16), dtype=torch.int8, device=w_slab.device)
     safe_sc = scale_r.clamp_min(1e-30)
+    prec = high_precision(w_slab.device)
 
     for i in range(16):
         col = w_work[:, i]
@@ -751,7 +762,7 @@ def _encode_plain_slab(
         if u_gg is not None and i + 1 < 16:
             wq = qi * scale_r
             u_ii = u_gg[i, i].clamp(min=1e-12)
-            e_col = (col.to(torch.float64) - wq.to(torch.float64)) / u_ii
+            e_col = (col.to(prec) - wq.to(prec)) / u_ii
             w_work[:, i + 1 :] -= (e_col[:, None] * u_gg[i : i + 1, i + 1 :]).to(
                 torch.float32
             )
@@ -801,6 +812,7 @@ def encode_matrix_v6(
                 f"blk_k={blk_k} must be a positive multiple of rot_in={rot_in} dividing K={k}"
             )
     dev = w_hf.device
+    prec = high_precision(dev)
     n_rt = r // TILE_H_V6
     n_kt = k // TILE_W_V6
 
@@ -845,7 +857,7 @@ def encode_matrix_v6(
         h_f32 = prepared_hess.h64_f32
         p_blocks = prepared_hess.p_g_blocks
         if use_gptaq and prepared_hess.gptaq_mat is not None:
-            corr = (w_rot_base.to(torch.float64) @ prepared_hess.gptaq_mat).to(
+            corr = (w_rot_base.to(prec) @ prepared_hess.gptaq_mat).to(
                 torch.float32
             )
             c_norm = float(corr.norm().item())
@@ -854,14 +866,14 @@ def encode_matrix_v6(
                 corr = corr * (0.25 * w_norm / c_norm)
             w_target = w_rot_base + 0.5 * corr
     elif h_q_rot is not None:
-        h64 = h_q_rot.to(device=dev, dtype=torch.float64)
+        h64 = h_q_rot.to(device=dev, dtype=prec)
         h_f32 = h64.to(torch.float32)
         u_hinv = prepare_hessian_inv_v6(h64, damp_frac=damp_frac)
         if use_gptaq and g_cq_rot is not None:
-            g64 = g_cq_rot.to(device=dev, dtype=torch.float64)
+            g64 = g_cq_rot.to(device=dev, dtype=prec)
             u_asym = prepare_hessian_inv_v6(h64, damp_frac=asym_damp_frac)
             h_inv_reg = u_asym.T @ u_asym
-            corr = (w_rot_base.to(torch.float64) @ ((g64 - h64) @ h_inv_reg)).to(
+            corr = (w_rot_base.to(prec) @ ((g64 - h64) @ h_inv_reg)).to(
                 torch.float32
             )
             c_norm = float(corr.norm().item())
@@ -981,7 +993,7 @@ def encode_matrix_v6(
             q_i8_full[:, g0:g1] = q_slab
             if u_hinv is not None and g1 < k:
                 w_hat = q_slab.to(torch.float32) * slab_scale[:, None]
-                e_g_block = (w_slab - w_hat).to(torch.float64)
+                e_g_block = (w_slab - w_hat).to(prec)
                 p_g = (
                     p_blocks[kt]
                     if p_blocks is not None
@@ -1005,7 +1017,7 @@ def encode_matrix_v6(
             w_slab = w_work[:, g0:g1]
             q_slab = torch.empty((r, TILE_W_V6), dtype=torch.int8, device=dev)
             e_g_block = (
-                torch.zeros((r, TILE_W_V6), dtype=torch.float64, device=dev)
+                torch.zeros((r, TILE_W_V6), dtype=prec, device=dev)
                 if (u_hinv is not None and g1 < k)
                 else None
             )
@@ -1031,7 +1043,7 @@ def encode_matrix_v6(
                 q_slab[row_mask] = qs
                 if e_g_block is not None:
                     w_hat = qs.to(torch.float32) * sc_sub[:, None]
-                    e_g_block[row_mask] = (w_sub - w_hat).to(torch.float64)
+                    e_g_block[row_mask] = (w_sub - w_hat).to(prec)
 
                 for local_i, rt in enumerate(rt_idx.tolist()):
                     tile_words_grid[rt][kt] = words_c[local_i]

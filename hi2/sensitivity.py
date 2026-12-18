@@ -163,7 +163,12 @@ def load_probe_model(src, dtype: torch.dtype, ex: Executor, log=print):
     if dev.type == "cpu":
         return model, dev, False
     need = sum(p.numel() * p.element_size() for p in model.parameters())
-    cap = torch.cuda.get_device_properties(dev).total_memory
+    if dev.type == "mps":
+        cap = torch.mps.recommended_max_memory()
+    elif dev.type == "cuda":
+        cap = torch.cuda.get_device_properties(dev).total_memory
+    else:
+        cap = host_mem_bytes()
     plan = "shard" if os.environ.get("HI2_PROBE_SHARD") == "1" else None
     plan = plan or plan_placement(need, cap, len(ex.devices), host_mem_bytes())
     if plan == "single" or len(ex.devices) == 1:
