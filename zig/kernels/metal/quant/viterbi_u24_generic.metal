@@ -181,6 +181,61 @@ static inline float eval_step(uint win, uint k0, uint k1,
     return err;
 }
 
+
+// Lower bound used to skip branches: lane 0's error depends only on the low
+// byte of the window (the low byte of win * k0 and win * k1 depends only on
+// the low byte of win). Same arithmetic as lane 0 of eval_step; E0_GUARD
+// absorbs any last-bit difference. Since every lane error is >= 0 and float
+// addition is monotone, pc + s_e0[win & 255] <= pc + eval_step(win), so a
+// branch with pc + s_e0 >= c1 cannot change the thread's top two.
+constant float E0_GUARD = 1.0f - 1.0f / 4096.0f;
+
+static inline float lane0_err(uint x, uint k0, uint k1, float yv) {
+    const uint a = (x & 0xFFu) * k0;
+    int c;
+#if KIR_FAM == 0
+    (void)k1;
+    c = (int)((a >> 4u) & 0x0Fu) - (int)(a & 0x0Fu);
+#elif KIR_FAM == 1
+    const uint b = (x & 0xFFu) * k1;
+    c = (int)((a & 0x0Fu) + ((a >> 4u) & 0x0Fu)) - (int)((b & 0x0Fu) + ((b >> 4u) & 0x0Fu));
+#elif KIR_FAM == 3
+    (void)k1;
+    const uint bk = a & 0xFFu;
+    c = CB3_A[(bk >> 5u) & 7u] + CB3_B[(bk >> 1u) & 7u];
+#else
+    (void)k1;
+    const uint bk = a & 0xFFu;
+    c = CB4_A[(bk >> 4u) & 15u] + CB4_B[bk & 15u];
+#endif
+    int tot;
+#if KIR_FB == 0
+    tot = c;
+#elif KIR_FB == 1
+    const int f = (yv > (float)c) ? 1 : 0;
+    tot = kir_clamp_int(c + (int)DELTA * (2 * f - 1), -127, 127);
+#elif KIR_FB == 2
+    const float dscale = (float)DELTA;
+    const float arg = (yv - (float)c) / (2.0f * dscale) + 1.5f;
+    float r = kir_round_even_f32(arg);
+    if (r < 0.0f) r = 0.0f;
+    if (r > 3.0f) r = 3.0f;
+    const int f = (int)r;
+    tot = kir_clamp_int(c + (int)DELTA * (2 * f - 3), -127, 127);
+#else
+    const int fmax = (1 << KIR_FB) - 1;
+    const int bias = 1 << (KIR_FB - 1);
+    const float arg = (yv - (float)c) / (float)DELTA;
+    float r = kir_round_even_f32(arg) + (float)bias;
+    if (r < 0.0f) r = 0.0f;
+    if (r > (float)fmax) r = (float)fmax;
+    const int f = (int)r;
+    tot = kir_clamp_int(c + (int)DELTA * (f - bias), -127, 127);
+#endif
+    const float d = (float)tot - yv;
+    return d * d;
+}
+
 static inline uint meta_pack(uint prev, uint branch) {
     return (prev & 0x7Fu) | ((branch & 0xFFFu) << 7);
 }
@@ -192,52 +247,143 @@ static inline uint64_t key_make(uint state, float cost) {
     return ((uint64_t)state << 32) | (uint)as_type<uint>(cost);
 }
 
-static void bitonic(threadgroup uint64_t* key, threadgroup uint* meta, uint tid) {
+// Sort element: c = cost bits, sm = state << MW | meta. state needs
+// 24 - KS bits and meta 7 + KS bits, so sm always fits 31 bits. Invalid
+// candidates (state 0xFFFFFFFF, cost +inf) are stored as state STATE_MASK;
+// they still order after every finite-cost entry, keep cost +inf through
+// dedup, and are skipped by the next step (cost >= 1e29), so the network's
+// decisions are unchanged.
+constant uint MW = 7u + KS;
+constant uint META_MASK = (1u << MW) - 1u;
+
+static inline uint sm_make(uint state, uint meta) { return ((state & STATE_MASK) << MW) | meta; }
+static inline uint sm_state(uint sm) { return sm >> MW; }
+static inline uint sm_meta(uint sm) { return sm & META_MASK; }
+
+// Same predicate as the original 64-bit key compare: lexicographic
+// (state, cost bits) for the state sort, float cost for the cost sort.
+template <bool BY_COST>
+static inline bool el_is_gt(uint oc, uint osm, uint tc, uint tsm) {
+    if (BY_COST) return as_type<float>(oc) > as_type<float>(tc);
+    const uint so = sm_state(osm);
+    const uint st = sm_state(tsm);
+    return (so > st) || (so == st && oc > tc);
+}
+
+// One compare/swap stage of the 512-way bitonic network for the element with
+// global index `idx`. Its partner idx ^ j lives in the same register slot of
+// simdgroup lane (lane ^ lane_mask). Both lanes of a pair evaluate the
+// identical lower-index comparison, so the result (including ties) equals
+// the original threadgroup-memory network.
+template <bool BY_COST>
+static inline void lane_cx(thread uint& c, thread uint& sm, uint idx,
+                           uint j, uint k, ushort lane_mask) {
+    const uint pc = simd_shuffle_xor(c, lane_mask);
+    const uint psm = simd_shuffle_xor(sm, lane_mask);
+    const bool owner = ((idx & j) == 0u);
+    const bool up = ((idx & k) == 0u);
+    const bool gt = owner ? el_is_gt<BY_COST>(c, sm, pc, psm)
+                          : el_is_gt<BY_COST>(pc, psm, c, sm);
+    const bool sw = (gt == up);
+    c = sw ? pc : c;
+    sm = sw ? psm : sm;
+}
+
+// Transposed element layout for the j = 32/64/128 stages: index bits 5..7
+// sit in lane bits 0..2, so those stages are simdgroup shuffles too.
+static inline uint sort_idx_t(uint tid, uint h) {
+    const uint lane = tid & 31u;
+    return (h << 8u) | ((lane & 7u) << 5u) | ((lane >> 3u) & 3u) | ((tid >> 5u) << 2u);
+}
+
+// Register-resident 512-way bitonic sort with the same compare/swap network
+// and tie behavior as the original threadgroup-memory sort. Thread tid holds
+// global elements tid (c0/s0) and tid + 256 (c1/s1) on entry and exit.
+// s_c/s_sm are scratch for the two layout transposes per k >= 64; the caller
+// orders earlier reads of them with a barrier.
+template <bool BY_COST>
+static void sort512(thread uint& c0, thread uint& s0, thread uint& c1, thread uint& s1,
+                    threadgroup uint* s_c, threadgroup uint* s_sm, uint tid) {
+    const uint n0 = tid;
+    const uint n1 = tid + 256u;
+    const uint t0 = sort_idx_t(tid, 0u);
+    const uint t1 = sort_idx_t(tid, 1u);
     for (uint k = 2u; k <= CAND; k <<= 1) {
-        for (uint j = k >> 1; j > 0u; j >>= 1) {
-            for (uint h = 0u; h < 2u; h++) {
-                const uint idx = tid + h * 256u;
-                const uint i = idx ^ j;
-                if (i > idx) {
-                    const bool up = ((idx & k) == 0u);
-                    const bool gt = key[idx] > key[i];
-                    if (gt == up) {
-                        const uint64_t tk = key[idx];
-                        key[idx] = key[i];
-                        key[i] = tk;
-                        const uint tm = meta[idx];
-                        meta[idx] = meta[i];
-                        meta[i] = tm;
-                    }
-                }
+        uint j = k >> 1;
+        if (j == 256u) {
+            // Partner is the thread's own second element.
+            const bool up = ((n0 & k) == 0u);
+            const bool gt = el_is_gt<BY_COST>(c0, s0, c1, s1);
+            if (gt == up) {
+                const uint tc = c0;
+                c0 = c1;
+                c1 = tc;
+                const uint ts = s0;
+                s0 = s1;
+                s1 = ts;
             }
+            j >>= 1;
+        }
+        if (j >= 32u) {
+            s_c[n0] = c0;
+            s_c[n1] = c1;
+            s_sm[n0] = s0;
+            s_sm[n1] = s1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            c0 = s_c[t0];
+            c1 = s_c[t1];
+            s0 = s_sm[t0];
+            s1 = s_sm[t1];
+            for (; j >= 32u; j >>= 1) {
+                lane_cx<BY_COST>(c0, s0, t0, j, k, (ushort)(j >> 5u));
+                lane_cx<BY_COST>(c1, s1, t1, j, k, (ushort)(j >> 5u));
+            }
+            // Each slot is read by exactly one thread per layout, so the
+            // write-back needs no barrier before it.
+            s_c[t0] = c0;
+            s_c[t1] = c1;
+            s_sm[t0] = s0;
+            s_sm[t1] = s1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            c0 = s_c[n0];
+            c1 = s_c[n1];
+            s0 = s_sm[n0];
+            s1 = s_sm[n1];
+        }
+        for (; j > 0u; j >>= 1) {
+            lane_cx<BY_COST>(c0, s0, n0, j, k, (ushort)j);
+            lane_cx<BY_COST>(c1, s1, n1, j, k, (ushort)j);
         }
     }
 }
 
-static void bitonic_cost(threadgroup uint64_t* key, threadgroup uint* meta, uint tid) {
-    for (uint k = 2u; k <= CAND; k <<= 1) {
-        for (uint j = k >> 1; j > 0u; j >>= 1) {
-            for (uint h = 0u; h < 2u; h++) {
-                const uint idx = tid + h * 256u;
-                const uint i = idx ^ j;
-                if (i > idx) {
-                    const bool up = ((idx & k) == 0u);
-                    const bool gt = key_cost(key[idx]) > key_cost(key[i]);
-                    if (gt == up) {
-                        const uint64_t tk = key[idx];
-                        key[idx] = key[i];
-                        key[i] = tk;
-                        const uint tm = meta[idx];
-                        meta[idx] = meta[i];
-                        meta[i] = tm;
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+// Mark every element whose state equals its predecessor's (sorted by
+// (state, cost), so the first copy has the lowest cost) with cost +inf.
+// Simdgroup edges cross through s_edge.
+static inline void dedup_states(thread uint& c0, uint s0, thread uint& c1, uint s1,
+                                threadgroup uint* s_edge, uint tid) {
+    const uint lane = tid & 31u;
+    const uint w = tid >> 5u;
+    const uint st_a = sm_state(s0);
+    const uint st_b = sm_state(s1);
+    const uint up_a = simd_shuffle_up(st_a, (ushort)1);
+    const uint up_b = simd_shuffle_up(st_b, (ushort)1);
+    if (lane == 31u) {
+        s_edge[w] = st_a;
+        s_edge[8u + w] = st_b;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool dup_a = false;
+    bool dup_b;
+    if (lane != 0u) {
+        dup_a = (st_a == up_a);
+        dup_b = (st_b == up_b);
+    } else {
+        if (w > 0u) dup_a = (st_a == s_edge[w - 1u]);
+        dup_b = (st_b == ((w > 0u) ? s_edge[8u + w - 1u] : s_edge[7u]));
+    }
+    if (dup_a) c0 = 0x7F800000u;
+    if (dup_b) c1 = 0x7F800000u;
 }
 
 kernel void kir_metal_viterbi_u24_generic(
@@ -248,16 +394,25 @@ kernel void kir_metal_viterbi_u24_generic(
     uint gid [[threadgroup_position_in_grid]])
 {
     threadgroup float s_y[64 * 4];
-    threadgroup uint64_t s_key[CAND];
-    threadgroup uint s_meta[CAND];
+    threadgroup float s_e0[256];
+    threadgroup uint s_c[CAND];
+    threadgroup uint s_sm[CAND];
+#if KIR_KS <= 9
+    // prev (7 bits) and branch (<= 9 bits) fit one ushort: the packed meta
+    // word itself. 16 KB instead of 24 KB of threadgroup memory.
+    threadgroup ushort s_bt[64 * BEAM];
+#else
     threadgroup uchar s_prev[64 * BEAM];
     threadgroup ushort s_br[64 * BEAM];
+#endif
+    threadgroup uint s_edge[16];
     threadgroup ushort s_win[64];
     threadgroup uint s_fw[64];
     threadgroup uint s_s0;
 
     const uint tile = gid;
     s_y[tid] = src[tile * 256u + tid];
+    s_e0[tid] = lane0_err(tid, K0[0], K1[0], src[tile * 256u]) * E0_GUARD;
     if (tid == 0u) s_s0 = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -288,7 +443,7 @@ kernel void kir_metal_viterbi_u24_generic(
 
             uint64_t cur_key = 0u;
             if (t > 0u) {
-                cur_key = s_key[tid >> 1u];
+                cur_key = key_make(sm_state(s_sm[tid >> 1u]), as_type<float>(s_c[tid >> 1u]));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
@@ -340,6 +495,7 @@ kernel void kir_metal_viterbi_u24_generic(
                         const uint branch = b_start + b;
                         if ((branch & req_mask) != req_val) continue;
                         const uint win = ((ps << KS) | branch) & 0xFFFFFFu;
+                        if (pc + s_e0[win & 0xFFu] >= c1) continue;
                         const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
                         const uint nst = win & STATE_MASK;
                         const uint meta = meta_pack(pi, branch);
@@ -358,41 +514,52 @@ kernel void kir_metal_viterbi_u24_generic(
                     }
                 }
             }
-            s_key[tid] = key_make(st0, c0);
-            s_meta[tid] = mt0;
-            s_key[tid + 256u] = key_make(st1, c1);
-            s_meta[tid + 256u] = mt1;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint ca = as_type<uint>(c0);
+            uint sa = sm_make(st0, mt0);
+            uint cb = as_type<uint>(c1);
+            uint sb = sm_make(st1, mt1);
+            sort512<false>(ca, sa, cb, sb, s_c, s_sm, tid);
+            dedup_states(ca, sa, cb, sb, s_edge, tid);
+            sort512<true>(ca, sa, cb, sb, s_c, s_sm, tid);
 
-            bitonic(s_key, s_meta, tid);
-
-            const uint st_a = key_state(s_key[tid]);
-            const uint st_b = key_state(s_key[tid + 256u]);
-            bool dup_a = false;
-            if (tid > 0u) dup_a = (st_a == key_state(s_key[tid - 1u]));
-            const bool dup_b = (st_b == key_state(s_key[tid + 255u]));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (dup_a) s_key[tid] = key_make(st_a, inf);
-            if (dup_b) s_key[tid + 256u] = key_make(st_b, inf);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            bitonic_cost(s_key, s_meta, tid);
-
+            // Slots 0..BEAM-1 now hold the beam for the next step; slot tid
+            // is this thread's own transpose slot, so no barrier is needed.
+            if (tid < BEAM) {
+                s_c[tid] = ca;
+                s_sm[tid] = sa;
+            }
             if (pass == 1u && tid < BEAM) {
-                s_prev[t * BEAM + tid] = (uchar)meta_prev(s_meta[tid]);
-                s_br[t * BEAM + tid] = (ushort)meta_branch(s_meta[tid]);
+                const uint ma = sm_meta(sa);
+#if KIR_KS <= 9
+                s_bt[t * BEAM + tid] = (ushort)ma;
+#else
+                s_prev[t * BEAM + tid] = (uchar)meta_prev(ma);
+                s_br[t * BEAM + tid] = (ushort)meta_branch(ma);
+#endif
+            }
+            {
+                // s_e0 is read only during this step's branch loop, which
+                // every thread has left (sort barriers), so refresh it here.
+                const uint nt = (t + 1u) & 63u;
+                s_e0[tid] = lane0_err(tid, K0[nt & 3u], K1[nt & 3u], src[tile * 256u + nt * 4u]) * E0_GUARD;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (pass == 0u && tid == 0u) s_s0 = key_state(s_key[0]) & STATE_MASK;
+        if (pass == 0u && tid == 0u) s_s0 = sm_state(s_sm[0]) & STATE_MASK;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0u) {
         uint cur = 0u;
         for (int t = 63; t >= 0; t--) {
+#if KIR_KS <= 9
+            const uint bt = (uint)s_bt[(uint)t * BEAM + cur];
+            s_win[(uint)t] = (ushort)meta_branch(bt);
+            cur = meta_prev(bt);
+#else
             s_win[(uint)t] = s_br[(uint)t * BEAM + cur];
             cur = (uint)s_prev[(uint)t * BEAM + cur];
+#endif
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
