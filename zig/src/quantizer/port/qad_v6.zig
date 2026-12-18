@@ -46,6 +46,7 @@ const std = @import("std");
 const v6 = @import("hi2_v6");
 const kir = @import("kir_compute");
 const safetensors_write = @import("safetensors_write");
+const qad_pool = @import("qad_pool.zig");
 const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 pub const QAD_RFS_A: f64 = 0.06;
@@ -246,31 +247,20 @@ fn runParallelRows(
     const State = struct {
         ctx: @TypeOf(ctx),
         rows: usize,
-        chunk: usize,
-        fn entry(st: *@This(), wi: usize) void {
-            const lo = wi * st.chunk;
+        fn dispatch(raw: *anyopaque, wi: usize, total: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const chunk = (st.rows + total - 1) / total;
+            const lo = wi * chunk;
             if (lo >= st.rows) return;
-            const hi = @min(st.rows, lo + st.chunk);
+            const hi = @min(st.rows, lo + chunk);
             workerFn(st.ctx, lo, hi);
         }
     };
     var st = State{
         .ctx = ctx,
         .rows = rows,
-        .chunk = (rows + n_workers - 1) / n_workers,
     };
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (1..n_workers) |wi| {
-        threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
-        spawned += 1;
-    }
-    st.entry(0);
-    for (threads[0..spawned]) |th| th.join();
-    if (spawned + 1 < n_workers) {
-        const covered = (spawned + 1) * st.chunk;
-        if (covered < rows) workerFn(ctx, covered, rows);
-    }
+    qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
 }
 
 /// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
@@ -1764,15 +1754,17 @@ fn accumScaleAndGradRaw(
         grad_raw: []f32,
         tokens: usize,
         rows: usize,
-        chunk: usize,
-        fn entry(st: *@This(), wi: usize) void {
-            const r0 = wi * st.chunk;
+        n_blocks: usize,
+        fn dispatch(raw: *anyopaque, wi: usize, total: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const blocks_per_worker = (st.n_blocks + total - 1) / total;
+            const chunk = blocks_per_worker * 8;
+            const r0 = wi * chunk;
             if (r0 >= st.rows) return;
-            const r1 = @min(st.rows, r0 + st.chunk);
+            const r1 = @min(st.rows, r0 + chunk);
             accumScaleAndGradRawRange(st.grad_in, st.y_pre_scale, st.eff_buf, st.grad_eff, st.grad_raw, st.tokens, st.rows, r0, r1);
         }
     };
-    const blocks_per_worker = (n_blocks + n_workers - 1) / n_workers;
     var st = State{
         .grad_in = grad_in,
         .y_pre_scale = y_pre_scale,
@@ -1781,22 +1773,9 @@ fn accumScaleAndGradRaw(
         .grad_raw = grad_raw,
         .tokens = tokens,
         .rows = rows,
-        .chunk = blocks_per_worker * 8,
+        .n_blocks = n_blocks,
     };
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (1..n_workers) |wi| {
-        threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
-        spawned += 1;
-    }
-    st.entry(0);
-    for (threads[0..spawned]) |th| th.join();
-    if (spawned + 1 < n_workers) {
-        const covered = (spawned + 1) * st.chunk;
-        if (covered < rows) {
-            accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, covered, rows);
-        }
-    }
+    qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
 }
 
 pub fn simdGemmTransposeRightRange(

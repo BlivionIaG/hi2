@@ -22,6 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qad = @import("qad_v6.zig");
+const qad_pool = @import("qad_pool.zig");
 const accel = @import("hi4_calib_accel.zig");
 const hi2_v6 = @import("hi2_v6");
 const cfg_mod = @import("mistral5_config.zig");
@@ -217,6 +218,10 @@ fn denseLinearNoAlloc(
             out_dim: usize,
             in_dim: usize,
             next_row: std.atomic.Value(usize),
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw));
+                ctx.run();
+            }
             fn run(ctx: *@This()) void {
                 while (true) {
                     const r0 = ctx.next_row.fetchAdd(16, .monotonic);
@@ -239,14 +244,7 @@ fn denseLinearNoAlloc(
         if (cpu_n <= 1) {
             ctx.run();
         } else {
-            var threads: [24]std.Thread = undefined;
-            var spawned: usize = 0;
-            for (0..cpu_n - 1) |_| {
-                threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
-                spawned += 1;
-            }
-            ctx.run();
-            for (threads[0..spawned]) |th| th.join();
+            qad_pool.parallelDispatch(cpu_n, &ctx, Ctx.dispatch);
         }
         return;
     }
@@ -269,6 +267,11 @@ fn weightedSumSlots(
         top_k: usize,
         lat_d: usize,
         next_t: std.atomic.Value(usize),
+
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
 
         fn run(st: *@This()) void {
             const V8f32 = @Vector(8, f32);
@@ -312,14 +315,7 @@ fn weightedSumSlots(
         st.run();
         return;
     }
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (0..cpu_n - 1) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-        spawned += 1;
-    }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
+    qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
 }
 
 fn scatterSlotGrads(
@@ -342,6 +338,11 @@ fn scatterSlotGrads(
         top_k: usize,
         lat_d: usize,
         next_t: std.atomic.Value(usize),
+
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
 
         fn run(st: *@This()) void {
             const V8f32 = @Vector(8, f32);
@@ -393,14 +394,7 @@ fn scatterSlotGrads(
         st.run();
         return;
     }
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (0..cpu_n - 1) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-        spawned += 1;
-    }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
+    qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
 }
 
 fn denseLinearGradXAdd(
@@ -1761,15 +1755,13 @@ pub const Layer = struct {
         if (n_workers <= 1) {
             state.run();
         } else {
-            const threads = try allocator.alloc(std.Thread, n_workers);
-            defer allocator.free(threads);
-            var spawned: usize = 0;
-            for (0..n_workers) |wi| {
-                threads[wi] = std.Thread.spawn(.{}, Worker.run, .{&state}) catch break;
-                spawned += 1;
-            }
-            if (spawned == 0) state.run();
-            for (threads[0..spawned]) |th| th.join();
+            const Wrap = struct {
+                fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                    const w: *Worker = @ptrCast(@alignCast(raw));
+                    w.run();
+                }
+            };
+            qad_pool.parallelDispatch(n_workers, &state, Wrap.dispatch);
         }
         if (state.first_err) |err| return err;
         _ = c;
@@ -2090,15 +2082,13 @@ pub const Layer = struct {
         if (n_workers <= 1) {
             state.run();
         } else {
-            const threads = try allocator.alloc(std.Thread, n_workers);
-            defer allocator.free(threads);
-            var spawned: usize = 0;
-            for (0..n_workers) |wi| {
-                threads[wi] = std.Thread.spawn(.{}, Worker.run, .{&state}) catch break;
-                spawned += 1;
-            }
-            if (spawned == 0) state.run();
-            for (threads[0..spawned]) |th| th.join();
+            const Wrap = struct {
+                fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                    const w: *Worker = @ptrCast(@alignCast(raw));
+                    w.run();
+                }
+            };
+            qad_pool.parallelDispatch(n_workers, &state, Wrap.dispatch);
         }
         if (state.first_err) |err| return err;
 
@@ -2298,6 +2288,10 @@ pub const DenseLinear = struct {
                 rows: usize,
                 cols: usize,
                 next_row: std.atomic.Value(usize),
+                fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                    const ctx: *@This() = @ptrCast(@alignCast(raw));
+                    ctx.run();
+                }
                 fn run(ctx: *@This()) void {
                     while (true) {
                         const r0 = ctx.next_row.fetchAdd(16, .monotonic);
@@ -2320,14 +2314,7 @@ pub const DenseLinear = struct {
             if (cpu_n <= 1) {
                 ctx.run();
             } else {
-                var threads: [24]std.Thread = undefined;
-                var spawned: usize = 0;
-                for (0..cpu_n - 1) |_| {
-                    threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
-                    spawned += 1;
-                }
-                ctx.run();
-                for (threads[0..spawned]) |th| th.join();
+                qad_pool.parallelDispatch(cpu_n, &ctx, Ctx.dispatch);
             }
         } else if (!used_gpu) {
             qad.simdGemmTransposeRightRange(x_rot, self.weight, out, null, tokens, self.rows, self.cols, 0, self.rows);
@@ -2360,6 +2347,11 @@ fn scaleRowsInPlace(
         tokens: usize,
         rows: usize,
         next_t: std.atomic.Value(usize),
+
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
 
         fn run(st: *@This()) void {
             const V8f32 = @Vector(8, f32);
@@ -2395,14 +2387,7 @@ fn scaleRowsInPlace(
         st.run();
         return;
     }
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (0..cpu_n - 1) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-        spawned += 1;
-    }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
+    qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
 }
 
 pub const TeacherLayer = struct {
@@ -2845,15 +2830,13 @@ pub const TeacherLayer = struct {
         if (n_workers <= 1) {
             state.run();
         } else {
-            const threads = try allocator.alloc(std.Thread, n_workers);
-            defer allocator.free(threads);
-            var spawned: usize = 0;
-            for (0..n_workers) |wi| {
-                threads[wi] = std.Thread.spawn(.{}, Worker.run, .{&state}) catch break;
-                spawned += 1;
-            }
-            if (spawned == 0) state.run();
-            for (threads[0..spawned]) |th| th.join();
+            const Wrap = struct {
+                fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                    const w: *Worker = @ptrCast(@alignCast(raw));
+                    w.run();
+                }
+            };
+            qad_pool.parallelDispatch(n_workers, &state, Wrap.dispatch);
         }
         if (state.first_err) |err| return err;
     }
@@ -3177,15 +3160,13 @@ fn runGdpBatch(
     if (conv_workers <= 1) {
         conv_st.run();
     } else {
-        const threads = try allocator.alloc(std.Thread, conv_workers);
-        defer allocator.free(threads);
-        var spawned: usize = 0;
-        for (0..conv_workers) |wi| {
-            threads[wi] = std.Thread.spawn(.{}, ConvState.run, .{&conv_st}) catch break;
-            spawned += 1;
-        }
-        if (spawned == 0) conv_st.run();
-        for (threads[0..spawned]) |th| th.join();
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const c_st: *ConvState = @ptrCast(@alignCast(raw));
+                c_st.run();
+            }
+        };
+        qad_pool.parallelDispatch(conv_workers, &conv_st, Wrap.dispatch);
     }
     if (conv_st.first_err) |err| return err;
 
@@ -3332,15 +3313,13 @@ fn runGdpBatch(
     if (n_workers <= 1) {
         st.run();
     } else {
-        const threads = try allocator.alloc(std.Thread, n_workers);
-        defer allocator.free(threads);
-        var spawned: usize = 0;
-        for (0..n_workers) |wi| {
-            threads[wi] = std.Thread.spawn(.{}, State.run, .{&st}) catch break;
-            spawned += 1;
-        }
-        if (spawned == 0) st.run();
-        for (threads[0..spawned]) |th| th.join();
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const g_st: *State = @ptrCast(@alignCast(raw));
+                g_st.run();
+            }
+        };
+        qad_pool.parallelDispatch(n_workers, &st, Wrap.dispatch);
     }
     if (st.first_err) |err| return err;
     return gdp_out;
@@ -3433,15 +3412,13 @@ fn runDsaBatch(
         if (idx_workers <= 1) {
             idx_st.run();
         } else {
-            const threads = try allocator.alloc(std.Thread, idx_workers);
-            defer allocator.free(threads);
-            var spawned: usize = 0;
-            for (0..idx_workers) |wi| {
-                threads[wi] = std.Thread.spawn(.{}, IdxState.run, .{&idx_st}) catch break;
-                spawned += 1;
-            }
-            if (spawned == 0) idx_st.run();
-            for (threads[0..spawned]) |th| th.join();
+            const Wrap = struct {
+                fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                    const i_st: *IdxState = @ptrCast(@alignCast(raw));
+                    i_st.run();
+                }
+            };
+            qad_pool.parallelDispatch(idx_workers, &idx_st, Wrap.dispatch);
         }
         if (idx_st.first_err) |err| return err;
     }
@@ -3527,15 +3504,13 @@ fn runDsaBatch(
     if (n_workers <= 1) {
         st.run();
     } else {
-        const threads = try allocator.alloc(std.Thread, n_workers);
-        defer allocator.free(threads);
-        var spawned: usize = 0;
-        for (0..n_workers) |wi| {
-            threads[wi] = std.Thread.spawn(.{}, State.run, .{&st}) catch break;
-            spawned += 1;
-        }
-        if (spawned == 0) st.run();
-        for (threads[0..spawned]) |th| th.join();
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const d_st: *State = @ptrCast(@alignCast(raw));
+                d_st.run();
+            }
+        };
+        qad_pool.parallelDispatch(n_workers, &st, Wrap.dispatch);
     }
     if (st.first_err) |err| return err;
     return mqa_out;

@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const qad_pool = @import("qad_pool.zig");
 
 inline fn toF64(x: f32) f64 {
     return @floatCast(x);
@@ -572,6 +573,11 @@ fn fillWideResidualReadOut(
         dim: usize,
         next_t: std.atomic.Value(usize),
 
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
+
         fn run(st: *@This()) void {
             while (true) {
                 const t0 = st.next_t.fetchAdd(16, .monotonic);
@@ -605,14 +611,7 @@ fn fillWideResidualReadOut(
         st.run();
         return;
     }
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (0..cpu_n - 1) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-        spawned += 1;
-    }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
+    qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
 }
 
 pub fn wideResidualReadForward(
@@ -810,6 +809,11 @@ fn fillWideResidualWriteOut(
         dim: usize,
         next_t: std.atomic.Value(usize),
 
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
+
         fn run(st: *@This()) void {
             while (true) {
                 const t0 = st.next_t.fetchAdd(16, .monotonic);
@@ -847,14 +851,7 @@ fn fillWideResidualWriteOut(
         st.run();
         return;
     }
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (0..cpu_n - 1) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-        spawned += 1;
-    }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
+    qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
 }
 
 pub fn wideResidualWriteForward(
@@ -1056,11 +1053,12 @@ fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
         x: []const f32,
         out: []f32,
         cs: f64,
-        chunk: usize,
-        fn entry(st: *@This(), wi: usize) void {
-            const lo = wi * st.chunk;
+        fn dispatch(raw: *anyopaque, wi: usize, total: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const chunk = (st.x.len + total - 1) / total;
+            const lo = wi * chunk;
             if (lo >= st.x.len) return;
-            const hi = @min(st.x.len, lo + st.chunk);
+            const hi = @min(st.x.len, lo + chunk);
             for (st.x[lo..hi], st.out[lo..hi]) |v, *o| {
                 o.* = toF32(clampedRelu2Scalar(toF64(v), st.cs));
             }
@@ -1070,24 +1068,8 @@ fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
         .x = x,
         .out = out,
         .cs = cs,
-        .chunk = (x.len + n_workers - 1) / n_workers,
     };
-    var threads: [24]std.Thread = undefined;
-    var spawned: usize = 0;
-    for (1..n_workers) |wi| {
-        threads[spawned] = std.Thread.spawn(.{}, State.entry, .{ &st, wi }) catch break;
-        spawned += 1;
-    }
-    st.entry(0);
-    for (threads[0..spawned]) |th| th.join();
-    if (spawned + 1 < n_workers) {
-        const covered = (spawned + 1) * st.chunk;
-        if (covered < x.len) {
-            for (x[covered..], out[covered..]) |v, *o| {
-                o.* = toF32(clampedRelu2Scalar(toF64(v), cs));
-            }
-        }
-    }
+    qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
 }
 
 pub fn clampedRelu2Forward(
@@ -2877,6 +2859,11 @@ pub fn sigmoidTopkRouteForward(
         err_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         first_err: ?anyerror = null,
 
+        fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            st.run();
+        }
+
         fn run(st: *@This()) void {
             var ranked_stack: [1024]RankedExpert = undefined;
             var ranked_heap: ?[]RankedExpert = null;
@@ -2949,14 +2936,7 @@ pub fn sigmoidTopkRouteForward(
     if (tokens < 128 or cpu_n <= 1) {
         st.run();
     } else {
-        var threads: [24]std.Thread = undefined;
-        var spawned: usize = 0;
-        for (0..cpu_n - 1) |_| {
-            threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-            spawned += 1;
-        }
-        st.run();
-        for (threads[0..spawned]) |th| th.join();
+        qad_pool.parallelDispatch(cpu_n, &st, Worker.dispatch);
     }
     if (st.first_err) |err| return err;
 
