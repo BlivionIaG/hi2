@@ -79,6 +79,9 @@ constant uint BRANCH_N = 1u << KS;
 constant uint HALF_N = BRANCH_N / 2u;
 constant uint WC = (64u * KS + 31u) / 32u;
 constant uint STATE_MASK = (1u << (24u - KS)) - 1u;
+constant uint CLS_N = (KS <= 6u) ? 1024u : ((KS <= 10u) ? (1u << (24u - 2u * KS)) : 1u);
+constant uint CLS_MASK = CLS_N - 1u;
+constant uint FINITE_MAX = 0x7F7FFFFFu;
 constant uint K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
 constant uint K1[4] = {0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u};
 constant int CB3_A[8] = {-38, -20, -10, -3, 3, 10, 20, 38};
@@ -235,6 +238,116 @@ static inline float lane0_err(uint x, uint k0, uint k1, float yv) {
     const float d = (float)tot - yv;
     return d * d;
 }
+
+
+#if KIR_KS <= 9
+#define KIR_HIST_BINS 256u
+#else
+#define KIR_HIST_BINS 128u
+#endif
+constant uint HIST_BINS = KIR_HIST_BINS;
+#if KIR_KS <= 9 || KIR_FAM != 4
+#define KIR_USE_SD_LUT 1
+#if KIR_FAM == 0
+constant uint SD_LEN = 128u;
+#elif KIR_FAM == 1 || KIR_FAM == 3
+constant uint SD_LEN = 256u;
+#else
+constant uint SD_LEN = 1024u;
+#endif
+static inline float kir_tot_from_c(int c, float yv) {
+#if KIR_FB == 0
+    (void)yv;
+    return (float)c;
+#elif KIR_FB == 1
+    const int f = (yv > (float)c) ? 1 : 0;
+    return (float)kir_clamp_int(c + (int)DELTA * (2 * f - 1), -127, 127);
+#elif KIR_FB == 2
+    const float dscale = (float)DELTA;
+    const float arg = (yv - (float)c) / (2.0f * dscale) + 1.5f;
+    float r = kir_round_even_f32(arg);
+    if (r < 0.0f) r = 0.0f;
+    if (r > 3.0f) r = 3.0f;
+    const int f = (int)r;
+    return (float)kir_clamp_int(c + (int)DELTA * (2 * f - 3), -127, 127);
+#else
+    const int fmax = (1 << KIR_FB) - 1;
+    const int bias = 1 << (KIR_FB - 1);
+    const float arg = (yv - (float)c) / (float)DELTA;
+    float r = kir_round_even_f32(arg) + (float)bias;
+    if (r < 0.0f) r = 0.0f;
+    if (r > (float)fmax) r = (float)fmax;
+    const int f = (int)r;
+    return (float)kir_clamp_int(c + (int)DELTA * (f - bias), -127, 127);
+#endif
+}
+static inline void fill_sd(uint tid, threadgroup const float* yt, threadgroup float* s_d) {
+#if KIR_FAM == 0
+    if (tid < 124u) {
+        const uint v = tid / 31u;
+        const int c = (int)(tid % 31u) - 15;
+        s_d[v * 32u + (uint)(c + 15)] = kir_tot_from_c(c, yt[v]) - yt[v];
+    }
+#elif KIR_FAM == 1
+    if (tid < 244u) {
+        const uint v = tid / 61u;
+        const int c = (int)(tid % 61u) - 30;
+        s_d[v * 64u + (uint)(c + 30)] = kir_tot_from_c(c, yt[v]) - yt[v];
+    }
+#elif KIR_FAM == 3
+    {
+        const uint v = tid >> 6u;
+        const uint idx6 = tid & 63u;
+        const int c = CB3_A[idx6 >> 3u] + CB3_B[idx6 & 7u];
+        s_d[tid] = kir_tot_from_c(c, yt[v]) - yt[v];
+    }
+#else
+    for (uint v = 0u; v < 4u; v++) {
+        const int c = CB4_A[(tid >> 4u) & 15u] + CB4_B[tid & 15u];
+        s_d[v * 256u + tid] = kir_tot_from_c(c, yt[v]) - yt[v];
+    }
+#endif
+}
+static inline float eval_lut_prod(uint a_cur, uint b_cur, threadgroup const float* s_d) {
+#if KIR_FAM == 0
+    (void)b_cur;
+    const uint hi = (a_cur >> 4u) & 0x0F0F0F0Fu;
+    const uint lo = a_cur & 0x0F0F0F0Fu;
+    const uint u = (hi + 0x0F0F0F0Fu) - lo;
+    const float d0 = s_d[u & 0x1Fu];
+    const float d1 = s_d[32u + ((u >> 8u) & 0x1Fu)];
+    const float d2 = s_d[64u + ((u >> 16u) & 0x1Fu)];
+    const float d3 = s_d[96u + (u >> 24u)];
+#elif KIR_FAM == 1
+    const uint pos = (a_cur & 0x0F0F0F0Fu) + ((a_cur >> 4u) & 0x0F0F0F0Fu);
+    const uint neg = (b_cur & 0x0F0F0F0Fu) + ((b_cur >> 4u) & 0x0F0F0F0Fu);
+    const uint u = (pos + 0x1E1E1E1Eu) - neg;
+    const float d0 = s_d[u & 0x3Fu];
+    const float d1 = s_d[64u + ((u >> 8u) & 0x3Fu)];
+    const float d2 = s_d[128u + ((u >> 16u) & 0x3Fu)];
+    const float d3 = s_d[192u + (u >> 24u)];
+#elif KIR_FAM == 3
+    (void)b_cur;
+    const float d0 = s_d[((a_cur >> 2u) & 0x38u) | ((a_cur >> 1u) & 0x7u)];
+    const float d1 = s_d[64u + (((a_cur >> 10u) & 0x38u) | ((a_cur >> 9u) & 0x7u))];
+    const float d2 = s_d[128u + (((a_cur >> 18u) & 0x38u) | ((a_cur >> 17u) & 0x7u))];
+    const float d3 = s_d[192u + (((a_cur >> 26u) & 0x38u) | ((a_cur >> 25u) & 0x7u))];
+#else
+    (void)b_cur;
+    const float d0 = s_d[a_cur & 0xFFu];
+    const float d1 = s_d[256u + ((a_cur >> 8u) & 0xFFu)];
+    const float d2 = s_d[512u + ((a_cur >> 16u) & 0xFFu)];
+    const float d3 = s_d[768u + (a_cur >> 24u)];
+#endif
+    float err = d0 * d0;
+    err += d1 * d1;
+    err += d2 * d2;
+    err += d3 * d3;
+    return err;
+}
+#else
+#define KIR_USE_SD_LUT 0
+#endif
 
 static inline uint meta_pack(uint prev, uint branch) {
     return (prev & 0x7Fu) | ((branch & 0xFFFu) << 7);
@@ -405,6 +518,98 @@ static void sort512(thread uint& c0, thread uint& s0, thread uint& c1, thread ui
     }
 }
 
+template <bool BY_COST, bool TOP>
+static void sort512_slow(thread uint& c0, thread uint& s0, thread uint& c1, thread uint& s1,
+                    threadgroup uint* s_c, threadgroup uint* s_sm, uint tid) {
+    const uint e0 = 2u * tid;
+    const uint e1 = e0 + 1u;
+    const uint t0 = sort_idx_t(tid, 0u);
+    const uint t1 = t0 + 256u;
+    KIR_SORT_UNROLL
+    for (uint k = 2u; k <= CAND; k <<= 1) {
+        const bool top = TOP && (k == CAND);
+        uint j = k >> 1;
+        if (j >= 64u) {
+            s_c[e0] = c0;
+            s_c[e1] = c1;
+            s_sm[e0] = s0;
+            s_sm[e1] = s1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            c0 = s_c[t0];
+            c1 = s_c[t1];
+            s0 = s_sm[t0];
+            s1 = s_sm[t1];
+            if (j == 256u) {
+                reg_cx<BY_COST>(c0, s0, c1, s1, t0, k);
+                j >>= 1;
+            }
+            KIR_SORT_UNROLL
+            for (; j >= 64u; j >>= 1) {
+                lane_cx<BY_COST>(c0, s0, t0, j, k, (ushort)(j >> 6u));
+                if (!top) lane_cx<BY_COST>(c1, s1, t1, j, k, (ushort)(j >> 6u));
+            }
+            s_c[t0] = c0;
+            s_sm[t0] = s0;
+            if (!top) {
+                s_c[t1] = c1;
+                s_sm[t1] = s1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            c0 = s_c[e0];
+            c1 = s_c[e1];
+            s0 = s_sm[e0];
+            s1 = s_sm[e1];
+        }
+        if (!top || tid < BEAM / 2u) {
+            KIR_SORT_UNROLL
+            for (; j >= 2u; j >>= 1) {
+                lane_cx<BY_COST>(c0, s0, e0, j, k, (ushort)(j >> 1u));
+                lane_cx<BY_COST>(c1, s1, e1, j, k, (ushort)(j >> 1u));
+            }
+            reg_cx<BY_COST>(c0, s0, c1, s1, e0, k);
+        }
+    }
+}
+
+
+// Rank of a selected element inside its histogram bin and its store into beam slot lo + rank.
+static inline bool place_ranked(uint c, uint sm, uint bin, uint idx, uint t, uint pass,
+                                threadgroup uint* s_c, threadgroup uint* s_sm,
+                                threadgroup const uint* s_off, threadgroup atomic_uint* s_hist,
+#if KIR_KS <= 9
+                                threadgroup ushort* s_bt
+#else
+                                threadgroup uchar* s_prev, threadgroup ushort* s_br
+#endif
+                                ) {
+    const uint lo = s_off[bin];
+    const uint m = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+    const uint me = lo + idx;
+    uint r = 0u;
+    bool tie = false;
+    for (uint j = 0u; j < m; j++) {
+        const uint x = s_c[256u + lo + j];
+        r += (x < c) ? 1u : 0u;
+        tie |= (x == c) && (lo + j != me);
+    }
+    const uint p = lo + r;
+    // Equal costs only matter if they reach the beam (both share rank r).
+    tie = tie && p < 128u;
+    if (p < 128u) {
+        s_c[p] = c;
+        s_sm[p] = sm;
+        if (pass == 1u) {
+            const uint mt = sm & ((1u << (7u + KIR_KS)) - 1u);
+#if KIR_KS <= 9
+            s_bt[t * 128u + p] = (ushort)mt;
+#else
+            s_prev[t * 128u + p] = (uchar)(mt & 0x7Fu);
+            s_br[t * 128u + p] = (ushort)((mt >> 7) & 0xFFFu);
+#endif
+        }
+    }
+    return tie;
+}
 // Mark every element whose state equals its predecessor's (sorted by
 // (state, cost), so the first copy has the lowest cost) with cost +inf.
 // Layout P: element 2*tid's predecessor is thread tid-1's second element.
@@ -427,6 +632,7 @@ static inline void dedup_states(thread uint& c0, uint s0, thread uint& c1, uint 
     if (st_b == st_a) c1 = 0x7F800000u;
 }
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void kir_metal_viterbi_u24_generic(
     device const float* src [[buffer(0)]],
     device int8_t* qout [[buffer(1)]],
@@ -447,6 +653,22 @@ kernel void kir_metal_viterbi_u24_generic(
     threadgroup ushort s_br[64 * BEAM];
 #endif
     threadgroup uint s_edge[16];
+#if KIR_USE_SD_LUT
+#if KIR_KS == 10
+    threadgroup float* const s_d = (threadgroup float*)(s_c + 256u);
+#else
+    threadgroup float s_d[SD_LEN];
+#endif
+#endif
+#if KIR_KS <= 10
+    threadgroup atomic_uint s_head[CLS_N];
+    threadgroup uchar s_next[BEAM];
+    threadgroup uint s_flag;
+    threadgroup atomic_uint s_hist[HIST_BINS];
+    threadgroup uint s_off[HIST_BINS];
+    threadgroup uint s_tot[8];
+    threadgroup uint s_B;
+#endif
     threadgroup ushort s_win[64];
     threadgroup uint s_fw[64];
     threadgroup uint s_s0;
@@ -454,7 +676,15 @@ kernel void kir_metal_viterbi_u24_generic(
     const uint tile = gid;
     s_y[tid] = src[tile * 256u + tid];
     s_e0[tid] = lane0_err(tid, K0[0], K1[0], src[tile * 256u]) * E0_GUARD;
-    if (tid == 0u) s_s0 = 0u;
+    if (tid == 0u) {
+        s_s0 = 0u;
+#if KIR_KS <= 10
+        s_flag = 0u;
+#endif
+    }
+#if KIR_KS <= 10
+    for (uint i = tid; i < CLS_N; i += 256u) atomic_store_explicit(&s_head[i], 0u, memory_order_relaxed);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float inf = as_type<float>(0x7F800000u);
@@ -482,9 +712,14 @@ kernel void kir_metal_viterbi_u24_generic(
             const uint k0 = K0[t & 3u];
             const uint k1 = K1[t & 3u];
 
+#if KIR_USE_SD_LUT
+            if (t > 0u) fill_sd(tid, s_y + t * 4u, s_d);
+#endif
             uint64_t cur_key = 0u;
+            uint base = 0u;
             if (t > 0u) {
                 cur_key = key_make(sm_state(s_sm[tid >> 1u]), as_type<float>(s_c[tid >> 1u]));
+                base = s_c[0];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
@@ -535,20 +770,35 @@ kernel void kir_metal_viterbi_u24_generic(
                     // Track only the branch of the top two; state and meta
                     // follow from it and are built once after the loop.
                     uint b0 = 0xFFFFFFFFu, b1 = 0xFFFFFFFFu;
-                    for (uint b = 0u; b < HALF_N; b++) {
-                        const uint branch = b_start + b;
-                        if ((branch & req_mask) != req_val) continue;
-                        const uint win = ((ps << KS) | branch) & 0xFFFFFFu;
-                        if (pc + s_e0[win & 0xFFu] >= c1) continue;
-                        const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
-                        if (tot < c0) {
-                            c1 = c0;
-                            b1 = b0;
-                            c0 = tot;
-                            b0 = branch;
-                        } else if (tot < c1) {
-                            c1 = tot;
-                            b1 = branch;
+                    const uint base_win = (ps << KS) & 0xFFFFFFu;
+                    uint a_cur = (base_win + b_start) * k0;
+                    uint b_cur = (base_win + b_start) * k1;
+                    if (req_mask == 0u) {
+                        for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
+                            const uint branch = b_start + b;
+                            const uint win = base_win | branch;
+                            if (pc + s_e0[win & 0xFFu] >= c1) continue;
+#if KIR_USE_SD_LUT
+                            const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
+#else
+                            const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+#endif
+                            if (tot < c0) { c1 = c0; b1 = b0; c0 = tot; b0 = branch; }
+                            else if (tot < c1) { c1 = tot; b1 = branch; }
+                        }
+                    } else {
+                        for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
+                            const uint branch = b_start + b;
+                            if ((branch & req_mask) != req_val) continue;
+                            const uint win = base_win | branch;
+                            if (pc + s_e0[win & 0xFFu] >= c1) continue;
+#if KIR_USE_SD_LUT
+                            const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
+#else
+                            const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+#endif
+                            if (tot < c0) { c1 = c0; b1 = b0; c0 = tot; b0 = branch; }
+                            else if (tot < c1) { c1 = tot; b1 = branch; }
                         }
                     }
                     if (b0 != 0xFFFFFFFFu) {
@@ -565,14 +815,152 @@ kernel void kir_metal_viterbi_u24_generic(
             uint sa = sm_make(st0, mt0);
             uint cb = as_type<uint>(c1);
             uint sb = sm_make(st1, mt1);
+#if KIR_KS == 10 && KIR_USE_SD_LUT
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+#if KIR_KS <= 10
+            bool slow = (t == 0u);
+            if (!slow) {
+                const uint pi = tid >> 1u;
+                const uint hsel = tid & 1u;
+                const uint ps = key_state(cur_key);
+                const float pc = key_cost(cur_key);
+                const uint tag = pass * 64u + t + 1u;
+                s_c[tid] = ca;
+                s_c[tid + 256u] = cb;
+                s_sm[tid] = sa;
+                s_sm[tid + 256u] = sb;
+                const bool live = pc < 1e29f;
+                const uint cls = ps & CLS_MASK;
+                if (hsel == 0u && live) {
+                    const uint prev = atomic_exchange_explicit(&s_head[cls], (tag << 8u) | pi,
+                                                               memory_order_relaxed);
+                    s_next[pi] = ((prev >> 8u) == tag) ? (uchar)(prev & 0xFFu) : (uchar)0xFFu;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                bool tie = (ca > 0x7F800000u) || (cb > 0x7F800000u);
+                bool dup_a = false, dup_b = false;
+                if (live && (ca <= FINITE_MAX || cb <= FINITE_MAX)) {
+                    const uint sta = sm_state(sa), stb = sm_state(sb);
+                    uint h = atomic_load_explicit(&s_head[cls], memory_order_relaxed) & 0xFFu;
+                    for (uint it = 0u; it < BEAM && h != 0xFFu; it++) {
+                        if (h != pi) {
+                            const uint i0 = 2u * h + hsel;
+                            const uint i1 = i0 + 256u;
+                            const uint xs0 = sm_state(s_sm[i0]), xs1 = sm_state(s_sm[i1]);
+                            const uint xc0 = s_c[i0], xc1 = s_c[i1];
+                            if (xs0 == sta) dup_a |= xc0 < ca;
+                            if (xs1 == sta) dup_a |= xc1 < ca;
+                            if (xs0 == stb) dup_b |= xc0 < cb;
+                            if (xs1 == stb) dup_b |= xc1 < cb;
+                        }
+                        h = (uint)s_next[h];
+                    }
+                }
+                if (tid < HIST_BINS) atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+                if (tie) s_flag = tag;
+                {
+                    const uint ma = (!dup_a && ca <= FINITE_MAX) ? ca : 0u;
+                    const uint mb = (!dup_b && cb <= FINITE_MAX) ? cb : 0u;
+                    const uint sm_max = simd_max(max(ma, mb));
+                    if ((tid & 31u) == 0u) s_tot[tid >> 5u] = sm_max;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint cmax = 0u;
+                for (uint i = 0u; i < 8u; i++) cmax = max(cmax, s_tot[i]);
+                const uint fca = dup_a ? 0x7F800000u : ca;
+                const uint fcb = dup_b ? 0x7F800000u : cb;
+                const uint span = (cmax > base) ? (cmax - base) : 0u;
+                const uint bin_shift_log = (HIST_BINS == 256u) ? 8u : 7u;
+                const uint sh = (span >> bin_shift_log) == 0u ? 0u : 32u - clz(span >> bin_shift_log);
+                const bool fa = fca <= FINITE_MAX, fb = fcb <= FINITE_MAX;
+                const uint bin_a = fa ? min((fca - base) >> sh, HIST_BINS - 1u) : HIST_BINS;
+                const uint bin_b = fb ? min((fcb - base) >> sh, HIST_BINS - 1u) : HIST_BINS;
+                uint ia = 0u, ib = 0u;
+                if (fa) ia = atomic_fetch_add_explicit(&s_hist[bin_a], 1u, memory_order_relaxed);
+                if (fb) ib = atomic_fetch_add_explicit(&s_hist[bin_b], 1u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint lane = tid & 31u;
+                const uint w = tid >> 5u;
+                const uint cnt = (tid < HIST_BINS) ? atomic_load_explicit(&s_hist[tid], memory_order_relaxed) : 0u;
+                const uint ex = simd_prefix_exclusive_sum(cnt);
+                const uint sgt = simd_sum(cnt);
+                if (lane == 0u) s_tot[w] = sgt;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint before = 0u, total = 0u;
+                for (uint i = 0u; i < 8u; i++) {
+                    const uint x = s_tot[i];
+                    total += x;
+                    before += (i < w) ? x : 0u;
+                }
+                const uint off = before + ex;
+                if (tid < HIST_BINS) s_off[tid] = off;
+                if (tid < HIST_BINS && cnt != 0u && off < BEAM && off + cnt >= BEAM) s_B = tid;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint B = (total >= BEAM) ? s_B : (HIST_BINS - 1u);
+                const uint n = (total >= BEAM)
+                    ? s_off[B] + atomic_load_explicit(&s_hist[B], memory_order_relaxed) : total;
+                if (n > 256u) {
+                    slow = true;
+                } else {
+                    if (bin_a <= B) {
+                        const uint p = s_off[bin_a] + ia;
+                        s_c[256u + p] = fca;
+                        s_sm[256u + p] = sa;
+                    }
+                    if (bin_b <= B) {
+                        const uint p = s_off[bin_b] + ib;
+                        s_c[256u + p] = fcb;
+                        s_sm[256u + p] = sb;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    bool tq = false;
+#if KIR_KS <= 9
+#define KIR_BT_ARGS s_bt
+#else
+#define KIR_BT_ARGS s_prev, s_br
+#endif
+                    if (bin_a <= B) tq |= place_ranked(fca, sa, bin_a, ia, t, pass, s_c, s_sm, s_off, s_hist, KIR_BT_ARGS);
+                    if (bin_b <= B) tq |= place_ranked(fcb, sb, bin_b, ib, t, pass, s_c, s_sm, s_off, s_hist, KIR_BT_ARGS);
+#undef KIR_BT_ARGS
+                    if (tid >= n && tid < BEAM) s_c[tid] = 0x7F800000u;
+                    if (tq) s_flag = tag;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    slow = (s_flag == tag);
+                    if (slow) threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            if (slow) {
+                to_pair_layout(ca, sa, cb, sb, s_c, s_sm, tid);
+                sort512_slow<false, false>(ca, sa, cb, sb, s_c, s_sm, tid);
+                dedup_states(ca, sa, cb, sb, s_edge, tid);
+                sort512_slow<true, true>(ca, sa, cb, sb, s_c, s_sm, tid);
+                if (tid < BEAM / 2u) {
+                    const uint e = 2u * tid;
+                    s_c[e] = ca;
+                    s_sm[e] = sa;
+                    s_c[e + 1u] = cb;
+                    s_sm[e + 1u] = sb;
+                    if (pass == 1u) {
+                        const uint ma = sm_meta(sa);
+                        const uint mb = sm_meta(sb);
+#if KIR_KS <= 9
+                        s_bt[t * BEAM + e] = (ushort)ma;
+                        s_bt[t * BEAM + e + 1u] = (ushort)mb;
+#else
+                        s_prev[t * BEAM + e] = (uchar)meta_prev(ma);
+                        s_br[t * BEAM + e] = (ushort)meta_branch(ma);
+                        s_prev[t * BEAM + e + 1u] = (uchar)meta_prev(mb);
+                        s_br[t * BEAM + e + 1u] = (ushort)meta_branch(mb);
+#endif
+                    }
+                }
+            }
+#else
             to_pair_layout(ca, sa, cb, sb, s_c, s_sm, tid);
             sort512<false, false>(ca, sa, cb, sb, s_c, s_sm, tid);
             dedup_states(ca, sa, cb, sb, s_edge, tid);
             sort512<true, true>(ca, sa, cb, sb, s_c, s_sm, tid);
-
-            // Elements 0..BEAM-1 (threads 0..BEAM/2-1) are the beam for the
-            // next step; slots 2*tid and 2*tid+1 are this thread's own
-            // transpose slots, so no barrier is needed.
             if (tid < BEAM / 2u) {
                 const uint e = 2u * tid;
                 s_c[e] = ca;
@@ -593,6 +981,7 @@ kernel void kir_metal_viterbi_u24_generic(
 #endif
                 }
             }
+#endif
             {
                 // s_e0 is read only during this step's branch loop, which
                 // every thread has left (sort barriers), so refresh it here.

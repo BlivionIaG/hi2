@@ -4694,7 +4694,9 @@ fn loadQadSlotWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const data = try loadQadViewData(arena_state.allocator(), sf, slot.base, rows, cols, qmeta);
-    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, qopts);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
+    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, slot_qopts);
     errdefer qm.deinit();
     try overlay.applyToQadRows(slot.base, 0, &qm);
     return qm;
@@ -4715,6 +4717,8 @@ fn loadQadGroupsWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const full = try loadQadViewData(arena_state.allocator(), sf, slot.base, total_rows, cols, qmeta);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
     const arr = try allocator.alloc(qad.QadLinear, o_groups);
     var built: usize = 0;
     errdefer {
@@ -4723,7 +4727,7 @@ fn loadQadGroupsWithOverlay(
     }
     for (0..o_groups) |g| {
         const gd = try rowGroupViewData(arena_state.allocator(), &full, g, group_rank, cols, qmeta);
-        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, qopts);
+        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, slot_qopts);
         built = g + 1;
         try overlay.applyToQadRows(slot.base, g * group_rank, &arr[g]);
     }
