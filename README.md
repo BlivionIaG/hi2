@@ -1,23 +1,27 @@
-# hi2: quantizer for HI2 v6.1 & v5.0 weights
+# hi2: HI2 v6.2 + Hi4 quantizer
 
-`hi2` converts a local Hugging Face model into an HI2 checkpoint for AMD
-RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v6.1 is the default**;
-**HI2 v5.0** is supported as the fast scalar-A8 track (legacy v4.x has been removed).
+`hi2` converts a local Hugging Face model into an **HI2 v6.2** checkpoint for
+AMD RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v6.2 is the only supported
+HI2 format in this repository; Hi4 is the companion W4A4 format kept next to
+it.** There is no v5/v6.0/v6.1/v4 public format.
 
-| Format | Status | Quantizer | Native runtime |
-| --- | --- | --- | --- |
-| **HI2 v6.1** (`hi2v6_*`) | **default** | `hi2 quantize SRC DST` (default) or `--format-version 6.1` | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (`6.0` runtime in `#270`; `6.1` runtime pending) |
-| **HI2 v5.0** (`hi2v5_*`) | supported | `hi2 quantize SRC DST --format-version 5.0` | `vllm-rdna` `--quantization hi2` (`#265`, `#268`) |
+| Item | Value |
+| --- | --- |
+| Format | **HI2 v6.2** (`hi2v6_*`, `format_version: "6.2"`) |
+| Quantizer | `hi2 quantize SRC DST` and `hi2-zig` |
+| Production codec set | `rdna2` ([spec](docs/rdna2-v62-production.md)) |
+| Runtime | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) `hi2v6` |
+| bpw grid | exact anchors, 0.25 steps from 2.00 to 6.00; `plain8` at 8.00 |
+| Companion | **Hi4** W4A4 int4 `v_dot8` format ([spec](docs/specs/hi4-v0.md)) |
+| QAD | mandatory for production |
 
-- **v6.1 (default):** 16×16 tiles with `u24_trellis` 33-codec vector
-  quantization (1.5–8.0 bpw), `blk_k=128` block scales, `plain6`/`plain7`/`plain8`,
-  per-row `row_scale`, `outer_svh`, FWHT-{128,256,512}, A8 per-token activations,
-  MoE sensitivity controls (`--moe-down-bpw`, `--expert-protect-frac`), and lazy
-  HF shard streaming. Quantizer profiles: `--v6-profile fast|quality`.
-- **v5.0 (`v5-A8`):** fast scalar-A8 track with symmetric per-token INT8
-  activations on `v_dot4c_i32_i8` (`sdot4`; RDNA3 `WMMA-INT8`), `v_dot2` A16 fallback,
-  `R_GROUP = 64` block-row allocation at `{2,3,4,8}` bits, `gauss_lm_i8` codebooks,
-  `plain8`, `int8row`/`packedrow`, `rot_in ∈ {128,256,512}`, and optional `rot_out = 128`.
+- **HI2 v6.2:** 16×16 tiles with `u24_trellis` vector quantization,
+  `plain6`/`plain7`/`plain8`, per-row `row_scale`, `blk_k=128` block scales,
+  `outer_svh`, FWHT-{128,256,512}, A8 per-token activations, MoE sensitivity
+  controls, and lazy HF shard streaming.
+- **Production QAD** is the layer-wise `hi2-zig qad-dsv41` pass. The
+  `quantize-model --qad 1` row-scale polish is a PTQ finalizer, not production
+  QAD.
 
 Measurements and specs describe specific models and runtime configurations,
 not every backend. An allocation target is not a model-quality guarantee.
@@ -25,11 +29,11 @@ not every backend. An allocation target is not a model-quality guarantee.
 ```mermaid
 flowchart LR
     A["Local model + calibration text"] --> B["Transform & collect<br/>FWHT + Hessian"]
-    B --> C["Allocate<br/>2/3/4/8-bit blocks under --target-bpw"]
-    C --> D["Encode<br/>gauss_lm_i8 + GPTQ + refine"]
-    D --> E["Distill<br/>layer-wise / looped QAD + optional final-KL"]
-    E --> F["hi2v6_* / hi2v5_* checkpoint<br/>(quant_method: hi2)"]
-    F --> G["vllm-rdna<br/>u24_trellis / A8 sdot4"]
+    B --> C["Allocate<br/>exact 0.25 widths under --target-bpw"]
+    C --> D["Encode<br/>u24 trellis + GPTQ + refine"]
+    D --> E["Distill<br/>layer-wise qad-dsv41"]
+    E --> F["HI2 v6.2 checkpoint<br/>(quant_method: hi2)"]
+    F --> G["vllm-rdna<br/>u24_trellis"]
 ```
 
 ## Quick start
@@ -37,29 +41,30 @@ flowchart LR
 ```bash
 git clone https://github.com/BlivionIaG/hi2.git
 cd hi2
-python3.12 -m venv .venv && source .venv/bin/activate
-# install PyTorch for your backend first: docs/installation.md
-pip install -e .
+make zig
+export PATH="$PWD/bin:$PATH"
 
-hi2 calib calib.txt corpus.jsonl --tokenizer MODEL
-hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5 --dry-run  # plans HI2 v6.1 (default)
-hi2 quantize MODEL OUT --calib calib.txt --target-bpw 3.5            # or add --format-version 5.0
-hi2 validate OUT
-hi2 eval MODEL OUT --text heldout.txt
+hi2 --help
+hi2 quantize-model --help
+hi2 expert-plan --help
+hi2 qad-dsv41 --help
 ```
 
+- `bin/hi2` is a wrapper for `zig/tools/quantizer/zig-out/bin/hi2-zig`.
 - `MODEL` is a local Hugging Face safetensors directory, not a remote model ID.
   Every quantized linear needs `K % rot_in == 0` (128 by default).
-- Use mixed-domain calibration (default `128 × 2048 = 262,144` tokens) and QAD.
-  Calibrated runs refuse `<= 32k` tokens; floors are `65,536` dense /
-  `131,072` MoE. `--no-qad`, `--allow-short-calib` and data-free rounding are
-  smoke-test modes, not production quality.
+- Use mixed-domain calibration and QAD. Calibrated runs refuse `<= 32k`
+  tokens; floors are `65,536` dense / `131,072` MoE. `--no-qad`,
+  `--allow-short-calib` and data-free rounding are smoke-test modes, not
+  production quality.
 - Keep `OUT`, `OUT.work` and the cache directory to resume or invalidate runs.
+- Production order: PTQ (`--qad 0 --allow-nonproduction`), then
+  `hi2 qad-dsv41`.
 - Structural validation and dense evaluation do not qualify a native runtime.
   Qualify the served checkpoint separately.
 
 `hi2 --help` and `hi2 COMMAND --help` are the canonical CLI reference.
-`python -m hi2 ...` and `hi2 ...` use the same entry point.
+`bin/hi2` and `bin/hi2-mcp` are the only entry points.
 
 ## Documentation
 
@@ -71,50 +76,32 @@ hi2 eval MODEL OUT --text heldout.txt
 | Plan resources, resume, distribute | [operations.md](docs/operations.md) |
 | Automate with recipes, jobs or MCP | [usage.md](docs/usage.md#automation-errors-and-recovery), [mcp.md](docs/mcp.md) |
 | Run task benchmarks against a server | [bench/README.md](bench/README.md) |
-| Read the v6.1 / v6.0 spec (default) | [format-spec-v6.md](docs/format-spec-v6.md), runtime [`#270`](https://github.com/opengfx1030/vllm-rdna/pull/270) |
-| Read the v5.0 spec | [format-spec-v5.md](docs/format-spec-v5.md) |
+| Read the HI2 v6.2 spec | [format-spec-v6.md](docs/format-spec-v6.md) |
+| Read the production codec set | [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
+| Read the Hi4 spec | [hi4-v0.md](docs/specs/hi4-v0.md) |
+| Compare v6.2 and Hi4 | [v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
 | Understand the pipeline | [architecture.md](docs/architecture.md) |
 | See measured quality and speed | [results.md](docs/results.md) |
 | Quantize a mixture-of-experts model | [moe.md](docs/moe.md) |
 | Learn about QAD | [qad.md](docs/qad.md) |
 | Learn about the cache and speed | [speed.md](docs/speed.md) |
-| Find the script that made a number | [experiments/README.md](experiments/README.md) |
 
 The full document index is [docs/README.md](docs/README.md).
 
 ## Status
 
-- **v6.1 (default):** quantizer (`--format-version 6.1`, default) with `blk_k=128`
-  block scales, MoE sensitivity controls, lazy HF shard streaming, and atomic resume.
-  Existing `v6.0` checkpoints (`Qwen4-35B-A3B-HI2-v6-4bpw`, `vllm-rdna` `#270`)
-  remain readable and validatable.
-- **v5.0 (supported):** quantizer (`--format-version 5.0`, `hi2 verify-spec --format-version 5.0`
-  conformance vectors); mature native `gfx1030` runtime in `vllm-rdna` (`#265`,
-  `#268`). Verified on
-  [`Qwen4-35B-A3B-HI2-4bpw`](https://huggingface.co/BlivionIaG/Qwen4-35B-A3B-HI2-4bpw).
+- **HI2 v6.2:** `hi2-zig` PTQ (`--format v6.2`) plus the exact layer-wise
+  `qad-dsv41` port.
+- **HI2 v6.2 Python reference:** `hi2 quantize` and `hi2 verify-spec`.
+- **Production:** PTQ followed by `qad-dsv41`, with file-level 2.80 bpw and
+  routed-expert 2.737 bpw as the 2.8 target.
+- **Hi4:** W4A4 int4 `v_dot8` companion format; independent of HI2 v6.2.
+- Legacy v5, v6.0, v6.1 and v4 formats are removed from this repository.
 
 ## Development tests
 
 ```bash
-python -m pytest -q
+make test
 ```
 
-Offline environments can set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`.
-Tests that need a GPU, HIP compiler, multiple GPUs or the optional
-`mcp==2.3.0` extra skip when those resources are absent. See
-[usage.md](docs/usage.md#development-tests) for the suite layout.
-
-## Credits
-
-- **[`ashhart/TFQ`](https://github.com/ashhart/TFQ)** (Apache-2.0): `1D
-  FWHT-128` Knuth hash signs, Wave32 butterfly mapping, data-free MoE heat
-  ranking.
-- **Quantization and rotation literature:** Lloyd–Max, Knuth hashing, QuIP#,
-  QuaRot, SpinQuant, GPTQ, SmoothQuant, AWQ, NF4, STE/LSQ, knowledge
-  distillation, OCP MX, SVDQuant.
-- **Ecosystem:** [`vllm-project/vllm`](https://github.com/vllm-project/vllm),
-  [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna),
-  ExLlamaV3, `llama.cpp`/GGUF, Hugging Face Transformers/safetensors.
-
-Per-concept attributions are in
-[format-spec-v5.md](docs/format-spec-v5.md#7-credits-attribution--references).
+The repository is Zig-only; there is no Python package or Python test suite.

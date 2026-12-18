@@ -73,6 +73,8 @@ pub const Config = struct {
     v_head_dim: usize = 0,
     q_lora_rank: usize = 0,
     kv_lora_rank: usize = 0,
+    /// Total grouped output rank across `o_groups`; HF config.json stores the
+    /// per-group rank and `parse` multiplies it by `o_groups`.
     o_lora_rank: usize = 0,
     o_groups: usize = 0,
     n_routed_experts: usize = 0,
@@ -83,10 +85,31 @@ pub const Config = struct {
     sliding_window: usize = 0,
     max_position_embeddings: usize = 0,
     rope_theta: f32 = 10000.0,
+    /// DeepSeek-V4.1 uses a different base for compressed-KV layers
+    /// (`compress_ratio > 0`) than for pure sliding-window layers.
+    compress_rope_theta: f32 = 160000.0,
+    /// Legacy flat `rope_scaling` view (older checkpoints ship a single dict
+    /// shared by all layer types).
     rope_scaling_factor: f32 = 1.0,
     rope_scaling_beta_fast: f32 = 32.0,
     rope_scaling_beta_slow: f32 = 1.0,
     rope_original_max_position_embeddings: usize = 0,
+    /// Per-layer-type YaRN parameters. Newer checkpoints nest
+    /// `{"main": {...}, "compress": {...}}`; SWA-only layers use plain RoPE.
+    rope_main_factor: f32 = 1.0,
+    rope_main_beta_fast: f32 = 32.0,
+    rope_main_beta_slow: f32 = 1.0,
+    rope_main_original_max_position_embeddings: usize = 0,
+    rope_compress_factor: f32 = 1.0,
+    rope_compress_beta_fast: f32 = 32.0,
+    rope_compress_beta_slow: f32 = 1.0,
+    rope_compress_original_max_position_embeddings: usize = 0,
+    rope_magnitude: f32 = 1.0,
+    /// Hyper-connection (mHC) geometry and gate constants.
+    hc_mult: usize = 4,
+    hc_sinkhorn_iters: usize = 20,
+    hc_eps: f32 = 1e-6,
+    hc_post_alpha: f32 = 2.0,
     rms_norm_eps: f32 = 1e-6,
     swiglu_limit: f32 = 0.0,
     routed_scaling_factor: f32 = 0.0,
@@ -94,6 +117,12 @@ pub const Config = struct {
     scoring: Scoring = .sqrtsoftplus,
     topk_method: TopkMethod = .noaux_tc,
     tie_word_embeddings: bool = false,
+    /// Sparse-MLA lightning indexer config. `0` means not specified by the
+    /// checkpoint; the model runner may infer the dimensions from dense/QAD
+    /// indexer tensors before enabling sparse MLA.
+    index_topk: usize = 0,
+    index_n_heads: usize = 0,
+    index_head_dim: usize = 0,
     eps_owner: Allocator,
     compress_ratios: []u32 = &.{},
     layer_kinds: []LayerKind = &.{},
@@ -114,6 +143,59 @@ pub const Config = struct {
 
     pub fn isMoeLayer(self: *const Config, index: usize) bool {
         return self.layer(index).kind == .moe;
+    }
+
+    pub fn hcDim(self: *const Config) usize {
+        return self.hc_mult * self.hidden_size;
+    }
+
+    pub fn mixHc(self: *const Config) usize {
+        return (2 + self.hc_mult) * self.hc_mult;
+    }
+
+    pub const RopeParams = struct {
+        theta: f32,
+        factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        original_max_position_embeddings: usize,
+        magnitude: f32,
+    };
+
+    /// Rotary parameters for a decoder layer, mirroring the vLLM DSV4.1
+    /// routing: compressed-KV layers (`compress_ratio > 0`) use
+    /// `compress_rope_theta` and YaRN; pure sliding-window layers use plain
+    /// RoPE with factor 1.
+    pub fn ropeParams(self: *const Config, index: usize) RopeParams {
+        const info = self.layer(index);
+        if (info.compress_ratio > 0) {
+            return .{
+                .theta = self.compress_rope_theta,
+                .factor = self.rope_compress_factor,
+                .beta_fast = self.rope_compress_beta_fast,
+                .beta_slow = self.rope_compress_beta_slow,
+                .original_max_position_embeddings = if (self.rope_compress_original_max_position_embeddings > 0)
+                    self.rope_compress_original_max_position_embeddings
+                else if (self.max_position_embeddings > 0)
+                    self.max_position_embeddings
+                else
+                    65_536,
+                .magnitude = self.rope_magnitude,
+            };
+        }
+        return .{
+            .theta = self.rope_theta,
+            .factor = self.rope_main_factor,
+            .beta_fast = self.rope_main_beta_fast,
+            .beta_slow = self.rope_main_beta_slow,
+            .original_max_position_embeddings = if (self.rope_main_original_max_position_embeddings > 0)
+                self.rope_main_original_max_position_embeddings
+            else if (self.max_position_embeddings > 0)
+                self.max_position_embeddings
+            else
+                1_048_576,
+            .magnitude = self.rope_magnitude,
+        };
     }
 
     pub fn layerParams(self: *const Config) LayerParams {
@@ -262,6 +344,11 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
         .sliding_window = try optInt(tc, "sliding_window", 0),
         .max_position_embeddings = try optInt(tc, "max_position_embeddings", 0),
         .rope_theta = try optFloat(tc, "rope_theta", 10000.0),
+        .compress_rope_theta = try optFloat(tc, "compress_rope_theta", 160000.0),
+        .hc_mult = try optInt(tc, "hc_mult", 4),
+        .hc_sinkhorn_iters = try optInt(tc, "hc_sinkhorn_iters", 20),
+        .hc_eps = try optFloat(tc, "hc_eps", 1e-6),
+        .hc_post_alpha = try optFloat(tc, "hc_post_alpha", 2.0),
         .rms_norm_eps = try optFloat(tc, "rms_norm_eps", 1e-6),
         .swiglu_limit = try optFloat(tc, "swiglu_limit", 0.0),
         .routed_scaling_factor = try optFloat(tc, "routed_scaling_factor", 1.0),
@@ -279,9 +366,19 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
             return Error.UnsupportedModel;
         },
         .tie_word_embeddings = try optBool(tc, "tie_word_embeddings", false),
+        .index_topk = try optInt(tc, "index_topk", try optInt(tc, "indexer_topk", 0)),
+        .index_n_heads = try optInt(tc, "index_n_heads", try optInt(tc, "indexer_num_heads", 0)),
+        .index_head_dim = try optInt(tc, "index_head_dim", try optInt(tc, "indexer_head_dim", 0)),
         .compress_ratios = &.{},
         .layer_kinds = &.{},
     };
+    errdefer cfg.deinit();
+
+    // HF DeepSeek-V4.1 stores `o_lora_rank` as the per-group rank d_g
+    // (1024 for production); qad_dsv41_layer's Config uses the total rank
+    // across all groups (8192) for wo_a rows and wo_b columns.
+    cfg.o_lora_rank = std.math.mul(usize, cfg.o_lora_rank, cfg.o_groups) catch
+        return Error.InvalidConfig;
 
     if (cfg.head_dim == 0) {
         cfg.head_dim = cfg.qk_rope_head_dim + cfg.qk_nope_head_dim;
@@ -295,16 +392,82 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
         cfg.shared_intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts;
     }
 
-    if (nestedObject(tc, "rope_scaling")) |rs| {
-        cfg.rope_scaling_factor = try optFloat(rs, "factor", 1.0);
-        cfg.rope_scaling_beta_fast = try optFloat(rs, "beta_fast", 32.0);
-        cfg.rope_scaling_beta_slow = try optFloat(rs, "beta_slow", 1.0);
-        cfg.rope_original_max_position_embeddings = try optInt(rs, "original_max_position_embeddings", 0);
+    // RoPE scaling: newer DSV4.1 checkpoints nest per-layer-type dicts under
+    // "main"/"compress"; older ones ship one flat dict shared by all layers.
+    const rope_value = tc.get("rope_scaling") orelse tc.get("rope_parameters");
+    if (rope_value) |rv| {
+        const rs = switch (rv) {
+            .object => |o| o,
+            else => return Error.WrongFieldType,
+        };
+        var main_obj: ?std.json.ObjectMap = null;
+        var compress_obj: ?std.json.ObjectMap = null;
+        if (rs.get("main")) |mv| {
+            main_obj = switch (mv) {
+                .object => |o| o,
+                else => return Error.WrongFieldType,
+            };
+        }
+        if (rs.get("compress")) |cv| {
+            compress_obj = switch (cv) {
+                .object => |o| o,
+                else => return Error.WrongFieldType,
+            };
+        }
+        if (main_obj != null or compress_obj != null) {
+            if (main_obj) |mo| {
+                cfg.rope_main_factor = try optFloat(mo, "factor", 1.0);
+                cfg.rope_main_beta_fast = try optFloat(mo, "beta_fast", 32.0);
+                cfg.rope_main_beta_slow = try optFloat(mo, "beta_slow", 1.0);
+                cfg.rope_main_original_max_position_embeddings = try optInt(mo, "original_max_position_embeddings", 0);
+            }
+            if (compress_obj) |co| {
+                cfg.rope_compress_factor = try optFloat(co, "factor", 1.0);
+                cfg.rope_compress_beta_fast = try optFloat(co, "beta_fast", 32.0);
+                cfg.rope_compress_beta_slow = try optFloat(co, "beta_slow", 1.0);
+                cfg.rope_compress_original_max_position_embeddings = try optInt(co, "original_max_position_embeddings", 0);
+            }
+            // Keep the legacy flat view populated from the compress dict (the
+            // DSV4.1 YaRN case) when only nested parameters are present.
+            if (compress_obj) |co| {
+                cfg.rope_scaling_factor = try optFloat(co, "factor", 1.0);
+                cfg.rope_scaling_beta_fast = try optFloat(co, "beta_fast", 32.0);
+                cfg.rope_scaling_beta_slow = try optFloat(co, "beta_slow", 1.0);
+                cfg.rope_original_max_position_embeddings = try optInt(co, "original_max_position_embeddings", 0);
+            }
+        } else {
+            const factor = try optFloat(rs, "factor", 1.0);
+            const beta_fast = try optFloat(rs, "beta_fast", 32.0);
+            const beta_slow = try optFloat(rs, "beta_slow", 1.0);
+            const orig = try optInt(rs, "original_max_position_embeddings", 0);
+            cfg.rope_scaling_factor = factor;
+            cfg.rope_scaling_beta_fast = beta_fast;
+            cfg.rope_scaling_beta_slow = beta_slow;
+            cfg.rope_original_max_position_embeddings = orig;
+            // Flat dicts are shared by all layer types: compressed layers
+            // apply it directly, while SWA-only layers force factor 1 and use
+            // max_position_embeddings (matching the reference rope builder).
+            cfg.rope_compress_factor = factor;
+            cfg.rope_compress_beta_fast = beta_fast;
+            cfg.rope_compress_beta_slow = beta_slow;
+            cfg.rope_compress_original_max_position_embeddings = orig;
+            cfg.rope_main_factor = 1.0;
+            cfg.rope_main_beta_fast = beta_fast;
+            cfg.rope_main_beta_slow = beta_slow;
+            cfg.rope_main_original_max_position_embeddings = cfg.max_position_embeddings;
+        }
+        if (rs.get("mscale")) |v| {
+            const m = asFloat(v) orelse return Error.WrongFieldType;
+            if (!std.math.isFinite(m)) return Error.InvalidConfig;
+        }
+        if (rs.get("mscale_all_dim")) |v| {
+            const m = asFloat(v) orelse return Error.WrongFieldType;
+            if (!std.math.isFinite(m)) return Error.InvalidConfig;
+        }
     }
 
     const n_layers = cfg.num_hidden_layers;
     cfg.layer_kinds = try allocator.alloc(LayerKind, n_layers);
-    errdefer allocator.free(cfg.layer_kinds);
     for (0..n_layers) |i| {
         cfg.layer_kinds[i] = if (i < cfg.first_k_dense_replace) .dense else .moe;
     }
@@ -313,7 +476,6 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
         switch (v) {
             .array => |a| {
                 cfg.compress_ratios = try allocator.alloc(u32, a.items.len);
-                errdefer allocator.free(cfg.compress_ratios);
                 for (a.items, 0..) |item, i| {
                     cfg.compress_ratios[i] = @intCast(asInt(item) orelse 0);
                 }
@@ -356,7 +518,25 @@ pub fn validate(self: *const Config) !void {
     if (self.num_experts_per_tok > self.n_routed_experts) return Error.InvalidConfig;
     if (self.n_shared_experts != 1) return Error.UnsupportedSharedExperts;
     if (self.rope_theta <= 0.0 or !std.math.isFinite(self.rope_theta)) return Error.InvalidConfig;
+    if (self.compress_rope_theta <= 0.0 or !std.math.isFinite(self.compress_rope_theta)) return Error.InvalidConfig;
+    if (self.rope_scaling_factor <= 0.0 or !std.math.isFinite(self.rope_scaling_factor)) return Error.InvalidConfig;
+    if (self.rope_scaling_beta_fast <= 0.0 or !std.math.isFinite(self.rope_scaling_beta_fast)) return Error.InvalidConfig;
+    if (self.rope_scaling_beta_slow <= 0.0 or !std.math.isFinite(self.rope_scaling_beta_slow)) return Error.InvalidConfig;
+    if (self.rope_main_factor <= 0.0 or !std.math.isFinite(self.rope_main_factor)) return Error.InvalidConfig;
+    if (self.rope_main_beta_fast <= 0.0 or !std.math.isFinite(self.rope_main_beta_fast)) return Error.InvalidConfig;
+    if (self.rope_main_beta_slow <= 0.0 or !std.math.isFinite(self.rope_main_beta_slow)) return Error.InvalidConfig;
+    if (self.rope_compress_factor <= 0.0 or !std.math.isFinite(self.rope_compress_factor)) return Error.InvalidConfig;
+    if (self.rope_compress_beta_fast <= 0.0 or !std.math.isFinite(self.rope_compress_beta_fast)) return Error.InvalidConfig;
+    if (self.rope_compress_beta_slow <= 0.0 or !std.math.isFinite(self.rope_compress_beta_slow)) return Error.InvalidConfig;
+    if (!std.math.isFinite(self.rope_magnitude)) return Error.InvalidConfig;
+    if (self.hc_mult == 0) return Error.InvalidConfig;
+    if (self.hc_sinkhorn_iters == 0) return Error.InvalidConfig;
+    if (self.hc_eps < 0.0 or !std.math.isFinite(self.hc_eps)) return Error.InvalidConfig;
+    if (!std.math.isFinite(self.hc_post_alpha)) return Error.InvalidConfig;
     if (self.rms_norm_eps <= 0.0 or !std.math.isFinite(self.rms_norm_eps)) return Error.InvalidConfig;
+    if (self.index_topk > 0 and self.index_n_heads > 0 and self.index_head_dim > 0) {
+        if (self.qk_rope_head_dim > self.index_head_dim) return Error.InvalidConfig;
+    }
 }
 
 test "parse DeepSeek-V4.1 text config and layer roles" {
@@ -404,6 +584,40 @@ test "parse DeepSeek-V4.1 text config and layer roles" {
     try std.testing.expect(cfg.layer(1).kind == .moe);
     const lc = cfg.layerParams();
     try std.testing.expectEqual(@as(usize, 1280), lc.q_lora_rank);
+    try std.testing.expectEqual(@as(usize, 8192), lc.o_lora_rank);
+}
+
+test "parse mHC and nested DSV4.1 YaRN scaling" {
+    const json =
+        \\{"model_type":"deepseek_v41","text_config":{
+        \\"model_type":"deepseek_v41_text","vocab_size":64,"hidden_size":128,
+        \\"num_hidden_layers":2,"num_attention_heads":4,"q_lora_rank":128,
+        \\"kv_lora_rank":128,"o_lora_rank":128,"o_groups":2,"moe_intermediate_size":128,
+        \\"n_routed_experts":2,"num_experts_per_tok":1,"qk_nope_head_dim":32,"qk_rope_head_dim":16,"v_head_dim":64,
+        \\"max_position_embeddings":1048576,
+        \\"hc_mult":4,"hc_sinkhorn_iters":20,"hc_eps":0.000001,
+        \\"rope_theta":10000,"compress_rope_theta":160000,
+        \\"compress_ratios":[0,2],
+        \\"rope_scaling":{"main":{"factor":1,"beta_fast":32,"beta_slow":1,
+        \\  "original_max_position_embeddings":1048576},
+        \\  "compress":{"factor":16,"beta_fast":32,"beta_slow":1,
+        \\  "original_max_position_embeddings":65536}}}}
+    ;
+    var cfg = try parse(std.testing.allocator, json);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 4), cfg.hc_mult);
+    try std.testing.expectEqual(@as(usize, 20), cfg.hc_sinkhorn_iters);
+    try std.testing.expectEqual(@as(usize, 4 * 128), cfg.hcDim());
+    try std.testing.expectEqual(@as(usize, 24), cfg.mixHc());
+    const plain = cfg.ropeParams(0);
+    try std.testing.expectEqual(@as(f32, 10000.0), plain.theta);
+    try std.testing.expectEqual(@as(f32, 1.0), plain.factor);
+    try std.testing.expectEqual(@as(usize, 1048576), plain.original_max_position_embeddings);
+    const compressed = cfg.ropeParams(1);
+    try std.testing.expectEqual(@as(f32, 160000.0), compressed.theta);
+    try std.testing.expectEqual(@as(f32, 16.0), compressed.factor);
+    try std.testing.expectEqual(@as(usize, 65536), compressed.original_max_position_embeddings);
+    try std.testing.expectEqual(@as(f32, 1.0), compressed.magnitude);
 }
 
 test "reject non-DeepSeek model" {

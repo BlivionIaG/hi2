@@ -3,12 +3,12 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const is_macos = target.result.os.tag == .macos;
     const metal_default = b.option(
         bool,
         "metal",
         "Enable Metal batch Viterbi by default on macOS CLI builds",
-    ) orelse false;
-    const is_macos = target.result.os.tag == .macos;
+    ) orelse is_macos;
     const is_linux = target.result.os.tag == .linux;
     const build_options = b.addOptions();
     build_options.addOption(bool, "metal_available", is_macos);
@@ -342,6 +342,7 @@ pub fn build(b: *std.Build) void {
     port_mod.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_mod.addImport("qad_run", port_qad_run);
     port_mod.addImport("qad_eval", port_qad_eval);
+    port_mod.addImport("tokenizer", tokenizer_mod);
     // The root executable also pulls hi2_v62, which owns
     // src/quantizer/kir_compute.zig through a relative import. Give the
     // aggregate port module an isolated copy so both can share one build.

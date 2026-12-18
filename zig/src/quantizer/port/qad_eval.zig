@@ -235,6 +235,7 @@ pub const RowStats = struct {
 
 /// Numerically stable log-sum-exp and argmax (first index wins ties).
 pub fn rowStats(row: []const f32) !RowStats {
+    @setFloatMode(.strict);
     if (row.len == 0 or row.len > std.math.maxInt(u32)) return error.InvalidShape;
     var max_v: f32 = row[0];
     if (!std.math.isFinite(max_v)) return error.NonFiniteLogits;
@@ -257,6 +258,7 @@ pub fn rowStats(row: []const f32) !RowStats {
 
 /// Negative log-likelihood `lse - logits[target]` for one row.
 pub fn nllAt(row: []const f32, lse: f64, target: u32) !f64 {
+    @setFloatMode(.strict);
     if (@as(usize, target) >= row.len) return error.InvalidTarget;
     const value = lse - @as(f64, @floatCast(row[target]));
     if (!std.math.isFinite(value)) return error.NonFiniteResult;
@@ -265,6 +267,7 @@ pub fn nllAt(row: []const f32, lse: f64, target: u32) !f64 {
 
 /// `KL(base || quant)` for one row given precomputed log-sum-exps.
 pub fn klRowStats(base: []const f32, base_lse: f64, quant: []const f32, quant_lse: f64) !f64 {
+    @setFloatMode(.strict);
     if (base.len == 0 or base.len != quant.len) return error.InvalidShape;
     var kl: f64 = 0.0;
     for (base, quant) |b, q| {
@@ -279,6 +282,7 @@ pub fn klRowStats(base: []const f32, base_lse: f64, quant: []const f32, quant_ls
 
 /// Convenience `KL(base || quant)` for one row, computing both LSEs.
 pub fn klRow(base: []const f32, quant: []const f32) !f64 {
+    @setFloatMode(.strict);
     if (base.len == 0 or base.len != quant.len) return error.InvalidShape;
     const bs = try rowStats(base);
     const qs = try rowStats(quant);
@@ -293,6 +297,7 @@ const RowScore = struct {
 };
 
 fn scoreRow(base: []const f32, quant: []const f32, target: u32) !RowScore {
+    @setFloatMode(.strict);
     if (base.len == 0 or base.len != quant.len) return error.InvalidShape;
     if (@as(usize, target) >= base.len) return error.InvalidTarget;
     const bs = try rowStats(base);
@@ -482,6 +487,7 @@ pub fn evaluateLogits(
     targets: []const u32,
     opts: BootstrapOptions,
 ) !Evaluation {
+    @setFloatMode(.strict);
     var samples = try collectSamples(allocator, base_logits, quant_logits, shape, targets);
     defer samples.deinit();
     return samples.evaluate(opts);
@@ -493,6 +499,7 @@ fn metricsFromSlices(
     row_kl: []const f64,
     top1_matches: usize,
 ) !Metrics {
+    @setFloatMode(.strict);
     const n = base_nll.len;
     if (n == 0) return error.NoSamples;
     if (quant_nll.len != n or row_kl.len != n) return error.InvalidSamples;
@@ -611,6 +618,7 @@ pub fn blockBootstrapCi(
     row_kl: []const f64,
     opts: BootstrapOptions,
 ) !BootstrapResult {
+    @setFloatMode(.strict);
     const n = base_nll.len;
     if (n == 0) return error.InvalidBootstrapInput;
     if (quant_nll.len != n or row_kl.len != n) return error.InvalidBootstrapInput;
@@ -653,9 +661,13 @@ pub fn blockBootstrapCi(
     }
     std.mem.sort(f64, ratio_samples, {}, std.sort.asc(f64));
     std.mem.sort(f64, kl_samples, {}, std.sort.asc(f64));
+    const ratio_low = quantile(ratio_samples, 0.025);
+    const ratio_high = quantile(ratio_samples, 0.975);
+    const kl_low = quantile(kl_samples, 0.025);
+    const kl_high = quantile(kl_samples, 0.975);
     return .{
-        .ppl_ratio_ci95 = .{ .low = quantile(ratio_samples, 0.025), .high = quantile(ratio_samples, 0.975) },
-        .mean_kl_ci95 = .{ .low = quantile(kl_samples, 0.025), .high = quantile(kl_samples, 0.975) },
+        .ppl_ratio_ci95 = .{ .low = @min(ratio_low, ratio_high), .high = @max(ratio_low, ratio_high) },
+        .mean_kl_ci95 = .{ .low = @min(kl_low, kl_high), .high = @max(kl_low, kl_high) },
         .samples = opts.samples,
         .block_tokens = opts.block_tokens,
         .seed = opts.seed,

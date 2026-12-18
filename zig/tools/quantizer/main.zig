@@ -15,11 +15,14 @@ const dequant = @import("dequant");
 const port = @import("port_mod");
 const service = port.service;
 const port_pipeline = port.pipeline;
+const engram_source = port_pipeline.engram_source;
+const engram_quant = port_pipeline.engram_quant;
 const extra_codecs = port.codecs_extra;
 const hi4 = port.hi4;
 const hi4_calib = port.hi4_calib;
 const hi4_act_qad = port.hi4_act_qad;
 const lfm3_feed = @import("lfm3_activation_feed");
+const expert_plan = @import("expert_plan.zig");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     pub const KfdBatchRuntime = struct {
@@ -627,11 +630,13 @@ fn kfdPreprocessWithCodec(
 const QuantBatchSet = struct {
     metal_low: ?MetalBatchRuntime = null,
     metal_high: ?MetalBatchRuntime = null,
+    metal_any: ?MetalBatchRuntime = null,
     kfd_runtime: ?KfdBatchRuntime = null,
     kfd_low_ctx: ?KfdEncoderCtx = null,
     kfd_high_ctx: ?KfdEncoderCtx = null,
     low: ?q.BatchEncoder = null,
     high: ?q.BatchEncoder = null,
+    any: ?q.BatchEncoder = null,
 
     fn init(
         self: *QuantBatchSet,
@@ -649,7 +654,13 @@ const QuantBatchSet = struct {
                 self.metal_high = rt;
             }
         }
+        // Generic MSL covers 14/15/19/...; create it for per-tensor map codecs
+        // that are not the global low/high pair.
+        if (try maybeMetalBatch(allocator, io, 14)) |rt| {
+            self.metal_any = rt;
+        }
         if (self.metal_low) |*rt| self.low = rt.encoder();
+        if (self.metal_any) |*rt| self.any = rt.encoder();
         if (high_id == low_id) {
             self.high = self.low;
         } else if (self.metal_high) |*rt| {
@@ -689,6 +700,7 @@ const QuantBatchSet = struct {
     }
 
     fn deinit(self: *QuantBatchSet, allocator: std.mem.Allocator) void {
+        if (self.metal_any) |*rt| rt.deinit(allocator);
         if (self.metal_high) |*rt| rt.deinit(allocator);
         if (self.metal_low) |*rt| rt.deinit(allocator);
         if (self.kfd_runtime) |*rt| rt.deinit();
@@ -701,11 +713,13 @@ const QuantBatchSet = struct {
             .high_cid = high_id,
             .low_batch = self.low,
             .high_batch = self.high,
+            .any_batch = self.any,
         };
         if (comptime build_options.metal_available) {
-            const metal_ready = self.metal_low != null and
-                (high_id == low_id or self.metal_high != null) and
-                self.low != null and self.high != null;
+            // The generic Metal kernel covers every ladder codec. A mixed
+            // plan may therefore use any planned pair, not only low/high.
+            const metal_ready = (self.metal_low != null and self.low != null) or
+                (self.metal_any != null and self.any != null);
             if (metal_ready) {
                 ctx.session_begin_fn = metalSessionBegin;
                 ctx.session_end_fn = metalSessionEnd;
@@ -755,12 +769,14 @@ const QuantCli = struct {
     target_bpw_set: bool = false,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
+    bpw_map_file: ?[]const u8 = null,
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
     codec: ?[]const u8 = null,
     format: QuantFormat = .v6_2,
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
+    eight_bit_roles: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -777,6 +793,57 @@ const ModelCodecPlan = struct {
     high_frac: f64,
 };
 
+/// A per-tensor width can be fractional (0.25 grid). It expands to the two
+/// neighbouring codecs; the tile strip carries the requested high fraction.
+const MapCodecPlan = struct {
+    low_id: u8,
+    high_id: u8,
+    high_frac: f64,
+};
+
+fn bpwMapPlan(map: ?[]const u8, name: []const u8) !?MapCodecPlan {
+    const raw = map orelse return null;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.mem.eql(u8, key, name)) continue;
+        const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        const bpw = std.fmt.parseFloat(f64, value) catch return error.InvalidBpwMap;
+        if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
+        // RDNA2 quality-first policy: use the measured quality codec at exact
+        // anchors, and its neighbouring anchors for fractional 0.25 widths.
+        const plan = port_pipeline.selectV6CodePlan(bpw) catch return error.InvalidBpwMap;
+        if (plan.low_id != plan.high_id) return error.UnsupportedFractionalBpw;
+        return .{
+            .low_id = plan.low_id,
+            .high_id = plan.high_id,
+            .high_frac = 0.0,
+        };
+    }
+    return null;
+}
+
+fn bpwMapCid(map: ?[]const u8, name: []const u8) !?u8 {
+    const raw = map orelse return null;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.mem.eql(u8, key, name)) continue;
+        const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        const bpw = std.fmt.parseFloat(f64, value) catch return error.InvalidBpwMap;
+        if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
+        if (profiles.codecIdForBpwExact(bpw) catch null) |cid| return cid;
+        return profiles.nearestCodecForBpwX100(@intFromFloat(@round(bpw * 100.0))).code_id;
+    }
+    return null;
+}
+
 fn selectModelCodecPlan(target_bpw: f64) !ModelCodecPlan {
     if (profiles.codecIdForBpwExact(target_bpw)) |cid| {
         const spec = try profiles.codecById(cid);
@@ -788,8 +855,8 @@ fn selectModelCodecPlan(target_bpw: f64) !ModelCodecPlan {
             .high_frac = 0.0,
         };
     } else |_| {}
-    const plan = port_pipeline.selectV6CodePlan("fast", target_bpw) catch |err| switch (err) {
-        error.InvalidConfig, error.InvalidProfile => return error.UnsupportedTargetBpw,
+    const plan = port_pipeline.selectV6CodePlan(target_bpw) catch |err| switch (err) {
+        error.InvalidConfig => return error.UnsupportedTargetBpw,
     };
     return .{
         .low_id = plan.low_id,
@@ -810,6 +877,7 @@ const QuantOptions = struct {
     calib: ?[]const u8 = null,
     target_bpw: f64 = 2.5,
     target_bpw_text: []const u8 = "2.5",
+    bpw_map: ?[]const u8 = null,
     codec_id: u8 = 2,
     codec_plan: ?ModelCodecPlan = null,
     shard_bytes: ?usize = null,
@@ -817,6 +885,7 @@ const QuantOptions = struct {
     format: QuantFormat = .v6_2,
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
+    eight_bit_roles: bool = false,
 };
 
 fn parseQadToken(s: []const u8) !bool {
@@ -892,6 +961,28 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         {
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.hessian_accumulate = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--bpw-map") or
+            std.mem.eql(u8, a, "--bpw_map") or
+            std.mem.eql(u8, a, "--expert-plan"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForBpwMapOption;
+            i += 1;
+            cli.bpw_map_file = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--bpw-map=") or
+            std.mem.startsWith(u8, a, "--bpw_map=") or
+            std.mem.startsWith(u8, a, "--expert-plan="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.bpw_map_file = a[eq + 1 ..];
+        } else if (std.mem.eql(u8, a, "--eight-bit-roles") or
+            std.mem.eql(u8, a, "--eight_bit_roles"))
+        {
+            cli.eight_bit_roles = true;
+        } else if (std.mem.startsWith(u8, a, "--eight-bit-roles=") or
+            std.mem.startsWith(u8, a, "--eight_bit_roles="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.eight_bit_roles = try parseQadToken(a[eq + 1 ..]);
         } else if (std.mem.eql(u8, a, "--calib") or
             std.mem.eql(u8, a, "--calibration"))
         {
@@ -1037,6 +1128,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     if (optional.len > 4) return error.TooManyPositionalArgumentsForQuantizerCli;
     var opts = QuantOptions{
         .allow_nonproduction = cli.allow_nonproduction,
+        .bpw_map = cli.bpw_map_file,
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
         .hessian_accumulate = cli.hessian_accumulate,
@@ -1044,6 +1136,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .format = cli.format,
         .text_only = cli.text_only,
         .exclude_tensors = cli.exclude_tensors,
+        .eight_bit_roles = cli.eight_bit_roles,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -2896,10 +2989,31 @@ fn sourceFieldToF32(
     return out;
 }
 
+fn isEightBitRole(name: []const u8) bool {
+    // Non-expert linear work stays at plain8: attention/MLA/indexer/compressor
+    // and the always-active shared expert. Static tensors are already skipped.
+    const needles = [_][]const u8{
+        ".attn.",       ".attention.",  "self_attn",
+        "q_lora",       "kv_lora",      "q_proj",
+        "k_proj",       "v_proj",       "o_proj",
+        "kv_b_proj",    "q_a_proj",     "q_b_proj",
+        "compressor",   "indexer",      "mla",
+        "shared_expert", ".shared",
+    };
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, name, needle) != null) return true;
+    }
+    return false;
+}
+
 fn cliMXSkipName(name: []const u8) bool {
     return std.mem.indexOf(u8, name, "embed_tokens") != null or
         std.mem.indexOf(u8, name, "lm_head") != null or
         std.mem.indexOf(u8, name, "norm") != null or
+        std.mem.startsWith(u8, name, "embed.") or
+        std.mem.startsWith(u8, name, "head.") or
+        std.mem.startsWith(u8, name, "hc_") or
+        std.mem.startsWith(u8, name, "image_") or
         std.mem.indexOf(u8, name, "engram") != null or
         std.mem.indexOf(u8, name, "vision.") != null or
         std.mem.indexOf(u8, name, "vit.") != null or
@@ -2925,6 +3039,7 @@ const V62ConfigInfo = struct {
     target_bpw: f64,
     actual_encoded_bpw: f64,
     encoded_high_fraction: f64,
+    bpw_map: ?[]const u8 = null,
     quantized_tensors: usize,
     total_weights: u64,
     qad: bool,
@@ -2952,7 +3067,6 @@ fn buildV62QuantConfig(a: std.mem.Allocator, info: V62ConfigInfo) !std.json.Valu
     try qcfg.put(a, "quant_method", .{ .string = "hi2" });
     try qcfg.put(a, "format_version", .{ .string = info.format_version });
     try qcfg.put(a, "codebook", .{ .string = "u24_trellis" });
-    try qcfg.put(a, "profile", .{ .string = "quality" });
     try qcfg.put(a, "transform", .{ .string = "fwht_1d" });
     try qcfg.put(a, "activation_quant", .{ .string = "pertok_sym_int8" });
     try qcfg.put(a, "outer_svh", .{ .bool = true });
@@ -2964,15 +3078,37 @@ fn buildV62QuantConfig(a: std.mem.Allocator, info: V62ConfigInfo) !std.json.Valu
     try tile_arr.append(.{ .integer = 16 });
     try tile_arr.append(.{ .integer = 16 });
     try qcfg.put(a, "tile", .{ .array = tile_arr });
-    var req_arr = std.json.Array.init(a);
-    try req_arr.append(.{ .string = info.low_code });
-    if (!std.mem.eql(u8, info.low_code, info.high_code)) {
-        try req_arr.append(.{ .string = info.high_code });
+    var req_names = std.ArrayList([]const u8).empty;
+    try req_names.append(a, info.low_code);
+    if (!std.mem.eql(u8, info.low_code, info.high_code)) try req_names.append(a, info.high_code);
+    if (info.bpw_map) |map| {
+        var lines = std.mem.splitScalar(u8, map, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const bpw = std.fmt.parseFloat(f64, std.mem.trim(u8, line[eq + 1 ..], " \t")) catch continue;
+            const plan = port_pipeline.selectV6CodePlan(bpw) catch return error.InvalidBpwMap;
+            if (plan.low_id != plan.high_id) return error.UnsupportedFractionalBpw;
+            for ([_][]const u8{ plan.low_code, plan.high_code }) |req_name| {
+                var seen = false;
+                for (req_names.items) |existing| {
+                    if (std.mem.eql(u8, existing, req_name)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try req_names.append(a, req_name);
+            }
+        }
     }
+    var req_arr = std.json.Array.init(a);
+    for (req_names.items) |req_name| try req_arr.append(.{ .string = req_name });
     try qcfg.put(a, "requires", .{ .array = req_arr });
     try qcfg.put(a, "low_code", .{ .string = info.low_code });
     try qcfg.put(a, "high_code", .{ .string = info.high_code });
     try qcfg.put(a, "high_frac", try jsonFloatNumber(a, info.high_frac));
+    if (info.bpw_map) |map| try qcfg.put(a, "bpw_map", .{ .string = map });
     try qcfg.put(a, "target_bpw", try jsonFloatNumber(a, info.target_bpw));
     try qcfg.put(a, "actual_encoded_bpw", try jsonFloatNumber(a, info.actual_encoded_bpw));
     try qcfg.put(a, "actual_bpw", try jsonFloatNumber(a, info.actual_encoded_bpw));
@@ -3071,6 +3207,10 @@ const QuantModelBuildCtx = struct {
     low_cid: u8,
     high_cid: u8,
     high_frac: f64,
+    profile: bool = false,
+    bpw_map: ?[]const u8 = null,
+    eight_cid: ?u8 = null,
+    eight_bit_roles: bool = false,
     codec_ctx: q.CodecContext,
     blk_k: u32,
     do_qad: bool,
@@ -3091,13 +3231,38 @@ const QuantModelBuildCtx = struct {
     ncopy: usize = 0,
 
     fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
+        const profile_t0: i128 = if (self.profile) std.Io.Timestamp.now(self.io, .awake).nanoseconds else 0;
         const n_rt = rows / 16;
-        const mixed_plan = self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
+        const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
+        const mapped_plan: ?MapCodecPlan = if (role_cid == null) try bpwMapPlan(self.bpw_map, name) else null;
+        var codec_ctx = self.codec_ctx;
+        if (mapped_plan) |p| {
+            // A fractional 0.25 width uses its two neighbouring quality
+            // codecs. The tile strip below records the requested high share.
+            codec_ctx.low_cid = p.low_id;
+            codec_ctx.high_cid = p.high_id;
+            codec_ctx.low_batch = self.codec_ctx.batchFor(p.low_id);
+            codec_ctx.high_batch = self.codec_ctx.batchFor(p.high_id);
+        }
+        const map_mixed = mapped_plan != null and mapped_plan.?.low_id != mapped_plan.?.high_id and
+            mapped_plan.?.high_frac > 0.0 and mapped_plan.?.high_frac < 1.0;
+        const global_mixed = role_cid == null and mapped_plan == null and
+            self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
         var strip_ids_owned: ?[]u8 = null;
         defer if (strip_ids_owned) |s| self.alloc.free(s);
         var strip_ids: []const u8 = &[_]u8{};
         var single_cid: ?u8 = null;
-        if (mixed_plan) {
+        if (map_mixed) {
+            const ids = try self.alloc.alloc(u8, n_rt);
+            strip_ids_owned = ids;
+            @memset(ids, mapped_plan.?.low_id);
+            var n_high: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(n_rt)) * mapped_plan.?.high_frac + 0.5));
+            if (n_high > n_rt) n_high = n_rt;
+            for (0..n_high) |i| ids[i] = mapped_plan.?.high_id;
+            strip_ids = ids;
+            if (n_high == 0) single_cid = mapped_plan.?.low_id;
+            if (n_high == n_rt) single_cid = mapped_plan.?.high_id;
+        } else if (global_mixed) {
             const ids = try self.alloc.alloc(u8, n_rt);
             strip_ids_owned = ids;
             @memset(ids, self.low_cid);
@@ -3128,7 +3293,8 @@ const QuantModelBuildCtx = struct {
             }
             if (uniform) single_cid = ids[0];
         } else {
-            single_cid = if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
+            single_cid = if (mapped_plan) |p| p.low_id else role_cid orelse
+                if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
         }
 
         var enc_owned = true;
@@ -3150,7 +3316,7 @@ const QuantModelBuildCtx = struct {
                         cols,
                         data,
                         self.hess_hinv.*.?,
-                        self.codec_ctx.batchFor(cid),
+                        codec_ctx.batchFor(cid),
                     );
                 }
                 if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
@@ -3169,7 +3335,7 @@ const QuantModelBuildCtx = struct {
                     cols,
                     data,
                     self.hess_hinv.*.?,
-                    self.codec_ctx.batchFor(cid),
+                    if (role_cid != null) null else codec_ctx.batchFor(cid),
                 );
             }
             break :blk try encodeMatrixBlkForCodec(
@@ -3179,13 +3345,13 @@ const QuantModelBuildCtx = struct {
                 cols,
                 data,
                 self.blk_k,
-                self.codec_ctx.batchFor(cid),
+                if (role_cid != null) null else codec_ctx.batchFor(cid),
             );
         } else blk: {
             if (self.hess_bytes != null) return error.MixedCodePlanUnsupportedWithHessian;
             break :blk try q.encodeMatrixBlkWithPlan(
                 self.alloc,
-                self.codec_ctx,
+                codec_ctx,
                 rows,
                 cols,
                 data,
@@ -3235,6 +3401,10 @@ const QuantModelBuildCtx = struct {
         }
         self.nq += 1;
         std.debug.print("quantized {s} [{d},{d}]\n", .{ name, rows, cols });
+        if (self.profile) {
+            const elapsed_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds - profile_t0;
+            std.debug.print("ptq-profile encode {s} ns={d} rows={d} cols={d}\n", .{ name, elapsed_ns, rows, cols });
+        }
     }
 
     fn copyRaw(self: *QuantModelBuildCtx, name: []const u8, dtype_name: []const u8, shape: []const usize, data: []u8) !void {
@@ -3272,11 +3442,17 @@ fn quantizeModelV62FromSourcePacked(ctx: *QuantModelBuildCtx, reader: *shards.So
             if (matches == 0) return error.MissingScalePair;
             if (matches > 1) return error.DuplicateScalePair;
             const scale = scale_name_opt orelse return error.MissingScalePair;
+            const p_read0: i128 = if (ctx.profile) std.Io.Timestamp.now(ctx.io, .awake).nanoseconds else 0;
             const weight_data = try reader.readField(ctx.alloc, field);
             defer ctx.alloc.free(weight_data);
             const scale_data = try reader.readField(ctx.alloc, scale);
             defer ctx.alloc.free(scale_data);
+            const p_decode0: i128 = if (ctx.profile) std.Io.Timestamp.now(ctx.io, .awake).nanoseconds else 0;
             const decoded = try decodeMxSourceFields(ctx.alloc, field, weight_data, scale, scale_data);
+            if (ctx.profile) {
+                const now = std.Io.Timestamp.now(ctx.io, .awake).nanoseconds;
+                std.debug.print("ptq-profile source {s} read_ns={d} decode_ns={d}\n", .{ name, p_decode0 - p_read0, now - p_decode0 });
+            }
             defer ctx.alloc.free(decoded.data);
             if (std.mem.endsWith(u8, name, ".weight") and
                 decoded.rows % 16 == 0 and decoded.cols % 128 == 0)
@@ -3355,7 +3531,11 @@ fn quantizeModelV62(
 ) !void {
     const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
     const low_id: u8 = if (opts.codec_plan) |p| p.low_id else opts.codec_id;
-    const high_id: u8 = if (opts.codec_plan) |p| p.high_id else opts.codec_id;
+    // Plain8 is a separate CPU lane for attention/MLA/compressor/shared. The
+    // high batch must stay the plan's high codec so a 2.8 target still mixes
+    // cid5/cid6 by weight.
+    const eight_spec = try profiles.codecByName("plain8");
+    const high_id: u8 = if (opts.codec_plan) |p| p.high_id else low_id;
     const high_frac: f64 = if (opts.codec_plan) |p| p.high_frac else 0.0;
     if (!std.math.isFinite(high_frac) or high_frac < 0.0 or high_frac > 1.0)
         return error.InvalidCodecPlan;
@@ -3414,12 +3594,22 @@ fn quantizeModelV62(
         shape_ptrs.deinit(allocator);
     }
 
+    var bpw_map_data: ?[]u8 = null;
+    defer if (bpw_map_data) |m| allocator.free(m);
+    if (opts.bpw_map) |map_path| {
+        bpw_map_data = try std.Io.Dir.cwd().readFileAlloc(io, map_path, allocator, .limited(64 * 1024 * 1024));
+    }
+
     var ctx = QuantModelBuildCtx{
         .alloc = allocator,
         .io = io,
         .low_cid = low_id,
         .high_cid = high_id,
         .high_frac = high_frac,
+        .profile = std.c.getenv("HI2_PTQ_PROFILE") != null,
+        .bpw_map = if (bpw_map_data) |m| m else null,
+        .eight_cid = eight_spec.code_id,
+        .eight_bit_roles = opts.eight_bit_roles,
         .codec_ctx = batches.codecContext(low_id, high_id),
         .blk_k = blk_k,
         .do_qad = do_qad,
@@ -3491,6 +3681,7 @@ fn quantizeModelV62(
         .target_bpw = opts.target_bpw,
         .actual_encoded_bpw = actual_encoded_bpw,
         .encoded_high_fraction = encoded_high_fraction,
+        .bpw_map = if (bpw_map_data) |m| m else null,
         .quantized_tensors = ctx.nq,
         .total_weights = ctx.total_quant_weights,
         .qad = do_qad,
@@ -3567,6 +3758,745 @@ fn quantizeModelV62(
     }
 }
 
+const EngramCli = struct {
+    help: bool = false,
+    positionals: std.ArrayList([]const u8) = .empty,
+    shards: std.ArrayList([]const u8) = .empty,
+    source_path: ?[]const u8 = null,
+    config_path: ?[]const u8 = null,
+    owned_config_path: ?[]u8 = null,
+    out_dir: ?[]const u8 = null,
+    chunk_rows: usize = 1 << 20,
+    wkv_chunk_rows: usize = 512,
+    embed_format: []const u8 = engram_quant.EMBED_FORMAT_NAME,
+    wkv_codec: []const u8 = engram_quant.WKV_CODEC_NAME,
+    report_path: ?[]const u8 = null,
+
+    fn deinit(self: *EngramCli, allocator: std.mem.Allocator) void {
+        self.positionals.deinit(allocator);
+        self.shards.deinit(allocator);
+        if (self.owned_config_path) |path| allocator.free(path);
+    }
+};
+
+const EngramLayerResult = struct {
+    layer: usize,
+    shard_name: []const u8,
+    shard_bytes: u64,
+    payload_bytes: u64,
+    embed_rows: usize,
+    embed_cols: usize,
+    wkv_rows: usize,
+    wkv_cols: usize,
+    embed_row_i8_bytes: u64,
+    embed_row_scale_bytes: u64,
+    wkv_codes_words: usize,
+    wkv_codes_bytes: u64,
+    wkv_tile_code_id_bytes: u64,
+    wkv_row_scale_bytes: u64,
+    q_weight_bytes: u64,
+    k_weight_bytes: u64,
+};
+
+const engram_usage =
+    \\usage: hi2-zig quantize-engram <src> <config.json> <out_dir> [options]
+    \\       hi2-zig quantize-engram --shard SHARD [--shard SHARD...] <config.json> <out_dir> [options]
+    \\
+    \\  <src>                    checkpoint directory (model.safetensors.index.json or
+    \\                           model.safetensors) or one Engram safetensors shard
+    \\  <config.json>            model config.json (uses engram_layer_ids when present)
+    \\  <out_dir>                output directory for shards, index, and manifest
+    \\  <src> <out_dir>          shorthand: uses <src>/config.json as the config
+    \\  --shard PATH             explicit input safetensors shard (repeatable; replaces <src>)
+    \\  --config PATH            explicit config.json path
+    \\  --out PATH               explicit output directory
+    \\  --chunk-rows N           embed decode/quantize row chunk (default: 1048576)
+    \\  --wkv-chunk-rows N       wkv decode/encode row strip, multiple of 16 (default: 512)
+    \\  --embed-format F         embed format (only: int8row)
+    \\  --wkv-codec C            wkv codec (only: plain8)
+    \\  --report PATH            manifest JSON path (default: <out_dir>/engram_plain8_manifest.json)
+    \\  --help                   show this help
+    \\
+;
+
+fn engramOptionValue(
+    raw: []const []const u8,
+    index: *usize,
+    inline_value: ?[]const u8,
+) ![]const u8 {
+    if (inline_value) |value| {
+        if (value.len == 0) return error.MissingEngramOptionValue;
+        return value;
+    }
+    if (index.* + 1 >= raw.len) return error.MissingEngramOptionValue;
+    index.* += 1;
+    return raw[index.*];
+}
+
+fn parseEngramCli(allocator: std.mem.Allocator, raw: []const []const u8) !EngramCli {
+    var cli = EngramCli{};
+    errdefer cli.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const arg = raw[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            cli.help = true;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) {
+            try cli.positionals.append(allocator, arg);
+            continue;
+        }
+        var name = arg[2..];
+        var inline_value: ?[]const u8 = null;
+        if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
+            inline_value = name[eq + 1 ..];
+            name = name[0..eq];
+        }
+        if (std.mem.eql(u8, name, "shard") or
+            std.mem.eql(u8, name, "input-shard") or
+            std.mem.eql(u8, name, "input_shard"))
+        {
+            const value = try engramOptionValue(raw, &i, inline_value);
+            try cli.shards.append(allocator, value);
+        } else if (std.mem.eql(u8, name, "config")) {
+            cli.config_path = try engramOptionValue(raw, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "out") or
+            std.mem.eql(u8, name, "output") or
+            std.mem.eql(u8, name, "out-dir") or
+            std.mem.eql(u8, name, "out_dir"))
+        {
+            cli.out_dir = try engramOptionValue(raw, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "src") or
+            std.mem.eql(u8, name, "source") or
+            std.mem.eql(u8, name, "input"))
+        {
+            cli.source_path = try engramOptionValue(raw, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "chunk-rows") or std.mem.eql(u8, name, "chunk_rows")) {
+            const value = try engramOptionValue(raw, &i, inline_value);
+            cli.chunk_rows = std.fmt.parseInt(usize, value, 10) catch return error.InvalidEngramChunkRows;
+        } else if (std.mem.eql(u8, name, "wkv-chunk-rows") or std.mem.eql(u8, name, "wkv_chunk_rows")) {
+            const value = try engramOptionValue(raw, &i, inline_value);
+            cli.wkv_chunk_rows = std.fmt.parseInt(usize, value, 10) catch return error.InvalidEngramWkvChunkRows;
+        } else if (std.mem.eql(u8, name, "embed-format") or std.mem.eql(u8, name, "embed_format")) {
+            cli.embed_format = try engramOptionValue(raw, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "wkv-codec") or std.mem.eql(u8, name, "wkv_codec")) {
+            cli.wkv_codec = try engramOptionValue(raw, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "report")) {
+            cli.report_path = try engramOptionValue(raw, &i, inline_value);
+        } else {
+            return error.UnknownQuantizeEngramOption;
+        }
+    }
+    if (cli.help) return cli;
+
+    if (cli.shards.items.len == 0 and
+        cli.source_path == null and
+        cli.config_path == null and
+        cli.out_dir == null and
+        cli.positionals.items.len == 2)
+    {
+        cli.source_path = cli.positionals.items[0];
+        cli.out_dir = cli.positionals.items[1];
+        const default_config = try std.fs.path.join(allocator, &.{ cli.source_path.?, "config.json" });
+        cli.owned_config_path = default_config;
+        cli.config_path = default_config;
+    } else {
+        var missing: usize = 0;
+        if (cli.shards.items.len == 0 and cli.source_path == null) missing += 1;
+        if (cli.config_path == null) missing += 1;
+        if (cli.out_dir == null) missing += 1;
+        if (cli.positionals.items.len != missing) return error.InvalidQuantizeEngramArguments;
+        var pi: usize = 0;
+        if (cli.shards.items.len == 0 and cli.source_path == null) {
+            cli.source_path = cli.positionals.items[pi];
+            pi += 1;
+        }
+        if (cli.config_path == null) {
+            cli.config_path = cli.positionals.items[pi];
+            pi += 1;
+        }
+        if (cli.out_dir == null) {
+            cli.out_dir = cli.positionals.items[pi];
+            pi += 1;
+        }
+    }
+    if (cli.source_path) |src| {
+        if (src.len == 0) return error.InvalidQuantizeEngramArguments;
+    }
+    if (cli.config_path) |cfg| {
+        if (cfg.len == 0) return error.InvalidQuantizeEngramArguments;
+    }
+    if (cli.out_dir) |out| {
+        if (out.len == 0) return error.InvalidQuantizeEngramArguments;
+    }
+    if (cli.chunk_rows == 0) return error.InvalidEngramChunkRows;
+    if (cli.wkv_chunk_rows == 0 or cli.wkv_chunk_rows % 16 != 0) return error.InvalidEngramWkvChunkRows;
+    if (!std.mem.eql(u8, cli.embed_format, engram_quant.EMBED_FORMAT_NAME)) return error.UnsupportedEngramEmbedFormat;
+    if (!std.mem.eql(u8, cli.wkv_codec, engram_quant.WKV_CODEC_NAME)) return error.UnsupportedEngramWkvCodec;
+    return cli;
+}
+
+fn engramMulUsize(a: usize, b: usize) !usize {
+    return std.math.mul(usize, a, b) catch error.ShapeOverflow;
+}
+
+fn engramToU64(value: usize) !u64 {
+    return std.math.cast(u64, value) orelse error.ShapeOverflow;
+}
+
+fn engramMulU64(a: u64, b: u64) !u64 {
+    return std.math.mul(u64, a, b) catch error.ShapeOverflow;
+}
+
+fn streamEngramEmbed(
+    allocator: std.mem.Allocator,
+    source: *engram_source.EngramSource,
+    info: engram_source.LayerInfo,
+    weight: engram_source.TensorRef,
+    scale: engram_source.TensorRef,
+    writer: *engram_quant.StreamWriter,
+    row_i8_index: usize,
+    row_scale_index: usize,
+    chunk_rows_opt: usize,
+) !void {
+    const rows = info.embed_rows;
+    const cols = info.embed_cols;
+    const blocks = cols / engram_source.F8_BLOCK;
+    const layout = info.embed_scale_layout;
+    var chunk_rows = @min(chunk_rows_opt, rows);
+    if (chunk_rows == 0) return error.InvalidEngramChunkRows;
+    if (layout == .block_32x32) {
+        if (rows % 32 != 0) return error.InvalidEngramShape;
+        chunk_rows -= chunk_rows % 32;
+        if (chunk_rows == 0) return error.InvalidEngramChunkRows;
+    }
+
+    const weight_chunk_bytes = try engramMulUsize(chunk_rows, cols);
+    const scale_chunk_rows: usize = switch (layout) {
+        .row => chunk_rows,
+        .block_32x32 => chunk_rows / 32,
+    };
+    const scale_chunk_bytes = try engramMulUsize(scale_chunk_rows, blocks);
+    const elems_chunk = try engramMulUsize(chunk_rows, cols);
+
+    const weight_buf = try allocator.alloc(u8, weight_chunk_bytes);
+    defer allocator.free(weight_buf);
+    const scale_buf = try allocator.alloc(u8, scale_chunk_bytes);
+    defer allocator.free(scale_buf);
+    const decoded = try allocator.alloc(f32, elems_chunk);
+    defer allocator.free(decoded);
+
+    var row_start: usize = 0;
+    while (row_start < rows) {
+        const cur_rows = @min(chunk_rows, rows - row_start);
+        const cur_elems = try engramMulUsize(cur_rows, cols);
+        const cur_weight_bytes = cur_elems;
+        const weight_offset = try engramMulU64(try engramToU64(row_start), try engramToU64(cols));
+        try source.readRange(weight, weight_offset, weight_buf[0..cur_weight_bytes]);
+
+        const cur_scale_rows: usize = switch (layout) {
+            .row => cur_rows,
+            .block_32x32 => cur_rows / 32,
+        };
+        const cur_scale_bytes = try engramMulUsize(cur_scale_rows, blocks);
+        const scale_row_start: usize = switch (layout) {
+            .row => row_start,
+            .block_32x32 => row_start / 32,
+        };
+        const scale_offset = try engramMulU64(try engramToU64(scale_row_start), try engramToU64(blocks));
+        try source.readRange(scale, scale_offset, scale_buf[0..cur_scale_bytes]);
+
+        const weight_shape = [2]usize{ cur_rows, cols };
+        const scale_shape: [2]usize = switch (layout) {
+            .row => .{ cur_rows, blocks },
+            .block_32x32 => .{ cur_rows / 32, blocks },
+        };
+        mx_decode.decodeMxfp8(
+            decoded[0..cur_elems],
+            weight_buf[0..cur_weight_bytes],
+            scale_buf[0..cur_scale_bytes],
+            weight_shape[0..],
+            scale_shape[0..],
+        ) catch |err| switch (err) {
+            error.InvalidShape => return error.MxInvalidShape,
+            error.InvalidScale => return error.MxInvalidScale,
+            error.NaNScale => return error.MxNaNScale,
+        };
+
+        var table = try port.v5.quantizeRowTableInt8(allocator, decoded[0..cur_elems], cur_rows, cols);
+        defer table.deinit(allocator);
+        const row_i8 = table.row_i8 orelse return error.MissingRowTableField;
+        const row_scale = table.row_scale_f16 orelse return error.MissingRowTableField;
+        if (row_i8.len != cur_elems or row_scale.len != cur_rows) return error.InvalidEngramRowTable;
+
+        const i8_offset = try engramMulU64(try engramToU64(row_start), try engramToU64(cols));
+        try writer.writeSlice(row_i8_index, i8_offset, std.mem.sliceAsBytes(row_i8));
+        const scale_offset_out = try engramMulU64(try engramToU64(row_start), 2);
+        try writer.writeSlice(row_scale_index, scale_offset_out, std.mem.sliceAsBytes(row_scale));
+        row_start += cur_rows;
+    }
+}
+
+fn streamEngramWkv(
+    allocator: std.mem.Allocator,
+    source: *engram_source.EngramSource,
+    info: engram_source.LayerInfo,
+    weight: engram_source.TensorRef,
+    scale: engram_source.TensorRef,
+    writer: *engram_quant.StreamWriter,
+    codes_index: usize,
+    tile_id_index: usize,
+    row_scale_index: usize,
+    strip_rows_opt: usize,
+) !void {
+    const rows = info.wkv_rows;
+    const cols = info.wkv_cols;
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0) return error.InvalidEngramShape;
+    const blocks = cols / engram_source.F8_BLOCK;
+    const layout = info.wkv_scale_layout;
+    const strip_rows = @min(strip_rows_opt, rows);
+    if (strip_rows < 16 or strip_rows % 16 != 0) return error.InvalidEngramWkvChunkRows;
+    if (layout == .block_32x32) {
+        if (rows % 32 != 0) return error.InvalidEngramShape;
+        if (strip_rows % 32 != 0) return error.InvalidEngramWkvChunkRows;
+    }
+    const n_kt = cols / 16;
+    const weight_chunk_bytes = try engramMulUsize(strip_rows, cols);
+    const scale_chunk_rows: usize = switch (layout) {
+        .row => strip_rows,
+        .block_32x32 => strip_rows / 32,
+    };
+    const scale_chunk_bytes = try engramMulUsize(scale_chunk_rows, blocks);
+    const elems_chunk = try engramMulUsize(strip_rows, cols);
+
+    const weight_buf = try allocator.alloc(u8, weight_chunk_bytes);
+    defer allocator.free(weight_buf);
+    const scale_buf = try allocator.alloc(u8, scale_chunk_bytes);
+    defer allocator.free(scale_buf);
+    const decoded = try allocator.alloc(f32, elems_chunk);
+    defer allocator.free(decoded);
+
+    var row_start: usize = 0;
+    while (row_start < rows) {
+        const cur_rows = @min(strip_rows, rows - row_start);
+        if (cur_rows == 0 or cur_rows % 16 != 0) return error.InvalidEngramShape;
+        if (layout == .block_32x32 and cur_rows % 32 != 0) return error.InvalidEngramShape;
+        const cur_elems = try engramMulUsize(cur_rows, cols);
+        const cur_weight_bytes = cur_elems;
+        const weight_offset = try engramMulU64(try engramToU64(row_start), try engramToU64(cols));
+        try source.readRange(weight, weight_offset, weight_buf[0..cur_weight_bytes]);
+
+        const cur_scale_rows: usize = switch (layout) {
+            .row => cur_rows,
+            .block_32x32 => cur_rows / 32,
+        };
+        const cur_scale_bytes = try engramMulUsize(cur_scale_rows, blocks);
+        const scale_row_start: usize = switch (layout) {
+            .row => row_start,
+            .block_32x32 => row_start / 32,
+        };
+        const scale_offset = try engramMulU64(try engramToU64(scale_row_start), try engramToU64(blocks));
+        try source.readRange(scale, scale_offset, scale_buf[0..cur_scale_bytes]);
+
+        const weight_shape = [2]usize{ cur_rows, cols };
+        const scale_shape: [2]usize = switch (layout) {
+            .row => .{ cur_rows, blocks },
+            .block_32x32 => .{ cur_rows / 32, blocks },
+        };
+        mx_decode.decodeMxfp8(
+            decoded[0..cur_elems],
+            weight_buf[0..cur_weight_bytes],
+            scale_buf[0..cur_scale_bytes],
+            weight_shape[0..],
+            scale_shape[0..],
+        ) catch |err| switch (err) {
+            error.InvalidShape => return error.MxInvalidShape,
+            error.InvalidScale => return error.MxInvalidScale,
+            error.NaNScale => return error.MxNaNScale,
+        };
+
+        var enc = try q.encodeMatrixBlkWith(
+            allocator,
+            engram_quant.WKV_CODEC_ID,
+            cur_rows,
+            cols,
+            decoded[0..cur_elems],
+            0,
+            null,
+        );
+        defer enc.deinit(allocator);
+        if (enc.blk_scale != null) return error.UnexpectedEngramBlkScale;
+        const expected_words = try engramMulUsize(
+            try engramMulUsize(cur_rows / 16, n_kt),
+            engram_quant.WKV_N_WORDS,
+        );
+        if (enc.codes.len != expected_words or
+            enc.tile_code_id.len != cur_rows / 16 or
+            enc.row_scale.len != cur_rows)
+        {
+            return error.InvalidPlain8Encoding;
+        }
+        for (enc.tile_code_id) |tile_code_id| {
+            if (tile_code_id != engram_quant.WKV_CODEC_ID) return error.InvalidPlain8Encoding;
+        }
+
+        const row_tile_start = row_start / 16;
+        const code_word_offset = try engramMulUsize(
+            try engramMulUsize(row_tile_start, n_kt),
+            engram_quant.WKV_N_WORDS,
+        );
+        const code_byte_offset = try engramMulU64(try engramToU64(code_word_offset), 4);
+        try writer.writeSlice(codes_index, code_byte_offset, std.mem.sliceAsBytes(enc.codes));
+        try writer.writeSlice(tile_id_index, try engramToU64(row_tile_start), enc.tile_code_id);
+        const row_scale_offset = try engramMulU64(try engramToU64(row_start), 4);
+        try writer.writeSlice(row_scale_index, row_scale_offset, std.mem.sliceAsBytes(enc.row_scale));
+        row_start += cur_rows;
+    }
+}
+
+fn quantizeEngram(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cli: *const EngramCli,
+) !void {
+    const config_path = cli.config_path.?;
+    const out_dir = cli.out_dir.?;
+
+    const wkv_spec = profiles.codecById(engram_quant.WKV_CODEC_ID) catch return error.InvalidEngramWkvCodec;
+    if (!std.mem.eql(u8, wkv_spec.name, engram_quant.WKV_CODEC_NAME) or
+        @as(usize, wkv_spec.n_words) != engram_quant.WKV_N_WORDS)
+    {
+        return error.InvalidEngramWkvCodec;
+    }
+    _ = profiles.requireWritableVersion(.v6_2) catch return error.EngramFormatNotWritable;
+
+    const inputs_storage = [_][]const u8{cli.source_path orelse ""};
+    const inputs: []const []const u8 = if (cli.shards.items.len != 0)
+        cli.shards.items
+    else blk: {
+        if (cli.source_path == null) return error.InvalidQuantizeEngramArguments;
+        break :blk inputs_storage[0..1];
+    };
+
+    var source = try engram_source.EngramSource.open(allocator, io, inputs, config_path);
+    defer source.deinit();
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    var meta_arena = std.heap.ArenaAllocator.init(allocator);
+    defer meta_arena.deinit();
+    const meta = meta_arena.allocator();
+
+    var results: std.ArrayList(EngramLayerResult) = .empty;
+    defer results.deinit(meta);
+    var entries: std.ArrayList(engram_quant.IndexEntry) = .empty;
+    defer entries.deinit(meta);
+
+    const layer_count = source.layerCount();
+    if (layer_count == 0) return error.MissingEngramTensors;
+
+    var layer_index: usize = 0;
+    while (layer_index < layer_count) : (layer_index += 1) {
+        const info = source.layerAt(layer_index);
+        const layer_id = info.layer;
+        const embed_weight = source.tensorFor(layer_index, .embed_weight);
+        const embed_scale = source.tensorFor(layer_index, .embed_scale);
+        const wkv_weight = source.tensorFor(layer_index, .wkv_weight);
+        const wkv_scale = source.tensorFor(layer_index, .wkv_scale);
+        const q_weight = source.tensorFor(layer_index, .q_weight);
+        const k_weight = source.tensorFor(layer_index, .k_weight);
+
+        const embed_rows = info.embed_rows;
+        const embed_cols = info.embed_cols;
+        const wkv_rows = info.wkv_rows;
+        const wkv_cols = info.wkv_cols;
+        const embed_row_i8_len = try engramMulUsize(embed_rows, embed_cols);
+        const embed_row_scale_len = try engramMulUsize(embed_rows, 2);
+        const wkv_n_rt = wkv_rows / 16;
+        const wkv_n_kt = wkv_cols / 16;
+        const wkv_codes_words = try engramMulUsize(
+            try engramMulUsize(wkv_n_rt, wkv_n_kt),
+            engram_quant.WKV_N_WORDS,
+        );
+        const wkv_codes_len = try engramMulUsize(wkv_codes_words, 4);
+        const wkv_tile_id_len = wkv_n_rt;
+        const wkv_row_scale_len = try engramMulUsize(wkv_rows, 4);
+        const q_len = q_weight.data_len;
+        const k_len = k_weight.data_len;
+
+        const embed_i8_shape = try meta.dupe(usize, &.{ embed_rows, embed_cols });
+        const embed_scale_shape = try meta.dupe(usize, &.{embed_rows});
+        const wkv_codes_shape = try meta.dupe(usize, &.{wkv_codes_words});
+        const wkv_ids_shape = try meta.dupe(usize, &.{wkv_n_rt});
+        const wkv_scale_shape = try meta.dupe(usize, &.{wkv_rows});
+        const q_shape = try meta.dupe(usize, q_weight.shape);
+        const k_shape = try meta.dupe(usize, k_weight.shape);
+
+        const embed_i8_name = try engram_quant.embedRowI8TensorName(meta, layer_id);
+        const embed_scale_name = try engram_quant.embedRowScaleTensorName(meta, layer_id);
+        const wkv_codes_name = try engram_quant.wkvCodesTensorName(meta, layer_id);
+        const wkv_ids_name = try engram_quant.wkvTileCodeIdTensorName(meta, layer_id);
+        const wkv_scale_name = try engram_quant.wkvRowScaleTensorName(meta, layer_id);
+
+        const embed_row_i8_bytes = try engramToU64(embed_row_i8_len);
+        const embed_row_scale_bytes = try engramToU64(embed_row_scale_len);
+        const wkv_codes_bytes = try engramToU64(wkv_codes_len);
+        const wkv_tile_id_bytes = try engramToU64(wkv_tile_id_len);
+        const wkv_row_scale_bytes = try engramToU64(wkv_row_scale_len);
+        const q_bytes = try engramToU64(q_len);
+        const k_bytes = try engramToU64(k_len);
+
+        const out_tensors = [_]engram_quant.OutputTensor{
+            .{ .name = embed_i8_name, .dtype = "I8", .shape = embed_i8_shape, .bytes = embed_row_i8_bytes },
+            .{ .name = embed_scale_name, .dtype = "F16", .shape = embed_scale_shape, .bytes = embed_row_scale_bytes },
+            .{ .name = wkv_codes_name, .dtype = "I32", .shape = wkv_codes_shape, .bytes = wkv_codes_bytes },
+            .{ .name = wkv_ids_name, .dtype = "U8", .shape = wkv_ids_shape, .bytes = wkv_tile_id_bytes },
+            .{ .name = wkv_scale_name, .dtype = "F32", .shape = wkv_scale_shape, .bytes = wkv_row_scale_bytes },
+            .{ .name = q_weight.name, .dtype = "BF16", .shape = q_shape, .bytes = q_bytes },
+            .{ .name = k_weight.name, .dtype = "BF16", .shape = k_shape, .bytes = k_bytes },
+        };
+
+        var shard_name_buf: [engram_quant.SHARD_NAME_BUF_LEN]u8 = undefined;
+        const shard_name_raw = try engram_quant.shardFileName(&shard_name_buf, layer_index, layer_count);
+        const shard_name = try meta.dupe(u8, shard_name_raw);
+        const shard_path = try std.fs.path.join(meta, &.{ out_dir, shard_name });
+
+        var writer = try engram_quant.StreamWriter.create(allocator, io, shard_path, out_tensors[0..]);
+        errdefer writer.abort();
+        defer writer.deinit();
+
+        try streamEngramEmbed(
+            allocator,
+            &source,
+            info,
+            embed_weight,
+            embed_scale,
+            &writer,
+            0,
+            1,
+            cli.chunk_rows,
+        );
+        try streamEngramWkv(
+            allocator,
+            &source,
+            info,
+            wkv_weight,
+            wkv_scale,
+            &writer,
+            2,
+            3,
+            4,
+            cli.wkv_chunk_rows,
+        );
+        {
+            const q_data = try source.readTensorAlloc(allocator, q_weight);
+            defer allocator.free(q_data);
+            try writer.writeAll(5, q_data);
+        }
+        {
+            const k_data = try source.readTensorAlloc(allocator, k_weight);
+            defer allocator.free(k_data);
+            try writer.writeAll(6, k_data);
+        }
+        try writer.finish();
+        const shard_bytes = writer.totalBytes();
+        const payload_bytes = writer.payloadBytes();
+
+        try entries.append(meta, .{ .tensor_name = embed_i8_name, .shard_name = shard_name, .payload_bytes = embed_row_i8_bytes });
+        try entries.append(meta, .{ .tensor_name = embed_scale_name, .shard_name = shard_name, .payload_bytes = embed_row_scale_bytes });
+        try entries.append(meta, .{ .tensor_name = wkv_codes_name, .shard_name = shard_name, .payload_bytes = wkv_codes_bytes });
+        try entries.append(meta, .{ .tensor_name = wkv_ids_name, .shard_name = shard_name, .payload_bytes = wkv_tile_id_bytes });
+        try entries.append(meta, .{ .tensor_name = wkv_scale_name, .shard_name = shard_name, .payload_bytes = wkv_row_scale_bytes });
+        try entries.append(meta, .{ .tensor_name = q_weight.name, .shard_name = shard_name, .payload_bytes = q_bytes });
+        try entries.append(meta, .{ .tensor_name = k_weight.name, .shard_name = shard_name, .payload_bytes = k_bytes });
+
+        try results.append(meta, .{
+            .layer = layer_id,
+            .shard_name = shard_name,
+            .shard_bytes = shard_bytes,
+            .payload_bytes = payload_bytes,
+            .embed_rows = embed_rows,
+            .embed_cols = embed_cols,
+            .wkv_rows = wkv_rows,
+            .wkv_cols = wkv_cols,
+            .embed_row_i8_bytes = embed_row_i8_bytes,
+            .embed_row_scale_bytes = embed_row_scale_bytes,
+            .wkv_codes_words = wkv_codes_words,
+            .wkv_codes_bytes = wkv_codes_bytes,
+            .wkv_tile_code_id_bytes = wkv_tile_id_bytes,
+            .wkv_row_scale_bytes = wkv_row_scale_bytes,
+            .q_weight_bytes = q_bytes,
+            .k_weight_bytes = k_bytes,
+        });
+        std.debug.print("quantize-engram: layer {d} -> {s} ({d} bytes, {d} payload bytes)\n", .{
+            layer_id, shard_name, shard_bytes, payload_bytes,
+        });
+    }
+
+    try engram_quant.writeIndexFile(allocator, io, out_dir, entries.items);
+    const default_manifest_path = try std.fs.path.join(meta, &.{ out_dir, engram_quant.MANIFEST_FILE_NAME });
+    const manifest_path = if (cli.report_path) |report| try meta.dupe(u8, report) else default_manifest_path;
+    const manifest_bytes = try buildEngramManifest(meta, cli, &source, results.items, entries.items);
+    try engram_quant.writeFileBytes(io, manifest_path, manifest_bytes);
+    if (!std.mem.eql(u8, manifest_path, default_manifest_path)) {
+        try engram_quant.writeFileBytes(io, default_manifest_path, manifest_bytes);
+    }
+    var total_payload: u64 = 0;
+    for (results.items) |result| {
+        total_payload = std.math.add(u64, total_payload, result.payload_bytes) catch return error.TotalSizeOverflow;
+    }
+    std.debug.print(
+        "quantize-engram: wrote {d} shards, {d} output tensors, {d} payload bytes to {s}\n",
+        .{ results.items.len, entries.items.len, total_payload, out_dir },
+    );
+}
+
+fn engramWriteJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...8, 11, 12, 14...31 => {
+                const hex = "0123456789abcdef";
+                try w.writeAll("\\u00");
+                try w.writeByte(hex[c >> 4]);
+                try w.writeByte(hex[c & 0x0f]);
+            },
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn buildEngramManifest(
+    allocator: std.mem.Allocator,
+    cli: *const EngramCli,
+    source: *const engram_source.EngramSource,
+    results: []const EngramLayerResult,
+    entries: []const engram_quant.IndexEntry,
+) ![]const u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    const w = &out.writer;
+    try w.writeAll("{\n");
+    try w.writeAll("  \"schema\": \"engram_plain8_manifest_v1\",\n");
+    try w.writeAll("  \"format_version\": \"6.2\",\n");
+    try w.writeAll("  \"embed_format\": \"int8row\",\n");
+    try w.writeAll("  \"embed_container\": \"hi2v5_row\",\n");
+    try w.writeAll("  \"wkv_codec\": \"plain8\",\n");
+    try w.print("  \"wkv_codec_id\": {d},\n", .{engram_quant.WKV_CODEC_ID});
+    try w.writeAll("  \"counted_in_body_bpw\": false,\n");
+
+    try w.writeAll("  \"source\": {\n");
+    try w.writeAll("    \"config\": ");
+    try engramWriteJsonString(w, cli.config_path.?);
+    try w.writeAll(",\n");
+    try w.print("    \"shard_count\": {d},\n", .{source.shardCount()});
+    try w.writeAll("    \"shards\": [");
+    for (0..source.shardCount()) |i| {
+        if (i != 0) try w.writeAll(", ");
+        try engramWriteJsonString(w, source.shardPath(i));
+    }
+    try w.writeAll("],\n");
+    try w.print("    \"tensor_count\": {d},\n", .{source.tensorCount()});
+    try w.print("    \"layer_count\": {d},\n", .{source.layerCount()});
+    try w.print("    \"metadata_bytes_read\": {d},\n", .{source.stats.metadataBytesRead()});
+    try w.print("    \"payload_bytes_read\": {d},\n", .{source.stats.payload_bytes_read});
+    try w.print("    \"payload_reads\": {d}\n", .{source.stats.payload_reads});
+    try w.writeAll("  },\n");
+
+    try w.writeAll("  \"options\": {\n");
+    try w.print("    \"chunk_rows\": {d},\n", .{cli.chunk_rows});
+    try w.print("    \"wkv_chunk_rows\": {d},\n", .{cli.wkv_chunk_rows});
+    try w.writeAll("    \"embed_format\": ");
+    try engramWriteJsonString(w, cli.embed_format);
+    try w.writeAll(",\n    \"wkv_codec\": ");
+    try engramWriteJsonString(w, cli.wkv_codec);
+    try w.writeAll("\n  },\n");
+
+    try w.writeAll("  \"shards\": [\n");
+    for (results, 0..) |result, i| {
+        try w.writeAll("    {\"layer\": ");
+        try w.print("{d}", .{result.layer});
+        try w.writeAll(", \"name\": ");
+        try engramWriteJsonString(w, result.shard_name);
+        try w.print(
+            ", \"bytes\": {d}, \"payload_bytes\": {d}, \"embed_rows\": {d}, \"embed_cols\": {d}, \"wkv_rows\": {d}, \"wkv_cols\": {d}, \"embed_row_i8_bytes\": {d}, \"embed_row_scale_bytes\": {d}, \"wkv_codes_words\": {d}, \"wkv_codes_bytes\": {d}, \"wkv_tile_code_id_bytes\": {d}, \"wkv_row_scale_bytes\": {d}, \"q_weight_bytes\": {d}, \"k_weight_bytes\": {d}",
+            .{
+                result.shard_bytes,
+                result.payload_bytes,
+                result.embed_rows,
+                result.embed_cols,
+                result.wkv_rows,
+                result.wkv_cols,
+                result.embed_row_i8_bytes,
+                result.embed_row_scale_bytes,
+                result.wkv_codes_words,
+                result.wkv_codes_bytes,
+                result.wkv_tile_code_id_bytes,
+                result.wkv_row_scale_bytes,
+                result.q_weight_bytes,
+                result.k_weight_bytes,
+            },
+        );
+        try w.writeByte('}');
+        if (i + 1 < results.len) try w.writeByte(',');
+        try w.writeByte('\n');
+    }
+    try w.writeAll("  ],\n");
+
+    try w.writeAll("  \"output_tensors\": [\n");
+    for (entries, 0..) |entry, i| {
+        try w.writeAll("    {\"name\": ");
+        try engramWriteJsonString(w, entry.tensor_name);
+        try w.writeAll(", \"shard\": ");
+        try engramWriteJsonString(w, entry.shard_name);
+        try w.print(", \"payload_bytes\": {d}", .{entry.payload_bytes});
+        try w.writeByte('}');
+        if (i + 1 < entries.len) try w.writeByte(',');
+        try w.writeByte('\n');
+    }
+    try w.writeAll("  ],\n");
+
+    var total_payload: u64 = 0;
+    var total_shard_bytes: u64 = 0;
+    for (results) |result| {
+        total_payload = std.math.add(u64, total_payload, result.payload_bytes) catch return error.TotalSizeOverflow;
+        total_shard_bytes = std.math.add(u64, total_shard_bytes, result.shard_bytes) catch return error.TotalSizeOverflow;
+    }
+    try w.writeAll("  \"totals\": {\n");
+    try w.print("    \"source_tensors\": {d},\n", .{source.tensorCount()});
+    try w.print("    \"output_tensors\": {d},\n", .{entries.len});
+    try w.print("    \"shard_count\": {d},\n", .{results.len});
+    try w.print("    \"payload_bytes\": {d},\n", .{total_payload});
+    try w.print("    \"shard_bytes\": {d}\n", .{total_shard_bytes});
+    try w.writeAll("  }\n}\n");
+    return out.written();
+}
+
+fn runQuantizeEngramCli(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    raw_args: []const []const u8,
+) !void {
+    var cli = parseEngramCli(allocator, raw_args) catch |err| {
+        std.debug.print("quantize-engram error: {s}\n{s}", .{ @errorName(err), engram_usage });
+        return err;
+    };
+    defer cli.deinit(allocator);
+    if (cli.help) {
+        std.debug.print("{s}", .{engram_usage});
+        return;
+    }
+    quantizeEngram(allocator, io, &cli) catch |err| {
+        std.debug.print("quantize-engram error: {s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     var args = std.process.Args.iterate(init.minimal.args);
@@ -3574,6 +4504,13 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args.next() orelse "selftest";
     if (std.mem.eql(u8, cmd, "mcp")) {
         try runMcpStdio(alloc, init.io, &args);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "quantize-engram")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try runQuantizeEngramCli(alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "bench")) {
@@ -3683,6 +4620,20 @@ pub fn main(init: std.process.Init) !void {
         defer raw_args.deinit(alloc);
         while (args.next()) |a| try raw_args.append(alloc, a);
         try runQadModelCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "qad-dsv41")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try port.qad_dsv41_run.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "expert-plan")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try expert_plan.run(alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "quantize-tensor")) {
@@ -3933,23 +4884,23 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|qad-model|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|encode-row|mcp> ...\n",
         .{},
     );
 }
 
 test "batch backend capability lookup matches KIR descriptor table" {
-    for ([_]u8{ 0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 17, 18, 19, 20, 23, 24, 25, 27, 28, 29 }) |cid| {
+    for ([_]u8{ 0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 33, 34, 35, 36, 37, 38 }) |cid| {
         try std.testing.expect(kfdKernelSupports(cid));
         try std.testing.expect(metalTableSupports(cid));
     }
-    for ([_]u8{ 3, 7, 13, 16, 21, 22, 26, 30, 31, 32 }) |cid| {
+    for ([_]u8{ 3, 7, 13, 21, 22, 30, 31, 32 }) |cid| {
         try std.testing.expect(!kfdKernelSupports(cid));
         try std.testing.expect(!metalTableSupports(cid));
     }
     // Scalar-only codecs must not select a KFD batch runtime even when a
     // HSACO directory was requested.
-    for ([_]u8{ 3, 16 }) |cid| {
+    for ([_]u8{ 3 }) |cid| {
         if (try maybeKfdBatch(std.testing.allocator, std.testing.io, cid, "/nonexistent")) |runtime| {
             var owned = runtime;
             owned.deinit();
@@ -5319,7 +6270,7 @@ test "quantize-model decodes synthetic MXFP4 experts and MXFP8 dense end to end"
     }
 }
 
-test "target-bpw 2.8 mixes cid5/cid6 by weight; exact tiers stay single-codec" {
+test "target-bpw 2.8 mixes optimized cid5/cid6 by weight; exact tiers stay single-codec" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5494,7 +6445,7 @@ test "target-bpw 2.8 mixes cid5/cid6 by weight; exact tiers stay single-codec" {
     };
     for ([_]TierCase{
         .{ .text = "2.75", .target = 2.75, .cid = 5, .code = "u24_tri_f1_k2p75_d4" },
-        .{ .text = "3.0", .target = 3.0, .cid = 8, .code = "u24_tri_k3" },
+        .{ .text = "3.0", .target = 3.0, .cid = 6, .code = "u24_tri_f1_k3_d3" },
     }) |tc| {
         const tier_st = try std.fmt.allocPrint(allocator, "{s}/tier_{s}.safetensors", .{ dir_path, tc.text });
         defer allocator.free(tier_st);

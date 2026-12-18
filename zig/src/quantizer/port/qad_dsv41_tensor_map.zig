@@ -49,8 +49,32 @@ pub const Role = enum {
     router_bias,
     embedding,
     lm_head,
+    final_norm,
+    hc_attn_fn,
+    hc_attn_base,
+    hc_attn_scale,
+    hc_ffn_fn,
+    hc_ffn_base,
+    hc_ffn_scale,
+    hc_head,
+    attn_sink,
+    compressor,
+    indexer,
     engram,
     vision,
+};
+
+pub const SparseKind = enum {
+    none,
+    compressor_wkv,
+    compressor_wgate,
+    compressor_norm,
+    compressor_unknown,
+    indexer_wq_b,
+    indexer_wk,
+    indexer_weights_proj,
+    indexer_k_norm,
+    indexer_unknown,
 };
 
 pub const TensorInfo = struct {
@@ -58,6 +82,7 @@ pub const TensorInfo = struct {
     role: Role = .unknown,
     expert: ?usize = null,
     fused_experts: bool = false,
+    sparse: SparseKind = .none,
 
     pub fn isQad(self: TensorInfo) bool {
         return isQadRole(self.role);
@@ -66,7 +91,19 @@ pub const TensorInfo = struct {
 
 pub fn isQadRole(role: Role) bool {
     return switch (role) {
-        .unknown, .engram, .vision => false,
+        .unknown,
+        .engram,
+        .vision,
+        .final_norm,
+        .hc_attn_fn,
+        .hc_attn_base,
+        .hc_attn_scale,
+        .hc_ffn_fn,
+        .hc_ffn_base,
+        .hc_ffn_scale,
+        .hc_head,
+        .attn_sink,
+        => false,
         else => true,
     };
 }
@@ -176,11 +213,121 @@ fn moduleLen(segs: []const []const u8) usize {
     return n;
 }
 
-fn hasUnsupportedAttentionSegment(body: []const []const u8) bool {
+fn attentionSubrole(body: []const []const u8) ?Role {
     for (body) |seg| {
-        if (eql(seg, "indexer") or eql(seg, "compressor")) return true;
+        if (eql(seg, "indexer")) return .indexer;
+        if (eql(seg, "compressor")) return .compressor;
+    }
+    return null;
+}
+
+fn sparseKind(body: []const []const u8) SparseKind {
+    var role = attentionSubrole(body) orelse return .none;
+    for (body) |seg| {
+        if (eql(seg, "compressor")) {
+            role = .compressor;
+            break;
+        }
+        if (eql(seg, "indexer")) {
+            role = .indexer;
+            break;
+        }
+    }
+    switch (role) {
+        .compressor => {
+            for (body) |seg| {
+                if (eql(seg, "wkv") or eql(seg, "wkv_proj")) return .compressor_wkv;
+                if (eql(seg, "wgate") or eql(seg, "gate_proj")) return .compressor_wgate;
+                if (eql(seg, "norm") or eql(seg, "compressor_norm")) return .compressor_norm;
+            }
+            return .compressor_unknown;
+        },
+        .indexer => {
+            for (body) |seg| {
+                if (eql(seg, "wq_b") or eql(seg, "wq")) return .indexer_wq_b;
+                if (eql(seg, "wk") or eql(seg, "wk_proj")) return .indexer_wk;
+                if (eql(seg, "weights_proj") or eql(seg, "head_weights")) return .indexer_weights_proj;
+                if (eql(seg, "k_norm") or eql(seg, "key_norm")) return .indexer_k_norm;
+            }
+            return .indexer_unknown;
+        },
+        else => return .none,
+    }
+}
+
+fn isAttnSink(body: []const []const u8) bool {
+    for (body) |seg| {
+        if (eql(seg, "attn_sink") or eql(seg, "attention_sink") or eql(seg, "attention_sinks")) return true;
     }
     return false;
+}
+
+const MhcKind = enum { fn_, base, scale };
+
+fn mhcKind(seg: []const u8) ?MhcKind {
+    if (eql(seg, "fn") or eql(seg, "hc_fn") or std.mem.endsWith(u8, seg, "_fn")) return .fn_;
+    if (eql(seg, "base") or eql(seg, "hc_base") or std.mem.endsWith(u8, seg, "_base")) return .base;
+    if (eql(seg, "scale") or eql(seg, "hc_scale") or std.mem.endsWith(u8, seg, "_scale")) return .scale;
+    return null;
+}
+
+fn mhcRole(body: []const []const u8) ?Role {
+    if (body.len == 0) return null;
+    const raw_last = body[body.len - 1];
+    for (body) |seg| {
+        if (eql(seg, "hc_head") or std.mem.startsWith(u8, seg, "hc_head_")) return .hc_head;
+    }
+    const mlen = moduleLen(body);
+    const last = if (mlen == 0) body[body.len - 1] else body[mlen - 1];
+
+    if (std.mem.startsWith(u8, last, "hc_attn_")) {
+        const kind = mhcKind(last["hc_attn_".len..]) orelse return null;
+        return switch (kind) {
+            .fn_ => .hc_attn_fn,
+            .base => .hc_attn_base,
+            .scale => .hc_attn_scale,
+        };
+    }
+    if (std.mem.startsWith(u8, last, "hc_ffn_")) {
+        const kind = mhcKind(last["hc_ffn_".len..]) orelse return null;
+        return switch (kind) {
+            .fn_ => .hc_ffn_fn,
+            .base => .hc_ffn_base,
+            .scale => .hc_ffn_scale,
+        };
+    }
+    if (std.mem.startsWith(u8, last, "hc_mlp_")) {
+        const kind = mhcKind(last["hc_mlp_".len..]) orelse return null;
+        return switch (kind) {
+            .fn_ => .hc_ffn_fn,
+            .base => .hc_ffn_base,
+            .scale => .hc_ffn_scale,
+        };
+    }
+    if (std.mem.startsWith(u8, last, "hc_head_")) return .hc_head;
+
+    var seam: ?enum { attn, ffn } = null;
+    for (body) |seg| {
+        if (eql(seg, "hc_attn_layer") or eql(seg, "hc_attn_pre") or eql(seg, "attn_hc") or eql(seg, "hc_attn")) {
+            seam = .attn;
+        } else if (eql(seg, "hc_mlp_layer") or eql(seg, "hc_ffn_layer") or eql(seg, "hc_ffn_pre") or eql(seg, "ffn_hc") or eql(seg, "hc_ffn")) {
+            seam = .ffn;
+        }
+    }
+    const s = seam orelse return null;
+    const kind = mhcKind(raw_last) orelse mhcKind(last) orelse return null;
+    return switch (s) {
+        .attn => switch (kind) {
+            .fn_ => .hc_attn_fn,
+            .base => .hc_attn_base,
+            .scale => .hc_attn_scale,
+        },
+        .ffn => switch (kind) {
+            .fn_ => .hc_ffn_fn,
+            .base => .hc_ffn_base,
+            .scale => .hc_ffn_scale,
+        },
+    };
 }
 
 fn normRole(body: []const []const u8) ?Role {
@@ -264,6 +411,9 @@ fn classifyRouted(body: []const []const u8, idx: usize, layer: ?usize) TensorInf
     };
 }
 
+// Actual DeepSeek-V4.1 checkpoint/PTQ keys keep `attn.wq_a`, `attn.wkv`,
+// `compressor.wkv`, and `compressor.wgate` separate. `fused_wqa_wkv` and
+// `fused_wkv_wgate` are vLLM runtime module names, not wire keys.
 fn attentionRole(seg: []const u8) ?Role {
     if (eql(seg, "q_a_proj") or eql(seg, "q_a") or eql(seg, "wq_a")) return .q_a;
     if (eql(seg, "q_b_proj") or eql(seg, "q_b") or eql(seg, "wq_b")) return .q_b;
@@ -288,6 +438,7 @@ fn topLevelRole(segs: []const []const u8) ?Role {
         eql(last, "embed") or
         eql(last, "embedding") or
         eql(last, "word_embeddings")) return .embedding;
+    if (eql(last, "norm") or eql(last, "final_norm")) return .final_norm;
     return null;
 }
 
@@ -322,7 +473,11 @@ pub fn classify(name: []const u8) TensorInfo {
     }
 
     if (body.len == 0) return .{ .layer = layer };
-    if (hasUnsupportedAttentionSegment(body)) return .{ .layer = layer };
+    if (mhcRole(body)) |role| return .{ .layer = layer, .role = role };
+    if (isAttnSink(body)) return .{ .layer = layer, .role = .attn_sink };
+    if (attentionSubrole(body)) |role| {
+        return .{ .layer = layer, .role = role, .sparse = sparseKind(body) };
+    }
     if (normRole(body)) |role| return .{ .layer = layer, .role = role };
 
     if (findSegmentIndex(body, "shared_experts")) |idx| {
@@ -433,6 +588,30 @@ test "dsv41 tensor map: embedding and lm_head" {
     try expectMap("head.weight", .lm_head, null, null, false);
 }
 
+test "dsv41 tensor map: final norm and mHC seam weights" {
+    try expectMap("model.norm.weight", .final_norm, null, null, false);
+    try expectMap("norm.weight", .final_norm, null, null, false);
+    try expectMap("model.layers.3.hc_attn_fn", .hc_attn_fn, 3, null, false);
+    try expectMap("model.layers.3.hc_attn_base", .hc_attn_base, 3, null, false);
+    try expectMap("model.layers.3.hc_attn_scale", .hc_attn_scale, 3, null, false);
+    try expectMap("layers.3.hc_ffn_fn", .hc_ffn_fn, 3, null, false);
+    try expectMap("layers.3.hc_ffn_base", .hc_ffn_base, 3, null, false);
+    try expectMap("layers.3.hc_ffn_scale", .hc_ffn_scale, 3, null, false);
+    try expectMap("layers.3.hc_attn_layer.hc_pre.hc_fn", .hc_attn_fn, 3, null, false);
+    try expectMap("layers.3.hc_attn_layer.hc_pre.hc_base", .hc_attn_base, 3, null, false);
+    try expectMap("layers.3.hc_attn_layer.hc_pre.hc_scale", .hc_attn_scale, 3, null, false);
+    try expectMap("layers.3.hc_mlp_layer.hc_pre.hc_fn", .hc_ffn_fn, 3, null, false);
+    try expectMap("layers.3.attn_hc.fn", .hc_attn_fn, 3, null, false);
+    try expectMap("layers.3.ffn_hc.scale", .hc_ffn_scale, 3, null, false);
+    try expectMap("layers.3.hc_head.hc_head_fn", .hc_head, 3, null, false);
+    try expectMap("model.layers.3.hc_head_base", .hc_head, 3, null, false);
+
+    try std.testing.expect(!isQadRole(.final_norm));
+    try std.testing.expect(!isQadRole(.hc_attn_fn));
+    try std.testing.expect(!isQadRole(.hc_ffn_scale));
+    try std.testing.expect(!isQadRole(.hc_head));
+}
+
 test "dsv41 tensor map: engram/PLE and vision are non-QAD" {
     try expectMap("model.layers.3.engram.embed.weight", .engram, 3, null, false);
     try expectMap("layers.3.engram.embed.weight", .engram, 3, null, false);
@@ -471,9 +650,30 @@ test "dsv41 tensor map: malformed layer/expert index and unknown names" {
     try expectMap("model.layers.3.mlp.experts.999999999999999999999999999999.gate_proj.weight", .unknown, 3, null, false);
 
     try expectMap("model.layers.3.self_attn.q_proj.weight", .unknown, 3, null, false);
-    try expectMap("model.layers.3.self_attn.indexer.wq_b.weight", .unknown, 3, null, false);
-    try expectMap("model.layers.3.self_attn.compressor.wkv.weight", .unknown, 3, null, false);
+    try expectMap("model.layers.3.self_attn.indexer.wq_b.weight", .indexer, 3, null, false);
+    try expectMap("model.layers.3.self_attn.compressor.wkv.weight", .compressor, 3, null, false);
+    try expectMap("model.layers.3.attn.attn_sink", .attn_sink, 3, null, false);
+    try expectMap("model.layers.3.self_attn.attn_sink", .attn_sink, 3, null, false);
+    try expectMap("layers.3.attn.compressor.wgate.weight", .compressor, 3, null, false);
+    try expectMap("layers.3.attn.compressor.norm.weight", .compressor, 3, null, false);
+    try expectMap("layers.3.attn.indexer.weights_proj.weight", .indexer, 3, null, false);
+    try expectMap("layers.3.attn.indexer.wk.weight", .indexer, 3, null, false);
+    try expectMap("layers.3.attn.indexer.k_norm.weight", .indexer, 3, null, false);
     try expectMap("model.layers.3.mlp.dense_proj.weight", .unknown, 3, null, false);
     try expectMap("totally.unknown.tensor", .unknown, null, null, false);
     try expectMap("", .unknown, null, null, false);
+}
+
+test "dsv41 tensor map: sparse subroles" {
+    try std.testing.expectEqual(SparseKind.compressor_wkv, classify("layers.1.attn.compressor.wkv").sparse);
+    try std.testing.expectEqual(SparseKind.compressor_wgate, classify("layers.1.attn.compressor.wgate").sparse);
+    try std.testing.expectEqual(SparseKind.compressor_norm, classify("layers.1.attn.compressor.norm.weight").sparse);
+    try std.testing.expectEqual(SparseKind.indexer_wq_b, classify("layers.1.attn.indexer.wq_b").sparse);
+    try std.testing.expectEqual(SparseKind.indexer_wk, classify("layers.1.attn.indexer.wk").sparse);
+    try std.testing.expectEqual(SparseKind.indexer_weights_proj, classify("layers.1.attn.indexer.weights_proj").sparse);
+    try std.testing.expectEqual(SparseKind.indexer_k_norm, classify("layers.1.attn.indexer.k_norm.weight").sparse);
+    try std.testing.expectEqual(SparseKind.compressor_unknown, classify("layers.1.attn.compressor.fused_wkv_wgate").sparse);
+    const sink = classify("layers.1.attn.attn_sink");
+    try std.testing.expectEqual(Role.attn_sink, sink.role);
+    try std.testing.expect(!sink.isQad());
 }

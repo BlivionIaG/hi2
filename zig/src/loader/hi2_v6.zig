@@ -78,7 +78,7 @@ pub const V6CodeSpec = struct {
     cb_pct: u16,
 };
 
-pub const CODES_V6: [33]V6CodeSpec = .{
+pub const CODES_V6: [39]V6CodeSpec = .{
     .{ .code_id = 0, .name = "u24_tri_k1p5", .n_words = 12, .ks_c = 6, .f_bits = 0, .fam = 0, .delta = 0, .bpw_x100 = 150, .cb_pct = 100 },
     .{ .code_id = 1, .name = "u24_tri_k2", .n_words = 16, .ks_c = 8, .f_bits = 0, .fam = 0, .delta = 0, .bpw_x100 = 200, .cb_pct = 100 },
     .{ .code_id = 2, .name = "u24_tri_k2p5", .n_words = 20, .ks_c = 10, .f_bits = 0, .fam = 0, .delta = 0, .bpw_x100 = 250, .cb_pct = 100 },
@@ -112,6 +112,12 @@ pub const CODES_V6: [33]V6CodeSpec = .{
     .{ .code_id = 30, .name = "u24_p3sum_f5", .n_words = 56, .ks_c = 8, .f_bits = 5, .fam = 3, .delta = 2, .bpw_x100 = 700, .cb_pct = 150 },
     .{ .code_id = 31, .name = "u24_p4sum_f5", .n_words = 56, .ks_c = 8, .f_bits = 5, .fam = 4, .delta = 2, .bpw_x100 = 700, .cb_pct = 100 },
     .{ .code_id = 32, .name = "plain7", .n_words = 56, .ks_c = 0, .f_bits = 0, .fam = 7, .delta = 0, .bpw_x100 = 700, .cb_pct = 100 },
+    .{ .code_id = 33, .name = "u24_tri_k2p25", .n_words = 18, .ks_c = 9, .f_bits = 0, .fam = 0, .delta = 0, .bpw_x100 = 225, .cb_pct = 100 },
+    .{ .code_id = 34, .name = "u24_tri_f2_k4p5_d2", .n_words = 36, .ks_c = 10, .f_bits = 2, .fam = 0, .delta = 2, .bpw_x100 = 450, .cb_pct = 100 },
+    .{ .code_id = 35, .name = "u24_tri_f2_k4p75_d2", .n_words = 38, .ks_c = 11, .f_bits = 2, .fam = 0, .delta = 2, .bpw_x100 = 475, .cb_pct = 100 },
+    .{ .code_id = 36, .name = "u24_p4sum_f3_k5p5", .n_words = 44, .ks_c = 10, .f_bits = 3, .fam = 4, .delta = 8, .bpw_x100 = 550, .cb_pct = 100 },
+    .{ .code_id = 37, .name = "u24_p4sum_f3_k5p75", .n_words = 46, .ks_c = 11, .f_bits = 3, .fam = 4, .delta = 8, .bpw_x100 = 575, .cb_pct = 100 },
+    .{ .code_id = 38, .name = "u24_p3sum_k3p5", .n_words = 28, .ks_c = 10, .f_bits = 1, .fam = 3, .delta = 12, .bpw_x100 = 350, .cb_pct = 100 },
 };
 
 pub fn codeSpec(cid: u8) !V6CodeSpec {

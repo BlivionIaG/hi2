@@ -597,6 +597,21 @@ fn qadNaxMode() QadNaxMode {
     }
     return .auto;
 }
+/// Policy gate for the v6.2 `qadRefineRowScales` Metal fast path. Uses the
+/// same `HI2_QAD_NAX` and backend overrides as `gemmF32Auto`: `0|off|cpu`
+/// and `HI2_HI4_ACCEL`/`HI4_ACCEL=cpu` force the deterministic CPU loop,
+/// non-macOS hosts or `kfd` never use Metal, and `auto` requires
+/// `cols >= GPU_MIN_COLS`. Device/pipeline availability is checked by the
+/// caller; this function only applies the shared environment/backend policy.
+pub fn qadRowScaleMetalAllowed(cols: usize) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const backend = backendMode();
+    if (backend == .cpu or backend == .kfd) return false;
+    const mode = qadNaxMode();
+    if (mode == .cpu) return false;
+    if (mode == .auto and cols < GPU_MIN_COLS) return false;
+    return true;
+}
 
 fn gpuGemm(
     backend: GpuBackend,

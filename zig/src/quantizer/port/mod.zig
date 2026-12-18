@@ -11,6 +11,7 @@ pub const qad_dsv41_config = @import("qad_dsv41_config.zig");
 pub const qad_dsv41_tensor_map = @import("qad_dsv41_tensor_map.zig");
 pub const qad_dsv41_layer = @import("qad_dsv41_layer.zig");
 pub const qad_dsv41_model = @import("qad_dsv41_model.zig");
+pub const qad_dsv41_run = @import("qad_dsv41_run.zig");
 pub const qad_dsv41_ops = @import("qad_dsv41_ops.zig");
 pub const qad_layerwise = @import("qad_layerwise.zig");
 pub const calib = @import("calib.zig");

@@ -196,6 +196,70 @@ pub fn classifyParamName(name: []const u8) ?ParamGroup {
     return null;
 }
 
+/// Name-scope nodes whose 1-D norm weights are frozen when the attention
+/// block has no trainable wrapped projections (streaming_v6.py).
+fn isAttentionNormScope(name: []const u8) bool {
+    const prefixes = [_][]const u8{
+        "self_attn.",
+        "linear_attn.",
+        "input_layernorm.",
+        "attn_hyper_connection.",
+    };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, name, p)) return true;
+    }
+    const contains = [_][]const u8{
+        ".self_attn.",
+        ".linear_attn.",
+        ".input_layernorm.",
+        ".attn_hyper_connection.",
+    };
+    for (contains) |c| {
+        if (std.mem.indexOf(u8, name, c) != null) return true;
+    }
+    return false;
+}
+
+/// `mn not in plain8_mnames and (attn module name)` from streaming_v6.py:
+/// a wrapped projection contributes trainable attention parameters only when
+/// it is not an all-plain8 tensor and belongs to an attention module.
+pub fn moduleHasTrainableAttention(module_name: []const u8, module_all_plain8: bool) bool {
+    if (module_all_plain8) return false;
+    if (std.mem.startsWith(u8, module_name, "self_attn.") or
+        std.mem.startsWith(u8, module_name, "linear_attn.")) return true;
+    return std.mem.indexOf(u8, module_name, ".self_attn.") != null or
+        std.mem.indexOf(u8, module_name, ".linear_attn.") != null;
+}
+
+/// `freeze_attn_norms = has_attn_block and not attn_has_trainable`.
+pub fn attentionNormsFrozen(has_attn_block: bool, any_trainable_attention_module: bool) bool {
+    return has_attn_block and !any_trainable_attention_module;
+}
+
+/// Exact production trainable-parameter selection for one named parameter:
+/// - frozen plain8 `scale_mult` ids are skipped (`frozen_plain8_scale`);
+/// - `"scale_mult"` or (`"norm"` and `ndim == 1`) is a scale/optimizer group,
+///   except attention-scoped 1-D norms while `freeze_attn_norms` is active;
+/// - `cb3_a_pos` / `cb3_b_pos` joins the LUT group;
+/// - everything else (codes, 2-D tensors, frozen plain8 scales) is skipped.
+pub fn selectParamGroup(
+    name: []const u8,
+    ndim: usize,
+    frozen_plain8_scale: bool,
+    freeze_attn_norms: bool,
+) ?ParamGroup {
+    if (frozen_plain8_scale) return null;
+    const has_scale = std.mem.indexOf(u8, name, "scale_mult") != null;
+    const has_norm = std.mem.indexOf(u8, name, "norm") != null;
+    if (has_scale or (has_norm and ndim == 1)) {
+        if (freeze_attn_norms and has_norm and isAttentionNormScope(name)) return null;
+        return if (has_scale) .scale else .norm;
+    }
+    if (std.mem.indexOf(u8, name, "cb3_a_pos") != null or
+        std.mem.indexOf(u8, name, "cb3_b_pos") != null) return .lut;
+    return null;
+}
+
 /// Deterministic FNV-1a hash over raw trainable parameter bytes in parameter
 /// order. Bit-exact restoration implies an identical checksum.
 pub fn paramsChecksum(params: []const Param) u64 {
@@ -209,6 +273,133 @@ pub fn paramsChecksum(params: []const Param) u64 {
     }
     return h;
 }
+
+/// Python `round()` on a finite f64 for non-negative values: ties to even.
+fn roundHalfEvenNonNeg(x: f64) i64 {
+    const fl = @floor(x);
+    const frac = x - fl;
+    const fi: i64 = @intFromFloat(fl);
+    if (frac > 0.5) return fi + 1;
+    if (frac < 0.5) return fi;
+    return if (@mod(fi, 2) == 0) fi else fi + 1;
+}
+
+/// Exact port of `hi2/qad.py:StepBudget`: spreads
+/// `budget * steps * n_layers` optimizer steps over trained layers, weighting
+/// each layer by its previous relative held-out gain (first layer 2x, ratio
+/// clamped to 0.5..2, within `[min_steps, steps]`). Steps left unused by an
+/// early stop go to later layers; `budget >= 1` allots the full cap.
+pub const StepBudget = struct {
+    allocator: Allocator,
+    cap: usize,
+    floor: usize,
+    full: bool,
+    n: usize,
+    total: usize,
+    left: usize,
+    spent: usize,
+    gains: std.ArrayList(f64),
+    step_sec: std.ArrayList(f64),
+
+    pub fn init(
+        allocator: Allocator,
+        steps: usize,
+        budget: f64,
+        min_steps: usize,
+        n_layers: usize,
+    ) !StepBudget {
+        if (!std.math.isFinite(budget) or budget < 0.0) return error.InvalidConfig;
+        const floor = @min(@max(min_steps, 1), steps);
+        const full = budget >= 1.0;
+        const total: usize = if (full)
+            try std.math.mul(usize, steps, n_layers)
+        else blk: {
+            const r = roundHalfEvenNonNeg(budget * @as(f64, @floatFromInt(steps)) *
+                @as(f64, @floatFromInt(n_layers)));
+            break :blk if (r <= 0) 0 else @intCast(r);
+        };
+        return .{
+            .allocator = allocator,
+            .cap = steps,
+            .floor = floor,
+            .full = full,
+            .n = n_layers,
+            .total = total,
+            .left = n_layers,
+            .spent = 0,
+            .gains = .empty,
+            .step_sec = .empty,
+        };
+    }
+
+    pub fn deinit(self: *StepBudget) void {
+        self.gains.deinit(self.allocator);
+        self.step_sec.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn allot(self: *const StepBudget) usize {
+        if (self.full) return self.cap;
+        const left_f: f64 = @floatFromInt(@max(self.left, 1));
+        const base = (@as(f64, @floatFromInt(self.total)) -
+            @as(f64, @floatFromInt(self.spent))) / left_f;
+        var w: f64 = 2.0;
+        if (self.gains.items.len > 0) {
+            var sum: f64 = 0.0;
+            for (self.gains.items) |g| sum += g;
+            const mean = sum / @as(f64, @floatFromInt(self.gains.items.len));
+            w = if (mean > 0.0)
+                @min(2.0, @max(0.5, self.gains.items[self.gains.items.len - 1] / mean))
+            else
+                0.5;
+        }
+        const rounded = roundHalfEvenNonNeg(base * w);
+        const cap_i: i64 = @intCast(self.cap);
+        const floor_i: i64 = @intCast(self.floor);
+        const clamped = @min(@max(floor_i, @min(cap_i, rounded)), cap_i);
+        if (clamped <= 0) return 0;
+        return @intCast(clamped);
+    }
+
+    pub fn record(
+        self: *StepBudget,
+        steps_spent: usize,
+        val_before: ?f32,
+        val_after: ?f32,
+        seconds: ?f64,
+    ) !void {
+        if (self.left > 0) self.left -= 1;
+        self.spent += steps_spent;
+        if (val_before) |vb| {
+            const before: f64 = @max(@as(f64, vb), 1e-30);
+            const after: f64 = @floatCast(val_after orelse vb);
+            try self.gains.append(self.allocator, @max(0.0, 1.0 - after / before));
+        }
+        if (steps_spent > 0) {
+            if (seconds) |s| {
+                if (s != 0.0) try self.step_sec.append(self.allocator, s / @as(f64, @floatFromInt(steps_spent)));
+            }
+        }
+    }
+
+    pub fn summaryAlloc(self: *const StepBudget, allocator: Allocator) ![]u8 {
+        const nominal = self.cap * self.n;
+        var sec: f64 = 0.0;
+        if (self.step_sec.items.len > 0) {
+            for (self.step_sec.items) |s| sec += s;
+            sec /= @as(f64, @floatFromInt(self.step_sec.items.len));
+        }
+        const saved = @as(f64, @floatFromInt(if (nominal > self.spent) nominal - self.spent else 0)) * sec;
+        const pct = roundHalfEvenNonNeg(100.0 * @as(f64, @floatFromInt(self.spent)) /
+            @as(f64, @floatFromInt(@max(nominal, 1))));
+        const mins = roundHalfEvenNonNeg(saved / 60.0);
+        return std.fmt.allocPrint(
+            allocator,
+            "QAD steps spent {d} of {d} ({d} %), saved about {d} min",
+            .{ self.spent, nominal, pct, mins },
+        );
+    }
+};
 
 pub const LayerReport = struct {
     layer_index: usize,
@@ -836,6 +1027,44 @@ test "helpers match v6 validation split, parameter selection and defaults" {
     try testing.expectEqual(ParamGroup.lut, classifyParamName("layer.self_attn.q_b.cb3_a_pos").?);
     try testing.expectEqual(ParamGroup.norm, classifyParamName("layer.input_layernorm.weight").?);
     try testing.expect(classifyParamName("layer.self_attn.q_a.codes") == null);
+
+    // Streaming attention trainability / norm-freeze selection rules.
+    try testing.expect(moduleHasTrainableAttention("self_attn.q_a", false));
+    try testing.expect(moduleHasTrainableAttention("model.layers.0.linear_attn.in_proj", false));
+    try testing.expect(!moduleHasTrainableAttention("self_attn.q_a", true));
+    try testing.expect(!moduleHasTrainableAttention("mlp.experts.0.gate_proj", false));
+    try testing.expect(attentionNormsFrozen(true, false));
+    try testing.expect(!attentionNormsFrozen(false, false));
+    try testing.expect(!attentionNormsFrozen(true, true));
+    try testing.expectEqual(@as(?ParamGroup, null), selectParamGroup("layer.self_attn.q_a.scale_mult", 1, true, false));
+    try testing.expectEqual(@as(?ParamGroup, ParamGroup.scale), selectParamGroup("layer.self_attn.q_a.scale_mult", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, ParamGroup.lut), selectParamGroup("layer.self_attn.q_b.cb3_a_pos", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, ParamGroup.norm), selectParamGroup("layer.input_layernorm.weight", 1, false, false));
+    try testing.expectEqual(@as(?ParamGroup, null), selectParamGroup("layer.input_layernorm.weight", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, null), selectParamGroup("layer.self_attn.q_norm.weight", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, null), selectParamGroup("layer.attn_hyper_connection.norm.weight", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, ParamGroup.norm), selectParamGroup("layer.ffn_norm.weight", 1, false, true));
+    try testing.expectEqual(@as(?ParamGroup, null), selectParamGroup("layer.ffn_norm.weight", 2, false, false));
+
+    // StepBudget arithmetic matches hi2/qad.py:StepBudget.
+    var budget = try StepBudget.init(testing.allocator, 300, 0.5, 20, 4);
+    defer budget.deinit();
+    try testing.expectEqual(@as(usize, 600), budget.total);
+    try testing.expectEqual(@as(usize, 300), budget.allot());
+    try budget.record(150, 1.0, 0.75, 30.0);
+    try testing.expectEqual(@as(usize, 150), budget.allot());
+    try budget.record(100, 1.0, 0.95, 20.0);
+    try testing.expectEqual(@as(usize, 88), budget.allot());
+    const summary = try budget.summaryAlloc(testing.allocator);
+    defer testing.allocator.free(summary);
+    try testing.expectEqualStrings(
+        "QAD steps spent 250 of 1200 (21 %), saved about 3 min",
+        summary,
+    );
+    var full_budget = try StepBudget.init(testing.allocator, 200, 1.0, 0, 3);
+    defer full_budget.deinit();
+    try testing.expectEqual(@as(usize, 600), full_budget.total);
+    try testing.expectEqual(@as(usize, 200), full_budget.allot());
 
     const cfg = Config{};
     try testing.expectEqual(@as(f32, 1e-12), cfg.adam_eps);

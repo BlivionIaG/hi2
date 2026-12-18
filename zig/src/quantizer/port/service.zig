@@ -1170,8 +1170,6 @@ pub fn validateRecipeInput(document: *const JsonValue) !void {
             if (!isEnumString(value, &.{ "5.0", "6.1", "6.2", "6.3", "hi4", "qad" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "codebook")) {
             if (!isEnumString(value, &.{ "u24_trellis", "gauss_lm_i8", "gauss_lm" })) return error.InvalidRecipeInput;
-        } else if (std.mem.eql(u8, key, "v6_profile")) {
-            if (!isEnumString(value, &.{ "fast", "quality" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "row_table_quant")) {
             if (!isEnumString(value, &.{ "none", "int8row", "packedrow" })) return error.InvalidRecipeInput;
         } else if (std.mem.eql(u8, key, "rot_in")) {
