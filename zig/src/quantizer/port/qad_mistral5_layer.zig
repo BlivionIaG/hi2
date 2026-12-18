@@ -2337,19 +2337,73 @@ pub const DenseLinear = struct {
             if (self.rot_out > 1) {
                 try qad.unrotOutputInPlace(out, tokens, self.rows, self.row_seed, self.row_off, @intCast(self.rot_out));
             }
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| out[t * self.rows + r] *= self.row_scale[r];
-            }
+            scaleRowsInPlace(out, self.row_scale, tokens, self.rows, allow_inner_threads);
         } else {
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| out[t * self.rows + r] *= self.row_scale[r];
-            }
+            scaleRowsInPlace(out, self.row_scale, tokens, self.rows, allow_inner_threads);
             if (self.rot_out > 1) {
                 try qad.unrotOutputInPlace(out, tokens, self.rows, self.row_seed, self.row_off, @intCast(self.rot_out));
             }
         }
     }
 };
+
+fn scaleRowsInPlace(
+    out: []f32,
+    row_scale: []const f32,
+    tokens: usize,
+    rows: usize,
+    allow_inner_threads: bool,
+) void {
+    const Worker = struct {
+        out: []f32,
+        row_scale: []const f32,
+        tokens: usize,
+        rows: usize,
+        next_t: std.atomic.Value(usize),
+
+        fn run(st: *@This()) void {
+            const V8f32 = @Vector(8, f32);
+            while (true) {
+                const t0 = st.next_t.fetchAdd(16, .monotonic);
+                if (t0 >= st.tokens) break;
+                const t1 = @min(st.tokens, t0 + 16);
+                for (t0..t1) |t| {
+                    const row = st.out[t * st.rows ..][0..st.rows];
+                    var r: usize = 0;
+                    while (r + 8 <= st.rows) : (r += 8) {
+                        const ov: V8f32 = row[r..][0..8].*;
+                        const sv: V8f32 = st.row_scale[r..][0..8].*;
+                        row[r..][0..8].* = ov * sv;
+                    }
+                    while (r < st.rows) : (r += 1) {
+                        row[r] *= st.row_scale[r];
+                    }
+                }
+            }
+        }
+    };
+
+    var st = Worker{
+        .out = out,
+        .row_scale = row_scale,
+        .tokens = tokens,
+        .rows = rows,
+        .next_t = std.atomic.Value(usize).init(0),
+    };
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    if (!allow_inner_threads or tokens * rows < 1_048_576 or tokens < 32 or cpu_n <= 1) {
+        st.run();
+        return;
+    }
+    var threads: [24]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cpu_n - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+        spawned += 1;
+    }
+    st.run();
+    for (threads[0..spawned]) |th| th.join();
+}
 
 pub const TeacherLayer = struct {
     allocator: Allocator,

@@ -1390,7 +1390,7 @@ pub const ModelShell = struct {
                 };
                 defer st.allocator.free(batch_buf);
 
-                var worker_arena = std.heap.ArenaAllocator.init(st.allocator);
+                var worker_arena = ThreadSafeArena.init(st.allocator);
                 defer worker_arena.deinit();
                 const worker_alloc = worker_arena.allocator();
 
@@ -1542,7 +1542,7 @@ pub const ModelShell = struct {
 
         return QadLayer{
             .allocator = allocator,
-            .step_arena = std.heap.ArenaAllocator.init(allocator),
+            .step_arena = ThreadSafeArena.init(allocator),
             .shell = self,
             .loader = loader,
             .curr_store = curr_store,
@@ -1677,9 +1677,73 @@ fn buildQadParams(
     return try list.toOwnedSlice(allocator);
 }
 
+const ThreadSafeArena = struct {
+    inner: std.heap.ArenaAllocator,
+    lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+
+    fn init(child: Allocator) ThreadSafeArena {
+        return .{ .inner = std.heap.ArenaAllocator.init(child) };
+    }
+
+    fn deinit(self: *ThreadSafeArena) void {
+        self.inner.deinit();
+    }
+
+    fn acquire(self: *ThreadSafeArena) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *ThreadSafeArena) void {
+        self.lock.store(0, .release);
+    }
+
+    fn reset(self: *ThreadSafeArena, mode: std.heap.ArenaAllocator.ResetMode) bool {
+        self.acquire();
+        defer self.release();
+        return self.inner.reset(mode);
+    }
+
+    fn allocator(self: *ThreadSafeArena) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ThreadSafeArena = @ptrCast(@alignCast(ctx));
+        self.acquire();
+        defer self.release();
+        return self.inner.allocator().rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ThreadSafeArena = @ptrCast(@alignCast(ctx));
+        self.acquire();
+        defer self.release();
+        return self.inner.allocator().rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ThreadSafeArena = @ptrCast(@alignCast(ctx));
+        self.acquire();
+        defer self.release();
+        return self.inner.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
 pub const QadLayer = struct {
     allocator: Allocator,
-    step_arena: std.heap.ArenaAllocator,
+    step_arena: ThreadSafeArena,
     shell: *ModelShell,
     loader: *LayerLoader,
     curr_store: *CalibStore,
@@ -1714,18 +1778,18 @@ pub const QadLayer = struct {
         if (seqs.len == 0) return 0.0;
         const t0 = std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds;
         defer self.train_ns += std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds - t0;
+        _ = self.step_arena.reset(.retain_capacity);
+        const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
         const seq_elems = self.x_buf.len;
-        const batch_buf = try self.allocator.alloc(f32, seqs.len * seq_elems);
-        defer self.allocator.free(batch_buf);
+        const batch_buf = try step_alloc.alloc(f32, seqs.len * seq_elems);
         for (seqs, 0..) |seq_idx, bi| {
             try self.curr_store.readSeqInto(seq_idx, batch_buf[bi * seq_elems ..][0..seq_elems]);
         }
-        const tgt = try self.teacher.forwardBatch(self.allocator, batch_buf, seqs.len, T);
-        defer self.allocator.free(tgt);
+        const tgt = try self.teacher.forwardBatch(step_alloc, batch_buf, seqs.len, T);
         const batch_scale = loss_scale * @as(f32, @floatFromInt(seqs.len));
         const mse = try self.loader.layer.lossAndBackwardBatch(
-            self.allocator,
+            step_alloc,
             batch_buf,
             tgt,
             seqs.len,
@@ -1740,12 +1804,12 @@ pub const QadLayer = struct {
         const self: *QadLayer = @ptrCast(@alignCast(ctx_raw.?));
         const t0 = std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds;
         defer self.eval_ns += std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds - t0;
+        _ = self.step_arena.reset(.retain_capacity);
+        const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
         try self.curr_store.readSeqInto(seq_idx, self.x_buf);
-        const tgt = try self.teacher.forward(self.allocator, self.x_buf, T);
-        defer self.allocator.free(tgt);
-        const pred = try self.loader.layer.forwardNoGrad(self.allocator, self.x_buf, T);
-        defer self.allocator.free(pred);
+        const tgt = try self.teacher.forward(step_alloc, self.x_buf, T);
+        const pred = try self.loader.layer.forwardNoGrad(step_alloc, self.x_buf, T);
         return qad.mseLoss(pred, tgt);
     }
 
