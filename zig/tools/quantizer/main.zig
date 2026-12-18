@@ -1573,12 +1573,44 @@ fn encodeMatrixBlkForCodec(
     batch: ?q.BatchEncoder,
 ) !q.MatrixEncoded {
     if (batch != null and q.batchSupportsCodec(cid)) {
+        if (isMetalPreprocessBatch(batch.?)) {
+            return encodeMatrixBlkMetalSession(allocator, cid, rows, cols, data, blk_k, batch.?);
+        }
         return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch);
     }
     if (extraCodecFor(cid)) |codec| {
         return encodeMatrixBlkExtra(allocator, codec, rows, cols, data, blk_k);
     }
     return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch);
+}
+
+fn isMetalPreprocessBatch(batch: q.BatchEncoder) bool {
+    if (comptime !build_options.metal_available) return false;
+    return batch.encode_fn == metalEncodeBatch and batch.preprocess_fn != null;
+}
+
+/// Single-codec Metal encode in one session: preprocess and Viterbi share one
+/// command buffer and one wait, and the preprocessed targets never leave the
+/// device. The encoded fields are identical to the two-wait path.
+fn encodeMatrixBlkMetalSession(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    blk_k: u32,
+    batch: q.BatchEncoder,
+) !q.MatrixEncoded {
+    try metalSessionBegin();
+    var enc = q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch) catch |err| {
+        metalSessionAbort();
+        return err;
+    };
+    metalSessionEnd() catch |err| {
+        enc.deinit(allocator);
+        return err;
+    };
+    return enc;
 }
 
 fn encodeMatrixGptqForCodec(
@@ -5218,6 +5250,77 @@ test "metal all-preprocess plan uses at most one command-buffer wait per tensor"
     defer encoded.deinit(allocator);
     try std.testing.expect(kir_metal_wait_count() <= 1);
     try std.testing.expectEqual(rows, encoded.row_scale.len);
+}
+
+test "metal single-codec session matches the two-wait path with one wait" {
+    if (comptime !build_options.metal_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(0x51e5);
+    // Two shapes per codec so pooled buffers are reused at a different size.
+    const shapes = [_][2]usize{ .{ 64, 256 }, .{ 32, 512 } };
+    for ([_]u8{ 5, 38 }) |cid| {
+        var rt = try initMetalTestRuntime(allocator, io, cid);
+        defer rt.deinit(allocator);
+        const batch = rt.encoder();
+        try std.testing.expect(isMetalPreprocessBatch(batch));
+        for (shapes) |shape| {
+            const rows = shape[0];
+            const cols = shape[1];
+            const data = try allocator.alloc(f32, rows * cols);
+            defer allocator.free(data);
+            for (data) |*x| x.* = prng.random().floatNorm(f32) * 0.02;
+
+            var two_wait = try q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, 0, batch);
+            defer two_wait.deinit(allocator);
+            kir_metal_wait_count_reset();
+            var one_wait = try encodeMatrixBlkForCodec(allocator, cid, rows, cols, data, 0, batch);
+            defer one_wait.deinit(allocator);
+            try std.testing.expectEqual(@as(u64, 1), kir_metal_wait_count());
+            try std.testing.expectEqualSlices(u32, two_wait.codes, one_wait.codes);
+            try std.testing.expectEqualSlices(u8, two_wait.tile_code_id, one_wait.tile_code_id);
+            try std.testing.expectEqualSlices(f32, two_wait.row_scale, one_wait.row_scale);
+        }
+    }
+}
+
+test "metal Viterbi words match the CPU scalar encoder" {
+    if (comptime !build_options.metal_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7e11);
+    const rand = prng.random();
+    // Production ladder codecs: one per Metal kernel family and width.
+    for ([_]u8{ 1, 2, 5, 6, 9, 24, 38 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+        const n_tiles = 2;
+        var targets: [n_tiles * 256]f32 = undefined;
+        for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+        var qv: [n_tiles * 256]i8 = undefined;
+        var words: [n_tiles * 64]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &targets,
+            n_tiles,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const nw: usize = spec.n_words;
+        for (0..n_tiles) |t| {
+            var cpu_q: [256]i8 = undefined;
+            var cpu_words: [64]u32 = undefined;
+            try q.encodeTile(allocator, cid, targets[t * 256 ..][0..256], &cpu_q, cpu_words[0..nw]);
+            try std.testing.expectEqualSlices(u32, cpu_words[0..nw], words[t * nw ..][0..nw]);
+            try std.testing.expectEqualSlices(i8, &cpu_q, qv[t * 256 ..][0..256]);
+        }
+    }
 }
 
 test "metal batch codecs decode to q" {

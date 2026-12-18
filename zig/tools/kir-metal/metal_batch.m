@@ -22,6 +22,13 @@
 //                                  char *error_buf,
 //                                  size_t error_cap);
 //
+// Host resources: one MTLDevice and one MTLCommandQueue per process, shared
+// by every pipeline (pipelines are still cached per MSL path and codec).
+// Shared MTLBuffers come from a bounded persistent pool instead of a fresh,
+// zero-filled allocation per call; HI2_METAL_POOL_MB caps the idle bytes the
+// pool keeps (default 2048). HI2_METAL_TRACE=1 prints per-command-buffer GPU
+// and wait times to stderr.
+//
 // Optional raw-row preprocess entry point (one dispatch per matrix strip):
 //
 // Benchmark note (Apple M4 Pro, synthetic 7680x2048 f32, 2.75 bpw cid 5,
@@ -49,6 +56,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 static void set_error(char *buf, size_t cap, NSString *msg) {
     if (buf == NULL || cap == 0) return;
@@ -87,10 +96,187 @@ static const BatchCodecSpec *codec_find(uint32_t cid) {
     return NULL;
 }
 
+// ---------------------------------------------------------------------------
+// Process-wide Metal context: one device and one command queue.
+// ---------------------------------------------------------------------------
+
+static id<MTLDevice> g_device = nil;
+static id<MTLCommandQueue> g_queue = nil;
+
+static bool metal_context(char *err, size_t err_cap) {
+    if (g_device != nil && g_queue != nil) return true;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (dev == nil) {
+        set_error(err, err_cap, @"no Metal device");
+        return false;
+    }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    if (q == nil) {
+        set_error(err, err_cap, @"failed to create command queue");
+        return false;
+    }
+    g_device = dev;
+    g_queue = q;
+    return true;
+}
+
+static int g_trace = -1;
+
+static bool metal_trace(void) {
+    if (g_trace < 0) {
+        const char *v = getenv("HI2_METAL_TRACE");
+        g_trace = (v != NULL && v[0] != 0 && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return g_trace == 1;
+}
+
+static void trace_cb(const char *what, id<MTLCommandBuffer> cb, double wait_s) {
+    if (!metal_trace()) return;
+    fprintf(stderr, "metal-trace %s gpu_ms=%.3f wait_ms=%.3f\n", what,
+            (cb.GPUEndTime - cb.GPUStartTime) * 1e3, wait_s * 1e3);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent shared-buffer pool. A slot is busy from acquire until the
+// command buffer that uses it has completed (or was never committed).
+// Contents of a reused buffer are not cleared: every caller either uploads
+// all of it or uses it only as a kernel output that the kernel fully writes
+// (the Viterbi words output is still zeroed, it is small).
+// ---------------------------------------------------------------------------
+
+#define KIR_POOL_SLOTS 48
+#define KIR_POOL_ALIGN ((size_t)1 << 16)
+
 typedef struct {
-    id<MTLDevice> device;
+    id<MTLBuffer> buf;
+    size_t cap;
+    bool busy;
+} KirPoolSlot;
+
+static KirPoolSlot g_pool[KIR_POOL_SLOTS];
+static size_t g_pool_budget = 0;
+
+static size_t pool_budget(void) {
+    if (g_pool_budget == 0) {
+        size_t mb = 2048;
+        const char *v = getenv("HI2_METAL_POOL_MB");
+        if (v != NULL && v[0] != 0) {
+            char *end = NULL;
+            const unsigned long long x = strtoull(v, &end, 10);
+            if (end != v) mb = (size_t)x;
+        }
+        g_pool_budget = mb * ((size_t)1 << 20);
+        if (g_pool_budget == 0) g_pool_budget = 1; // 0 MB: keep nothing idle
+    }
+    return g_pool_budget;
+}
+
+// Drop idle buffers, largest first, until idle bytes fit the budget.
+static void pool_trim(void) {
+    const size_t budget = pool_budget();
+    for (;;) {
+        size_t idle = 0;
+        int largest = -1;
+        for (int i = 0; i < KIR_POOL_SLOTS; i++) {
+            if (g_pool[i].buf == nil || g_pool[i].busy) continue;
+            idle += g_pool[i].cap;
+            if (largest < 0 || g_pool[i].cap > g_pool[largest].cap) largest = i;
+        }
+        if (idle <= budget || largest < 0) return;
+        g_pool[largest].buf = nil;
+        g_pool[largest].cap = 0;
+    }
+}
+
+// Returns a buffer of at least `bytes` (contents unspecified) marked busy.
+// Reuses the smallest idle buffer that fits without wasting more than half
+// of it; otherwise allocates. When every slot is busy the buffer is still
+// returned but is not pooled (ARC frees it with its last reference).
+static id<MTLBuffer> pool_acquire(size_t bytes, char *err, size_t err_cap) {
+    if (bytes == 0) bytes = 1;
+    int best = -1;
+    for (int i = 0; i < KIR_POOL_SLOTS; i++) {
+        const KirPoolSlot *sl = &g_pool[i];
+        if (sl->buf == nil || sl->busy || sl->cap < bytes) continue;
+        if (sl->cap / 2 > bytes && sl->cap - bytes > KIR_POOL_ALIGN) continue;
+        if (best < 0 || sl->cap < g_pool[best].cap) best = i;
+    }
+    if (best >= 0) {
+        g_pool[best].busy = true;
+        return g_pool[best].buf;
+    }
+    const size_t cap = (bytes + KIR_POOL_ALIGN - 1) & ~(KIR_POOL_ALIGN - 1);
+    id<MTLBuffer> b = [g_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    if (b == nil || [b contents] == NULL) {
+        set_error(err, err_cap, @"failed to allocate shared Metal buffer");
+        return nil;
+    }
+    int slot = -1;
+    for (int i = 0; i < KIR_POOL_SLOTS; i++) {
+        if (g_pool[i].buf == nil) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        // Evict the largest idle buffer to make room.
+        for (int i = 0; i < KIR_POOL_SLOTS; i++) {
+            if (g_pool[i].busy) continue;
+            if (slot < 0 || g_pool[i].cap > g_pool[slot].cap) slot = i;
+        }
+    }
+    if (slot >= 0) {
+        g_pool[slot].buf = b;
+        g_pool[slot].cap = cap;
+        g_pool[slot].busy = true;
+    }
+    return b;
+}
+
+static void pool_release(id<MTLBuffer> b) {
+    if (b == nil) return;
+    for (int i = 0; i < KIR_POOL_SLOTS; i++) {
+        if (g_pool[i].buf == b) {
+            g_pool[i].busy = false;
+            return;
+        }
+    }
+}
+
+// Acquire and fill: copy `src`, or zero when `zero` is set, else leave as is.
+static id<MTLBuffer> shared_buffer(size_t bytes, const void *src, bool zero,
+                                   char *err, size_t err_cap) {
+    id<MTLBuffer> b = pool_acquire(bytes, err, err_cap);
+    if (b == nil) return nil;
+    void *dst = [b contents];
+    if (src != NULL) memcpy(dst, src, bytes);
+    else if (zero) memset(dst, 0, bytes);
+    return b;
+}
+
+// Buffers held by one non-session call, released after its wait.
+#define KIR_CALL_MAX_BUFFERS 8
+
+typedef struct {
+    id<MTLBuffer> bufs[KIR_CALL_MAX_BUFFERS];
+    size_t n;
+} KirCallBuffers;
+
+static void call_hold(KirCallBuffers *cb, id<MTLBuffer> b) {
+    if (b != nil && cb->n < KIR_CALL_MAX_BUFFERS) cb->bufs[cb->n++] = b;
+}
+
+static void call_release(KirCallBuffers *cb) {
+    for (size_t i = 0; i < cb->n; i++) {
+        pool_release(cb->bufs[i]);
+        cb->bufs[i] = nil;
+    }
+    cb->n = 0;
+    pool_trim();
+}
+
+typedef struct {
     id<MTLComputePipelineState> pipeline;
-    id<MTLCommandQueue> queue;
     uint32_t cid;
     uint32_t ks;
     uint32_t nw;
@@ -123,11 +309,8 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         return NULL;
     }
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (dev == nil) {
-        set_error(err, err_cap, @"no Metal device");
-        return NULL;
-    }
+    if (!metal_context(err, err_cap)) return NULL;
+    id<MTLDevice> dev = g_device;
 
     NSError *e = nil;
     NSString *p = [NSString stringWithUTF8String:path];
@@ -163,17 +346,19 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to create pipeline");
         return NULL;
     }
-    id<MTLCommandQueue> queue = [dev newCommandQueue];
-    if (queue == nil) {
-        set_error(err, err_cap, @"failed to create command queue");
+    // The Viterbi kernels exchange sort elements with simdgroup shuffles and
+    // assume 32-wide simdgroups.
+    if (ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256) {
+        set_error(err, err_cap, [NSString stringWithFormat:
+            @"kernel %s needs 32-wide simdgroups and 256 threads (got %lu, %lu)",
+            kernel_name, (unsigned long)ps.threadExecutionWidth,
+            (unsigned long)ps.maxTotalThreadsPerThreadgroup]);
         return NULL;
     }
     // Publish only after every resource exists so a failed lookup leaves no
     // partially initialized cache slot behind.
     BatchCache *c = &g_cache[g_cache_count];
-    c->device = dev;
     c->pipeline = ps;
-    c->queue = queue;
     c->cid = spec->cid;
     c->ks = spec->ks;
     c->nw = spec->nw;
@@ -185,29 +370,14 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     return c;
 }
 
-static id<MTLBuffer> shared_buffer(id<MTLDevice> dev, size_t bytes,
-                                   const void *src, char *err, size_t err_cap) {
-    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (b == nil) {
-        set_error(err, err_cap, @"failed to allocate shared Metal buffer");
-        return nil;
-    }
-    void *dst = [b contents];
-    if (dst == NULL) {
-        set_error(err, err_cap, @"shared Metal buffer has no host pointer");
-        b = nil;
-        return nil;
-    }
-    if (src != NULL) memcpy(dst, src, bytes);
-    else memset(dst, 0, bytes);
-    return b;
-}
-
 // ---------------------------------------------------------------------------
-// Async Metal session: one command buffer and one wait for a full all-preprocess
-// plan (preprocess low, preprocess high, encode low, encode high). Outputs are
-// copied back to the caller's host slices in kir_metal_session_end. Shared
-// buffers stay retained by the session until the command buffer completes.
+// Async Metal session: one command buffer and one wait per tensor (preprocess
+// and encode for every codec group). Outputs are copied back to the caller's
+// host slices in kir_metal_session_end. Pool buffers stay busy until the
+// command buffer completes. Inside a session two outputs stay device-only:
+//   - the Viterbi q output (callers use it as scratch), and
+//   - preprocess targets consumed by a later in-session encode.
+// Callers may therefore free those host slices before kir_metal_session_end.
 // ---------------------------------------------------------------------------
 
 #define KIR_SESSION_MAX_BUFFERS 64
@@ -239,11 +409,11 @@ typedef struct {
 } KirMetalSession;
 
 static KirMetalSession g_session;
-static id<MTLCommandQueue> g_session_queue = nil;
 static uint64_t g_wait_count = 0;
 
 static void session_clear(void) {
     for (size_t i = 0; i < g_session.buffer_count; i++) {
+        pool_release(g_session.buffers[i]);
         g_session.buffers[i] = nil;
     }
     g_session.buffer_count = 0;
@@ -251,6 +421,7 @@ static void session_clear(void) {
     g_session.source_count = 0;
     g_session.cb = nil;
     g_session.active = false;
+    pool_trim();
 }
 
 static int session_add_buffer(id<MTLBuffer> buf) {
@@ -271,11 +442,15 @@ static int session_add_copy(void *dst, size_t bytes, int buffer_index,
     return 0;
 }
 
-static int session_find_target_buffer(const void *src, size_t bytes) {
+// Find the preprocess output for `src` and drop its host copy-back: the
+// encode consumes it on the device.
+static int session_take_target_buffer(const void *src, size_t bytes) {
     for (size_t i = 0; i < g_session.copy_count; i++) {
-        const KirSessionCopy *cp = &g_session.copies[i];
+        KirSessionCopy *cp = &g_session.copies[i];
         if (cp->is_target && (const void *)cp->dst == src &&
             cp->bytes == bytes) {
+            cp->bytes = 0;
+            cp->is_target = false;
             return cp->buffer_index;
         }
     }
@@ -305,20 +480,8 @@ int kir_metal_session_begin(char *err, size_t err_cap) {
         return 1;
     }
     @autoreleasepool {
-        if (g_session_queue == nil) {
-            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-            if (dev == nil) {
-                set_error(err, err_cap, @"no Metal device");
-                return 2;
-            }
-            id<MTLCommandQueue> q = [dev newCommandQueue];
-            if (q == nil) {
-                set_error(err, err_cap, @"failed to create command queue");
-                return 2;
-            }
-            g_session_queue = q;
-        }
-        id<MTLCommandBuffer> cb = [g_session_queue commandBuffer];
+        if (!metal_context(err, err_cap)) return 2;
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
             return 2;
@@ -340,7 +503,9 @@ int kir_metal_session_end(char *err, size_t err_cap) {
             rc = 2;
         } else {
             [cb commit];
+            const double t0 = metal_trace() ? CACurrentMediaTime() : 0.0;
             [cb waitUntilCompleted];
+            trace_cb("session", cb, metal_trace() ? CACurrentMediaTime() - t0 : 0.0);
             g_wait_count++;
             if (cb.status != MTLCommandBufferStatusCompleted) {
                 set_error(err, err_cap,
@@ -387,6 +552,7 @@ static int encode_batch_impl(const char *msl_path,
             return 2;
         }
         const bool in_session = g_session.active;
+        KirCallBuffers held = {0};
 
         const uint32_t nw = spec->nw;
         const size_t src_bytes = (size_t)n_tiles * 256u * sizeof(float);
@@ -395,42 +561,74 @@ static int encode_batch_impl(const char *msl_path,
 
         id<MTLBuffer> bs = nil;
         if (in_session) {
-            const int found = session_find_target_buffer(src, src_bytes);
+            const int found = session_take_target_buffer(src, src_bytes);
             if (found >= 0) bs = g_session.buffers[found];
         }
         if (bs == nil) {
-            bs = shared_buffer(c->device, src_bytes, src, err, err_cap);
+            bs = shared_buffer(src_bytes, src, false, err, err_cap);
             if (bs == nil) {
                 if (in_session) session_clear();
                 return 3;
             }
-            if (in_session && session_add_buffer(bs) < 0) {
+            if (in_session) {
+                if (session_add_buffer(bs) < 0) {
+                    pool_release(bs);
+                    set_error(err, err_cap, @"Metal session buffer table is full");
+                    session_clear();
+                    return 3;
+                }
+            } else {
+                call_hold(&held, bs);
+            }
+        }
+        // The kernels write every q byte; q needs no clearing.
+        id<MTLBuffer> bq = shared_buffer(q_bytes, NULL, false, err, err_cap);
+        if (bq == nil) {
+            if (in_session) session_clear();
+            call_release(&held);
+            return 3;
+        }
+        if (in_session) {
+            if (session_add_buffer(bq) < 0) {
+                pool_release(bq);
                 set_error(err, err_cap, @"Metal session buffer table is full");
                 session_clear();
                 return 3;
             }
+        } else {
+            call_hold(&held, bq);
         }
-        id<MTLBuffer> bq = shared_buffer(c->device, q_bytes, NULL, err, err_cap);
-        if (bq == nil) {
-            if (in_session) session_clear();
-            return 3;
-        }
-        id<MTLBuffer> bw = shared_buffer(c->device, w_bytes, NULL, err, err_cap);
+        id<MTLBuffer> bw = shared_buffer(w_bytes, NULL, true, err, err_cap);
         if (bw == nil) {
             if (in_session) session_clear();
+            call_release(&held);
             return 3;
         }
+        int iw = -1;
+        if (in_session) {
+            iw = session_add_buffer(bw);
+            if (iw < 0) {
+                pool_release(bw);
+                set_error(err, err_cap, @"Metal session buffer table is full");
+                session_clear();
+                return 3;
+            }
+        } else {
+            call_hold(&held, bw);
+        }
 
-        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
             if (in_session) session_clear();
+            call_release(&held);
             return 4;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             set_error(err, err_cap, @"failed to create compute encoder");
             if (in_session) session_clear();
+            call_release(&held);
             return 4;
         }
         [enc setComputePipelineState:c->pipeline];
@@ -441,11 +639,8 @@ static int encode_batch_impl(const char *msl_path,
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         if (in_session) {
-            const int iq = session_add_buffer(bq);
-            const int iw = session_add_buffer(bw);
-            if (iq < 0 || iw < 0 ||
-                session_add_copy(q, q_bytes, iq, false) != 0 ||
-                session_add_copy(words, w_bytes, iw, false) != 0) {
+            // q stays device-only inside a session (see the session notes).
+            if (session_add_copy(words, w_bytes, iw, false) != 0) {
                 set_error(err, err_cap, @"Metal session table is full");
                 session_clear();
                 return 3;
@@ -453,14 +648,18 @@ static int encode_batch_impl(const char *msl_path,
             return 0;
         }
         [cb commit];
+        const double t0 = metal_trace() ? CACurrentMediaTime() : 0.0;
         [cb waitUntilCompleted];
+        trace_cb("encode", cb, metal_trace() ? CACurrentMediaTime() - t0 : 0.0);
         g_wait_count++;
         if (cb.status != MTLCommandBufferStatusCompleted) {
             set_error(err, err_cap, cb.error != nil ? cb.error.localizedDescription : @"command buffer failed");
+            call_release(&held);
             return 5;
         }
         memcpy(q, [bq contents], q_bytes);
         memcpy(words, [bw contents], w_bytes);
+        call_release(&held);
     }
     return 0;
 }
@@ -566,9 +765,7 @@ _Static_assert(sizeof(PreprocessRowsParams) == 24,
                "PreprocessRowsParams must match the MSL constant buffer layout");
 
 typedef struct {
-    id<MTLDevice> device;
     id<MTLComputePipelineState> pipeline;
-    id<MTLCommandQueue> queue;
     char path[4096];
 } PreprocessCache;
 
@@ -590,11 +787,8 @@ static PreprocessCache *preprocess_cache_get(const char *path,
         return NULL;
     }
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (dev == nil) {
-        set_error(err, err_cap, @"no Metal device");
-        return NULL;
-    }
+    if (!metal_context(err, err_cap)) return NULL;
+    id<MTLDevice> dev = g_device;
 
     NSError *e = nil;
     NSString *p = [NSString stringWithUTF8String:path];
@@ -631,17 +825,10 @@ static PreprocessCache *preprocess_cache_get(const char *path,
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to create pipeline");
         return NULL;
     }
-    id<MTLCommandQueue> queue = [dev newCommandQueue];
-    if (queue == nil) {
-        set_error(err, err_cap, @"failed to create command queue");
-        return NULL;
-    }
     // Publish only after every resource exists so a failed lookup leaves no
     // partially initialized cache slot behind.
     PreprocessCache *c = &g_pre_cache[g_pre_cache_count];
-    c->device = dev;
     c->pipeline = ps;
-    c->queue = queue;
     memcpy(c->path, path, path_len + 1);
     g_pre_cache_count++;
     return c;
@@ -716,6 +903,30 @@ static int kir_metal_preprocess_rows_impl(const char *msl_path,
             return 2;
         }
         const bool in_session = g_session.active;
+        KirCallBuffers held = {0};
+
+        // Every buffer acquired below is registered with the session (or the
+        // call) right away, so an error path releases it exactly once.
+#define KIR_PRE_FAIL(code)                         \
+        do {                                       \
+            if (in_session) session_clear();       \
+            call_release(&held);                   \
+            return (code);                         \
+        } while (0)
+#define KIR_PRE_HOLD(buf, idx_out)                                          \
+        do {                                                                \
+            if (in_session) {                                               \
+                (idx_out) = session_add_buffer(buf);                        \
+                if ((idx_out) < 0) {                                        \
+                    pool_release(buf);                                      \
+                    set_error(error_buf, error_cap,                         \
+                              @"Metal session buffer table is full");       \
+                    KIR_PRE_FAIL(3);                                        \
+                }                                                           \
+            } else {                                                        \
+                call_hold(&held, buf);                                      \
+            }                                                               \
+        } while (0)
 
         id<MTLBuffer> bsrc = nil;
         if (in_session && row_map != NULL) {
@@ -723,77 +934,53 @@ static int kir_metal_preprocess_rows_impl(const char *msl_path,
             if (cached >= 0) bsrc = g_session.buffers[cached];
         }
         if (bsrc == nil) {
-            bsrc = shared_buffer(c->device, src_bytes, src, error_buf, error_cap);
-            if (bsrc == nil) {
-                if (in_session) session_clear();
-                return 3;
-            }
-            if (in_session) {
-                const int src_idx = session_add_buffer(bsrc);
-                if (src_idx < 0 ||
-                    (row_map != NULL &&
-                     session_record_source(src, src_bytes, src_idx) != 0)) {
-                    set_error(error_buf, error_cap,
-                              @"Metal session source table is full");
-                    session_clear();
-                    return 3;
-                }
+            bsrc = shared_buffer(src_bytes, src, false, error_buf, error_cap);
+            if (bsrc == nil) KIR_PRE_FAIL(3);
+            int src_idx = -1;
+            KIR_PRE_HOLD(bsrc, src_idx);
+            if (in_session && row_map != NULL &&
+                session_record_source(src, src_bytes, src_idx) != 0) {
+                set_error(error_buf, error_cap,
+                          @"Metal session source table is full");
+                KIR_PRE_FAIL(3);
             }
         }
-        id<MTLBuffer> bdst = shared_buffer(c->device, target_bytes, NULL, error_buf, error_cap);
-        if (bdst == nil) {
-            if (in_session) session_clear();
-            return 3;
-        }
-        id<MTLBuffer> brs = shared_buffer(c->device, scale_bytes, NULL, error_buf, error_cap);
-        if (brs == nil) {
-            if (in_session) session_clear();
-            return 3;
-        }
-        id<MTLBuffer> bblk = shared_buffer(c->device, blk_bytes, NULL, error_buf, error_cap);
-        if (bblk == nil) {
-            if (in_session) session_clear();
-            return 3;
-        }
+        // The kernel writes every target, row scale and (n_blk > 0) block
+        // scale, so the outputs need no clearing.
+        id<MTLBuffer> bdst = shared_buffer(target_bytes, NULL, false, error_buf, error_cap);
+        if (bdst == nil) KIR_PRE_FAIL(3);
+        int dst_idx = -1;
+        KIR_PRE_HOLD(bdst, dst_idx);
+        id<MTLBuffer> brs = shared_buffer(scale_bytes, NULL, false, error_buf, error_cap);
+        if (brs == nil) KIR_PRE_FAIL(3);
+        int rs_idx = -1;
+        KIR_PRE_HOLD(brs, rs_idx);
+        id<MTLBuffer> bblk = shared_buffer(blk_bytes, NULL, false, error_buf, error_cap);
+        if (bblk == nil) KIR_PRE_FAIL(3);
+        int blk_idx = -1;
+        KIR_PRE_HOLD(bblk, blk_idx);
         // Keep bmap alive for the whole @autoreleasepool scope. Under ARC a
         // block-scoped buffer would be released before commit/wait, leaving
         // the kernel's row_map binding dangling (M5U mapped-parity failure).
         id<MTLBuffer> bmap = nil;
         if (row_map != NULL) {
-            bmap = shared_buffer(c->device, (size_t)rows * sizeof(uint32_t),
-                                 row_map, error_buf, error_cap);
-            if (bmap == nil) {
-                if (in_session) session_clear();
-                return 3;
-            }
-        }
-        int dst_idx = -1;
-        int rs_idx = -1;
-        int blk_idx = -1;
-        if (in_session) {
-            dst_idx = session_add_buffer(bdst);
-            rs_idx = session_add_buffer(brs);
-            blk_idx = session_add_buffer(bblk);
-            const int map_idx = bmap != nil ? session_add_buffer(bmap) : -1;
-            if (dst_idx < 0 || rs_idx < 0 || blk_idx < 0 ||
-                (bmap != nil && map_idx < 0)) {
-                set_error(error_buf, error_cap, @"Metal session buffer table is full");
-                session_clear();
-                return 3;
-            }
+            bmap = shared_buffer((size_t)rows * sizeof(uint32_t), row_map, false,
+                                 error_buf, error_cap);
+            if (bmap == nil) KIR_PRE_FAIL(3);
+            int map_idx = -1;
+            KIR_PRE_HOLD(bmap, map_idx);
+            (void)map_idx;
         }
 
-        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [c->queue commandBuffer];
+        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
         if (cb == nil) {
             set_error(error_buf, error_cap, @"failed to create command buffer");
-            if (in_session) session_clear();
-            return 4;
+            KIR_PRE_FAIL(4);
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             set_error(error_buf, error_cap, @"failed to create compute encoder");
-            if (in_session) session_clear();
-            return 4;
+            KIR_PRE_FAIL(4);
         }
         PreprocessRowsParams params = { rows, cols, blk_k, n_blk, sigma_c,
                                         row_map != NULL ? 1u : 0u };
@@ -820,19 +1007,20 @@ static int kir_metal_preprocess_rows_impl(const char *msl_path,
                                   (size_t)n_blk_elems * sizeof(uint16_t),
                                   blk_idx, false) != 0)) {
                 set_error(error_buf, error_cap, @"Metal session copy table is full");
-                session_clear();
-                return 3;
+                KIR_PRE_FAIL(3);
             }
             return 0;
         }
         [cb commit];
+        const double t0 = metal_trace() ? CACurrentMediaTime() : 0.0;
         [cb waitUntilCompleted];
+        trace_cb("preprocess", cb, metal_trace() ? CACurrentMediaTime() - t0 : 0.0);
         g_wait_count++;
         if (cb.status != MTLCommandBufferStatusCompleted) {
             set_error(error_buf, error_cap,
                       cb.error != nil ? cb.error.localizedDescription
                                       : @"preprocess command buffer failed");
-            return 5;
+            KIR_PRE_FAIL(5);
         }
         memcpy(targets, [bdst contents], target_bytes);
         memcpy(row_scale, [brs contents], scale_bytes);
@@ -840,6 +1028,9 @@ static int kir_metal_preprocess_rows_impl(const char *msl_path,
             memcpy(blk_scale, [bblk contents],
                    (size_t)n_blk_elems * sizeof(uint16_t));
         }
+        call_release(&held);
+#undef KIR_PRE_HOLD
+#undef KIR_PRE_FAIL
     }
     return 0;
 }
