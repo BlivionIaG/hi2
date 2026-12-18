@@ -33,6 +33,7 @@ const shards = @import("safetensors_shards");
 const qad = @import("qad_v6.zig");
 const cfg_mod = @import("mistral5_config.zig");
 const m5_layer = @import("qad_mistral5_layer.zig");
+const mx_decode = @import("mx_source_decode");
 const ops = @import("qad_mistral5_ops.zig");
 const layerwise = @import("qad_layerwise.zig");
 
@@ -899,6 +900,78 @@ pub const CheckpointExporter = struct {
 // LayerLoader & ModelShell
 // ---------------------------------------------------------------------------
 
+fn makeLayerConfig(
+    cfg: *const cfg_mod.Config,
+    quant: QuantMeta,
+    block_index: usize,
+) m5_layer.LayerConfig {
+    const blk = cfg.blocks[block_index];
+    return .{
+        .block_index = block_index,
+        .src_layer_index = blk.src_layer_index,
+        .attn_kind = blk.attn_kind,
+        .ffn_kind = blk.ffn_kind,
+        .dim = cfg.dim,
+        .num_residuals = cfg.residual.num_residuals,
+        .max_forget = cfg.residual.max_forget,
+        .norm_eps = cfg.norm_eps,
+        .clamp_scale = cfg.squared_relu_tanh_clamp_scale,
+        .gdp_n_qk_heads = cfg.gdp.n_qk_heads,
+        .gdp_n_v_heads = cfg.gdp.n_v_heads,
+        .gdp_qk_head_dim = cfg.gdp.qk_head_dim,
+        .gdp_v_head_dim = cfg.gdp.v_head_dim,
+        .gdp_conv_k = cfg.gdp.conv_kernel_size,
+        .gdp_num_householder = cfg.gdp.num_householder,
+        .dsa_n_heads = cfg.n_heads,
+        .dsa_n_kv_heads = cfg.n_kv_heads,
+        .dsa_head_dim = cfg.head_dim,
+        .dsa_idx_n_heads = cfg.dsa.n_heads,
+        .dsa_idx_head_dim = cfg.dsa.head_dim,
+        .dsa_idx_topk = cfg.dsa.topk,
+        .dsa_idx_norm_eps = cfg.dsa.norm_eps,
+        .hidden_dim = cfg.hidden_dim,
+        .num_experts = cfg.moe.num_experts,
+        .top_k = cfg.moe.num_experts_per_tok,
+        .routed_scale = cfg.moe.routed_scale,
+        .expert_hidden_dim = cfg.moe.expert_hidden_dim,
+        .shared_hidden_dim = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts,
+        .expert_latent_dim = cfg.moe.expert_latent_dim,
+        .rot_in = quant.rot_in,
+        .col_seed = quant.col_seed,
+        .row_seed = quant.row_seed,
+    };
+}
+
+fn populateInitialStreamsWithEmbed(
+    allocator: Allocator,
+    embed_weight: []const f32,
+    cfg: *const cfg_mod.Config,
+    token_ids: []const u32,
+    seq_len: usize,
+    store: *CalibStore,
+) !void {
+    const S = cfg.residual.num_residuals;
+    const D = cfg.dim;
+    const W = S * D;
+    if (store.width != W or store.seq_len != seq_len) return error.InvalidShape;
+    if (token_ids.len != store.num_sequences * seq_len) return error.InvalidShape;
+
+    const seq_buf = try allocator.alloc(f32, seq_len * W);
+    defer allocator.free(seq_buf);
+
+    for (0..store.num_sequences) |wi| {
+        for (0..seq_len) |t| {
+            const tid = token_ids[wi * seq_len + t];
+            if (tid >= cfg.vocab_size) return error.TokenIdOutOfRange;
+            const emb = embed_weight[@as(usize, tid) * D ..][0..D];
+            for (0..S) |s| {
+                @memcpy(seq_buf[(t * S + s) * D ..][0..D], emb);
+            }
+        }
+        try store.writeSeq(wi, seq_buf);
+    }
+}
+
 pub const LayerLoader = struct {
     export_allocator: Allocator,
     layer_allocator: Allocator,
@@ -919,40 +992,7 @@ pub const LayerLoader = struct {
         const la = std.heap.page_allocator;
         const ea = shell.allocator;
 
-        var lc = m5_layer.LayerConfig{
-            .block_index = block_index,
-            .src_layer_index = L,
-            .attn_kind = blk.attn_kind,
-            .ffn_kind = blk.ffn_kind,
-            .dim = shell.cfg.dim,
-            .num_residuals = shell.cfg.residual.num_residuals,
-            .max_forget = shell.cfg.residual.max_forget,
-            .norm_eps = shell.cfg.norm_eps,
-            .clamp_scale = shell.cfg.squared_relu_tanh_clamp_scale,
-            .gdp_n_qk_heads = shell.cfg.gdp.n_qk_heads,
-            .gdp_n_v_heads = shell.cfg.gdp.n_v_heads,
-            .gdp_qk_head_dim = shell.cfg.gdp.qk_head_dim,
-            .gdp_v_head_dim = shell.cfg.gdp.v_head_dim,
-            .gdp_conv_k = shell.cfg.gdp.conv_kernel_size,
-            .gdp_num_householder = shell.cfg.gdp.num_householder,
-            .dsa_n_heads = shell.cfg.n_heads,
-            .dsa_n_kv_heads = shell.cfg.n_kv_heads,
-            .dsa_head_dim = shell.cfg.head_dim,
-            .dsa_idx_n_heads = shell.cfg.dsa.n_heads,
-            .dsa_idx_head_dim = shell.cfg.dsa.head_dim,
-            .dsa_idx_topk = shell.cfg.dsa.topk,
-            .dsa_idx_norm_eps = shell.cfg.dsa.norm_eps,
-            .hidden_dim = shell.cfg.hidden_dim,
-            .num_experts = shell.cfg.moe.num_experts,
-            .top_k = shell.cfg.moe.num_experts_per_tok,
-            .routed_scale = shell.cfg.moe.routed_scale,
-            .expert_hidden_dim = shell.cfg.moe.expert_hidden_dim,
-            .shared_hidden_dim = shell.cfg.moe.expert_hidden_dim * shell.cfg.moe.num_shared_experts,
-            .expert_latent_dim = shell.cfg.moe.expert_latent_dim,
-            .rot_in = shell.quant.rot_in,
-            .col_seed = shell.quant.col_seed,
-            .row_seed = shell.quant.row_seed,
-        };
+        var lc = makeLayerConfig(&shell.cfg, shell.quant, block_index);
 
         // Infer shared_hidden_dim from checkpoint if present (e.g. 4096 vs 12288).
         if (blk.ffn_kind == .shortcut_moe) {
@@ -1311,26 +1351,7 @@ pub const ModelShell = struct {
         seq_len: usize,
         store: *CalibStore,
     ) !void {
-        const S = self.cfg.residual.num_residuals;
-        const D = self.cfg.dim;
-        const W = S * D;
-        if (store.width != W or store.seq_len != seq_len) return error.InvalidShape;
-        if (token_ids.len != store.num_sequences * seq_len) return error.InvalidShape;
-
-        const seq_buf = try allocator.alloc(f32, seq_len * W);
-        defer allocator.free(seq_buf);
-
-        for (0..store.num_sequences) |wi| {
-            for (0..seq_len) |t| {
-                const tid = token_ids[wi * seq_len + t];
-                if (tid >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
-                const emb = self.embed_weight[@as(usize, tid) * D ..][0..D];
-                for (0..S) |s| {
-                    @memcpy(seq_buf[(t * S + s) * D ..][0..D], emb);
-                }
-            }
-            try store.writeSeq(wi, seq_buf);
-        }
+        try populateInitialStreamsWithEmbed(allocator, self.embed_weight, &self.cfg, token_ids, seq_len, store);
     }
 
     pub fn propagateBlock(
@@ -1516,9 +1537,20 @@ pub const ModelShell = struct {
         const seq_len = curr_store.seq_len;
         if (curr_store.width != wide_dim) return error.InvalidShape;
 
-        const teacher_alloc = std.heap.page_allocator;
-        var teacher = try loader.layer.makeTeacher(teacher_alloc);
-        errdefer teacher.deinit();
+        if (options.target_store) |ts| {
+            if (ts.width != wide_dim or ts.seq_len != seq_len or ts.num_sequences != curr_store.num_sequences) {
+                return error.InvalidShape;
+            }
+        }
+
+        const teacher: ?m5_layer.TeacherLayer = if (options.target_store == null) blk: {
+            const teacher_alloc = std.heap.page_allocator;
+            break :blk try loader.layer.makeTeacher(teacher_alloc);
+        } else null;
+        errdefer if (teacher) |*t| {
+            var mut_t = t.*;
+            mut_t.deinit();
+        };
 
         const grads = try allocator.create(m5_layer.LayerGrads);
         errdefer allocator.destroy(grads);
@@ -1547,6 +1579,7 @@ pub const ModelShell = struct {
             .loader = loader,
             .curr_store = curr_store,
             .next_store = next_store,
+            .target_store = options.target_store,
             .overlay = options.overlay,
             .exporter = options.exporter,
             .teacher = teacher,
@@ -1560,10 +1593,240 @@ pub const ModelShell = struct {
     }
 };
 
+fn readRawLinear(
+    allocator: Allocator,
+    rdr: *shards.SourceReader,
+    base: []const u8,
+    expected_rows: usize,
+    expected_cols: usize,
+) !m5_layer.DenseLinear {
+    var w_buf: [256]u8 = undefined;
+    var s_buf: [256]u8 = undefined;
+    const w_name = try std.fmt.bufPrint(&w_buf, "{s}.weight", .{base});
+    const s_name = try std.fmt.bufPrint(&s_buf, "{s}.weight_scale", .{base});
+
+    const wf = rdr.getField(w_name) orelse return error.MissingTensor;
+    if (wf.shape.len != 2 or wf.shape[0] != expected_rows) return error.UnexpectedTensorShape;
+
+    if (rdr.getField(s_name)) |sf| {
+        if (std.mem.eql(u8, wf.dtype, "U8") or std.mem.eql(u8, wf.dtype, "I8")) {
+            if (wf.shape[1] * 2 != expected_cols) return error.UnexpectedTensorShape;
+            const w_bytes = try rdr.readField(allocator, wf);
+            defer allocator.free(w_bytes);
+            const s_bytes = try rdr.readField(allocator, sf);
+            defer allocator.free(s_bytes);
+            const out = try allocator.alloc(f32, expected_rows * expected_cols);
+            errdefer allocator.free(out);
+            try mx_decode.decodeMxfp4(out, w_bytes, s_bytes, wf.shape, sf.shape);
+            return m5_layer.DenseLinear.initRaw(allocator, expected_rows, expected_cols, out);
+        }
+    }
+
+    if (wf.shape[1] != expected_cols) return error.UnexpectedTensorShape;
+    const data = try readDenseF32(allocator, rdr, w_name, expected_rows * expected_cols);
+    return m5_layer.DenseLinear.initRaw(allocator, expected_rows, expected_cols, data);
+}
+
+pub const TeacherSource = struct {
+    allocator: Allocator,
+    io: std.Io,
+    cfg: *const cfg_mod.Config,
+    quant: QuantMeta,
+    reader: shards.SourceReader,
+    embed_weight: []f32,
+
+    pub fn init(
+        allocator: Allocator,
+        io: std.Io,
+        teacher_dir: []const u8,
+        cfg: *const cfg_mod.Config,
+        quant: QuantMeta,
+    ) !TeacherSource {
+        if (teacher_dir.len == 0) return error.InvalidTeacherDirectory;
+        var reader = try shards.SourceReader.open(allocator, io, teacher_dir, .{});
+        errdefer reader.deinit();
+
+        const embed_weight = try readDenseF32(allocator, &reader, "tok_embeddings.weight", cfg.vocab_size * cfg.dim);
+        errdefer allocator.free(embed_weight);
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .cfg = cfg,
+            .quant = quant,
+            .reader = reader,
+            .embed_weight = embed_weight,
+        };
+    }
+
+    pub fn deinit(self: *TeacherSource) void {
+        self.allocator.free(self.embed_weight);
+        self.reader.deinit();
+        self.* = undefined;
+    }
+
+    pub fn populateInitialStreams(
+        self: *const TeacherSource,
+        allocator: Allocator,
+        token_ids: []const u32,
+        seq_len: usize,
+        store: *CalibStore,
+    ) !void {
+        try populateInitialStreamsWithEmbed(allocator, self.embed_weight, self.cfg, token_ids, seq_len, store);
+    }
+
+    pub fn loadTeacherLayer(
+        self: *TeacherSource,
+        allocator: Allocator,
+        block_index: usize,
+    ) !m5_layer.TeacherLayer {
+        if (block_index >= self.cfg.blocks.len) return error.LayerIndexOutOfRange;
+        const blk = self.cfg.blocks[block_index];
+        const L = blk.src_layer_index;
+
+        var lc = makeLayerConfig(self.cfg, self.quant, block_index);
+        if (blk.ffn_kind == .shortcut_moe) {
+            var nb: [128]u8 = undefined;
+            const sw1_w = try std.fmt.bufPrint(&nb, "layers.{d}.shared_experts.w1.weight", .{L});
+            if (self.reader.getField(sw1_w)) |f| {
+                if (f.shape.len == 2 and f.shape[0] > 0) lc.shared_hidden_dim = f.shape[0];
+            }
+        }
+        try lc.validate();
+
+        var teacher = m5_layer.TeacherLayer{ .allocator = allocator, .cfg = lc };
+        errdefer teacher.deinit();
+
+        const rdr = &self.reader;
+        var nbuf: [256]u8 = undefined;
+
+        if (blk.attn_kind != .none) {
+            teacher.attn_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention_norm.weight", .{L}), lc.dim);
+            teacher.attn_read_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention_connection.reader.read_logit", .{L}), lc.num_residuals);
+            teacher.attn_write_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention_connection.writer.write_logit", .{L}), lc.num_residuals);
+            teacher.attn_retention_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention_connection.writer.discount.retention_logit", .{L}), lc.num_residuals);
+        }
+        switch (blk.attn_kind) {
+            .gdp => {
+                teacher.gdp_wq = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), lc.gdpQDim(), lc.dim);
+                teacher.gdp_wk = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), lc.gdpKDim(), lc.dim);
+                teacher.gdp_wv = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), lc.gdpVDim(), lc.dim);
+                teacher.gdp_wo_gate = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo_gate", .{L}), lc.gdpVoDim(), lc.dim);
+                teacher.gdp_wo = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), lc.dim, lc.gdpVoDim());
+
+                teacher.gdp_w_decay = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.w_decay.weight", .{L}), lc.gdp_n_v_heads * lc.dim);
+                teacher.gdp_w_beta = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.w_beta.weight", .{L}), lc.gdp_n_v_heads * lc.gdp_num_householder * lc.dim);
+                teacher.gdp_q_conv1d = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.q_conv1d.weight", .{L}), lc.gdpQDim() * lc.gdp_conv_k);
+                teacher.gdp_k_conv1d = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.k_conv1d.weight", .{L}), lc.gdpKDim() * lc.gdp_conv_k);
+                teacher.gdp_v_conv1d = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.v_conv1d.weight", .{L}), lc.gdpVDim() * lc.gdp_conv_k);
+                teacher.gdp_a_log = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.decay.A_log", .{L}), lc.gdp_n_v_heads);
+                teacher.gdp_dt_bias = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.decay.dt_bias", .{L}), lc.gdp_n_v_heads);
+                teacher.gdp_o_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.o_norm.weight", .{L}), lc.gdpVoDim());
+            },
+            .dsa => {
+                teacher.dsa_wq = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), lc.dsaQDim(), lc.dim);
+                teacher.dsa_wk = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), lc.dsaKvDim(), lc.dim);
+                teacher.dsa_wv = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), lc.dsaKvDim(), lc.dim);
+                teacher.dsa_wo = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), lc.dim, lc.dsaQDim());
+                teacher.dsa_idx_wq_b = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wq_b", .{L}), lc.dsaIdxQDim(), lc.dim);
+                teacher.dsa_idx_wk = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wk", .{L}), lc.dsa_idx_head_dim, lc.dim);
+
+                teacher.dsa_idx_weights_proj = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.weights_proj.weight", .{L}), lc.dsa_idx_n_heads * lc.dim);
+                teacher.dsa_idx_q_input_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.q_input_norm.weight", .{L}), lc.dim);
+                teacher.dsa_idx_q_input_norm_b = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.q_input_norm.bias", .{L}), lc.dim);
+                teacher.dsa_idx_k_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.k_norm.weight", .{L}), lc.dsa_idx_head_dim);
+                teacher.dsa_idx_k_norm_b = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.k_norm.bias", .{L}), lc.dsa_idx_head_dim);
+            },
+            .none => {},
+        }
+
+        if (blk.ffn_kind != .none) {
+            teacher.ffn_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn_norm.weight", .{L}), lc.dim);
+            teacher.ffn_read_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn_connection.reader.read_logit", .{L}), lc.num_residuals);
+            teacher.ffn_write_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn_connection.writer.write_logit", .{L}), lc.num_residuals);
+            teacher.ffn_retention_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn_connection.writer.discount.retention_logit", .{L}), lc.num_residuals);
+        }
+        switch (blk.ffn_kind) {
+            .dense => {
+                teacher.dense_w1 = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w1", .{L}), lc.hidden_dim, lc.dim);
+                teacher.dense_w2 = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w2", .{L}), lc.dim, lc.hidden_dim);
+            },
+            .shortcut_moe => {
+                teacher.shortcut_pre_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.shortcut_moe_pre_norm.weight", .{L}), lc.dim);
+                teacher.shortcut_read_logit = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.shortcut_moe_reader.read_logit", .{L}), lc.num_residuals);
+                teacher.router_gate_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.gate.weight", .{L}), lc.num_experts * lc.dim);
+                teacher.router_biases = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.router_biases", .{L}), lc.num_experts);
+                teacher.routed_expert_norm_w = try readDenseF32(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_norm.weight", .{L}), lc.expert_latent_dim);
+
+                teacher.routed_down_proj = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_down_proj", .{L}), lc.expert_latent_dim, lc.dim);
+                teacher.routed_up_proj = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_up_proj", .{L}), lc.dim, lc.expert_latent_dim);
+                teacher.shared_w1 = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w1", .{L}), lc.shared_hidden_dim, lc.dim);
+                teacher.shared_w2 = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w2", .{L}), lc.dim, lc.shared_hidden_dim);
+
+                teacher.experts_w1 = try allocator.alloc(m5_layer.DenseLinear, lc.num_experts);
+                teacher.experts_w2 = try allocator.alloc(m5_layer.DenseLinear, lc.num_experts);
+                var e1_b: usize = 0;
+                var e2_b: usize = 0;
+                errdefer {
+                    for (teacher.experts_w1[0..e1_b]) |*m| m.deinit();
+                    for (teacher.experts_w2[0..e2_b]) |*m| m.deinit();
+                }
+                for (0..lc.num_experts) |e| {
+                    teacher.experts_w1[e] = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w1", .{ L, e }), lc.expert_hidden_dim, lc.expert_latent_dim);
+                    e1_b += 1;
+                    teacher.experts_w2[e] = try readRawLinear(allocator, rdr, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w2", .{ L, e }), lc.expert_latent_dim, lc.expert_hidden_dim);
+                    e2_b += 1;
+                }
+            },
+            .none => {},
+        }
+
+        teacher.cacheWeightsOnGpu();
+        return teacher;
+    }
+
+    pub fn propagateTeacherBlock(
+        allocator: Allocator,
+        teacher: *const m5_layer.TeacherLayer,
+        src_store: *CalibStore,
+        dst_store: *CalibStore,
+    ) !void {
+        const seq_len = src_store.seq_len;
+        const W = teacher.cfg.wideDim();
+        if (src_store.width != W or dst_store.width != W or
+            dst_store.seq_len != seq_len or dst_store.num_sequences != src_store.num_sequences)
+        {
+            return error.InvalidShape;
+        }
+        const seq_elems = seq_len * W;
+        const batch_size: usize = 8;
+        const batch_buf = try allocator.alloc(f32, @min(batch_size, src_store.num_sequences) * seq_elems);
+        defer allocator.free(batch_buf);
+
+        var arena = ThreadSafeArena.init(allocator);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
+
+        var start: usize = 0;
+        while (start < src_store.num_sequences) : (start += batch_size) {
+            const n = @min(batch_size, src_store.num_sequences - start);
+            for (0..n) |bi| {
+                try src_store.readSeqInto(start + bi, batch_buf[bi * seq_elems ..][0..seq_elems]);
+            }
+            _ = arena.reset(.retain_capacity);
+            const out_buf = try teacher.forwardBatch(arena_alloc, batch_buf[0 .. n * seq_elems], n, seq_len);
+            for (0..n) |bi| {
+                try dst_store.writeSeq(start + bi, out_buf[bi * seq_elems ..][0..seq_elems]);
+            }
+        }
+    }
+};
+
 pub const QadLayerOptions = struct {
     layerwise: layerwise.Config = .{},
     overlay: ?*QadOverlay = null,
     exporter: ?*CheckpointExporter = null,
+    target_store: ?*CalibStore = null,
 };
 
 fn hasCb3Export(exports: []const ExportEntry, idx_hint: *usize, base: []const u8) bool {
@@ -1748,9 +2011,10 @@ pub const QadLayer = struct {
     loader: *LayerLoader,
     curr_store: *CalibStore,
     next_store: ?*CalibStore,
+    target_store: ?*CalibStore = null,
     overlay: ?*QadOverlay,
     exporter: ?*CheckpointExporter,
-    teacher: m5_layer.TeacherLayer,
+    teacher: ?m5_layer.TeacherLayer = null,
     grads: *m5_layer.LayerGrads,
     params: []layerwise.Param,
     x_buf: []f32,
@@ -1769,7 +2033,7 @@ pub const QadLayer = struct {
         self.allocator.free(self.params);
         self.grads.deinit();
         self.allocator.destroy(self.grads);
-        self.teacher.deinit();
+        if (self.teacher) |*t| t.deinit();
         self.* = undefined;
     }
 
@@ -1786,7 +2050,13 @@ pub const QadLayer = struct {
         for (seqs, 0..) |seq_idx, bi| {
             try self.curr_store.readSeqInto(seq_idx, batch_buf[bi * seq_elems ..][0..seq_elems]);
         }
-        const tgt = try self.teacher.forwardBatch(step_alloc, batch_buf, seqs.len, T);
+        const tgt: []const f32 = if (self.target_store) |ts| blk: {
+            const tgt_buf = try step_alloc.alloc(f32, seqs.len * seq_elems);
+            for (seqs, 0..) |seq_idx, bi| {
+                try ts.readSeqInto(seq_idx, tgt_buf[bi * seq_elems ..][0..seq_elems]);
+            }
+            break :blk tgt_buf;
+        } else try self.teacher.?.forwardBatch(step_alloc, batch_buf, seqs.len, T);
         const batch_scale = loss_scale * @as(f32, @floatFromInt(seqs.len));
         const mse = try self.loader.layer.lossAndBackwardBatch(
             step_alloc,
@@ -1808,7 +2078,11 @@ pub const QadLayer = struct {
         const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
         try self.curr_store.readSeqInto(seq_idx, self.x_buf);
-        const tgt = try self.teacher.forward(step_alloc, self.x_buf, T);
+        const tgt: []const f32 = if (self.target_store) |ts| blk: {
+            const tgt_buf = try step_alloc.alloc(f32, self.x_buf.len);
+            try ts.readSeqInto(seq_idx, tgt_buf);
+            break :blk tgt_buf;
+        } else try self.teacher.?.forward(step_alloc, self.x_buf, T);
         const pred = try self.loader.layer.forwardNoGrad(step_alloc, self.x_buf, T);
         return qad.mseLoss(pred, tgt);
     }

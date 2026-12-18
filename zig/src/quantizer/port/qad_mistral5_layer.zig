@@ -2185,6 +2185,34 @@ pub const DenseLinear = struct {
     row_scale: []f32,
     /// Non-owning handle borrowed from `QadLinear` (outlives `TeacherLayer`).
     borrowed_gpu_weight: ?accel.GpuWeightHandle = null,
+    /// Owned VRAM handle for raw unquantized source weights uploaded by `TeacherSource`.
+    owned_gpu_weight: ?accel.GpuWeightHandle = null,
+    is_raw: bool = false,
+
+    pub fn initRaw(allocator: Allocator, rows: usize, cols: usize, weight: []f32) DenseLinear {
+        return .{
+            .allocator = allocator,
+            .rows = rows,
+            .cols = cols,
+            .rot_in = 1,
+            .col_seed = 0,
+            .col_off = 0,
+            .rot_out = 1,
+            .row_seed = 0,
+            .row_off = 0,
+            .outer_svh = false,
+            .weight = weight,
+            .row_scale = &.{},
+            .borrowed_gpu_weight = null,
+            .owned_gpu_weight = null,
+            .is_raw = true,
+        };
+    }
+
+    pub fn cacheWeightOnGpu(self: *DenseLinear, gpu_hint: usize) void {
+        if (self.borrowed_gpu_weight != null or self.owned_gpu_weight != null) return;
+        self.owned_gpu_weight = accel.uploadWeight(self.weight, self.rows, self.cols, gpu_hint);
+    }
 
     pub fn initFromQad(allocator: Allocator, qm: *const qad.QadLinear) !DenseLinear {
         const weight = try allocator.alloc(f32, qm.rows * qm.cols);
@@ -2207,12 +2235,18 @@ pub const DenseLinear = struct {
             .weight = weight,
             .row_scale = rs,
             .borrowed_gpu_weight = if (qm.idx6_u8 == null) qm.gpu_weight else null,
+            .owned_gpu_weight = null,
+            .is_raw = false,
         };
     }
 
     pub fn deinit(self: *DenseLinear) void {
+        if (self.owned_gpu_weight) |gw| {
+            accel.freeWeight(gw);
+            self.owned_gpu_weight = null;
+        }
         self.allocator.free(self.weight);
-        self.allocator.free(self.row_scale);
+        if (self.row_scale.len > 0) self.allocator.free(self.row_scale);
         self.* = undefined;
     }
 
@@ -2251,14 +2285,19 @@ pub const DenseLinear = struct {
         if (tokens == 0 or padded_input.len != tokens * self.cols or out.len != tokens * self.rows) {
             return error.InvalidShape;
         }
-        const x_rot = try allocator.dupe(f32, padded_input);
-        defer allocator.free(x_rot);
-        try qad.rotActivationInPlace(x_rot, tokens, self.cols, self.col_seed, self.col_off, @intCast(self.rot_in));
+        var x_rot_owned: ?[]f32 = null;
+        defer if (x_rot_owned) |xr| allocator.free(xr);
+        const x_in: []const f32 = if (self.is_raw) padded_input else blk: {
+            const xr = try allocator.dupe(f32, padded_input);
+            x_rot_owned = xr;
+            try qad.rotActivationInPlace(xr, tokens, self.cols, self.col_seed, self.col_off, @intCast(self.rot_in));
+            break :blk xr;
+        };
 
         var used_gpu = false;
-        if (self.borrowed_gpu_weight) |gw| {
+        if (self.owned_gpu_weight orelse self.borrowed_gpu_weight) |gw| {
             used_gpu = accel.gemmF32ResidentB(
-                x_rot,
+                x_in,
                 gw,
                 out,
                 tokens,
@@ -2269,7 +2308,7 @@ pub const DenseLinear = struct {
         }
         if (!used_gpu) {
             used_gpu = accel.gemmF32Auto(
-                x_rot,
+                x_in,
                 self.weight,
                 out,
                 tokens,
@@ -2281,7 +2320,7 @@ pub const DenseLinear = struct {
         const work_elems = tokens * self.rows * self.cols;
         if (allow_inner_threads and !used_gpu and work_elems >= 2_000_000 and self.rows >= 64) {
             const Ctx = struct {
-                x_rot: []const f32,
+                x_in: []const f32,
                 weight: []const f32,
                 out: []f32,
                 tokens: usize,
@@ -2297,13 +2336,13 @@ pub const DenseLinear = struct {
                         const r0 = ctx.next_row.fetchAdd(16, .monotonic);
                         if (r0 >= ctx.rows) break;
                         const r1 = @min(ctx.rows, r0 + 16);
-                        qad.simdGemmTransposeRightRange(ctx.x_rot, ctx.weight, ctx.out, null, ctx.tokens, ctx.rows, ctx.cols, r0, r1);
+                        qad.simdGemmTransposeRightRange(ctx.x_in, ctx.weight, ctx.out, null, ctx.tokens, ctx.rows, ctx.cols, r0, r1);
                     }
                 }
             };
             const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
             var ctx = Ctx{
-                .x_rot = x_rot,
+                .x_in = x_in,
                 .weight = self.weight,
                 .out = out,
                 .tokens = tokens,
@@ -2317,8 +2356,10 @@ pub const DenseLinear = struct {
                 qad_pool.parallelDispatch(cpu_n, &ctx, Ctx.dispatch);
             }
         } else if (!used_gpu) {
-            qad.simdGemmTransposeRightRange(x_rot, self.weight, out, null, tokens, self.rows, self.cols, 0, self.rows);
+            qad.simdGemmTransposeRightRange(x_in, self.weight, out, null, tokens, self.rows, self.cols, 0, self.rows);
         }
+
+        if (self.is_raw) return;
 
         if (self.outer_svh) {
             if (self.rot_out > 1) {
@@ -2527,6 +2568,24 @@ pub const TeacherLayer = struct {
             .none => {},
         }
         return self;
+    }
+
+    pub fn cacheWeightsOnGpu(self: *TeacherLayer) void {
+        var gpu_cursor: usize = 0;
+        inline for (.{
+            &self.gdp_wq,      &self.gdp_wk,       &self.gdp_wv,     &self.gdp_wo_gate,
+            &self.gdp_wo,      &self.dsa_wq,       &self.dsa_wk,     &self.dsa_wv,
+            &self.dsa_wo,      &self.dsa_idx_wq_b, &self.dsa_idx_wk, &self.dense_w1,
+            &self.dense_w2,    &self.routed_down_proj, &self.routed_up_proj,
+            &self.shared_w1,   &self.shared_w2,
+        }) |dl| {
+            if (dl.*) |*m| {
+                m.cacheWeightOnGpu(gpu_cursor);
+                gpu_cursor += 1;
+            }
+        }
+        for (self.experts_w1, 0..) |*m, e| m.cacheWeightOnGpu(e);
+        for (self.experts_w2, 0..) |*m, e| m.cacheWeightOnGpu(e);
     }
 
     pub fn deinit(self: *TeacherLayer) void {

@@ -41,6 +41,7 @@ pub const usage =
     \\  --seed N           deterministic seed offset (default: 0)
     \\  --lr-scale F       explicit row-scale LR override
     \\  --lr-cb F          LUT learning rate (default: 0.01)
+    \\  --teacher DIR      unquantized source checkpoint for clean QAD targets
     \\  --scratch DIR      disk-backed bf16 calibration scratch directory
     \\  --report PATH      optional JSON report path
     \\  --help             show this help
@@ -61,6 +62,7 @@ pub const Options = struct {
     seed: u64 = 0,
     lr_scale: ?f64 = null,
     lr_cb: f64 = 0.01,
+    teacher_dir: ?[]const u8 = null,
     scratch_dir: ?[]const u8 = null,
     report_path: ?[]const u8 = null,
     enforce_min_tokens: bool = true,
@@ -93,6 +95,9 @@ fn validateOptions(opts: Options) !void {
     if (!std.math.isFinite(opts.lr_cb) or opts.lr_cb < 0.0) return error.InvalidLearningRate;
     if (opts.lr_scale) |lr| {
         if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidLearningRate;
+    }
+    if (opts.teacher_dir) |t| {
+        if (t.len == 0) return error.InvalidTeacherDirectory;
     }
     if (opts.scratch_dir) |s| {
         if (s.len == 0) return error.InvalidScratchPath;
@@ -159,6 +164,11 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.lr_cb = std.fmt.parseFloat(f64, v) catch return error.InvalidLearningRate;
         } else if (std.mem.eql(u8, name, "report")) {
             opts.report_path = try optionValue(raw_args, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "teacher") or
+            std.mem.eql(u8, name, "teacher-dir") or
+            std.mem.eql(u8, name, "teacher_dir"))
+        {
+            opts.teacher_dir = try optionValue(raw_args, &i, inline_value);
         } else if (std.mem.eql(u8, name, "scratch") or
             std.mem.eql(u8, name, "scratch-dir") or
             std.mem.eql(u8, name, "scratch_dir"))
@@ -336,6 +346,10 @@ fn writeReportJson(
     try writeJsonString(w, opts.calibration_corpus);
     try w.writeAll(",\n  \"out_dir\": ");
     try writeJsonString(w, opts.out_dir);
+    if (opts.teacher_dir) |tdir| {
+        try w.writeAll(",\n  \"teacher_dir\": ");
+        try writeJsonString(w, tdir);
+    }
     try w.print(",\n  \"steps\": {d},\n", .{opts.steps});
     try w.print("  \"seq_len\": {d},\n", .{opts.seq_len});
     try w.print("  \"eval_seqs\": {d},\n", .{opts.eval_seqs});
@@ -437,6 +451,17 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     const scratch_b = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-mistral5-calib-b.bf16" });
     defer allocator.free(scratch_b);
 
+    const scratch_ta: ?[]u8 = if (opts.teacher_dir != null)
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-mistral5-teacher-a.bf16" })
+    else
+        null;
+    defer if (scratch_ta) |p| allocator.free(p);
+    const scratch_tb: ?[]u8 = if (opts.teacher_dir != null)
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-mistral5-teacher-b.bf16" })
+    else
+        null;
+    defer if (scratch_tb) |p| allocator.free(p);
+
     const store_bytes = try m5_model.CalibStore.totalBytesFor(
         corpus.split.window_count,
         opts.seq_len,
@@ -450,8 +475,9 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         return error.DiskSpaceOverflow;
     if (out_free < out_need) return error.InsufficientOutputSpace;
 
+    const n_stores: u64 = if (opts.teacher_dir != null) 4 else 2;
     const scratch_free = try m5_model.freeSpaceAtNearestExisting(allocator, scratch_a);
-    const scratch_need = std.math.add(u64, store_bytes * 2 + patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
+    const scratch_need = std.math.add(u64, store_bytes * n_stores + patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
         return error.DiskSpaceOverflow;
     if (scratch_free < scratch_need) return error.InsufficientScratchSpace;
 
@@ -462,12 +488,36 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     };
     defer std.Io.Dir.cwd().deleteFile(io, scratch_a) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, scratch_b) catch {};
+    defer if (scratch_ta) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    defer if (scratch_tb) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
 
     var store_a = try m5_model.CalibStore.initFile(allocator, io, scratch_a, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
     defer store_a.deinit();
     var store_b = try m5_model.CalibStore.initFile(allocator, io, scratch_b, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
     defer store_b.deinit();
     try shell.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_a);
+
+    var teacher_src_opt: ?m5_model.TeacherSource = if (opts.teacher_dir) |tdir|
+        try m5_model.TeacherSource.init(allocator, io, tdir, &shell.cfg, shell.quant)
+    else
+        null;
+    defer if (teacher_src_opt) |*ts| ts.deinit();
+
+    var store_ta_opt: ?m5_model.CalibStore = if (scratch_ta) |p|
+        try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+    else
+        null;
+    defer if (store_ta_opt) |*s| s.deinit();
+
+    var store_tb_opt: ?m5_model.CalibStore = if (scratch_tb) |p|
+        try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+    else
+        null;
+    defer if (store_tb_opt) |*s| s.deinit();
+
+    if (teacher_src_opt) |*ts| {
+        try ts.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_ta_opt.?);
+    }
 
     var overlay = m5_model.QadOverlay.init(allocator);
     defer overlay.deinit();
@@ -493,10 +543,23 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
 
     var curr_ptr: *m5_model.CalibStore = &store_a;
     var next_ptr: *m5_model.CalibStore = &store_b;
+    var curr_t_ptr: ?*m5_model.CalibStore = if (store_ta_opt) |*s| s else null;
+    var next_t_ptr: ?*m5_model.CalibStore = if (store_tb_opt) |*s| s else null;
     var expected_exports: usize = 0;
 
     for (0..block_count) |bi| {
         const block_t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        var teacher_ns: i128 = 0;
+        var target_store: ?*m5_model.CalibStore = null;
+        if (teacher_src_opt) |*ts| {
+            const t_t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            var teacher = try ts.loadTeacherLayer(std.heap.page_allocator, bi);
+            defer teacher.deinit();
+            try m5_model.TeacherSource.propagateTeacherBlock(allocator, &teacher, curr_t_ptr.?, next_t_ptr.?);
+            teacher_ns = std.Io.Timestamp.now(io, .awake).nanoseconds - t_t0;
+            target_store = next_t_ptr.?;
+        }
+
         var loader = try m5_model.LayerLoader.load(&shell, bi, &overlay);
         defer loader.deinit();
         expected_exports += loader.exportEntryCount();
@@ -509,6 +572,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
             .layerwise = layer_lw_cfg,
             .overlay = &overlay,
             .exporter = &exporter,
+            .target_store = target_store,
         });
         defer ql.deinit();
 
@@ -518,17 +582,30 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         }
 
         const block_elapsed_s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - block_t0)) / 1_000_000_000.0;
+        const teacher_s = @as(f64, @floatFromInt(teacher_ns)) / 1_000_000_000.0;
         const eval_s = @as(f64, @floatFromInt(ql.eval_ns)) / 1_000_000_000.0;
         const train_s = @as(f64, @floatFromInt(ql.train_ns)) / 1_000_000_000.0;
         const prop_s = @as(f64, @floatFromInt(ql.prop_ns)) / 1_000_000_000.0;
-        std.debug.print(
-            "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
-            .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, eval_s, train_s, prop_s, block_elapsed_s },
-        );
+        if (opts.teacher_dir != null) {
+            std.debug.print(
+                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} teacher={d:.1}s eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
+                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, teacher_s, eval_s, train_s, prop_s, block_elapsed_s },
+            );
+        } else {
+            std.debug.print(
+                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
+                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, eval_s, train_s, prop_s, block_elapsed_s },
+            );
+        }
 
         const tmp_s = curr_ptr;
         curr_ptr = next_ptr;
         next_ptr = tmp_s;
+        if (curr_t_ptr != null) {
+            const tmp_t = curr_t_ptr;
+            curr_t_ptr = next_t_ptr;
+            next_t_ptr = tmp_t;
+        }
     }
 
     try exporter.verifyRowScaleCount(expected_exports);
@@ -758,4 +835,282 @@ test "qad_mistral5_run parses args and runs full synthetic Tekken + QAD pipeline
     defer alloc.free(rep_bytes);
     try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"schema\": \"qad_mistral5_run_v1\"") != null);
     try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"qad\": true") != null);
+}
+
+test "qad_mistral5_run --teacher with unquantized BF16 + MXFP4 source reduces MSE and accepts block" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const shards = @import("safetensors_shards");
+    const sw = @import("safetensors_write");
+    const hi2_v6 = @import("hi2_v6");
+
+    const parsed_t = try parseArgs(&.{ "--teacher", "src_dir", "--steps=4", "ckpt", "corp", "out" });
+    try testing.expectEqualStrings("src_dir", parsed_t.options.?.teacher_dir.?);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const ckpt_dir = try std.fs.path.join(alloc, &.{ root, "ckpt" });
+    defer alloc.free(ckpt_dir);
+    const src_dir = try std.fs.path.join(alloc, &.{ root, "src" });
+    defer alloc.free(src_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out" });
+    defer alloc.free(out_dir);
+    const report_path = try std.fs.path.join(alloc, &.{ root, "teacher_report.json" });
+    defer alloc.free(report_path);
+    const corpus_path = try std.fs.path.join(alloc, &.{ root, "corpus.txt" });
+    defer alloc.free(corpus_path);
+    try std.Io.Dir.cwd().createDirPath(io, ckpt_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+
+    // Write minimal tekken.json into ckpt_dir.
+    var tk_buf = std.ArrayList(u8).empty;
+    defer tk_buf.deinit(alloc);
+    try tk_buf.appendSlice(alloc, "{\"config\":{\"num_vocab_tokens\":266,\"default_vocab_size\":266,\"default_num_special_tokens\":10,\"version\":\"v15\"},\"special_tokens\":[{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true}],\"vocab\":[");
+    const enc = std.base64.standard.Encoder;
+    for (0..256) |b| {
+        const raw = [_]u8{@intCast(b)};
+        var b64: [8]u8 = undefined;
+        const e_str = enc.encode(&b64, &raw);
+        if (b > 0) try tk_buf.append(alloc, ',');
+        const it = try std.fmt.allocPrint(alloc, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, e_str });
+        defer alloc.free(it);
+        try tk_buf.appendSlice(alloc, it);
+    }
+    try tk_buf.appendSlice(alloc, "]}");
+    const tk_path = try std.fs.path.join(alloc, &.{ ckpt_dir, "tekken.json" });
+    defer alloc.free(tk_path);
+    try writeBytesFile(io, tk_path, tk_buf.items);
+
+    const cfg_json =
+        \\{
+        \\  "dim": 128, "n_layers": 2, "head_dim": 64, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1, "vocab_size": 266,
+        \\  "hybrid_layer_pattern": "ME",
+        \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 64, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 128, "num_shared_experts": 1, "expert_latent_dim": 128},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": "6.2", "rot_in": 128, "rot_out": 1, "outer_svh": true, "qad": false}
+        \\}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ ckpt_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try writeBytesFile(io, cfg_path, cfg_json);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xCAFE);
+    const rng = prng.random();
+    var ptq_fields = std.ArrayList(sw.Field).empty;
+    var src_fields = std.ArrayList(sw.Field).empty;
+
+    const Helpers = struct {
+        fn addBothF32(a: Allocator, fs1: *std.ArrayList(sw.Field), fs2: *std.ArrayList(sw.Field), name: []const u8, shape: []const usize, val: f32) !void {
+            var n: usize = 1;
+            for (shape) |d| n *= d;
+            const buf = try a.alloc(f32, n);
+            @memset(buf, val);
+            const raw = std.mem.sliceAsBytes(buf);
+            try fs1.append(a, .{ .name = name, .dtype = "F32", .shape = try a.dupe(usize, shape), .data = raw });
+            try fs2.append(a, .{ .name = name, .dtype = "F32", .shape = try a.dupe(usize, shape), .data = raw });
+        }
+
+        fn addPairLinear(
+            a: Allocator,
+            r: std.Random,
+            ptq_fs: *std.ArrayList(sw.Field),
+            src_fs: *std.ArrayList(sw.Field),
+            base: []const u8,
+            rows: usize,
+            cols: usize,
+            cid: u8,
+            src_scale_mult: f32,
+            src_mxfp4: bool,
+        ) !void {
+            const spec = try hi2_v6.codeSpec(cid);
+            const n_rt = rows / hi2_v6.TILE_H_V6;
+            const n_tiles = n_rt * (cols / hi2_v6.TILE_W_V6);
+            const nw = n_tiles * spec.n_words;
+            const codes = try a.alloc(i32, nw);
+            for (codes) |*c| {
+                if (cid == hi2_v6.PLAIN8_CODE_ID) {
+                    var bs: [4]u8 = undefined;
+                    for (&bs) |*b| b.* = @bitCast(@as(i8, @intCast(r.intRangeAtMost(i32, -40, 40))));
+                    c.* = @bitCast(std.mem.readInt(u32, &bs, .little));
+                } else c.* = @bitCast(r.int(u32));
+            }
+            const rs = try a.alloc(f32, rows);
+            @memset(rs, 0.02);
+            const tid = try a.alloc(u8, n_rt);
+            @memset(tid, cid);
+
+            const codes_u32 = try a.alloc(u32, nw);
+            for (codes, 0..) |c, idx| codes_u32[idx] = @bitCast(c);
+            const tid_full = try a.alloc(u8, n_tiles);
+            @memset(tid_full, cid);
+            const off = try a.alloc(u32, n_tiles + 1);
+            for (0..n_tiles + 1) |t_i| {
+                off[t_i] = @intCast(t_i * spec.n_words);
+            }
+
+            var ql = try qad.QadLinear.init(a, .{
+                .rows = rows,
+                .cols = cols,
+                .codes = codes_u32,
+                .tile_off = off,
+                .tile_code_id = tid_full,
+                .row_scale = rs,
+                .rot_in = 128,
+                .rot_out = 1,
+                .outer_svh = true,
+                .col_seed = hi2_v6.SEED_COL,
+                .row_seed = hi2_v6.SEED_ROW_V6,
+                .col_off = 0,
+                .row_off = 0,
+                .cb3_a = if (spec.fam == hi2_v6.FAM_U24_P3SUM) hi2_v6.DEFAULT_CB3_A else null,
+                .cb3_b = if (spec.fam == hi2_v6.FAM_U24_P3SUM) hi2_v6.DEFAULT_CB3_B else null,
+                .blk_scale = null,
+                .blk_k = 0,
+            }, .{ .tune_cb3 = false });
+            defer ql.deinit();
+
+            const w_eff = try a.alloc(f32, rows * cols);
+            try ql.buildEffectiveWeight(w_eff);
+            // Reconstruct physical unrotated logical weights matching PTQ, then scale by src_scale_mult.
+            for (0..rows) |row| {
+                const eff = rs[row] * src_scale_mult;
+                for (0..cols) |col| {
+                    w_eff[row * cols + col] *= eff;
+                }
+            }
+            try qad.rotActivationBackwardInPlace(w_eff, rows, cols, hi2_v6.SEED_COL, 0, 128);
+
+            try ptq_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_codes", .{base}), .dtype = "I32", .shape = try a.dupe(usize, &.{nw}), .data = std.mem.sliceAsBytes(codes) });
+            try ptq_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_row_scale", .{base}), .dtype = "F32", .shape = try a.dupe(usize, &.{rows}), .data = std.mem.sliceAsBytes(rs) });
+            try ptq_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_tile_code_id", .{base}), .dtype = "U8", .shape = try a.dupe(usize, &.{n_rt}), .data = tid });
+            if (spec.fam == hi2_v6.FAM_U24_P3SUM) {
+                const cba = try a.alloc(i8, 8);
+                const cbb = try a.alloc(i8, 8);
+                @memcpy(cba, &hi2_v6.DEFAULT_CB3_A);
+                @memcpy(cbb, &hi2_v6.DEFAULT_CB3_B);
+                try ptq_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_cb3_a", .{base}), .dtype = "I8", .shape = try a.dupe(usize, &.{8}), .data = std.mem.sliceAsBytes(cba) });
+                try ptq_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_cb3_b", .{base}), .dtype = "I8", .shape = try a.dupe(usize, &.{8}), .data = std.mem.sliceAsBytes(cbb) });
+            }
+
+            if (src_mxfp4) {
+                const n_blocks = cols / 32;
+                const packed_w = try a.alloc(u8, rows * (cols / 2));
+                const scale_u8 = try a.alloc(u8, rows * n_blocks);
+                const mags = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+                const quantNibble = struct {
+                    fn q(val: f32, inv_s: f32, ms: *const [8]f32) u8 {
+                        const sign: u8 = if (val < 0.0) 8 else 0;
+                        const av = @abs(val) * inv_s;
+                        var best_i: u8 = 0;
+                        var best_d: f32 = std.math.inf(f32);
+                        for (ms, 0..) |m, mi| {
+                            const d = @abs(av - m);
+                            if (d < best_d) {
+                                best_d = d;
+                                best_i = @intCast(mi);
+                            }
+                        }
+                        return sign | best_i;
+                    }
+                }.q;
+                for (0..rows) |r_idx| {
+                    for (0..n_blocks) |b| {
+                        const blk = w_eff[r_idx * cols + b * 32 ..][0..32];
+                        var amax: f32 = 0.0;
+                        for (blk) |v| amax = @max(amax, @abs(v));
+                        var exp_i: i32 = 127 - 8;
+                        if (amax > 0.0) {
+                            const raw_exp: i32 = @intFromFloat(@ceil(@log2(amax / 6.0)));
+                            exp_i = @max(0, @min(254, raw_exp + 127));
+                        }
+                        scale_u8[r_idx * n_blocks + b] = @intCast(exp_i);
+                        const s_val: f32 = @bitCast(@as(u32, @intCast(exp_i)) << 23);
+                        const inv_s: f32 = if (s_val > 0.0) 1.0 / s_val else 0.0;
+                        for (0..16) |pi| {
+                            const lo = quantNibble(blk[2 * pi], inv_s, &mags);
+                            const hi = quantNibble(blk[2 * pi + 1], inv_s, &mags);
+                            packed_w[r_idx * (cols / 2) + b * 16 + pi] = lo | (hi << 4);
+                        }
+                    }
+                }
+                try src_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.weight", .{base}), .dtype = "U8", .shape = try a.dupe(usize, &.{ rows, cols / 2 }), .data = packed_w });
+                try src_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.weight_scale", .{base}), .dtype = "U8", .shape = try a.dupe(usize, &.{ rows, n_blocks }), .data = scale_u8 });
+            } else {
+                try src_fs.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.weight", .{base}), .dtype = "F32", .shape = try a.dupe(usize, &.{ rows, cols }), .data = std.mem.sliceAsBytes(w_eff) });
+            }
+        }
+    };
+
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "tok_embeddings.weight", &.{ 266, 128 }, 0.04);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "output.weight", &.{ 266, 128 }, 0.02);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "norm.weight", &.{128}, 1.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "wide_residual_readout.read_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention_norm.weight", &.{128}, 1.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention_connection.reader.read_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention_connection.writer.write_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention_connection.writer.discount.retention_logit", &.{3}, 2.0);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.attention.wq", 128, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.attention.wk", 384, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.attention.wv", 384, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.attention.wo_gate", 128, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.attention.wo", 128, 128, 23, 1.0, false);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.w_decay.weight", &.{ 2, 128 }, 0.02);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.w_beta.weight", &.{ 6, 128 }, 0.02);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.q_conv1d.weight", &.{ 128, 4 }, 0.1);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.k_conv1d.weight", &.{ 384, 4 }, 0.1);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.v_conv1d.weight", &.{ 384, 4 }, 0.1);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.decay.A_log", &.{2}, -0.5);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.decay.dt_bias", &.{2}, 0.1);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.attention.o_norm.weight", &.{128}, 1.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.ffn_norm.weight", &.{128}, 1.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.ffn_connection.reader.read_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.ffn_connection.writer.write_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.ffn_connection.writer.discount.retention_logit", &.{3}, 2.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.shortcut_moe_pre_norm.weight", &.{128}, 1.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.shortcut_moe_reader.read_logit", &.{3}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.gate.weight", &.{ 2, 128 }, 0.03);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.router_biases", &.{2}, 0.0);
+    try Helpers.addBothF32(aa, &ptq_fields, &src_fields, "layers.0.routed_expert_norm.weight", &.{128}, 1.0);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.routed_expert_down_proj", 128, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.routed_expert_up_proj", 128, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.shared_experts.w1", 128, 128, 23, 1.0, false);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.shared_experts.w2", 128, 128, 23, 1.0, false);
+    // Teacher routed experts are MXFP4 at 2.0x scale of PTQ so QAD optimizes against a real unquantized gap.
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.experts.0.w1", 128, 128, 18, 2.0, true);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.experts.0.w2", 128, 128, 18, 2.0, true);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.experts.1.w1", 128, 128, 18, 2.0, true);
+    try Helpers.addPairLinear(aa, rng, &ptq_fields, &src_fields, "layers.0.experts.1.w2", 128, 128, 18, 2.0, true);
+
+    var splan_ptq = try shards.writeShards(alloc, io, ckpt_dir, ptq_fields.items, 64 * 1024 * 1024);
+    defer splan_ptq.deinit();
+    var splan_src = try shards.writeShards(alloc, io, src_dir, src_fields.items, 64 * 1024 * 1024);
+    defer splan_src.deinit();
+
+    try writeBytesFile(io, corpus_path, "The quick brown fox jumps over the lazy dog 1234567890! Packing tests clean teacher targets.");
+
+    const summary = try runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_dir,
+        .teacher_dir = src_dir,
+        .steps = 8,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .lr_scale = 0.05,
+        .report_path = report_path,
+        .enforce_min_tokens = false,
+    });
+    try testing.expectEqual(@as(usize, 1), summary.block_count);
+    try testing.expect(summary.export_result.updated_row_scales > 0);
+
+    const rep_bytes = try readFileLimited(io, alloc, report_path, 1 << 20);
+    defer alloc.free(rep_bytes);
+    try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"teacher_dir\"") != null);
+    try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"accepted\": true") != null);
 }

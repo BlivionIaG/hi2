@@ -263,6 +263,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const port_mx_source_decode = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
     const configureMistral5TestMod = struct {
         fn apply(
             mod: *std.Build.Module,
@@ -272,6 +278,7 @@ pub fn build(b: *std.Build) void {
             kir_mod: *std.Build.Module,
             sfw_mod: *std.Build.Module,
             sfs_mod: *std.Build.Module,
+            mx_mod: *std.Build.Module,
             macos: bool,
         ) void {
             if (kfd_mod) |kh| mod.addImport("kfd_aql", kh);
@@ -279,6 +286,7 @@ pub fn build(b: *std.Build) void {
             mod.addImport("kir_compute", kir_mod);
             mod.addImport("safetensors_write", sfw_mod);
             mod.addImport("safetensors_shards", sfs_mod);
+            mod.addImport("mx_source_decode", mx_mod);
             if (macos) {
                 mod.addCSourceFile(.{
                     .file = builder.path("../../src/quantizer/port/hi4_calib_accel.m"),
@@ -298,14 +306,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_layer, b, kfd_hal, v6, kir_compute, sfw, sf_shards, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_layer, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     const port_qad_mistral5_model = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_model.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_model, b, kfd_hal, v6, kir_compute, sfw, sf_shards, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_model, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     const port_qad_layerwise = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_layerwise.zig"),
         .target = target,
@@ -328,7 +336,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_run, b, kfd_hal, v6, kir_compute, sfw, sf_shards, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_run, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     port_qad_mistral5_run.addImport("tokenizer", tokenizer_mod);
     const lfm3_feed = b.createModule(.{
         .root_source_file = b.path("../../src/model/lfm3/hi4_activation_feed.zig"),
@@ -341,12 +349,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../../src/quantizer/port/moe_transform.zig"),
         .target = target,
         .optimize = optimize,
-    });
-    const port_mx_source_decode = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = is_macos or is_linux,
     });
     const port_dsv_source = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/dsv_source.zig"),
