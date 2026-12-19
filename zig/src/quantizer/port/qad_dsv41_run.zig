@@ -17,8 +17,13 @@ const qad = @import("qad_v6.zig");
 const layerwise = @import("qad_layerwise.zig");
 const ds_model = @import("qad_dsv41_model.zig");
 
+pub const DEFAULT_TEACHER_MAX_WINDOWS: usize = 180;
+pub const DEFAULT_TEACHER_MAX_SCRATCH_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 pub const usage =
     \\usage: hi2-zig qad-dsv41 <hi2v6_checkpoint_dir> <calibration_corpus> <out_dir> [options]
+    \\  --teacher DIR      unquantized source checkpoint for clean teacher targets
+    \\  --max-windows N    cap calibration windows (default when --teacher: <= 180 / 32 GiB)
     \\  --steps N          layerwise QAD optimizer steps (default: 200)
     \\  --full-corpus      cover every training window for --epochs (overrides --steps)
     \\  --epochs N         full-corpus passes (default: 1)
@@ -38,6 +43,8 @@ pub const Options = struct {
     checkpoint_dir: []const u8,
     calibration_corpus: []const u8,
     out_dir: []const u8,
+    teacher_dir: ?[]const u8 = null,
+    max_windows: ?usize = null,
     steps: usize = 200,
     full_corpus: bool = false,
     epochs: usize = 1,
@@ -89,6 +96,12 @@ fn validateOptions(opts: Options) !void {
     }
     if (opts.scratch_dir) |s| {
         if (s.len == 0) return error.InvalidScratchPath;
+    }
+    if (opts.teacher_dir) |t| {
+        if (t.len == 0) return error.InvalidTeacherDirectory;
+    }
+    if (opts.max_windows) |mw| {
+        if (mw <= opts.eval_seqs) return error.InvalidMaxWindows;
     }
 }
 
@@ -148,6 +161,14 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "lr-cb") or std.mem.eql(u8, name, "lr_cb")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.lr_cb = std.fmt.parseFloat(f64, v) catch return error.InvalidLearningRate;
+        } else if (std.mem.eql(u8, name, "teacher") or
+            std.mem.eql(u8, name, "teacher-dir") or
+            std.mem.eql(u8, name, "teacher_dir"))
+        {
+            opts.teacher_dir = try optionValue(raw_args, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "max-windows") or std.mem.eql(u8, name, "max_windows")) {
+            const v = try optionValue(raw_args, &i, inline_value);
+            opts.max_windows = std.fmt.parseInt(usize, v, 10) catch return error.InvalidMaxWindows;
         } else if (std.mem.eql(u8, name, "report")) {
             opts.report_path = try optionValue(raw_args, &i, inline_value);
         } else if (std.mem.eql(u8, name, "scratch") or
@@ -339,6 +360,10 @@ fn writeReportJson(
     try w.writeAll("  \"schema\": \"qad_dsv41_run_v1\",\n");
     try w.writeAll("  \"checkpoint\": ");
     try writeJsonString(w, opts.checkpoint_dir);
+    if (opts.teacher_dir) |td| {
+        try w.writeAll(",\n  \"teacher_dir\": ");
+        try writeJsonString(w, td);
+    }
     try w.writeAll(",\n  \"calibration_corpus\": ");
     try writeJsonString(w, opts.calibration_corpus);
     try w.writeAll(",\n  \"out_dir\": ");
@@ -409,6 +434,26 @@ fn writeReportJson(
     try writeBytesFile(io, path, out.written());
 }
 
+pub fn computeBoundedWindows(
+    has_teacher: bool,
+    explicit_max: ?usize,
+    eval_seqs: usize,
+    per_window_scratch: u64,
+    scratch_free: u64,
+    patch_est: u64,
+) !usize {
+    var window_cap: usize = explicit_max orelse
+        (if (has_teacher) DEFAULT_TEACHER_MAX_WINDOWS else std.math.maxInt(usize));
+    if (has_teacher and per_window_scratch > 0) {
+        const usable_free = scratch_free -| patch_est -| ds_model.MIN_DISK_SAFETY_BYTES;
+        const budget = @min(DEFAULT_TEACHER_MAX_SCRATCH_BYTES, usable_free);
+        const fit_windows: usize = @intCast(budget / per_window_scratch);
+        if (fit_windows <= eval_seqs) return error.InsufficientScratchSpace;
+        window_cap = @min(window_cap, fit_windows);
+    }
+    return window_cap;
+}
+
 /// Full-corpus QAD covers every non-held-out window: each optimizer step sees
 /// `layerwise.Config.batch` windows, so ceil(train_windows / batch) steps per
 /// epoch. This is the production override for `--steps`.
@@ -450,15 +495,20 @@ pub fn runQadDsv41(
         opts.eval_seqs,
     );
     defer corpus.deinit();
-    const token_count = std.math.mul(usize, corpus.split.window_count, opts.seq_len) catch
-        return error.InsufficientCalibrationTokens;
-
     var shell = try ds_model.ModelShell.init(allocator, io, opts.checkpoint_dir, .{});
     defer shell.deinit();
     const layer_count = shell.layerCount();
     if (layer_count == 0) return error.NoDecoderLayers;
 
+    var teacher_src_opt: ?ds_model.TeacherSource = null;
+    defer if (teacher_src_opt) |*ts| ts.deinit();
+    if (opts.teacher_dir) |tdir| {
+        teacher_src_opt = try ds_model.TeacherSource.init(allocator, io, tdir, &shell.cfg);
+    }
+
     const hidden = shell.hiddenSize();
+    const stream_prefix = layer_count > 1;
+    const res_dtype: ds_model.CalibDtype = if (opts.teacher_dir != null) .bf16 else .f32;
 
     const out_base = std.mem.trimEnd(u8, opts.out_dir, "/");
     const default_scratch_dir = if (opts.scratch_dir == null)
@@ -470,19 +520,69 @@ pub fn runQadDsv41(
     const scratch_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-calib.bf16" });
     defer allocator.free(scratch_file);
 
+    const patch_est = shell.estimateOutputPatchBytes();
+    const out_probe = if (std.fs.path.dirname(opts.out_dir)) |p| p else ".";
+    const out_free = try ds_model.freeSpaceAtNearestExisting(allocator, out_probe);
+    const out_need = std.math.add(u64, patch_est, ds_model.MIN_DISK_SAFETY_BYTES) catch
+        return error.DiskSpaceOverflow;
+    if (out_free < out_need) return error.InsufficientOutputSpace;
+
+    const scratch_free = try ds_model.freeSpaceAtNearestExisting(allocator, scratch_file);
+    const one_store = try ds_model.CalibStore.totalBytesFor(1, opts.seq_len, hidden, .bf16);
+    const one_target: u64 = if (opts.teacher_dir != null)
+        try ds_model.CalibStore.totalBytesFor(1, opts.seq_len, hidden, .f32)
+    else
+        0;
+    const one_res: u64 = if (stream_prefix)
+        try ds_model.CalibStore.totalBytesFor(1, opts.seq_len, shell.cfg.hc_mult * hidden, res_dtype)
+    else
+        0;
+    const one_pp: u64 = if (stream_prefix)
+        try ds_model.CalibStore.totalBytesFor(1, opts.seq_len, shell.cfg.hc_mult, .f32)
+    else
+        0;
+    const per_window_scratch = one_store +| one_target +| one_res +| one_pp;
+
+    const window_cap = try computeBoundedWindows(
+        opts.teacher_dir != null,
+        opts.max_windows,
+        opts.eval_seqs,
+        per_window_scratch,
+        scratch_free,
+        patch_est,
+    );
+    if (corpus.split.window_count > window_cap) {
+        const capped_tokens = std.math.mul(usize, window_cap, opts.seq_len) catch
+            return error.InsufficientCalibrationTokens;
+        const trimmed = try allocator.dupe(u32, corpus.tokens[0..capped_tokens]);
+        allocator.free(corpus.tokens);
+        corpus.tokens = trimmed;
+        corpus.split = try partitionWindows(capped_tokens, opts.seq_len, opts.eval_seqs);
+    }
+    const token_count = std.math.mul(usize, corpus.split.window_count, opts.seq_len) catch
+        return error.InsufficientCalibrationTokens;
+
     const store_total = try ds_model.CalibStore.totalBytesFor(
         corpus.split.window_count,
         opts.seq_len,
         hidden,
         .bf16,
     );
-    const stream_prefix = layer_count > 1;
+    const target_total: u64 = if (opts.teacher_dir != null)
+        try ds_model.CalibStore.totalBytesFor(
+            corpus.split.window_count,
+            opts.seq_len,
+            hidden,
+            .f32,
+        )
+    else
+        0;
     const prefix_res_total: u64 = if (stream_prefix)
         try ds_model.CalibStore.totalBytesFor(
             corpus.split.window_count,
             opts.seq_len,
             shell.cfg.hc_mult * hidden,
-            .f32,
+            res_dtype,
         )
     else
         0;
@@ -495,15 +595,8 @@ pub fn runQadDsv41(
         )
     else
         0;
-    const patch_est = shell.estimateOutputPatchBytes();
-    const out_probe = if (std.fs.path.dirname(opts.out_dir)) |p| p else ".";
-    const out_free = try ds_model.freeSpaceAtNearestExisting(allocator, out_probe);
-    const out_need = std.math.add(u64, patch_est, ds_model.MIN_DISK_SAFETY_BYTES) catch
-        return error.DiskSpaceOverflow;
-    if (out_free < out_need) return error.InsufficientOutputSpace;
 
-    const scratch_free = try ds_model.freeSpaceAtNearestExisting(allocator, scratch_file);
-    const scratch_stores = std.math.add(u64, store_total, std.math.add(u64, prefix_res_total, prefix_pp_total) catch
+    const scratch_stores = std.math.add(u64, store_total +| target_total, std.math.add(u64, prefix_res_total, prefix_pp_total) catch
         return error.DiskSpaceOverflow) catch return error.DiskSpaceOverflow;
     const scratch_with_patch = std.math.add(u64, scratch_stores, patch_est) catch
         return error.DiskSpaceOverflow;
@@ -517,7 +610,10 @@ pub fn runQadDsv41(
         if (scratch_dir_owned) std.Io.Dir.cwd().deleteDir(io, scratch_dir) catch {};
     }
     defer std.Io.Dir.cwd().deleteFile(io, scratch_file) catch {};
-    const res_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.f32" });
+    const target_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-target.f32" });
+    defer allocator.free(target_file);
+    defer if (opts.teacher_dir != null) std.Io.Dir.cwd().deleteFile(io, target_file) catch {};
+    const res_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.calib" });
     defer allocator.free(res_file);
     const pp_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.f32" });
     defer allocator.free(pp_file);
@@ -549,6 +645,20 @@ pub fn runQadDsv41(
     defer allocator.free(reports);
     var expected_exports: usize = 0;
 
+    var target_store_opt: ?ds_model.CalibStore = null;
+    defer if (target_store_opt) |*ts| ts.deinit();
+    if (opts.teacher_dir != null) {
+        target_store_opt = try ds_model.CalibStore.initFile(
+            allocator,
+            io,
+            target_file,
+            corpus.split.window_count,
+            opts.seq_len,
+            hidden,
+            .f32,
+        );
+    }
+
     var res_store_opt: ?ds_model.CalibStore = null;
     defer if (res_store_opt) |*rs| rs.deinit();
     var pp_store_opt: ?ds_model.CalibStore = null;
@@ -561,7 +671,7 @@ pub fn runQadDsv41(
             corpus.split.window_count,
             opts.seq_len,
             shell.cfg.hc_mult * hidden,
-            .f32,
+            res_dtype,
         );
         pp_store_opt = try ds_model.CalibStore.initFile(
             allocator,
@@ -604,6 +714,16 @@ pub fn runQadDsv41(
                 &store,
             );
         }
+        if (teacher_src_opt) |*tsrc| {
+            try tsrc.computeLayerTargets(
+                allocator,
+                &shell,
+                li,
+                &store,
+                &target_store_opt.?,
+                opts.seq_len,
+            );
+        }
         var loader = try ds_model.LayerLoader.load(&shell, li, &overlay);
         defer loader.deinit();
         expected_exports += loader.exportEntryCount();
@@ -612,6 +732,7 @@ pub fn runQadDsv41(
         var ql = try shell.qadLayerStreaming(allocator, &loader, &store, opts.seq_len, .{
             .layerwise = layer_lw_cfg,
             .targets = null,
+            .target_store = if (target_store_opt) |*ts| ts else null,
             .overlay = &overlay,
             .exporter = &exporter,
         });
@@ -843,4 +964,35 @@ test "full-corpus QAD covers every training window and epoch" {
     try std.testing.expectEqual(@as(usize, 2), try fullCorpusOptimizerSteps(5, 1));
     try std.testing.expectEqual(@as(usize, 4), try fullCorpusOptimizerSteps(5, 2));
     try std.testing.expectError(error.InvalidQadSteps, fullCorpusOptimizerSteps(5, 0));
+}
+
+test "qad-dsv41 parses --teacher and --max-windows options" {
+    const parsed = try parseArgs(&.{
+        "--teacher",
+        "/tmp/raw-teacher",
+        "--max-windows=160",
+        "ckpt",
+        "corpus.txt",
+        "out",
+    });
+    const opts = parsed.options.?;
+    try std.testing.expectEqualStrings("/tmp/raw-teacher", opts.teacher_dir.?);
+    try std.testing.expectEqual(@as(usize, 160), opts.max_windows.?);
+    try std.testing.expectEqual(@as(usize, 180), DEFAULT_TEACHER_MAX_WINDOWS);
+    try std.testing.expectError(error.InvalidTeacherDirectory, parseArgs(&.{ "--teacher=", "ckpt", "corpus", "out" }));
+    try std.testing.expectError(error.InvalidMaxWindows, parseArgs(&.{ "--eval-seqs", "4", "--max-windows", "4", "ckpt", "corpus", "out" }));
+
+    // Teacher scratch bounds: 180 windows @ ~140 MiB/window on M5U ~36 GiB free,
+    // tight disk clamps safely below 32 GiB / free space, and impossible disk errors.
+    const dsv41_per_win: u64 = 140 * 1024 * 1024 + 32 * 1024;
+    const gi36: u64 = 36 * 1024 * 1024 * 1024;
+    const gi16: u64 = 16 * 1024 * 1024 * 1024;
+    const mi100: u64 = 100 * 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 180), try computeBoundedWindows(true, null, 8, dsv41_per_win, gi36, mi100));
+    const tight_cap = try computeBoundedWindows(true, 180, 8, dsv41_per_win, gi16, mi100);
+    try std.testing.expect(tight_cap > 8 and tight_cap < 120);
+    try std.testing.expectError(
+        error.InsufficientScratchSpace,
+        computeBoundedWindows(true, null, 8, dsv41_per_win, 2 * 1024 * 1024 * 1024, mi100),
+    );
 }

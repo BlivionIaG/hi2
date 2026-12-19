@@ -34,6 +34,7 @@ SHARD_BYTES="8589934592" # 8 GiB tensor payload budget per output shard
 BPW_MAP=""
 WORKERS=4
 MAX_CONCURRENT=0
+PLAIN8_AMAX_SCALE=0
 TARGET_BPW="${TARGET_BPW:-2.75}"
 METAL_WORKERS="${METAL_WORKERS:-4}"
 MODE="symlink"
@@ -207,6 +208,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --max-concurrent=*)
       MAX_CONCURRENT="${1#*=}"
+      shift
+      ;;
+    --plain8-amax-scale)
+      PLAIN8_AMAX_SCALE=1
       shift
       ;;
     -h|--help)
@@ -551,11 +556,16 @@ while [ "$i" -lt "$WORKERS" ]; do
   fi
   (
     cd "$REPO_ROOT/zig/tools/quantizer"
+    plain8_flag=()
+    if [ "$PLAIN8_AMAX_SCALE" -eq 1 ]; then
+      plain8_flag=(--plain8-amax-scale)
+    fi
     HI2_METAL="$group_metal" "$QUANTIZER" quantize-model \
       "$group_dir" "$group_dir/config.json" \
       "$out_dir" "$out_dir/config.json" \
       --format v6.2 --target-bpw "$TARGET_BPW" --qad 0 --allow-nonproduction --blk-k 0 \
-      --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\\.' \
+      --eight-bit-roles --shard-bytes "$SHARD_BYTES" --exclude-tensors '^mtp\.' \
+      "${plain8_flag[@]+"${plain8_flag[@]}"}" \
       ${BPW_MAP:+--bpw-map "$BPW_MAP"}
   ) >"$log" 2>&1 &
   PIDS[$i]=$!

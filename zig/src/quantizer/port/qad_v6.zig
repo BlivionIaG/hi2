@@ -3059,6 +3059,567 @@ pub const BatchedExpertsV6 = struct {
         };
     }
 
+    const ExpertSegment = struct {
+        start: usize,
+        end: usize,
+        expert: usize,
+    };
+
+    fn collectExpertSegments(
+        allocator: std.mem.Allocator,
+        experts: []const u32,
+        total: usize,
+    ) !struct { segs: []ExpertSegment, max_n: usize } {
+        var segs = std.ArrayList(ExpertSegment).empty;
+        errdefer segs.deinit(allocator);
+        var max_n: usize = 0;
+        var p: usize = 0;
+        while (p < total) {
+            const e: usize = experts[p];
+            var end = p + 1;
+            while (end < total and experts[end] == e) : (end += 1) {}
+            const n = end - p;
+            if (n > max_n) max_n = n;
+            try segs.append(allocator, .{ .start = p, .end = end, .expert = e });
+            p = end;
+        }
+        return .{ .segs = try segs.toOwnedSlice(allocator), .max_n = max_n };
+    }
+
+    /// C[m, n] = A[m, k] @ B[n, k]^T using 2x4 @Vector(8, f32) register tiling
+    /// for larger matrices and exact left-to-right f32 order for tiny test shapes.
+    fn simdMatmulTransposeB(a: []const f32, b: []const f32, c: []f32, m: usize, n: usize, k: usize) void {
+        if ((m *| n *| k) < 131072) {
+            for (0..m) |r| {
+                const ar = a[r * k ..][0..k];
+                const cr = c[r * n ..][0..n];
+                for (0..n) |o| {
+                    const bo = b[o * k ..][0..k];
+                    var acc: f32 = 0.0;
+                    for (0..k) |l| acc += ar[l] * bo[l];
+                    cr[o] = acc;
+                }
+            }
+            return;
+        }
+        const Vec = @Vector(8, f32);
+        var r: usize = 0;
+        while (r + 2 <= m) : (r += 2) {
+            const a0 = a[r * k ..][0..k];
+            const a1 = a[(r + 1) * k ..][0..k];
+            const c0 = c[r * n ..][0..n];
+            const c1 = c[(r + 1) * n ..][0..n];
+            var o: usize = 0;
+            while (o + 4 <= n) : (o += 4) {
+                const b0 = b[o * k ..][0..k];
+                const b1 = b[(o + 1) * k ..][0..k];
+                const b2 = b[(o + 2) * k ..][0..k];
+                const b3 = b[(o + 3) * k ..][0..k];
+                var v00: Vec = @splat(0.0);
+                var v01: Vec = @splat(0.0);
+                var v02: Vec = @splat(0.0);
+                var v03: Vec = @splat(0.0);
+                var v10: Vec = @splat(0.0);
+                var v11: Vec = @splat(0.0);
+                var v12: Vec = @splat(0.0);
+                var v13: Vec = @splat(0.0);
+                var l: usize = 0;
+                while (l + 8 <= k) : (l += 8) {
+                    const av0: Vec = a0[l..][0..8].*;
+                    const av1: Vec = a1[l..][0..8].*;
+                    const bv0: Vec = b0[l..][0..8].*;
+                    const bv1: Vec = b1[l..][0..8].*;
+                    const bv2: Vec = b2[l..][0..8].*;
+                    const bv3: Vec = b3[l..][0..8].*;
+                    v00 = @mulAdd(Vec, av0, bv0, v00);
+                    v01 = @mulAdd(Vec, av0, bv1, v01);
+                    v02 = @mulAdd(Vec, av0, bv2, v02);
+                    v03 = @mulAdd(Vec, av0, bv3, v03);
+                    v10 = @mulAdd(Vec, av1, bv0, v10);
+                    v11 = @mulAdd(Vec, av1, bv1, v11);
+                    v12 = @mulAdd(Vec, av1, bv2, v12);
+                    v13 = @mulAdd(Vec, av1, bv3, v13);
+                }
+                var s00: f32 = @reduce(.Add, v00);
+                var s01: f32 = @reduce(.Add, v01);
+                var s02: f32 = @reduce(.Add, v02);
+                var s03: f32 = @reduce(.Add, v03);
+                var s10: f32 = @reduce(.Add, v10);
+                var s11: f32 = @reduce(.Add, v11);
+                var s12: f32 = @reduce(.Add, v12);
+                var s13: f32 = @reduce(.Add, v13);
+                while (l < k) : (l += 1) {
+                    s00 += a0[l] * b0[l];
+                    s01 += a0[l] * b1[l];
+                    s02 += a0[l] * b2[l];
+                    s03 += a0[l] * b3[l];
+                    s10 += a1[l] * b0[l];
+                    s11 += a1[l] * b1[l];
+                    s12 += a1[l] * b2[l];
+                    s13 += a1[l] * b3[l];
+                }
+                c0[o] = s00;
+                c0[o + 1] = s01;
+                c0[o + 2] = s02;
+                c0[o + 3] = s03;
+                c1[o] = s10;
+                c1[o + 1] = s11;
+                c1[o + 2] = s12;
+                c1[o + 3] = s13;
+            }
+            while (o < n) : (o += 1) {
+                const bo = b[o * k ..][0..k];
+                var v0: Vec = @splat(0.0);
+                var v1: Vec = @splat(0.0);
+                var l: usize = 0;
+                while (l + 8 <= k) : (l += 8) {
+                    const bv: Vec = bo[l..][0..8].*;
+                    v0 = @mulAdd(Vec, a0[l..][0..8].*, bv, v0);
+                    v1 = @mulAdd(Vec, a1[l..][0..8].*, bv, v1);
+                }
+                var s0: f32 = @reduce(.Add, v0);
+                var s1: f32 = @reduce(.Add, v1);
+                while (l < k) : (l += 1) {
+                    s0 += a0[l] * bo[l];
+                    s1 += a1[l] * bo[l];
+                }
+                c0[o] = s0;
+                c1[o] = s1;
+            }
+        }
+        while (r < m) : (r += 1) {
+            const ar = a[r * k ..][0..k];
+            const cr = c[r * n ..][0..n];
+            var o: usize = 0;
+            while (o + 4 <= n) : (o += 4) {
+                const b0 = b[o * k ..][0..k];
+                const b1 = b[(o + 1) * k ..][0..k];
+                const b2 = b[(o + 2) * k ..][0..k];
+                const b3 = b[(o + 3) * k ..][0..k];
+                var v0: Vec = @splat(0.0);
+                var v1: Vec = @splat(0.0);
+                var v2: Vec = @splat(0.0);
+                var v3: Vec = @splat(0.0);
+                var l: usize = 0;
+                while (l + 8 <= k) : (l += 8) {
+                    const av: Vec = ar[l..][0..8].*;
+                    v0 = @mulAdd(Vec, av, b0[l..][0..8].*, v0);
+                    v1 = @mulAdd(Vec, av, b1[l..][0..8].*, v1);
+                    v2 = @mulAdd(Vec, av, b2[l..][0..8].*, v2);
+                    v3 = @mulAdd(Vec, av, b3[l..][0..8].*, v3);
+                }
+                var s0: f32 = @reduce(.Add, v0);
+                var s1: f32 = @reduce(.Add, v1);
+                var s2: f32 = @reduce(.Add, v2);
+                var s3: f32 = @reduce(.Add, v3);
+                while (l < k) : (l += 1) {
+                    s0 += ar[l] * b0[l];
+                    s1 += ar[l] * b1[l];
+                    s2 += ar[l] * b2[l];
+                    s3 += ar[l] * b3[l];
+                }
+                cr[o] = s0;
+                cr[o + 1] = s1;
+                cr[o + 2] = s2;
+                cr[o + 3] = s3;
+            }
+            while (o < n) : (o += 1) {
+                const bo = b[o * k ..][0..k];
+                var v: Vec = @splat(0.0);
+                var l: usize = 0;
+                while (l + 8 <= k) : (l += 8) {
+                    v = @mulAdd(Vec, ar[l..][0..8].*, bo[l..][0..8].*, v);
+                }
+                var s: f32 = @reduce(.Add, v);
+                while (l < k) : (l += 1) s += ar[l] * bo[l];
+                cr[o] = s;
+            }
+        }
+    }
+
+    /// C[m, col_dim] = A[m, row_dim] @ W[row_dim, col_dim] via sequential W-row SIMD FMA.
+    fn simdMatmulTransLeft(a: []const f32, w: []const f32, c: []f32, m: usize, row_dim: usize, col_dim: usize) void {
+        const Vec = @Vector(8, f32);
+        @memset(c[0 .. m * col_dim], 0.0);
+        var j: usize = 0;
+        while (j + 2 <= m) : (j += 2) {
+            const a0 = a[j * row_dim ..][0..row_dim];
+            const a1 = a[(j + 1) * row_dim ..][0..row_dim];
+            const c0 = c[j * col_dim ..][0..col_dim];
+            const c1 = c[(j + 1) * col_dim ..][0..col_dim];
+            for (0..row_dim) |r| {
+                const s0: Vec = @splat(a0[r]);
+                const s1: Vec = @splat(a1[r]);
+                const wr = w[r * col_dim ..][0..col_dim];
+                var l: usize = 0;
+                while (l + 8 <= col_dim) : (l += 8) {
+                    const wv: Vec = wr[l..][0..8].*;
+                    c0[l..][0..8].* = @mulAdd(Vec, s0, wv, c0[l..][0..8].*);
+                    c1[l..][0..8].* = @mulAdd(Vec, s1, wv, c1[l..][0..8].*);
+                }
+                while (l < col_dim) : (l += 1) {
+                    c0[l] += a0[r] * wr[l];
+                    c1[l] += a1[r] * wr[l];
+                }
+            }
+        }
+        while (j < m) : (j += 1) {
+            const aj = a[j * row_dim ..][0..row_dim];
+            const cj = c[j * col_dim ..][0..col_dim];
+            for (0..row_dim) |r| {
+                const s: Vec = @splat(aj[r]);
+                const wr = w[r * col_dim ..][0..col_dim];
+                var l: usize = 0;
+                while (l + 8 <= col_dim) : (l += 8) {
+                    cj[l..][0..8].* = @mulAdd(Vec, s, wr[l..][0..8].*, cj[l..][0..8].*);
+                }
+                while (l < col_dim) : (l += 1) cj[l] += aj[r] * wr[l];
+            }
+        }
+    }
+
+    const BatchedFwdWorker = struct {
+        self: *const BatchedExpertsV6,
+        segs: []const ExpertSegment,
+        max_n: usize,
+        routing: *const Routing,
+        x_q: []const f32,
+        dx_opt: ?[]const f32,
+        topk_weights: []const f32,
+        k: usize,
+        want_grad: bool,
+        cache_g_h: ?[]f32,
+        cache_gu_raw: ?[]f32,
+        cache_gu_out: ?[]f32,
+        cache_y_pre: ?[]f32,
+        cache_y_out: ?[]f32,
+        slot_out: []f32,
+        next_seg: *std.atomic.Value(usize),
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            const self = ctx.self;
+            const H = self.h_dim;
+            const I = self.inter_dim;
+            const alloc = std.heap.c_allocator;
+
+            const x_e = alloc.alloc(f32, ctx.max_n * H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(x_e);
+            const gu_raw_e = alloc.alloc(f32, ctx.max_n * 2 * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(gu_raw_e);
+            const gu_out_e = alloc.alloc(f32, ctx.max_n * 2 * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(gu_out_e);
+            const h_e = alloc.alloc(f32, ctx.max_n * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(h_e);
+            const h_q_e = alloc.alloc(f32, ctx.max_n * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(h_q_e);
+            const dh_e = alloc.alloc(f32, ctx.max_n) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(dh_e);
+            const h_g_e = alloc.alloc(f32, if (ctx.want_grad) ctx.max_n * I else 0) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(h_g_e);
+            const y_raw_e = alloc.alloc(f32, ctx.max_n * H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(y_raw_e);
+            const y_out_e = alloc.alloc(f32, ctx.max_n * H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(y_out_e);
+            const eff_gu_buf = alloc.alloc(f32, 2 * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(eff_gu_buf);
+            const eff_dn_buf = alloc.alloc(f32, H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(eff_dn_buf);
+
+            while (true) {
+                const si = ctx.next_seg.fetchAdd(1, .monotonic);
+                if (si >= ctx.segs.len) break;
+                const seg = ctx.segs[si];
+                const n = seg.end - seg.start;
+                const e = seg.expert;
+
+                for (0..n) |j| {
+                    const t: usize = ctx.routing.src_tok[seg.start + j];
+                    @memcpy(x_e[j * H ..][0..H], ctx.x_q[t * H ..][0..H]);
+                }
+
+                const gu_base = e * 2 * I * H;
+                simdMatmulTransposeB(x_e[0 .. n * H], self.w_gu[gu_base..][0 .. 2 * I * H], gu_raw_e[0 .. n * 2 * I], n, 2 * I, H);
+
+                for (0..2 * I) |r| {
+                    const masked = self.plain8_mask_gu[e * 2 * I + r];
+                    const sm = if (masked) 1.0 else self.scale_mult_gu[e * 2 * I + r];
+                    eff_gu_buf[r] = self.rs_gu[e * 2 * I + r] * sm;
+                }
+                for (0..n) |j| {
+                    const gr = gu_raw_e[j * 2 * I ..][0 .. 2 * I];
+                    const go = gu_out_e[j * 2 * I ..][0 .. 2 * I];
+                    if (!ctx.want_grad) {
+                        const t: usize = ctx.routing.src_tok[seg.start + j];
+                        const dxt = ctx.dx_opt.?[t];
+                        for (0..2 * I) |r| {
+                            gr[r] *= dxt;
+                            go[r] = gr[r] * eff_gu_buf[r];
+                        }
+                    } else {
+                        for (0..2 * I) |r| go[r] = gr[r] * eff_gu_buf[r];
+                    }
+                    for (0..I) |l| h_e[j * I + l] = self.actForwardOne(go[l], go[I + l]);
+                }
+                if (ctx.want_grad) {
+                    @memcpy(ctx.cache_gu_raw.?[seg.start * 2 * I ..][0 .. n * 2 * I], gu_raw_e[0 .. n * 2 * I]);
+                    @memcpy(ctx.cache_gu_out.?[seg.start * 2 * I ..][0 .. n * 2 * I], gu_out_e[0 .. n * 2 * I]);
+                }
+
+                rotActivationInPlace(h_e[0 .. n * I], n, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in) catch |err| {
+                    ctx.err = err;
+                    return;
+                };
+                if (ctx.want_grad) {
+                    rfsActPertokForward(h_e[0 .. n * I], n, I, self.dn_rfs_a, h_q_e[0 .. n * I], h_g_e[0 .. n * I]) catch |err| {
+                        ctx.err = err;
+                        return;
+                    };
+                    @memcpy(ctx.cache_g_h.?[seg.start * I ..][0 .. n * I], h_g_e[0 .. n * I]);
+                } else {
+                    quantizeActivationPertokNoGrad(h_e[0 .. n * I], n, I, h_q_e[0 .. n * I], dh_e[0..n]) catch |err| {
+                        ctx.err = err;
+                        return;
+                    };
+                }
+
+                const dn_base = e * H * I;
+                simdMatmulTransposeB(h_q_e[0 .. n * I], self.w_dn[dn_base..][0 .. H * I], y_raw_e[0 .. n * H], n, H, I);
+                if (!ctx.want_grad) {
+                    for (0..n) |j| {
+                        const dh = dh_e[j];
+                        for (y_raw_e[j * H ..][0..H]) |*v| v.* *= dh;
+                    }
+                }
+                for (0..H) |r| {
+                    const masked = self.plain8_mask_dn[e * H + r];
+                    const sm = if (masked) 1.0 else self.scale_mult_dn[e * H + r];
+                    eff_dn_buf[r] = self.rs_dn[e * H + r] * sm;
+                }
+                if (self.dn_outer_svh) {
+                    if (self.dn_rot_out > 1) {
+                        unrotOutputInPlace(y_raw_e[0 .. n * H], n, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out) catch |err| {
+                            ctx.err = err;
+                            return;
+                        };
+                    }
+                    if (ctx.want_grad) {
+                        @memcpy(ctx.cache_y_pre.?[seg.start * H ..][0 .. n * H], y_raw_e[0 .. n * H]);
+                    }
+                    for (0..n) |j| {
+                        for (0..H) |r| y_out_e[j * H + r] = y_raw_e[j * H + r] * eff_dn_buf[r];
+                    }
+                } else {
+                    if (ctx.want_grad) {
+                        @memcpy(ctx.cache_y_pre.?[seg.start * H ..][0 .. n * H], y_raw_e[0 .. n * H]);
+                    }
+                    for (0..n) |j| {
+                        for (0..H) |r| y_out_e[j * H + r] = y_raw_e[j * H + r] * eff_dn_buf[r];
+                    }
+                    if (self.dn_rot_out > 1) {
+                        unrotOutputInPlace(y_out_e[0 .. n * H], n, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out) catch |err| {
+                            ctx.err = err;
+                            return;
+                        };
+                    }
+                }
+                if (ctx.want_grad) {
+                    @memcpy(ctx.cache_y_out.?[seg.start * H ..][0 .. n * H], y_out_e[0 .. n * H]);
+                }
+                for (0..n) |j| {
+                    const p = seg.start + j;
+                    const t: usize = ctx.routing.src_tok[p];
+                    const slot: usize = ctx.routing.src_pos[p];
+                    const w = ctx.topk_weights[t * ctx.k + slot];
+                    const dst = ctx.slot_out[p * H ..][0..H];
+                    const src = y_out_e[j * H ..][0..H];
+                    const wv: @Vector(8, f32) = @splat(w);
+                    var r: usize = 0;
+                    while (r + 8 <= H) : (r += 8) {
+                        dst[r..][0..8].* = @as(@Vector(8, f32), src[r..][0..8].*) * wv;
+                    }
+                    while (r < H) : (r += 1) dst[r] = src[r] * w;
+                }
+            }
+        }
+    };
+
+    const BatchedBwdWorker = struct {
+        self: *const BatchedExpertsV6,
+        segs: []const ExpertSegment,
+        max_n: usize,
+        cache: *const BatchedForwardCache,
+        grad_out: []const f32,
+        grads: *BatchedExpertsGrads,
+        slot_gh: []f32,
+        next_seg: *std.atomic.Value(usize),
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            const self = ctx.self;
+            const cache = ctx.cache;
+            const k = cache.k;
+            const H = self.h_dim;
+            const I = self.inter_dim;
+            const alloc = std.heap.c_allocator;
+
+            const buf_h_e = alloc.alloc(f32, ctx.max_n * H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(buf_h_e);
+            const grad_h_e = alloc.alloc(f32, ctx.max_n * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(grad_h_e);
+            const grad_gu_e = alloc.alloc(f32, ctx.max_n * 2 * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(grad_gu_e);
+            const eff_dn_buf = alloc.alloc(f32, H) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(eff_dn_buf);
+            const eff_gu_buf = alloc.alloc(f32, 2 * I) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer alloc.free(eff_gu_buf);
+
+            while (true) {
+                const si = ctx.next_seg.fetchAdd(1, .monotonic);
+                if (si >= ctx.segs.len) break;
+                const seg = ctx.segs[si];
+                const n = seg.end - seg.start;
+                const e = seg.expert;
+
+                for (0..H) |r| {
+                    const masked = self.plain8_mask_dn[e * H + r];
+                    const sm = if (masked) 1.0 else self.scale_mult_dn[e * H + r];
+                    eff_dn_buf[r] = self.rs_dn[e * H + r] * sm;
+                }
+                for (0..2 * I) |r| {
+                    const masked = self.plain8_mask_gu[e * 2 * I + r];
+                    const sm = if (masked) 1.0 else self.scale_mult_gu[e * 2 * I + r];
+                    eff_gu_buf[r] = self.rs_gu[e * 2 * I + r] * sm;
+                }
+
+                for (0..n) |j| {
+                    const p = seg.start + j;
+                    const t: usize = cache.src_tok[p];
+                    const slot: usize = cache.src_pos[p];
+                    const w = cache.topk_w[t * k + slot];
+                    if (ctx.grads.grad_topk_w) |gtw| {
+                        var acc: f32 = 0.0;
+                        for (0..H) |r| acc += ctx.grad_out[t * H + r] * cache.y_out[p * H + r];
+                        gtw[t * k + slot] += acc;
+                    }
+                    const bh = buf_h_e[j * H ..][0..H];
+                    if (self.dn_outer_svh) {
+                        for (0..H) |r| {
+                            const g = ctx.grad_out[t * H + r] * w;
+                            bh[r] = g * eff_dn_buf[r];
+                            if (!self.plain8_mask_dn[e * H + r]) {
+                                ctx.grads.scale_mult_dn[e * H + r] += g * cache.y_pre[p * H + r] * self.rs_dn[e * H + r];
+                            }
+                        }
+                    } else {
+                        for (0..H) |r| bh[r] = ctx.grad_out[t * H + r] * w;
+                    }
+                }
+                if (self.dn_rot_out > 1) {
+                    unrotOutputBackwardInPlace(buf_h_e[0 .. n * H], n, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out) catch |err| {
+                        ctx.err = err;
+                        return;
+                    };
+                }
+                if (!self.dn_outer_svh) {
+                    for (0..n) |j| {
+                        const p = seg.start + j;
+                        const bh = buf_h_e[j * H ..][0..H];
+                        for (0..H) |r| {
+                            const gm = bh[r];
+                            if (!self.plain8_mask_dn[e * H + r]) {
+                                ctx.grads.scale_mult_dn[e * H + r] += gm * cache.y_pre[p * H + r] * self.rs_dn[e * H + r];
+                            }
+                            bh[r] = gm * eff_dn_buf[r];
+                        }
+                    }
+                }
+
+                const dn_base = e * H * I;
+                simdMatmulTransLeft(buf_h_e[0 .. n * H], self.w_dn[dn_base..][0 .. H * I], grad_h_e[0 .. n * I], n, H, I);
+                for (0..n * I) |idx| grad_h_e[idx] *= cache.g_h[seg.start * I + idx];
+                rotActivationBackwardInPlace(grad_h_e[0 .. n * I], n, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in) catch |err| {
+                    ctx.err = err;
+                    return;
+                };
+
+                for (0..n) |j| {
+                    const p = seg.start + j;
+                    const g_gu = grad_gu_e[j * 2 * I ..][0 .. 2 * I];
+                    for (0..I) |l| {
+                        const gate = cache.gu_out[p * 2 * I + l];
+                        const up = cache.gu_out[p * 2 * I + I + l];
+                        var dg: f32 = 0.0;
+                        var du: f32 = 0.0;
+                        self.actBackwardOne(gate, up, grad_h_e[j * I + l], &dg, &du);
+                        g_gu[l] = dg;
+                        g_gu[I + l] = du;
+                    }
+                    for (0..2 * I) |r| {
+                        const g_go = g_gu[r];
+                        if (!self.plain8_mask_gu[e * 2 * I + r]) {
+                            ctx.grads.scale_mult_gu[e * 2 * I + r] += g_go * cache.gu_raw[p * 2 * I + r] * self.rs_gu[e * 2 * I + r];
+                        }
+                        g_gu[r] = g_go * eff_gu_buf[r];
+                    }
+                }
+
+                if (ctx.grads.grad_hidden != null) {
+                    const gu_base = e * 2 * I * H;
+                    simdMatmulTransLeft(grad_gu_e[0 .. n * 2 * I], self.w_gu[gu_base..][0 .. 2 * I * H], ctx.slot_gh[seg.start * H ..][0 .. n * H], n, 2 * I, H);
+                }
+            }
+        }
+    };
+
     fn forwardImpl(
         self: *const BatchedExpertsV6,
         allocator: std.mem.Allocator,
@@ -3169,96 +3730,61 @@ pub const BatchedExpertsV6 = struct {
             errdefer allocator.free(cache_topk.?);
         }
 
-        const gu_raw_buf = try allocator.alloc(f32, 2 * I);
-        defer allocator.free(gu_raw_buf);
-        const gu_out_buf = try allocator.alloc(f32, 2 * I);
-        defer allocator.free(gu_out_buf);
-        const h_buf = try allocator.alloc(f32, I);
-        defer allocator.free(h_buf);
-        const h_rot_buf = try allocator.alloc(f32, I);
-        defer allocator.free(h_rot_buf);
-        const h_q_buf = try allocator.alloc(f32, I);
-        defer allocator.free(h_q_buf);
-        const h_g_buf = try allocator.alloc(f32, I);
-        defer allocator.free(h_g_buf);
-        const y_raw_buf = try allocator.alloc(f32, H);
-        defer allocator.free(y_raw_buf);
-        const y_pre_buf = try allocator.alloc(f32, H);
-        defer allocator.free(y_pre_buf);
-        const y_out_buf = try allocator.alloc(f32, H);
-        defer allocator.free(y_out_buf);
-        const eff_dn_buf = try allocator.alloc(f32, H);
-        defer allocator.free(eff_dn_buf);
+        const seg_info = try collectExpertSegments(allocator, routing.expert, total);
+        defer allocator.free(seg_info.segs);
+        const slot_out = try allocator.alloc(f32, total * H);
+        defer allocator.free(slot_out);
+
+        var next_seg = std.atomic.Value(usize).init(0);
+        const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+        const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
+            @min(cpus, seg_info.segs.len)
+        else
+            1;
+        var w_ctxs: [32]BatchedFwdWorker = undefined;
+        var threads: [31]std.Thread = undefined;
+        for (0..want_workers) |wi| {
+            w_ctxs[wi] = .{
+                .self = self,
+                .segs = seg_info.segs,
+                .max_n = seg_info.max_n,
+                .routing = &routing,
+                .x_q = x_q,
+                .dx_opt = dx_opt,
+                .topk_weights = topk_weights,
+                .k = k,
+                .want_grad = want_grad,
+                .cache_g_h = cache_g_h,
+                .cache_gu_raw = cache_gu_raw,
+                .cache_gu_out = cache_gu_out,
+                .cache_y_pre = cache_y_pre,
+                .cache_y_out = cache_y_out,
+                .slot_out = slot_out,
+                .next_seg = &next_seg,
+            };
+        }
+        var spawned: usize = 0;
+        for (1..want_workers) |wi| {
+            threads[spawned] = std.Thread.spawn(.{}, BatchedFwdWorker.run, .{&w_ctxs[wi]}) catch break;
+            spawned += 1;
+        }
+        BatchedFwdWorker.run(&w_ctxs[0]);
+        for (threads[0..spawned]) |th| th.join();
+        for (0..want_workers) |wi| {
+            if (w_ctxs[wi].err) |e| return e;
+        }
 
         for (0..total) |p| {
-            const e: usize = routing.expert[p];
             const t: usize = routing.src_tok[p];
-            const slot: usize = routing.src_pos[p];
-            const xq = x_q[t * H ..][0..H];
-            const gu_base = e * 2 * I * H;
-            for (0..2 * I) |r| {
-                const wr = self.w_gu[gu_base + r * H ..][0..H];
-                var acc: f32 = 0.0;
-                for (0..H) |l| acc += xq[l] * wr[l];
-                gu_raw_buf[r] = acc;
-                if (!want_grad) gu_raw_buf[r] *= dx_opt.?[t];
+            const dst = out[t * H ..][0..H];
+            const src = slot_out[p * H ..][0..H];
+            var r: usize = 0;
+            while (r + 8 <= H) : (r += 8) {
+                const dv: @Vector(8, f32) = dst[r..][0..8].*;
+                const sv: @Vector(8, f32) = src[r..][0..8].*;
+                dst[r..][0..8].* = dv + sv;
             }
-            for (0..2 * I) |r| {
-                const masked = self.plain8_mask_gu[e * 2 * I + r];
-                const sm = if (masked) 1.0 else self.scale_mult_gu[e * 2 * I + r];
-                gu_out_buf[r] = gu_raw_buf[r] * (self.rs_gu[e * 2 * I + r] * sm);
-            }
-            if (want_grad) {
-                @memcpy(cache_gu_raw.?[p * 2 * I ..][0 .. 2 * I], gu_raw_buf);
-                @memcpy(cache_gu_out.?[p * 2 * I ..][0 .. 2 * I], gu_out_buf);
-            }
-            for (0..I) |l| {
-                h_buf[l] = self.actForwardOne(gu_out_buf[l], gu_out_buf[I + l]);
-            }
-            @memcpy(h_rot_buf, h_buf);
-            try rotActivationInPlace(h_rot_buf, 1, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in);
-            var dh: f32 = 1.0;
-            if (want_grad) {
-                try rfsActPertokForward(h_rot_buf, 1, I, self.dn_rfs_a, h_q_buf, h_g_buf);
-                @memcpy(cache_g_h.?[p * I ..][0..I], h_g_buf);
-            } else {
-                var dh_arr: [1]f32 = undefined;
-                try quantizeActivationPertokNoGrad(h_rot_buf, 1, I, h_q_buf, &dh_arr);
-                dh = dh_arr[0];
-            }
-            const dn_base = e * H * I;
-            for (0..H) |r| {
-                const wr = self.w_dn[dn_base + r * I ..][0..I];
-                var acc: f32 = 0.0;
-                for (0..I) |l| acc += h_q_buf[l] * wr[l];
-                y_raw_buf[r] = acc;
-                if (!want_grad) y_raw_buf[r] *= dh;
-            }
-            for (0..H) |r| {
-                const masked = self.plain8_mask_dn[e * H + r];
-                const sm = if (masked) 1.0 else self.scale_mult_dn[e * H + r];
-                eff_dn_buf[r] = self.rs_dn[e * H + r] * sm;
-            }
-            @memcpy(y_pre_buf, y_raw_buf);
-            if (self.dn_outer_svh) {
-                if (self.dn_rot_out > 1) {
-                    try unrotOutputInPlace(y_pre_buf, 1, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
-                }
-                for (0..H) |r| y_out_buf[r] = y_pre_buf[r] * eff_dn_buf[r];
-            } else {
-                for (0..H) |r| y_out_buf[r] = y_pre_buf[r] * eff_dn_buf[r];
-                if (self.dn_rot_out > 1) {
-                    try unrotOutputInPlace(y_out_buf, 1, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
-                }
-            }
-            if (want_grad) {
-                @memcpy(cache_y_pre.?[p * H ..][0..H], y_pre_buf);
-                @memcpy(cache_y_out.?[p * H ..][0..H], y_out_buf);
-            }
-            const w = topk_weights[t * k + slot];
-            for (0..H) |r| {
-                out[t * H + r] += y_out_buf[r] * w;
-            }
+            while (r < H) : (r += 1) dst[r] += src[r];
         }
 
         if (!want_grad) {
@@ -3566,99 +4092,55 @@ pub const BatchedExpertsV6 = struct {
         if (total == 0) return;
 
         const allocator = cache.allocator;
-        const buf_h = try allocator.alloc(f32, H);
-        defer allocator.free(buf_h);
-        const grad_h = try allocator.alloc(f32, I);
-        defer allocator.free(grad_h);
-        const grad_gu = try allocator.alloc(f32, 2 * I);
-        defer allocator.free(grad_gu);
+        const seg_info = try collectExpertSegments(allocator, cache.expert, total);
+        defer allocator.free(seg_info.segs);
+        const slot_gh = try allocator.alloc(f32, if (grads.grad_hidden != null) total * H else 0);
+        defer allocator.free(slot_gh);
 
-        for (0..total) |p| {
-            const e: usize = cache.expert[p];
-            const t: usize = cache.src_tok[p];
-            const slot: usize = cache.src_pos[p];
-            const w = cache.topk_w[t * k + slot];
-
-            if (grads.grad_topk_w) |gtw| {
-                var acc: f32 = 0.0;
-                for (0..H) |r| acc += grad_out[t * H + r] * cache.y_out[p * H + r];
-                gtw[t * k + slot] += acc;
-            }
-
-            if (self.dn_outer_svh) {
-                for (0..H) |r| {
-                    const g = grad_out[t * H + r] * w;
-                    const masked = self.plain8_mask_dn[e * H + r];
-                    const sm = if (masked) 1.0 else self.scale_mult_dn[e * H + r];
-                    const eff = self.rs_dn[e * H + r] * sm;
-                    buf_h[r] = g * eff;
-                    if (!masked) {
-                        const grad_eff = g * cache.y_pre[p * H + r];
-                        grads.scale_mult_dn[e * H + r] += grad_eff * self.rs_dn[e * H + r];
-                    }
-                }
-                if (self.dn_rot_out > 1) {
-                    try unrotOutputBackwardInPlace(buf_h, 1, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
-                }
-            } else {
-                for (0..H) |r| buf_h[r] = grad_out[t * H + r] * w;
-                if (self.dn_rot_out > 1) {
-                    try unrotOutputBackwardInPlace(buf_h, 1, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
-                }
-                for (0..H) |r| {
-                    const gm = buf_h[r];
-                    const masked = self.plain8_mask_dn[e * H + r];
-                    const sm = if (masked) 1.0 else self.scale_mult_dn[e * H + r];
-                    const eff = self.rs_dn[e * H + r] * sm;
-                    if (!masked) {
-                        const grad_eff = gm * cache.y_pre[p * H + r];
-                        grads.scale_mult_dn[e * H + r] += grad_eff * self.rs_dn[e * H + r];
-                    }
-                    buf_h[r] = gm * eff;
-                }
-            }
-
-            const dn_base = e * H * I;
-            for (0..I) |l| {
-                var acc: f32 = 0.0;
-                for (0..H) |r| acc += buf_h[r] * self.w_dn[dn_base + r * I + l];
-                grad_h[l] = acc * cache.g_h[p * I + l];
-            }
-            try rotActivationBackwardInPlace(grad_h, 1, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in);
-
-            for (0..I) |l| {
-                const gate = cache.gu_out[p * 2 * I + l];
-                const up = cache.gu_out[p * 2 * I + I + l];
-                var dg: f32 = 0.0;
-                var du: f32 = 0.0;
-                self.actBackwardOne(gate, up, grad_h[l], &dg, &du);
-                grad_gu[l] = dg;
-                grad_gu[I + l] = du;
-            }
-
-            for (0..2 * I) |r| {
-                const g_go = grad_gu[r];
-                const gu_raw_v = cache.gu_raw[p * 2 * I + r];
-                const masked = self.plain8_mask_gu[e * 2 * I + r];
-                const sm = if (masked) 1.0 else self.scale_mult_gu[e * 2 * I + r];
-                const eff = self.rs_gu[e * 2 * I + r] * sm;
-                if (!masked) {
-                    grads.scale_mult_gu[e * 2 * I + r] += g_go * gu_raw_v * self.rs_gu[e * 2 * I + r];
-                }
-                grad_gu[r] = g_go * eff;
-            }
-
-            if (grads.grad_hidden) |gh| {
-                const gu_base = e * 2 * I * H;
-                for (0..H) |l| {
-                    var acc: f32 = 0.0;
-                    for (0..2 * I) |r| acc += grad_gu[r] * self.w_gu[gu_base + r * H + l];
-                    gh[t * H + l] += acc;
-                }
-            }
+        var next_seg = std.atomic.Value(usize).init(0);
+        const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+        const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
+            @min(cpus, seg_info.segs.len)
+        else
+            1;
+        var w_ctxs: [32]BatchedBwdWorker = undefined;
+        var threads: [31]std.Thread = undefined;
+        for (0..want_workers) |wi| {
+            w_ctxs[wi] = .{
+                .self = self,
+                .segs = seg_info.segs,
+                .max_n = seg_info.max_n,
+                .cache = cache,
+                .grad_out = grad_out,
+                .grads = grads,
+                .slot_gh = slot_gh,
+                .next_seg = &next_seg,
+            };
+        }
+        var spawned: usize = 0;
+        for (1..want_workers) |wi| {
+            threads[spawned] = std.Thread.spawn(.{}, BatchedBwdWorker.run, .{&w_ctxs[wi]}) catch break;
+            spawned += 1;
+        }
+        BatchedBwdWorker.run(&w_ctxs[0]);
+        for (threads[0..spawned]) |th| th.join();
+        for (0..want_workers) |wi| {
+            if (w_ctxs[wi].err) |e| return e;
         }
 
         if (grads.grad_hidden) |gh| {
+            for (0..total) |p| {
+                const t: usize = cache.src_tok[p];
+                const dst = gh[t * H ..][0..H];
+                const src = slot_gh[p * H ..][0..H];
+                var l: usize = 0;
+                while (l + 8 <= H) : (l += 8) {
+                    const dv: @Vector(8, f32) = dst[l..][0..8].*;
+                    const sv: @Vector(8, f32) = src[l..][0..8].*;
+                    dst[l..][0..8].* = dv + sv;
+                }
+                while (l < H) : (l += 1) dst[l] += src[l];
+            }
             for (0..tokens * H) |i| gh[i] *= cache.g_x[i];
             try rotActivationBackwardInPlace(gh, tokens, H, self.gu_col_seed, self.gu_col_off, self.gu_rot_in);
         }

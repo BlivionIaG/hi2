@@ -1623,6 +1623,9 @@ fn encodeMatrixBlkForCodec(
     blk_k: u32,
     batch: ?q.BatchEncoder,
 ) !q.MatrixEncoded {
+    if (cid == v6.PLAIN8_CODE_ID and q.plain8AmaxScaleEnabled()) {
+        return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, null);
+    }
     if (batch != null and q.batchSupportsCodec(cid)) {
         if (isMetalPreprocessBatch(batch.?)) {
             return encodeMatrixBlkMetalSession(allocator, cid, rows, cols, data, blk_k, batch.?);
@@ -1673,6 +1676,9 @@ fn encodeMatrixGptqForCodec(
     hinv: []const f32,
     batch: ?q.BatchEncoder,
 ) !q.MatrixEncoded {
+    if (cid == v6.PLAIN8_CODE_ID and q.plain8AmaxScaleEnabled()) {
+        return q.encodeMatrixGptqWith(allocator, cid, rows, cols, data, hinv, null);
+    }
     if (batch != null and q.batchSupportsCodec(cid)) {
         return q.encodeMatrixGptqWith(allocator, cid, rows, cols, data, hinv, batch);
     }
@@ -5601,11 +5607,15 @@ test "plain8 amax scale eliminates outlier clipping and improves SQNR cleanly" {
     defer q.setPlain8AmaxScale(false);
     var amax_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
     defer amax_enc.deinit(allocator);
+    var amax_for_codec_enc = try encodeMatrixBlkForCodec(allocator, 23, rows, cols, data, 0, null);
+    defer amax_for_codec_enc.deinit(allocator);
 
     const sqnr_base = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &base_enc);
     const sqnr_amax = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_enc);
+    const sqnr_for_codec = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_for_codec_enc);
     try std.testing.expect(sqnr_base < 20.0);
     try std.testing.expect(sqnr_amax > 35.0);
+    try std.testing.expect(sqnr_for_codec > 35.0);
     try std.testing.expect(sqnr_amax - sqnr_base > 20.0);
 }
 
