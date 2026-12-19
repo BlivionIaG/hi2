@@ -782,6 +782,7 @@ const QuantCli = struct {
     metal_beam: u32 = 512,
     exact_beam_set: bool = false,
     exact_beam: bool = false,
+    plain8_amax_scale: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -896,6 +897,7 @@ const QuantOptions = struct {
     metal_beam: u32 = 512,
     exact_beam_set: bool = false,
     exact_beam: bool = false,
+    plain8_amax_scale: bool = false,
 };
 
 fn parseBeamToken(s: []const u8) !u32 {
@@ -1141,6 +1143,15 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         } else if (std.mem.startsWith(u8, a, "--beam=")) {
             cli.beam_set = true;
             cli.metal_beam = try parseBeamToken(a["--beam=".len..]);
+        } else if (std.mem.eql(u8, a, "--plain8-amax-scale") or
+            std.mem.eql(u8, a, "--plain8_amax_scale"))
+        {
+            cli.plain8_amax_scale = true;
+        } else if (std.mem.startsWith(u8, a, "--plain8-amax-scale=") or
+            std.mem.startsWith(u8, a, "--plain8_amax_scale="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.plain8_amax_scale = try parseQadToken(a[eq + 1 ..]);
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -1176,6 +1187,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .metal_beam = cli.metal_beam,
         .exact_beam_set = cli.exact_beam_set,
         .exact_beam = cli.exact_beam,
+        .plain8_amax_scale = cli.plain8_amax_scale,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -3623,6 +3635,8 @@ fn quantizeModelV62(
         std.debug.print("quantizer error: GPTQ Hessian is not supported with a mixed target codec plan\n", .{});
         return error.MixedCodePlanUnsupportedWithHessian;
     }
+    q.setPlain8AmaxScale(opts.plain8_amax_scale);
+    defer q.setPlain8AmaxScale(false);
     if (opts.beam_set or opts.exact_beam_set) {
         if (comptime build_options.metal_available) {
             kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
@@ -4753,6 +4767,8 @@ pub fn main(init: std.process.Init) !void {
         const do_qad = opts.qad;
         const hess_path = opts.hessian;
         if (mixed_plan and hess_path != null) return error.MixedCodePlanUnsupportedWithHessian;
+        q.setPlain8AmaxScale(opts.plain8_amax_scale);
+        defer q.setPlain8AmaxScale(false);
         if (opts.beam_set or opts.exact_beam_set) {
             if (comptime build_options.metal_available) {
                 kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
@@ -5523,6 +5539,74 @@ test "parseQuantCli accepts beam and exact-beam options" {
         error.InvalidBeamWidthOption,
         parseQuantCli(allocator, &.{ "src", "cfg", "out", "out.json", "--beam", "64" }),
     );
+}
+
+fn testEncodedSqnrDb(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    enc: *const q.MatrixEncoded,
+) !f64 {
+    const spec = try v6.codeSpec(cid);
+    const n_tiles = (rows / 16) * (cols / 16);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    defer allocator.free(tile_off);
+    for (0..n_tiles) |t| tile_off[t] = @intCast(t * @as(usize, spec.n_words));
+    tile_off[n_tiles] = @intCast(enc.codes.len);
+    const tile_ids = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_ids);
+    @memset(tile_ids, cid);
+    const decoded = try v6.dequantizeLinearV6F64(
+        allocator,
+        enc.codes,
+        tile_off,
+        tile_ids,
+        enc.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(decoded);
+    var err: f64 = 0;
+    var ref: f64 = 0;
+    for (data, decoded) |x, y| {
+        const d = @as(f64, x) - y;
+        err += d * d;
+        ref += @as(f64, x) * @as(f64, x);
+    }
+    return 10.0 * @log10(ref / @max(err, 1e-18));
+}
+
+test "plain8 amax scale eliminates outlier clipping and improves SQNR cleanly" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--plain8-amax-scale",
+    });
+    defer cli.deinit(allocator);
+    try std.testing.expect(cli.plain8_amax_scale);
+
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    var prng = std.Random.DefaultPrng.init(0x7018);
+    for (data) |*x| x.* = prng.random().floatNorm(f32) * 0.05;
+
+    var base_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
+    defer base_enc.deinit(allocator);
+
+    q.setPlain8AmaxScale(true);
+    defer q.setPlain8AmaxScale(false);
+    var amax_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
+    defer amax_enc.deinit(allocator);
+
+    const sqnr_base = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &base_enc);
+    const sqnr_amax = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_enc);
+    try std.testing.expect(sqnr_base < 20.0);
+    try std.testing.expect(sqnr_amax > 35.0);
+    try std.testing.expect(sqnr_amax - sqnr_base > 20.0);
 }
 
 const LoadedTestFields = struct {
