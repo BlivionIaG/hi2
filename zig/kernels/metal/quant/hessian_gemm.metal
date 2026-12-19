@@ -20,6 +20,7 @@ using namespace metal;
 
 constant uint KIR_GEMM_FLAG_ACCUMULATE = 1u;
 constant uint KIR_GEMM_FLAG_TRANSPOSE_LEFT = 2u;
+constant uint KIR_GEMM_FLAG_TRANSPOSE_RIGHT = 4u;
 
 // Must match tools/kir-metal/nax_plan.zig.
 #define KIR_NAX_TILE_M 64u
@@ -163,6 +164,124 @@ static inline void kir_metal_hessian_gemm_tile_tn(
     cT.store(tC);
 }
 
+// C[m, n] += sum_k A[m, k] * B[n, k] with A row-major [m, k] and B row-major [n, k].
+static inline void kir_metal_hessian_gemm_tile_nt(
+    device float* A,
+    device float* B,
+    device float* C,
+    uint m,
+    uint n,
+    uint k,
+    uint flags,
+    uint m0,
+    uint n0)
+{
+    const int32_t M = (int32_t)m;
+    const int32_t N = (int32_t)n;
+    const int32_t K = (int32_t)k;
+    const int32_t mt = (int32_t)min(KIR_NAX_TILE_M, m - m0);
+    const int32_t nt = (int32_t)min(KIR_NAX_TILE_N, n - n0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        (int)KIR_NAX_TILE_M,
+        (int)KIR_NAX_TILE_N,
+        (int)KIR_NAX_TILE_K,
+        false,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<KIR_NAX_SIMDGROUPS>> op;
+
+    auto cT = op.get_destination_cooperative_tensor<KirTensor2D, KirTensor2D, float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    dextents<int32_t, 2> c_ext{nt, mt};
+    array<int32_t, 2> c_strides{1, N};
+    KirTensor2D tC(C + (size_t)m0 * (size_t)N + (size_t)n0, c_ext, c_strides);
+    if ((flags & KIR_GEMM_FLAG_ACCUMULATE) != 0u) {
+        cT.load(tC);
+    }
+
+    for (uint kb = 0u; kb < k; kb += KIR_NAX_TILE_K) {
+        const int32_t kt = (int32_t)min(KIR_NAX_TILE_K, k - kb);
+
+        dextents<int32_t, 2> a_ext{kt, mt};
+        array<int32_t, 2> a_strides{1, K};
+        KirTensor2D tA(A + (size_t)m0 * (size_t)K + (size_t)kb, a_ext, a_strides);
+
+        // With transpose_right, matmul2d expects the right tensor in (k, n) order.
+        // B is stored row-major [n, k], so dim0=k is contiguous and dim1=n has stride K.
+        dextents<int32_t, 2> b_ext{kt, nt};
+        array<int32_t, 2> b_strides{1, K};
+        KirTensor2D tB(B + (size_t)n0 * (size_t)K + (size_t)kb, b_ext, b_strides);
+
+        op.run(tA, tB, cT);
+    }
+
+    cT.store(tC);
+}
+
+// C[m, n] += sum_k A[k, m] * B[n, k] with A row-major [k, m] and B row-major [n, k].
+static inline void kir_metal_hessian_gemm_tile_tt(
+    device float* A,
+    device float* B,
+    device float* C,
+    uint m,
+    uint n,
+    uint k,
+    uint flags,
+    uint m0,
+    uint n0)
+{
+    const int32_t M = (int32_t)m;
+    const int32_t N = (int32_t)n;
+    const int32_t K = (int32_t)k;
+    const int32_t mt = (int32_t)min(KIR_NAX_TILE_M, m - m0);
+    const int32_t nt = (int32_t)min(KIR_NAX_TILE_N, n - n0);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        (int)KIR_NAX_TILE_M,
+        (int)KIR_NAX_TILE_N,
+        (int)KIR_NAX_TILE_K,
+        true,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<KIR_NAX_SIMDGROUPS>> op;
+
+    auto cT = op.get_destination_cooperative_tensor<KirTensor2D, KirTensor2D, float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    dextents<int32_t, 2> c_ext{nt, mt};
+    array<int32_t, 2> c_strides{1, N};
+    KirTensor2D tC(C + (size_t)m0 * (size_t)N + (size_t)n0, c_ext, c_strides);
+    if ((flags & KIR_GEMM_FLAG_ACCUMULATE) != 0u) {
+        cT.load(tC);
+    }
+
+    for (uint kb = 0u; kb < k; kb += KIR_NAX_TILE_K) {
+        const int32_t kt = (int32_t)min(KIR_NAX_TILE_K, k - kb);
+
+        dextents<int32_t, 2> a_ext{mt, kt};
+        array<int32_t, 2> a_strides{1, M};
+        KirTensor2D tA(A + (size_t)kb * (size_t)M + (size_t)m0, a_ext, a_strides);
+
+        dextents<int32_t, 2> b_ext{kt, nt};
+        array<int32_t, 2> b_strides{1, K};
+        KirTensor2D tB(B + (size_t)n0 * (size_t)K + (size_t)kb, b_ext, b_strides);
+
+        op.run(tA, tB, cT);
+    }
+
+    cT.store(tC);
+}
+
 kernel void kir_metal_hessian_gemm_nax(
     device float* A [[buffer(0)]],
     device float* B [[buffer(1)]],
@@ -176,8 +295,14 @@ kernel void kir_metal_hessian_gemm_nax(
     const uint n0 = tgid.x * KIR_NAX_TILE_N;
     if (m0 >= args.m || n0 >= args.n) return;
 
-    if ((args.flags & KIR_GEMM_FLAG_TRANSPOSE_LEFT) != 0u) {
+    const bool tl = (args.flags & KIR_GEMM_FLAG_TRANSPOSE_LEFT) != 0u;
+    const bool tr = (args.flags & KIR_GEMM_FLAG_TRANSPOSE_RIGHT) != 0u;
+    if (tl && tr) {
+        kir_metal_hessian_gemm_tile_tt(A, B, C, args.m, args.n, args.k, args.flags, m0, n0);
+    } else if (tl) {
         kir_metal_hessian_gemm_tile_tn(A, B, C, args.m, args.n, args.k, args.flags, m0, n0);
+    } else if (tr) {
+        kir_metal_hessian_gemm_tile_nt(A, B, C, args.m, args.n, args.k, args.flags, m0, n0);
     } else {
         kir_metal_hessian_gemm_tile_nn(A, B, C, args.m, args.n, args.k, args.flags, m0, n0);
     }
@@ -208,6 +333,7 @@ kernel void kir_metal_hessian_gemm_fallback(
     const uint row = tid >> 4;
     const uint col = tid & 15u;
     const bool transpose_left = (args.flags & KIR_GEMM_FLAG_TRANSPOSE_LEFT) != 0u;
+    const bool transpose_right = (args.flags & KIR_GEMM_FLAG_TRANSPOSE_RIGHT) != 0u;
     const bool accumulate = (args.flags & KIR_GEMM_FLAG_ACCUMULATE) != 0u;
 
     const uint out_m = m0 + row;
@@ -237,7 +363,11 @@ kernel void kir_metal_hessian_gemm_fallback(
         const uint b_n = n0 + col;
         float b_val = 0.0f;
         if (b_k < args.k && b_n < args.n) {
-            b_val = B[(size_t)b_k * (size_t)args.n + (size_t)b_n];
+            if (transpose_right) {
+                b_val = B[(size_t)b_n * (size_t)args.k + (size_t)b_k];
+            } else {
+                b_val = B[(size_t)b_k * (size_t)args.n + (size_t)b_n];
+            }
         }
         sB[row * KIR_FALLBACK_TILE_N + col] = b_val;
 

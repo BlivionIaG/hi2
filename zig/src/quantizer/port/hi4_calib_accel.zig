@@ -642,7 +642,8 @@ fn gpuGemm(
         .metal => {
             if (comptime builtin.os.tag == .macos) {
                 const fl: u32 = (if (flags.accumulate) @as(u32, 1) else 0) |
-                    (if (flags.transpose_left) @as(u32, 2) else 0);
+                    (if (flags.transpose_left) @as(u32, 2) else 0) |
+                    (if (flags.transpose_right) @as(u32, 4) else 0);
                 const rc = MetalApi.hi4_accel_metal_gemm_f32(
                     backend.handle,
                     a.ptr,
@@ -712,19 +713,8 @@ pub fn gemmF32Auto(
     else
         getGpuBackendForCols(gate_cols);
     const backend = (maybe_backend catch return false) orelse return false;
-    if (backend.kind == .kfd) {
-        if (mode == .auto and m < kfdMinM()) return false;
-        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
-    } else if (flags.transpose_right) {
-        const bt = std.heap.c_allocator.alloc(f32, b_len) catch return error.OutOfMemory;
-        defer std.heap.c_allocator.free(bt);
-        transposeF32Tiled(b[0..b_len], bt, n, k);
-        var gpu_flags = flags;
-        gpu_flags.transpose_right = false;
-        try gpuGemm(backend, a[0..a_len], bt, c[0..c_len], m, n, k, gpu_flags);
-    } else {
-        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
-    }
+    if (backend.kind == .kfd and mode == .auto and m < kfdMinM()) return false;
+    try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
     _ = g_gemm_gpu_calls.fetchAdd(1, .monotonic);
     return true;
 }
