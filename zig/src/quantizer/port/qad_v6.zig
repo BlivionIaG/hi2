@@ -263,32 +263,29 @@ pub fn runParallelRows(
     qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
 }
 
-/// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
-/// Uses `kir_compute` for 128-wide tiles and the shared `hi2_v6` f64 FWHT for
-/// 256/512-wide tiles.
-pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
-    if (x.len != rows * cols) return error.InvalidInputShape;
+fn signThenFwhtRowsInPlace(data: []f32, rows: usize, cols: usize, seed: u32, off: u32, tile: usize) !void {
+    if (data.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    const Ctx = struct { x: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const Ctx = struct { data: []f32, cols: usize, seed: u32, off: u32, tile: usize };
     const work = struct {
         fn run(c: Ctx, r0: usize, r1: usize) void {
             for (r0..r1) |r| {
-                const row = c.x[r * c.cols ..][0..c.cols];
+                const row = c.data[r * c.cols ..][0..c.cols];
                 if (c.tile == ROT_TILE) {
                     var base: usize = 0;
                     while (base < c.cols) : (base += ROT_TILE) {
                         const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
-                        kir.rotate128Inplace(block, off, c.col_seed);
+                        const blk_off: u32 = c.off +% @as(u32, @intCast(base));
+                        kir.rotate128Inplace(block, blk_off, c.seed);
                     }
                 } else {
                     var base: usize = 0;
                     var tmp: [512]f64 = undefined;
                     while (base < c.cols) : (base += c.tile) {
                         for (0..c.tile) |j| {
-                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
-                            tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, c.col_seed);
+                            const idx: u32 = c.off +% @as(u32, @intCast(base + j));
+                            tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, c.seed);
                         }
                         v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
                         for (0..c.tile) |j| row[base + j] = @floatCast(tmp[j]);
@@ -297,25 +294,24 @@ pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, c
             }
         }
     };
-    runParallelRows(rows, rows * cols, Ctx{ .x = x, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
+    runParallelRows(rows, rows * cols, Ctx{ .data = data, .cols = cols, .seed = seed, .off = off, .tile = tile }, work.run);
 }
 
-/// Backward transpose of `rotActivationInPlace`: normalized FWHT then signs.
-pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
-    if (grad.len != rows * cols) return error.InvalidInputShape;
+fn fwhtThenSignRowsInPlace(data: []f32, rows: usize, cols: usize, seed: u32, off: u32, tile: usize) !void {
+    if (data.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    const Ctx = struct { grad: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const Ctx = struct { data: []f32, cols: usize, seed: u32, off: u32, tile: usize };
     const work = struct {
         fn run(c: Ctx, r0: usize, r1: usize) void {
             for (r0..r1) |r| {
-                const row = c.grad[r * c.cols ..][0..c.cols];
+                const row = c.data[r * c.cols ..][0..c.cols];
                 if (c.tile == ROT_TILE) {
                     var base: usize = 0;
                     while (base < c.cols) : (base += ROT_TILE) {
                         const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
-                        kir.unrotate128Inplace(block, off, c.col_seed);
+                        const blk_off: u32 = c.off +% @as(u32, @intCast(base));
+                        kir.unrotate128Inplace(block, blk_off, c.seed);
                     }
                 } else {
                     var base: usize = 0;
@@ -324,73 +320,37 @@ pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_s
                         for (0..c.tile) |j| tmp[j] = @as(f64, row[base + j]);
                         v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
                         for (0..c.tile) |j| {
-                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
-                            row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, c.col_seed));
+                            const idx: u32 = c.off +% @as(u32, @intCast(base + j));
+                            row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, c.seed));
                         }
                     }
                 }
             }
         }
     };
-    runParallelRows(rows, rows * cols, Ctx{ .grad = grad, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
+    runParallelRows(rows, rows * cols, Ctx{ .data = data, .cols = cols, .seed = seed, .off = off, .tile = tile }, work.run);
+}
+
+/// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
+/// Uses `kir_compute` for 128-wide tiles and the shared `hi2_v6` f64 FWHT for
+/// 256/512-wide tiles.
+pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
+    return signThenFwhtRowsInPlace(x, rows, cols, col_seed, col_off, tile);
+}
+
+/// Backward transpose of `rotActivationInPlace`: normalized FWHT then signs.
+pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
+    return fwhtThenSignRowsInPlace(grad, rows, cols, col_seed, col_off, tile);
 }
 
 /// Output rotation (`unrot_output`): normalized FWHT then row signs.
 pub fn unrotOutputInPlace(y: []f32, rows: usize, cols: usize, row_seed: u32, row_off: u32, tile: usize) !void {
-    if (y.len != rows * cols) return error.InvalidInputShape;
-    try validateRotTile(tile);
-    if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = y[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = row_off +% @as(u32, @intCast(base));
-                kir.unrotate128Inplace(block, off, row_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| tmp[j] = @as(f64, row[base + j]);
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| {
-                    const idx: u32 = row_off +% @as(u32, @intCast(base + j));
-                    row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, row_seed));
-                }
-            }
-        }
-    }
+    return fwhtThenSignRowsInPlace(y, rows, cols, row_seed, row_off, tile);
 }
 
 /// Transpose of `unrotOutputInPlace`: signs then normalized FWHT.
 pub fn unrotOutputBackwardInPlace(grad: []f32, rows: usize, cols: usize, row_seed: u32, row_off: u32, tile: usize) !void {
-    if (grad.len != rows * cols) return error.InvalidInputShape;
-    try validateRotTile(tile);
-    if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = grad[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = row_off +% @as(u32, @intCast(base));
-                kir.rotate128Inplace(block, off, row_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| {
-                    const idx: u32 = row_off +% @as(u32, @intCast(base + j));
-                    tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, row_seed);
-                }
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| row[base + j] = @floatCast(tmp[j]);
-            }
-        }
-    }
+    return signThenFwhtRowsInPlace(grad, rows, cols, row_seed, row_off, tile);
 }
 
 /// `RFSActPertokV6Fn.forward`: per-row/token symmetric int8 quantization with

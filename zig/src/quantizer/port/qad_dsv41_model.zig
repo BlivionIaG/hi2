@@ -2504,15 +2504,45 @@ pub const Model = struct {
         errdefer allocator.free(out);
         if (pre_mix) |pm| {
             if (pm.len != tokens * hc) return error.InvalidShape;
-            for (0..tokens) |t| {
-                for (0..hidden) |d| {
-                    var acc: f64 = 0.0;
-                    for (0..hc) |h| {
-                        acc += @as(f64, pm[t * hc + h]) * @as(f64, residual[(t * hc + h) * hidden + d]);
+            const Ctx = struct {
+                residual: []const f32,
+                pm: []const f32,
+                out: []f32,
+                hc: usize,
+                hidden: usize,
+                fn run(c: @This(), t0: usize, t1: usize) void {
+                    const dim_h = c.hidden;
+                    const n_hc = c.hc;
+                    for (t0..t1) |t| {
+                        const pm_t = c.pm[t * n_hc ..][0..n_hc];
+                        const res_t = c.residual[t * n_hc * dim_h ..][0 .. n_hc * dim_h];
+                        const out_t = c.out[t * dim_h ..][0..dim_h];
+                        var d: usize = 0;
+                        while (d + 4 <= dim_h) : (d += 4) {
+                            var acc: @Vector(4, f64) = @splat(0.0);
+                            for (0..n_hc) |h| {
+                                const w: @Vector(4, f64) = @splat(@floatCast(pm_t[h]));
+                                const rv: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), res_t[h * dim_h + d ..][0..4].*));
+                                acc = @mulAdd(@Vector(4, f64), w, rv, acc);
+                            }
+                            out_t[d..][0..4].* = @as(@Vector(4, f32), @floatCast(acc));
+                        }
+                        while (d < dim_h) : (d += 1) {
+                            var acc: f64 = 0.0;
+                            for (0..n_hc) |h| {
+                                acc += @as(f64, pm_t[h]) * @as(f64, res_t[h * dim_h + d]);
+                            }
+                            out_t[d] = @floatCast(acc);
+                        }
                     }
-                    out[t * hidden + d] = @floatCast(acc);
                 }
-            }
+            };
+            qad.runParallelRows(
+                tokens,
+                tokens * hc * hidden,
+                Ctx{ .residual = residual, .pm = pm, .out = out, .hc = hc, .hidden = hidden },
+                Ctx.run,
+            );
         } else {
             // Delayed mHC: the first sublayer input is residual stream 0.
             for (0..tokens) |t| {
@@ -5075,14 +5105,6 @@ fn computeShellSeamGates(
     errdefer allocator.free(comb_mix);
     const pre_mix = try allocator.alloc(f32, T * hc);
     errdefer allocator.free(pre_mix);
-    const mixes = try allocator.alloc(f64, mix);
-    defer allocator.free(mixes);
-    const comb_logits = try allocator.alloc(f64, mat);
-    defer allocator.free(comb_logits);
-    const comb_scratch = try allocator.alloc(f64, mat);
-    defer allocator.free(comb_scratch);
-    const sums = try allocator.alloc(f64, hc);
-    defer allocator.free(sums);
 
     const eps_f: f64 = @floatCast(cfg.hc_eps);
     const n_f: f64 = @floatFromInt(n);
@@ -5092,6 +5114,130 @@ fn computeShellSeamGates(
     const s0: f64 = @floatCast(hc_scale[0]);
     const s1: f64 = @floatCast(hc_scale[1]);
     const s2: f64 = @floatCast(hc_scale[2]);
+    const sinkhorn_iters = cfg.hc_sinkhorn_iters;
+
+    if (hc <= 16 and mix <= 512 and mat <= 256) {
+        const Ctx = struct {
+            residual: []const f32,
+            fn_mat: []const f32,
+            hc_base: []const f32,
+            post_mix: []f32,
+            comb_mix: []f32,
+            pre_mix: []f32,
+            n: usize,
+            hc: usize,
+            mix: usize,
+            mat: usize,
+            n_f: f64,
+            rms_eps: f64,
+            eps_f: f64,
+            pre_eps: f64,
+            post_mult: f64,
+            s0: f64,
+            s1: f64,
+            s2: f64,
+            sinkhorn_iters: usize,
+
+            fn run(c: @This(), t0: usize, t1: usize) void {
+                var mixes_buf: [512]f64 = undefined;
+                var logits_buf: [256]f64 = undefined;
+                var scratch_buf: [256]f64 = undefined;
+                var sums_buf: [16]f64 = undefined;
+                const mixes = mixes_buf[0..c.mix];
+                const comb_logits = logits_buf[0..c.mat];
+                const comb_scratch = scratch_buf[0..c.mat];
+                const sums = sums_buf[0..c.hc];
+                for (t0..t1) |t| {
+                    const x = c.residual[t * c.n ..][0..c.n];
+                    var sq0: @Vector(4, f64) = @splat(0.0);
+                    var sq1: @Vector(4, f64) = @splat(0.0);
+                    var i: usize = 0;
+                    while (i + 8 <= c.n) : (i += 8) {
+                        const v0: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), x[i..][0..4].*));
+                        const v1: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), x[i + 4 ..][0..4].*));
+                        sq0 = @mulAdd(@Vector(4, f64), v0, v0, sq0);
+                        sq1 = @mulAdd(@Vector(4, f64), v1, v1, sq1);
+                    }
+                    var sq: f64 = @reduce(.Add, sq0 + sq1);
+                    while (i < c.n) : (i += 1) {
+                        const vf: f64 = @floatCast(x[i]);
+                        sq += vf * vf;
+                    }
+                    const inv_rms = 1.0 / @sqrt(sq / c.n_f + c.rms_eps);
+                    for (0..c.mix) |m| {
+                        const frow = c.fn_mat[m * c.n ..][0..c.n];
+                        var d0: @Vector(4, f64) = @splat(0.0);
+                        var d1: @Vector(4, f64) = @splat(0.0);
+                        var k: usize = 0;
+                        while (k + 8 <= c.n) : (k += 8) {
+                            const x0: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), x[k..][0..4].*));
+                            const f0: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), frow[k..][0..4].*));
+                            const x1: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), x[k + 4 ..][0..4].*));
+                            const f1: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), frow[k + 4 ..][0..4].*));
+                            d0 = @mulAdd(@Vector(4, f64), x0, f0, d0);
+                            d1 = @mulAdd(@Vector(4, f64), x1, f1, d1);
+                        }
+                        var dot: f64 = @reduce(.Add, d0 + d1);
+                        while (k < c.n) : (k += 1) {
+                            dot += @as(f64, @floatCast(x[k])) * @as(f64, @floatCast(frow[k]));
+                        }
+                        const scale_g = if (m < c.hc) c.s0 else if (m < 2 * c.hc) c.s1 else c.s2;
+                        mixes[m] = dot * inv_rms * scale_g + @as(f64, @floatCast(c.hc_base[m]));
+                    }
+                    for (0..c.hc) |h| {
+                        c.pre_mix[t * c.hc + h] = @floatCast(Model.sigmoidF64(mixes[h]) + c.pre_eps);
+                        c.post_mix[t * c.hc + h] = @floatCast(Model.sigmoidF64(mixes[c.hc + h]) * c.post_mult);
+                    }
+                    for (0..c.mat) |idx| comb_logits[idx] = mixes[2 * c.hc + idx];
+                    Model.sinkhornForward(
+                        comb_logits,
+                        comb_scratch,
+                        c.hc,
+                        c.sinkhorn_iters,
+                        c.eps_f,
+                        sums,
+                    );
+                    for (0..c.mat) |idx| c.comb_mix[t * c.mat + idx] = @floatCast(comb_scratch[idx]);
+                }
+            }
+        };
+        qad.runParallelRows(
+            T,
+            T * mix * n,
+            Ctx{
+                .residual = residual,
+                .fn_mat = fn_mat,
+                .hc_base = hc_base,
+                .post_mix = post_mix,
+                .comb_mix = comb_mix,
+                .pre_mix = pre_mix,
+                .n = n,
+                .hc = hc,
+                .mix = mix,
+                .mat = mat,
+                .n_f = n_f,
+                .rms_eps = rms_eps,
+                .eps_f = eps_f,
+                .pre_eps = pre_eps,
+                .post_mult = post_mult,
+                .s0 = s0,
+                .s1 = s1,
+                .s2 = s2,
+                .sinkhorn_iters = sinkhorn_iters,
+            },
+            Ctx.run,
+        );
+        return .{ .post_mix = post_mix, .comb_mix = comb_mix, .pre_mix = pre_mix };
+    }
+
+    const mixes = try allocator.alloc(f64, mix);
+    defer allocator.free(mixes);
+    const comb_logits = try allocator.alloc(f64, mat);
+    defer allocator.free(comb_logits);
+    const comb_scratch = try allocator.alloc(f64, mat);
+    defer allocator.free(comb_scratch);
+    const sums = try allocator.alloc(f64, hc);
+    defer allocator.free(sums);
 
     for (0..T) |t| {
         const x = residual[t * n ..][0..n];
@@ -5117,7 +5263,7 @@ fn computeShellSeamGates(
             comb_logits,
             comb_scratch,
             hc,
-            cfg.hc_sinkhorn_iters,
+            sinkhorn_iters,
             eps_f,
             sums,
         );
@@ -5141,6 +5287,73 @@ fn postStreamsInPlace(
     if (residual.len != tokens * hc * hidden) return error.InvalidShape;
     if (post_mix.len != tokens * hc) return error.InvalidShape;
     if (comb_mix.len != tokens * hc * hc) return error.InvalidShape;
+    if (hc <= 16) {
+        const Ctx = struct {
+            x: []const f32,
+            residual: []f32,
+            post_mix: []const f32,
+            comb_mix: []const f32,
+            hc: usize,
+            hidden: usize,
+            fn run(c: @This(), t0: usize, t1: usize) void {
+                const dim_h = c.hidden;
+                const n_hc = c.hc;
+                var res_cols: [16]@Vector(4, f64) = undefined;
+                var out_cols: [16]@Vector(4, f64) = undefined;
+                var res_scalar: [16]f64 = undefined;
+                for (t0..t1) |t| {
+                    const xt = c.x[t * dim_h ..][0..dim_h];
+                    const rt = c.residual[t * n_hc * dim_h ..][0 .. n_hc * dim_h];
+                    const pt = c.post_mix[t * n_hc ..][0..n_hc];
+                    const ct = c.comb_mix[t * n_hc * n_hc ..][0 .. n_hc * n_hc];
+                    var d: usize = 0;
+                    while (d + 4 <= dim_h) : (d += 4) {
+                        const xv: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), xt[d..][0..4].*));
+                        for (0..n_hc) |i| {
+                            res_cols[i] = @floatCast(@as(@Vector(4, f32), rt[i * dim_h + d ..][0..4].*));
+                        }
+                        for (0..n_hc) |j| {
+                            const pv: @Vector(4, f64) = @splat(@floatCast(pt[j]));
+                            var acc = pv * xv;
+                            for (0..n_hc) |i| {
+                                const cv: @Vector(4, f64) = @splat(@floatCast(ct[i * n_hc + j]));
+                                acc = @mulAdd(@Vector(4, f64), cv, res_cols[i], acc);
+                            }
+                            out_cols[j] = acc;
+                        }
+                        for (0..n_hc) |j| {
+                            rt[j * dim_h + d ..][0..4].* = @as(@Vector(4, f32), @floatCast(out_cols[j]));
+                        }
+                    }
+                    while (d < dim_h) : (d += 1) {
+                        const xd: f64 = @floatCast(xt[d]);
+                        for (0..n_hc) |i| res_scalar[i] = @floatCast(rt[i * dim_h + d]);
+                        for (0..n_hc) |j| {
+                            var acc: f64 = @as(f64, @floatCast(pt[j])) * xd;
+                            for (0..n_hc) |i| {
+                                acc += @as(f64, @floatCast(ct[i * n_hc + j])) * res_scalar[i];
+                            }
+                            rt[j * dim_h + d] = @floatCast(acc);
+                        }
+                    }
+                }
+            }
+        };
+        qad.runParallelRows(
+            tokens,
+            tokens * hc * hidden * hc,
+            Ctx{
+                .x = x,
+                .residual = residual,
+                .post_mix = post_mix,
+                .comb_mix = comb_mix,
+                .hc = hc,
+                .hidden = hidden,
+            },
+            Ctx.run,
+        );
+        return;
+    }
     const scratch = try allocator.alloc(f32, hc * hidden);
     defer allocator.free(scratch);
     for (0..tokens) |t| {
@@ -7769,4 +7982,117 @@ test "dsv41 qad model TeacherSource computes clean target_store and improves QAD
     const report = try ql.run();
     try testing.expect(report.post_val_mse < report.base_val_mse);
     try testing.expect(report.accepted);
+}
+
+test "dsv41 parallel SIMD seam gates, collapseStreams, and postStreamsInPlace match scalar f64 reference" {
+    const allocator = testing.allocator;
+    const T: usize = 64;
+    const hc: usize = 4;
+    const H: usize = 256;
+    const n = hc * H;
+    const mix = 2 * hc + hc * hc;
+    const mat = hc * hc;
+
+    const cfg = ds_cfg.Config{
+        .eps_owner = allocator,
+        .hc_mult = hc,
+        .hidden_size = H,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5E43_A110);
+    const rng = prng.random();
+
+    const residual = try allocator.alloc(f32, T * n);
+    defer allocator.free(residual);
+    const fn_mat = try allocator.alloc(f32, mix * n);
+    defer allocator.free(fn_mat);
+    const hc_scale = [_]f32{ 0.15, 0.2, 0.1 };
+    const hc_base = try allocator.alloc(f32, mix);
+    defer allocator.free(hc_base);
+    const x_delta = try allocator.alloc(f32, T * H);
+    defer allocator.free(x_delta);
+
+    for (residual) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+    for (fn_mat) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (hc_base) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+    for (x_delta) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+
+    var gates = try computeShellSeamGates(&cfg, allocator, residual, fn_mat, &hc_scale, hc_base, T);
+    defer gates.deinit(allocator);
+
+    // Scalar f64 reference for computeShellSeamGates.
+    const n_f: f64 = @floatFromInt(n);
+    const rms_eps: f64 = @floatCast(cfg.rms_norm_eps);
+    const eps_f: f64 = @floatCast(cfg.hc_eps);
+    const post_mult: f64 = @floatCast(cfg.hc_post_alpha);
+    var ref_mixes: [24]f64 = undefined;
+    var ref_logits: [16]f64 = undefined;
+    var ref_scratch: [16]f64 = undefined;
+    var ref_sums: [4]f64 = undefined;
+    for (0..T) |t| {
+        const x = residual[t * n ..][0..n];
+        var sq: f64 = 0.0;
+        for (x) |v| {
+            const vf: f64 = @floatCast(v);
+            sq += vf * vf;
+        }
+        const inv_rms = 1.0 / @sqrt(sq / n_f + rms_eps);
+        for (0..mix) |m| {
+            var dot: f64 = 0.0;
+            const frow = fn_mat[m * n ..][0..n];
+            for (x, frow) |xv, fv| dot += @as(f64, @floatCast(xv)) * @as(f64, @floatCast(fv));
+            const sc: f64 = @floatCast(if (m < hc) hc_scale[0] else if (m < 2 * hc) hc_scale[1] else hc_scale[2]);
+            ref_mixes[m] = dot * inv_rms * sc + @as(f64, @floatCast(hc_base[m]));
+        }
+        for (0..hc) |h| {
+            const exp_pre: f32 = @floatCast(Model.sigmoidF64(ref_mixes[h]) + eps_f);
+            const exp_post: f32 = @floatCast(Model.sigmoidF64(ref_mixes[hc + h]) * post_mult);
+            try testing.expect(@abs(gates.pre_mix[t * hc + h] - exp_pre) < 1e-6);
+            try testing.expect(@abs(gates.post_mix[t * hc + h] - exp_post) < 1e-6);
+        }
+        for (0..mat) |idx| ref_logits[idx] = ref_mixes[2 * hc + idx];
+        Model.sinkhornForward(&ref_logits, &ref_scratch, hc, cfg.hc_sinkhorn_iters, eps_f, &ref_sums);
+        for (0..mat) |idx| {
+            const exp_comb: f32 = @floatCast(ref_scratch[idx]);
+            try testing.expect(@abs(gates.comb_mix[t * mat + idx] - exp_comb) < 1e-6);
+        }
+    }
+
+    // Scalar parity for collapseStreams.
+    const collapsed = try Model.collapseStreams(allocator, residual, gates.pre_mix, T, hc, H);
+    defer allocator.free(collapsed);
+    for (0..T) |t| {
+        for (0..H) |d| {
+            var acc: f64 = 0.0;
+            for (0..hc) |h| {
+                acc += @as(f64, gates.pre_mix[t * hc + h]) * @as(f64, residual[(t * hc + h) * H + d]);
+            }
+            const exp_c: f32 = @floatCast(acc);
+            try testing.expect(@abs(collapsed[t * H + d] - exp_c) < 1e-6);
+        }
+    }
+
+    // Scalar parity for postStreamsInPlace.
+    const res_ref = try allocator.dupe(f32, residual);
+    defer allocator.free(res_ref);
+    try postStreamsInPlace(allocator, x_delta, residual, gates.post_mix, gates.comb_mix, T, hc, H);
+    const scratch = try allocator.alloc(f32, hc * H);
+    defer allocator.free(scratch);
+    for (0..T) |t| {
+        for (0..hc) |j| {
+            const post_v: f64 = @floatCast(gates.post_mix[t * hc + j]);
+            for (0..H) |d| {
+                var acc: f64 = post_v * @as(f64, x_delta[t * H + d]);
+                for (0..hc) |i| {
+                    acc += @as(f64, gates.comb_mix[(t * hc + i) * hc + j]) *
+                        @as(f64, res_ref[(t * hc + i) * H + d]);
+                }
+                scratch[j * H + d] = @floatCast(acc);
+            }
+        }
+        @memcpy(res_ref[t * hc * H ..][0 .. hc * H], scratch);
+    }
+    for (residual, res_ref) |got, want| {
+        try testing.expect(@abs(got - want) < 1e-6);
+    }
 }
