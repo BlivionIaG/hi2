@@ -114,7 +114,7 @@ static __device__ __attribute__((always_inline)) __hip_dim3 __hip_block_idx(void
 }
 #define threadIdx (__hip_thread_idx())
 #define blockIdx (__hip_block_idx())
-#define __syncthreads() __builtin_amdgcn_s_barrier()
+#define __syncthreads() asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
 EOF
 
 mkdir -p "${OUT_DIR}"
@@ -158,5 +158,6 @@ compile_kernel viterbi_u24_k2p5
 compile_kernel viterbi_u24_k3
 compile_kernel viterbi_u24_f1
 compile_kernel viterbi_u24_generic
+compile_kernel hi4_calib_accel
 
 printf 'quantizer HSACO dir: %s\n' "${OUT_DIR}"

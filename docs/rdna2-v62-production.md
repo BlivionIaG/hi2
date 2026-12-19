@@ -149,3 +149,11 @@ A production checkpoint is valid only if all are true:
 - attention/shared use `plain8`, embeddings/head/vision/static use BF16;
 - no source-body weights are required to load or run QAD;
 - no `fast`/`quality` profile field is emitted or consumed.
+
+## 8. Production package: Mistral-5-Nano (NemoChonk-95B-A7B) at 3.90 bpw
+
+- **Target body quantized rate**: **3.90 ± 0.01 bpw** (`plain8` non-expert linear projections at `8.00 bpw` / `0 VALU/4w` + `u24_p3sum_k3p75` routed MXFP4 experts at `3.75 bpw` / `10 VALU/4w`).
+- **Source format**: `consolidated.safetensors.index.json`, `params.json`, `tekken.json` (Tekken v15).
+- **Scale hygiene**: source `*.qscale_weight` metadata describes already-unscaled BF16 weights (`max/448`) and is dropped without scaling.
+- **MTP separation (Rule 12)**: `mtp_*` tensors are excluded from main shards and written to companion `mtp.safetensors`.
+- **Execution**: Stage 1 PTQ via `hi2-zig quantize-model ... --target-bpw 3.75 --eight-bit-roles --blk-k 0 --gpus 0..7 --qad 0 --allow-nonproduction`, followed by Stage 2 QAD via `hi2-zig qad-mistral5` over `>= 524,288` real Tekken-tokenized calibration tokens.

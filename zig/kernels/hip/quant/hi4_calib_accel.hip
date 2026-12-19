@@ -95,6 +95,65 @@ struct Hi4GptqUpdateArgs {
 };
 static_assert(sizeof(Hi4GptqUpdateArgs) == 56, "Hi4GptqUpdateArgs size");
 
+struct Hi4QadFwhtRfsArgs {
+    unsigned long long src_va;
+    unsigned long long out_q_va;
+    unsigned long long out_aux_va;
+    unsigned int rows;
+    unsigned int cols;
+    unsigned int seed;
+    unsigned int col_off;
+    float rfs_a;
+    unsigned int want_grad;
+};
+static_assert(sizeof(Hi4QadFwhtRfsArgs) == 48, "Hi4QadFwhtRfsArgs size");
+
+struct Hi4QadScaleActArgs {
+    unsigned long long y_pre_va;
+    unsigned long long dx_va;
+    unsigned long long eff_table_va;
+    unsigned long long row_expert_va;
+    unsigned long long out_pre_va;
+    unsigned long long out_act_va;
+    unsigned int rows;
+    unsigned int cols;
+    float clamp_scale;
+    unsigned int flags;
+};
+static_assert(sizeof(Hi4QadScaleActArgs) == 64, "Hi4QadScaleActArgs size");
+
+struct Hi4QadAccumScaleArgs {
+    unsigned long long grad_out_va;
+    unsigned long long y_pre_va;
+    unsigned long long eff_table_va;
+    unsigned long long row_offsets_va;
+    unsigned long long grad_eff_va;
+    unsigned long long grad_raw_va;
+    unsigned int cols;
+    unsigned int num_experts;
+};
+static_assert(sizeof(Hi4QadAccumScaleArgs) == 56, "Hi4QadAccumScaleArgs size");
+
+struct Hi4QadRfsUnrotBwdArgs {
+    unsigned long long grad_rot_va;
+    unsigned long long g_saved_va;
+    unsigned long long out_va;
+    unsigned int rows;
+    unsigned int cols;
+    unsigned int seed;
+    unsigned int col_off;
+};
+static_assert(sizeof(Hi4QadRfsUnrotBwdArgs) == 40, "Hi4QadRfsUnrotBwdArgs size");
+
+struct Hi4QadActBwdArgs {
+    unsigned long long x_va;
+    unsigned long long grad_act_va;
+    unsigned long long grad_x_va;
+    unsigned int total_elems;
+    float clamp_scale;
+};
+static_assert(sizeof(Hi4QadActBwdArgs) == 32, "Hi4QadActBwdArgs size");
+
 __device__ __forceinline__ unsigned int hi4_hash_sign(unsigned int seed, unsigned int idx) {
     const unsigned int h = (seed ^ idx) * 2654435761u;
     return (h >> 31) != 0u ? 0xFFFFFFFFu : 0u;
@@ -340,84 +399,116 @@ void kir_hip_hi4_rotate_weights(const Hi4RotateWeightsArgs args) {
 // ---------------------------------------------------------------------------
 // FP32 GEMM: C[m,n] = A[m,k] * B[k,n] (+ C when flags & 1).
 // flags & 2: A is stored row-major [k,m] (logical A^T).
-// 32x32 tile, 16x16 threads each computing 2x2 outputs.
+// flags & 4: B is stored row-major [n,k] (logical B^T).
+// 64x64x32 tile, 16x16 threads each computing 4x4 outputs, coalesced LDS loads.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void kir_hip_hi4_gemm_f32(const Hi4GemmF32Args args) {
-    __shared__ float sA[32][32];
-    __shared__ float sB[32][32];
+    __shared__ float sA[64][33];
+    __shared__ float sB[32][65];
     const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
     const unsigned int tx = tid & 15u;
     const unsigned int ty = tid >> 4;
-    const unsigned int row0 = static_cast<unsigned int>(blockIdx.y) * 32u;
-    const unsigned int col0 = static_cast<unsigned int>(blockIdx.x) * 32u;
-    const bool transpose_left = (args.flags & 2u) != 0u;
+    const unsigned int row0 = static_cast<unsigned int>(blockIdx.y) * 64u;
+    const unsigned int col0 = static_cast<unsigned int>(blockIdx.x) * 64u;
     const bool accumulate = (args.flags & 1u) != 0u;
+    const bool transpose_left = (args.flags & 2u) != 0u;
+    const bool transpose_right = (args.flags & 4u) != 0u;
     HI4_HIP_GLOBAL_CPTR(float) a = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.a_va);
     HI4_HIP_GLOBAL_CPTR(float) b = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.b_va);
     HI4_HIP_GLOBAL_PTR(float) c = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.c_va);
 
-    float acc00 = 0.0f;
-    float acc01 = 0.0f;
-    float acc10 = 0.0f;
-    float acc11 = 0.0f;
+    float c_acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
 
     for (unsigned int p0 = 0u; p0 < args.k; p0 += 32u) {
-        for (unsigned int idx = tid; idx < 1024u; idx += 256u) {
-            const unsigned int r = idx >> 5;
-            const unsigned int cc = idx & 31u;
-            const unsigned int grow = row0 + r;
-            const unsigned int gk = p0 + cc;
-            float av = 0.0f;
-            if (grow < args.m && gk < args.k) {
-                av = transpose_left
+#pragma unroll
+        for (unsigned int idx = tid; idx < 2048u; idx += 256u) {
+            if (!transpose_left) {
+                const unsigned int ar = idx >> 5;
+                const unsigned int ap = idx & 31u;
+                const unsigned int grow = row0 + ar;
+                const unsigned int gk = p0 + ap;
+                sA[ar][ap] = (grow < args.m && gk < args.k)
+                    ? a[static_cast<unsigned long long>(grow) * args.k + gk]
+                    : 0.0f;
+            } else {
+                const unsigned int ap = idx >> 6;
+                const unsigned int ar = idx & 63u;
+                const unsigned int gk = p0 + ap;
+                const unsigned int grow = row0 + ar;
+                sA[ar][ap] = (grow < args.m && gk < args.k)
                     ? a[static_cast<unsigned long long>(gk) * args.m + grow]
-                    : a[static_cast<unsigned long long>(grow) * args.k + gk];
+                    : 0.0f;
             }
-            sA[r][cc] = av;
-            const unsigned int gk2 = p0 + r;
-            const unsigned int gcol = col0 + cc;
-            float bv = 0.0f;
-            if (gk2 < args.k && gcol < args.n) {
-                bv = b[static_cast<unsigned long long>(gk2) * args.n + gcol];
+            if (!transpose_right) {
+                const unsigned int bp = idx >> 6;
+                const unsigned int bc = idx & 63u;
+                const unsigned int gk2 = p0 + bp;
+                const unsigned int gcol = col0 + bc;
+                sB[bp][bc] = (gk2 < args.k && gcol < args.n)
+                    ? b[static_cast<unsigned long long>(gk2) * args.n + gcol]
+                    : 0.0f;
+            } else {
+                const unsigned int bc = idx >> 5;
+                const unsigned int bp = idx & 31u;
+                const unsigned int gcol = col0 + bc;
+                const unsigned int gk2 = p0 + bp;
+                sB[bp][bc] = (gk2 < args.k && gcol < args.n)
+                    ? b[static_cast<unsigned long long>(gcol) * args.k + gk2]
+                    : 0.0f;
             }
-            sB[r][cc] = bv;
         }
         __syncthreads();
 
 #pragma unroll
         for (unsigned int p = 0u; p < 32u; p++) {
-            const float a0 = sA[ty * 2u][p];
-            const float a1 = sA[ty * 2u + 1u][p];
-            const float b0 = sB[p][tx * 2u];
-            const float b1 = sB[p][tx * 2u + 1u];
-            acc00 = a0 * b0 + acc00;
-            acc01 = a0 * b1 + acc01;
-            acc10 = a1 * b0 + acc10;
-            acc11 = a1 * b1 + acc11;
+            const float a0 = sA[ty + 0u][p];
+            const float a1 = sA[ty + 16u][p];
+            const float a2 = sA[ty + 32u][p];
+            const float a3 = sA[ty + 48u][p];
+            const float b0 = sB[p][tx + 0u];
+            const float b1 = sB[p][tx + 16u];
+            const float b2 = sB[p][tx + 32u];
+            const float b3 = sB[p][tx + 48u];
+            c_acc[0][0] = a0 * b0 + c_acc[0][0];
+            c_acc[0][1] = a0 * b1 + c_acc[0][1];
+            c_acc[0][2] = a0 * b2 + c_acc[0][2];
+            c_acc[0][3] = a0 * b3 + c_acc[0][3];
+            c_acc[1][0] = a1 * b0 + c_acc[1][0];
+            c_acc[1][1] = a1 * b1 + c_acc[1][1];
+            c_acc[1][2] = a1 * b2 + c_acc[1][2];
+            c_acc[1][3] = a1 * b3 + c_acc[1][3];
+            c_acc[2][0] = a2 * b0 + c_acc[2][0];
+            c_acc[2][1] = a2 * b1 + c_acc[2][1];
+            c_acc[2][2] = a2 * b2 + c_acc[2][2];
+            c_acc[2][3] = a2 * b3 + c_acc[2][3];
+            c_acc[3][0] = a3 * b0 + c_acc[3][0];
+            c_acc[3][1] = a3 * b1 + c_acc[3][1];
+            c_acc[3][2] = a3 * b2 + c_acc[3][2];
+            c_acc[3][3] = a3 * b3 + c_acc[3][3];
         }
         __syncthreads();
     }
 
-    const unsigned int r0 = row0 + ty * 2u;
-    const unsigned int r1 = r0 + 1u;
-    const unsigned int c0 = col0 + tx * 2u;
-    const unsigned int c1 = c0 + 1u;
-    if (r0 < args.m && c0 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r0) * args.n + c0;
-        c[i] = accumulate ? (c[i] + acc00) : acc00;
-    }
-    if (r0 < args.m && c1 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r0) * args.n + c1;
-        c[i] = accumulate ? (c[i] + acc01) : acc01;
-    }
-    if (r1 < args.m && c0 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r1) * args.n + c0;
-        c[i] = accumulate ? (c[i] + acc10) : acc10;
-    }
-    if (r1 < args.m && c1 < args.n) {
-        const unsigned long long i = static_cast<unsigned long long>(r1) * args.n + c1;
-        c[i] = accumulate ? (c[i] + acc11) : acc11;
+#pragma unroll
+    for (unsigned int i = 0u; i < 4u; i++) {
+        const unsigned int r = row0 + ty + i * 16u;
+        if (r < args.m) {
+#pragma unroll
+            for (unsigned int j = 0u; j < 4u; j++) {
+                const unsigned int cc = col0 + tx + j * 16u;
+                if (cc < args.n) {
+                    const unsigned long long out_i = static_cast<unsigned long long>(r) * args.n + cc;
+                    const float v = c_acc[i][j];
+                    c[out_i] = accumulate ? (c[out_i] + v) : v;
+                }
+            }
+        }
     }
 }
 
@@ -565,4 +656,275 @@ void kir_hip_hi4_gptq_update(const Hi4GptqUpdateArgs args) {
             args.start_col + col;
         work[widx] -= acc;
     }
+}
+
+__device__ __forceinline__ float hi4_tanh_pos_f32(float u) {
+    if (u >= 12.0f) return 1.0f;
+    const float e = __builtin_amdgcn_exp2f(-2.88539008178f * u);
+    return (1.0f - e) / (1.0f + e);
+}
+
+__device__ __forceinline__ float hi4_cos_pi_rfs_f32(float x_norm, float q) {
+    const int qi = static_cast<int>(q);
+    float sign = ((qi & 1) != 0) ? -1.0f : 1.0f;
+    float u = x_norm;
+    if (u > 0.5f) {
+        sign = -sign;
+        u = 1.0f - u;
+    }
+    const float w = 3.14159265359f * u;
+    const float w2 = w * w;
+    const float c = 1.0f - w2 * (0.5f - w2 * (0.04166666667f - w2 * (0.00138888889f -
+        w2 * (0.000024801587f - w2 * 0.00000027557319f))));
+    return sign * c;
+}
+
+__device__ __forceinline__ void hi4_fwht128_lds_f32(__shared__ float s[128], unsigned int tid) {
+#pragma unroll
+    for (unsigned int n = 1u; n < 128u; n <<= 1) {
+        const unsigned int span = n << 1;
+        if ((tid & (span - 1u)) < n) {
+            const unsigned int i = (tid / span) * span + (tid & (n - 1u));
+            const float a = s[i];
+            const float b = s[i + n];
+            s[i] = a + b;
+            s[i + n] = a - b;
+        }
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QAD MoE Kernels (Wave32, 0 spills): FWHT-128 + RFS-Act, Scale/Act, Grads
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(128)
+void kir_hip_qad_fwht128_rfs_f32(const Hi4QadFwhtRfsArgs args) {
+    __shared__ float s[128];
+    __shared__ float s_red[4];
+    __shared__ unsigned int s_nan[4];
+    const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
+    const unsigned int row = static_cast<unsigned int>(blockIdx.x);
+    if (tid >= 128u || row >= args.rows) return;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int n_tiles = args.cols >> 7;
+    const unsigned long long row_off = static_cast<unsigned long long>(row) * args.cols;
+    const float inv_sqrt128 = 0.08838834764831845f;
+
+    HI4_HIP_GLOBAL_CPTR(float) src = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.src_va);
+    HI4_HIP_GLOBAL_PTR(float) out_q = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.out_q_va);
+    HI4_HIP_GLOBAL_PTR(float) out_aux = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.out_aux_va);
+
+    float thread_max = 0.0f;
+    unsigned int thread_nan = 0u;
+    for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+        const unsigned int col = tile * 128u + tid;
+        const float sgn = (hi4_hash_sign(args.seed, args.col_off + col) != 0u) ? -1.0f : 1.0f;
+        s[tid] = src[row_off + col] * sgn;
+        __syncthreads();
+        hi4_fwht128_lds_f32(s, tid);
+        const float vr = s[tid] * inv_sqrt128;
+        out_q[row_off + col] = vr;
+        if (!hi4_f32_isfinite(vr)) {
+            thread_nan = 1u;
+        } else {
+            const float av = hi4_f32_abs(vr);
+            thread_max = (av > thread_max) ? av : thread_max;
+        }
+        __syncthreads();
+    }
+
+    const float w_max = hi4_warp_max(thread_max);
+    unsigned int w_nan = thread_nan;
+    w_nan |= static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(w_nan), (16 << 10) | 0x1F));
+    w_nan |= static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(w_nan), (8 << 10) | 0x1F));
+    w_nan |= static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(w_nan), (4 << 10) | 0x1F));
+    w_nan |= static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(w_nan), (2 << 10) | 0x1F));
+    w_nan |= static_cast<unsigned int>(__builtin_amdgcn_ds_swizzle(static_cast<int>(w_nan), (1 << 10) | 0x1F));
+    if (lane == 0u) {
+        s_red[warp] = w_max;
+        s_nan[warp] = w_nan;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bm = s_red[0];
+        bm = (s_red[1] > bm) ? s_red[1] : bm;
+        bm = (s_red[2] > bm) ? s_red[2] : bm;
+        bm = (s_red[3] > bm) ? s_red[3] : bm;
+        s_red[0] = bm;
+        s_nan[0] = s_nan[0] | s_nan[1] | s_nan[2] | s_nan[3];
+    }
+    __syncthreads();
+
+    if (s_nan[0] != 0u) {
+        const float nan_v = hi4_u2f(0x7FC00000u);
+        if (args.want_grad == 0u && tid == 0u) out_aux[row] = hi4_u2f(0x7F800000u);
+        for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+            const unsigned int col = tile * 128u + tid;
+            out_q[row_off + col] = nan_v;
+            if (args.want_grad != 0u) out_aux[row_off + col] = nan_v;
+        }
+        return;
+    }
+
+    const float amax = (s_red[0] > 1e-12f) ? s_red[0] : 1e-12f;
+    const float dx = amax / 127.0f;
+
+    if (args.want_grad == 0u) {
+        if (tid == 0u) out_aux[row] = dx;
+        for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+            const unsigned int col = tile * 128u + tid;
+            const float z = out_q[row_off + col] / dx;
+            const float zc = (z < -127.0f) ? -127.0f : ((z > 127.0f) ? 127.0f : z);
+            out_q[row_off + col] = hi4_round_half_even(zc);
+        }
+        return;
+    }
+
+    const float rfs_c = 4.442882938f * args.rfs_a;
+    float thread_sum_g = 0.0f;
+    for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+        const unsigned int col = tile * 128u + tid;
+        const float v = out_q[row_off + col];
+        const float z = v / dx;
+        const float zc = (z < -127.0f) ? -127.0f : ((z > 127.0f) ? 127.0f : z);
+        const float q = hi4_round_half_even(zc);
+        const float in_range = (hi4_f32_abs(z) <= 127.5f) ? 1.0f : 0.0f;
+        out_q[row_off + col] = q * dx;
+        if (args.rfs_a > 0.0f) {
+            const float x_norm = z - __builtin_floorf(z);
+            const float cs = hi4_cos_pi_rfs_f32(x_norm, q);
+            const float g = (1.0f - rfs_c * cs) / (1.0f + rfs_c * cs);
+            thread_sum_g += g;
+            out_aux[row_off + col] = g * in_range;
+        } else {
+            out_aux[row_off + col] = in_range;
+        }
+    }
+    if (args.rfs_a > 0.0f) {
+        const float w_sum = hi4_warp_sum(thread_sum_g);
+        if (lane == 0u) s_red[warp] = w_sum;
+        __syncthreads();
+        if (tid == 0u) s_red[0] = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        __syncthreads();
+        const float mean_g = s_red[0] / static_cast<float>(args.cols);
+        const float inv_denom = 1.0f / ((mean_g > 1e-6f) ? mean_g : 1e-6f);
+        for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+            const unsigned int col = tile * 128u + tid;
+            out_aux[row_off + col] *= inv_denom;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void kir_hip_qad_scale_act_f32(const Hi4QadScaleActArgs args) {
+    const unsigned long long gid =
+        static_cast<unsigned long long>(blockIdx.x) * 256u +
+        static_cast<unsigned int>(threadIdx.x);
+    const unsigned long long total = static_cast<unsigned long long>(args.rows) * args.cols;
+    if (gid >= total) return;
+    const unsigned int row = static_cast<unsigned int>(gid / args.cols);
+    const unsigned int col = static_cast<unsigned int>(gid - static_cast<unsigned long long>(row) * args.cols);
+
+    HI4_HIP_GLOBAL_CPTR(float) y_pre = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.y_pre_va);
+    HI4_HIP_GLOBAL_CPTR(float) eff_table = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.eff_table_va);
+    HI4_HIP_GLOBAL_CPTR(unsigned int) row_expert = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(unsigned int)>(args.row_expert_va);
+
+    float v = y_pre[gid];
+    if ((args.flags & 1u) != 0u) {
+        HI4_HIP_GLOBAL_CPTR(float) dx = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.dx_va);
+        v *= dx[row];
+    }
+    const unsigned int e = row_expert[row];
+    const float scaled = v * eff_table[static_cast<unsigned long long>(e) * args.cols + col];
+    if ((args.flags & 4u) != 0u) {
+        HI4_HIP_GLOBAL_PTR(float) out_pre = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.out_pre_va);
+        out_pre[gid] = scaled;
+    }
+    if ((args.flags & 2u) != 0u) {
+        HI4_HIP_GLOBAL_PTR(float) out_act = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.out_act_va);
+        float act = 0.0f;
+        if (scaled > 0.0f) {
+            const float u = scaled / args.clamp_scale;
+            const float z = args.clamp_scale * hi4_tanh_pos_f32(u);
+            act = z * z;
+        }
+        out_act[gid] = act;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void kir_hip_qad_accum_scale_grad_raw_f32(const Hi4QadAccumScaleArgs args) {
+    const unsigned int col = static_cast<unsigned int>(blockIdx.x) * 256u +
+        static_cast<unsigned int>(threadIdx.x);
+    const unsigned int e = static_cast<unsigned int>(blockIdx.y);
+    if (col >= args.cols || e >= args.num_experts) return;
+
+    HI4_HIP_GLOBAL_CPTR(unsigned int) row_offsets = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(unsigned int)>(args.row_offsets_va);
+    const unsigned int r0 = row_offsets[e];
+    const unsigned int r1 = row_offsets[e + 1u];
+
+    HI4_HIP_GLOBAL_CPTR(float) grad_out = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.grad_out_va);
+    HI4_HIP_GLOBAL_CPTR(float) y_pre = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.y_pre_va);
+    HI4_HIP_GLOBAL_CPTR(float) eff_table = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.eff_table_va);
+    HI4_HIP_GLOBAL_PTR(float) grad_eff = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.grad_eff_va);
+    const bool write_raw = args.grad_raw_va != 0ull;
+    HI4_HIP_GLOBAL_PTR(float) grad_raw = write_raw
+        ? reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.grad_raw_va)
+        : nullptr;
+
+    const float eff = eff_table[static_cast<unsigned long long>(e) * args.cols + col];
+    float acc = 0.0f;
+    for (unsigned int r = r0; r < r1; r++) {
+        const unsigned long long idx = static_cast<unsigned long long>(r) * args.cols + col;
+        const float g = grad_out[idx];
+        acc += g * y_pre[idx];
+        if (write_raw) grad_raw[idx] = g * eff;
+    }
+    grad_eff[static_cast<unsigned long long>(e) * args.cols + col] = acc;
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void kir_hip_qad_rfs_unrot128_bwd_f32(const Hi4QadRfsUnrotBwdArgs args) {
+    __shared__ float s[128];
+    const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
+    const unsigned int row = static_cast<unsigned int>(blockIdx.x);
+    if (tid >= 128u || row >= args.rows) return;
+    const unsigned int n_tiles = args.cols >> 7;
+    const unsigned long long row_off = static_cast<unsigned long long>(row) * args.cols;
+    const float inv_sqrt128 = 0.08838834764831845f;
+
+    HI4_HIP_GLOBAL_CPTR(float) grad_rot = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.grad_rot_va);
+    HI4_HIP_GLOBAL_CPTR(float) g_saved = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.g_saved_va);
+    HI4_HIP_GLOBAL_PTR(float) out = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.out_va);
+
+    for (unsigned int tile = 0u; tile < n_tiles; tile++) {
+        const unsigned int col = tile * 128u + tid;
+        s[tid] = grad_rot[row_off + col] * g_saved[row_off + col];
+        __syncthreads();
+        hi4_fwht128_lds_f32(s, tid);
+        const float sgn = (hi4_hash_sign(args.seed, args.col_off + col) != 0u) ? -1.0f : 1.0f;
+        out[row_off + col] = s[tid] * (inv_sqrt128 * sgn);
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void kir_hip_qad_clamped_relu2_bwd_f32(const Hi4QadActBwdArgs args) {
+    const unsigned int gid = static_cast<unsigned int>(blockIdx.x) * 256u +
+        static_cast<unsigned int>(threadIdx.x);
+    if (gid >= args.total_elems) return;
+
+    HI4_HIP_GLOBAL_CPTR(float) x = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.x_va);
+    HI4_HIP_GLOBAL_CPTR(float) grad_act = reinterpret_cast<HI4_HIP_GLOBAL_CPTR(float)>(args.grad_act_va);
+    HI4_HIP_GLOBAL_PTR(float) grad_x = reinterpret_cast<HI4_HIP_GLOBAL_PTR(float)>(args.grad_x_va);
+
+    const float xv = x[gid];
+    if (xv <= 0.0f) {
+        grad_x[gid] = 0.0f;
+        return;
+    }
+    const float t = hi4_tanh_pos_f32(xv / args.clamp_scale);
+    grad_x[gid] = grad_act[gid] * (2.0f * args.clamp_scale * t * (1.0f - t * t));
 }

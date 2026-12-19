@@ -2069,7 +2069,7 @@ test "GPU accelerator matches CPU reference on 512-wide calibrated layer" {
         cpu_rot,
         cpu_scales,
     );
-    accel.setBackendModeOverride(.metal);
+    accel.setBackendModeOverride(if (comptime @import("builtin").os.tag == .macos) .metal else .kfd);
     const gpu_qad = try qadRefineHi4RowScales(
         allocator,
         &gpu_tensor,

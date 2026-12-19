@@ -252,6 +252,68 @@ pub fn build(b: *std.Build) void {
     port_qad_dsv41_model.addImport("kir_compute", kir_compute);
     port_qad_dsv41_model.addImport("safetensors_write", sfw);
     port_qad_dsv41_model.addImport("safetensors_shards", sf_shards);
+    const port_mistral5_config = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mistral5_config.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_mistral5_config.addImport("hi2_v6", v6);
+    const port_qad_mistral5_ops = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_ops.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_mx_source_decode = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    const configureMistral5TestMod = struct {
+        fn apply(
+            mod: *std.Build.Module,
+            builder: *std.Build,
+            kfd_mod: ?*std.Build.Module,
+            v6_mod: *std.Build.Module,
+            kir_mod: *std.Build.Module,
+            sfw_mod: *std.Build.Module,
+            sfs_mod: *std.Build.Module,
+            mx_mod: *std.Build.Module,
+            macos: bool,
+        ) void {
+            if (kfd_mod) |kh| mod.addImport("kfd_aql", kh);
+            mod.addImport("hi2_v6", v6_mod);
+            mod.addImport("kir_compute", kir_mod);
+            mod.addImport("safetensors_write", sfw_mod);
+            mod.addImport("safetensors_shards", sfs_mod);
+            mod.addImport("mx_source_decode", mx_mod);
+            if (macos) {
+                mod.addCSourceFile(.{
+                    .file = builder.path("../../src/quantizer/port/hi4_calib_accel.m"),
+                    .flags = &.{ "-fobjc-arc", "-fblocks" },
+                    .language = .objective_c,
+                });
+                mod.linkFramework("Metal", .{ .needed = true });
+                mod.linkFramework("Foundation", .{ .needed = true });
+                mod.linkFramework("QuartzCore", .{ .needed = true });
+                mod.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+            }
+        }
+    }.apply;
+    const port_qad_mistral5_layer = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_layer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureMistral5TestMod(port_qad_mistral5_layer, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
+    const port_qad_mistral5_model = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_model.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureMistral5TestMod(port_qad_mistral5_model, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     const port_qad_layerwise = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_layerwise.zig"),
         .target = target,
@@ -268,6 +330,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     tokenizer_mod.addImport("util", util);
+    const port_qad_mistral5_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    configureMistral5TestMod(port_qad_mistral5_run, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
+    port_qad_mistral5_run.addImport("tokenizer", tokenizer_mod);
     const lfm3_feed = b.createModule(.{
         .root_source_file = b.path("../../src/model/lfm3/hi4_activation_feed.zig"),
         .target = target,
@@ -279,12 +349,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../../src/quantizer/port/moe_transform.zig"),
         .target = target,
         .optimize = optimize,
-    });
-    const port_mx_source_decode = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = is_macos or is_linux,
     });
     const port_dsv_source = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/dsv_source.zig"),
@@ -516,6 +580,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_ops_tests).step);
     const port_qad_dsv41_model_tests = b.addTest(.{ .root_module = port_qad_dsv41_model });
     test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_model_tests).step);
+    const port_mistral5_config_tests = b.addTest(.{ .root_module = port_mistral5_config });
+    test_step.dependOn(&b.addRunArtifact(port_mistral5_config_tests).step);
+    const port_qad_mistral5_ops_tests = b.addTest(.{ .root_module = port_qad_mistral5_ops });
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_ops_tests).step);
+    const port_qad_mistral5_layer_tests = b.addTest(.{ .root_module = port_qad_mistral5_layer });
+    port_qad_mistral5_layer_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_layer_tests).step);
+    const port_qad_mistral5_model_tests = b.addTest(.{ .root_module = port_qad_mistral5_model });
+    port_qad_mistral5_model_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_model_tests).step);
+    const port_qad_mistral5_run_tests = b.addTest(.{ .root_module = port_qad_mistral5_run });
+    port_qad_mistral5_run_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_run_tests).step);
     const port_qad_layerwise_tests = b.addTest(.{ .root_module = port_qad_layerwise });
     test_step.dependOn(&b.addRunArtifact(port_qad_layerwise_tests).step);
     const port_qad_engine_tests = b.addTest(.{ .root_module = port_qad_engine });
