@@ -103,6 +103,7 @@ extern fn kir_metal_session_end(err: [*]u8, err_cap: usize) c_int;
 extern fn kir_metal_session_abort() void;
 extern fn kir_metal_wait_count() u64;
 extern fn kir_metal_wait_count_reset() void;
+extern fn kir_metal_set_beam_mode(beam_cands: u32, exact_legacy: bool) void;
 
 const KIR_HESSIAN_ACCUM_PATH_NAX: c_int = 2;
 
@@ -777,6 +778,10 @@ const QuantCli = struct {
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
     eight_bit_roles: bool = false,
+    beam_set: bool = false,
+    metal_beam: u32 = 512,
+    exact_beam_set: bool = false,
+    exact_beam: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -887,7 +892,17 @@ const QuantOptions = struct {
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
     eight_bit_roles: bool = false,
+    beam_set: bool = false,
+    metal_beam: u32 = 512,
+    exact_beam_set: bool = false,
+    exact_beam: bool = false,
 };
+
+fn parseBeamToken(s: []const u8) !u32 {
+    const v = std.fmt.parseInt(u32, s, 10) catch return error.InvalidBeamWidthOption;
+    if (v != 128 and v != 256 and v != 512) return error.InvalidBeamWidthOption;
+    return v;
+}
 
 fn parseQadToken(s: []const u8) !bool {
     if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or
@@ -1107,6 +1122,25 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             const v = a[eq + 1 ..];
             if (v.len == 0) return error.InvalidValueForExcludeTensorsOption;
             cli.exclude_tensors = v;
+        } else if (std.mem.eql(u8, a, "--exact-beam") or
+            std.mem.eql(u8, a, "--exact_beam"))
+        {
+            cli.exact_beam_set = true;
+            cli.exact_beam = true;
+        } else if (std.mem.startsWith(u8, a, "--exact-beam=") or
+            std.mem.startsWith(u8, a, "--exact_beam="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.exact_beam_set = true;
+            cli.exact_beam = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--beam")) {
+            if (i + 1 >= raw.len) return error.MissingValueForBeamOption;
+            i += 1;
+            cli.beam_set = true;
+            cli.metal_beam = try parseBeamToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--beam=")) {
+            cli.beam_set = true;
+            cli.metal_beam = try parseBeamToken(a["--beam=".len..]);
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -1138,6 +1172,10 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .text_only = cli.text_only,
         .exclude_tensors = cli.exclude_tensors,
         .eight_bit_roles = cli.eight_bit_roles,
+        .beam_set = cli.beam_set,
+        .metal_beam = cli.metal_beam,
+        .exact_beam_set = cli.exact_beam_set,
+        .exact_beam = cli.exact_beam,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -3585,6 +3623,11 @@ fn quantizeModelV62(
         std.debug.print("quantizer error: GPTQ Hessian is not supported with a mixed target codec plan\n", .{});
         return error.MixedCodePlanUnsupportedWithHessian;
     }
+    if (opts.beam_set or opts.exact_beam_set) {
+        if (comptime build_options.metal_available) {
+            kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
+        }
+    }
     var batches = QuantBatchSet{};
     defer batches.deinit(allocator);
     try batches.init(allocator, io, low_id, high_id, opts.kfd_hsaco);
@@ -4710,6 +4753,11 @@ pub fn main(init: std.process.Init) !void {
         const do_qad = opts.qad;
         const hess_path = opts.hessian;
         if (mixed_plan and hess_path != null) return error.MixedCodePlanUnsupportedWithHessian;
+        if (opts.beam_set or opts.exact_beam_set) {
+            if (comptime build_options.metal_available) {
+                kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
+            }
+        }
         var batches = QuantBatchSet{};
         defer batches.deinit(alloc);
         try batches.init(alloc, init.io, low_id, high_id, opts.kfd_hsaco);
@@ -5293,6 +5341,8 @@ test "metal single-codec session matches the two-wait path with one wait" {
 
 test "metal Viterbi words match the CPU scalar encoder" {
     if (comptime !build_options.metal_available) return error.SkipZigTest;
+    kir_metal_set_beam_mode(512, true);
+    defer kir_metal_set_beam_mode(512, false);
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7e11);
     const rand = prng.random();
@@ -5364,6 +5414,115 @@ test "metal batch codecs decode to q" {
         try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
         try std.testing.expectEqualSlices(i8, &qv, &decoded);
     }
+}
+
+test "metal simd32 codecs match wire decode and CPU SQNR parity" {
+    if (comptime !build_options.metal_available) return error.SkipZigTest;
+    kir_metal_set_beam_mode(512, false);
+    defer kir_metal_set_beam_mode(512, false);
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5132);
+    const rand = prng.random();
+
+    for ([_]u8{ 1, 2, 5, 6, 9, 11, 15, 18, 23, 24, 38 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+        const n_tiles = 4;
+        var targets: [n_tiles * 256]f32 = undefined;
+        for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+        var qv: [n_tiles * 256]i8 = undefined;
+        var words: [n_tiles * 64]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &targets,
+            n_tiles,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+
+        const nw: usize = spec.n_words;
+        var metal_sse: f64 = 0;
+        var cpu_sse: f64 = 0;
+        var sig_ss: f64 = 0;
+        for (0..n_tiles) |t| {
+            var decoded: [256]i8 = undefined;
+            try v6.decodeTileV6(cid, words[t * nw ..][0..nw], null, null, true, &decoded);
+            try std.testing.expectEqualSlices(i8, qv[t * 256 ..][0..256], &decoded);
+
+            var cpu_q: [256]i8 = undefined;
+            var cpu_words: [64]u32 = undefined;
+            try q.encodeTile(allocator, cid, targets[t * 256 ..][0..256], &cpu_q, cpu_words[0..nw]);
+            for (0..256) |i| {
+                const y: f64 = targets[t * 256 + i];
+                const dm = y - @as(f64, @floatFromInt(qv[t * 256 + i]));
+                const dc = y - @as(f64, @floatFromInt(cpu_q[i]));
+                sig_ss += y * y;
+                metal_sse += dm * dm;
+                cpu_sse += dc * dc;
+            }
+        }
+        const sqnr_metal = 10.0 * @log10(sig_ss / @max(metal_sse, 1e-12));
+        const sqnr_cpu = 10.0 * @log10(sig_ss / @max(cpu_sse, 1e-12));
+        try std.testing.expect(sqnr_metal >= sqnr_cpu - 0.01);
+    }
+
+    kir_metal_set_beam_mode(256, false);
+    for ([_]u8{ 2, 5, 8, 38 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+        var targets: [256]f32 = undefined;
+        for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+        var qv: [256]i8 = undefined;
+        var words: [64]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &targets,
+            1,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &qv, &decoded);
+    }
+}
+
+test "parseQuantCli accepts beam and exact-beam options" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--beam", "256", "--exact-beam",
+    });
+    defer cli.deinit(allocator);
+    try std.testing.expect(cli.beam_set);
+    try std.testing.expectEqual(@as(u32, 256), cli.metal_beam);
+    try std.testing.expect(cli.exact_beam_set);
+    try std.testing.expect(cli.exact_beam);
+
+    var cli_eq = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--beam=128", "--exact-beam=0",
+    });
+    defer cli_eq.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 128), cli_eq.metal_beam);
+    try std.testing.expect(!cli_eq.exact_beam);
+
+    try std.testing.expectError(
+        error.InvalidBeamWidthOption,
+        parseQuantCli(allocator, &.{ "src", "cfg", "out", "out.json", "--beam", "64" }),
+    );
 }
 
 const LoadedTestFields = struct {
