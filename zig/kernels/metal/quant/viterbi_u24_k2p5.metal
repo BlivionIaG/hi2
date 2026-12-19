@@ -693,3 +693,552 @@ kernel void kir_metal_viterbi_u24_k2p5(
         words[tile * NW + tid] = cw;
     }
 }
+
+#ifndef KIR_BEAM
+#define KIR_BEAM 128u
+#endif
+#ifndef KIR_HT_N
+#define KIR_HT_N 1024u
+#endif
+#ifndef KIR_NSG
+#define KIR_NSG 3u
+#endif
+
+constant uint S32_BEAM = KIR_BEAM;
+constant uint S32_HT_N = KIR_HT_N;
+constant uint S32_HT_MASK = S32_HT_N - 1u;
+constant uint S32_NSG = KIR_NSG;
+constant uint S32_S_PER_LANE = S32_BEAM / 32u;
+constant uint S32_C_PER_LANE = 4u * S32_S_PER_LANE;
+constant uint S32_FINITE_MAX = 0x7F7FFFFFu;
+constant uint S32_MW = 7u + KS;
+constant uint S32_META_MASK = (1u << S32_MW) - 1u;
+
+static inline uint s32_meta_pack(uint prev, uint branch) {
+    return (prev & 0x7Fu) | ((branch & 0xFFFu) << 7);
+}
+static inline uint s32_meta_prev(uint meta) { return meta & 0x7Fu; }
+static inline uint s32_meta_branch(uint meta) { return (meta >> 7) & 0xFFFu; }
+static inline uint s32_sm_make(uint state, uint meta) { return ((state & STATE_MASK) << S32_MW) | meta; }
+static inline uint s32_sm_state(uint sm) { return sm >> S32_MW; }
+static inline uint s32_sm_meta(uint sm) { return sm & S32_META_MASK; }
+
+static inline float s32_eval_step_fb0(uint win, uint k0, float4 y,
+                                      device int8_t* q, uint lane) {
+    const uint a = (win & 0xFFFFFFu) * k0;
+    const uint hi = (a >> 4u) & 0x0F0F0F0Fu;
+    const uint lo = a & 0x0F0F0F0Fu;
+    const uint qs = ((hi | 0x80808080u) - lo) ^ 0x80808080u;
+    const char4 c4 = as_type<char4>(qs);
+    if (q != nullptr) {
+        q[lane * 4u + 0u] = c4.x;
+        q[lane * 4u + 1u] = c4.y;
+        q[lane * 4u + 2u] = c4.z;
+        q[lane * 4u + 3u] = c4.w;
+    }
+    const float4 d = float4(c4) - y;
+    return ((d.x * d.x + d.y * d.y) + d.z * d.z) + d.w * d.w;
+}
+
+static inline float s32_eval_lut_sq(uint a, threadgroup const float* s_d2) {
+    const uint hi = (a >> 4u) & 0x0F0F0F0Fu;
+    const uint lo = a & 0x0F0F0F0Fu;
+    const uint u = (hi + 0x0F0F0F0Fu) - lo;
+    const float e0 = s_d2[u & 0x1Fu];
+    const float e1 = s_d2[32u + ((u >> 8u) & 0x1Fu)];
+    const float e2 = s_d2[64u + ((u >> 16u) & 0x1Fu)];
+    const float e3 = s_d2[96u + (u >> 24u)];
+    return (e0 + e1) + (e2 + e3);
+}
+
+struct S32SgScratch {
+    float d2[128];
+    atomic_uint ht_st[S32_HT_N];
+    atomic_uint ht_min[S32_HT_N];
+    atomic_uint hist[64];
+    uint beam_c[S32_BEAM];
+    uint beam_sm[S32_BEAM];
+    ushort win[64];
+};
+
+// One 32-lane Metal simdgroup per 16x16 tile for u24_tri FB=0 (KS=10/12).
+kernel void kir_metal_viterbi_u24_k2p5_simd32(
+    device const float* src [[buffer(0)]],
+    device int8_t* qout [[buffer(1)]],
+    device uint* words [[buffer(2)]],
+    device uint* bt_scratch [[buffer(3)]],
+    constant uint& n_tiles [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint n_tgs [[threadgroups_per_grid]])
+{
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint total_sg = n_tgs * S32_NSG;
+    const uint sg_global = gid * S32_NSG + sg;
+
+    threadgroup S32SgScratch s_all[S32_NSG];
+    threadgroup S32SgScratch* s = &s_all[sg];
+    device uint* bt_buf = bt_scratch + (size_t)sg_global * (64u * S32_BEAM);
+    threadgroup atomic_uint* ht_st = s->ht_st;
+    threadgroup atomic_uint* ht_min = s->ht_min;
+
+    for (uint i = lane; i < S32_HT_N; i += 32u) {
+        atomic_store_explicit(&ht_st[i], 0u, memory_order_relaxed);
+    }
+
+    const float inf = as_type<float>(0x7F800000u);
+    uint tag_seq = 1u;
+
+    for (uint tile = sg_global; tile < n_tiles; tile += total_sg) {
+        device const float* ysrc = src + (size_t)tile * 256u;
+        const float4 y_lo = ((device const float4*)ysrc)[lane];
+        const float4 y_hi = ((device const float4*)ysrc)[32u + lane];
+
+        uint s0_state = 0u;
+        for (uint pass = 0u; pass < 2u; pass++) {
+            const uint start_state = (pass == 0u) ? 0u : s0_state;
+            uint beam_c[4];
+            uint beam_sm[4];
+
+            for (uint t = 0u; t < 64u; t++) {
+                uint req_mask = 0u, req_val = 0u;
+                if (pass == 1u) {
+                    const uint m_bits = 24u - KS;
+                    const uint bc = 64u * KS;
+                    const uint n_close = (m_bits + KS - 1u) / KS;
+                    if (t >= 64u - n_close) {
+                        for (uint b = 0u; b < KS; b++) {
+                            const uint pos = t * KS + b;
+                            if (pos >= bc - m_bits) {
+                                const uint s0_bit = bc - 1u - pos;
+                                const uint bbit = 1u << (KS - 1u - b);
+                                req_mask |= bbit;
+                                if (start_state & (1u << s0_bit)) req_val |= bbit;
+                            }
+                        }
+                    }
+                }
+
+                const float4 yt_src = (t < 32u) ? y_lo : y_hi;
+                const ushort owner_lane = (ushort)(t & 31u);
+                const float4 yt = float4(
+                    simd_shuffle(yt_src.x, owner_lane),
+                    simd_shuffle(yt_src.y, owner_lane),
+                    simd_shuffle(yt_src.z, owner_lane),
+                    simd_shuffle(yt_src.w, owner_lane));
+                const uint k0 = K0[t & 3u];
+
+                if (t > 0u) {
+                    if (lane < 31u) {
+                        const int c = (int)lane - 15;
+                        for (uint v = 0u; v < 4u; v++) {
+                            const float d = (float)c - yt[v];
+                            s->d2[v * 32u + lane] = d * d;
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                uint cc[16];
+                uint sm[16];
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                    cc[k] = 0x7F800000u;
+                    sm[k] = s32_sm_make(STATE_MASK, 0u);
+                }
+
+                if (t == 0u) {
+                    const uint reps = BRANCH_N / 32u;
+                    const uint base_win = (start_state & STATE_MASK) << KS;
+                    if (reps <= S32_C_PER_LANE) {
+                        for (uint k = 0u; k < reps; k++) {
+                            const uint branch = (k << 5u) | lane;
+                            if ((branch & req_mask) == req_val) {
+                                const uint win = (base_win | branch) & 0xFFFFFFu;
+                                cc[k] = as_type<uint>(s32_eval_step_fb0(win, k0, yt, nullptr, 0u));
+                                sm[k] = s32_sm_make(win & STATE_MASK, s32_meta_pack(0u, branch));
+                            }
+                        }
+                    } else {
+                        uint filled = 0u;
+                        float worst_c = inf;
+                        uint worst_k = 0u;
+                        for (uint k = 0u; k < reps; k++) {
+                            const uint branch = (k << 5u) | lane;
+                            if ((branch & req_mask) != req_val) continue;
+                            const uint win = (base_win | branch) & 0xFFFFFFu;
+                            const float c_val = s32_eval_step_fb0(win, k0, yt, nullptr, 0u);
+                            const uint cand_sm = s32_sm_make(win & STATE_MASK, s32_meta_pack(0u, branch));
+                            if (filled < S32_C_PER_LANE) {
+                                cc[filled] = as_type<uint>(c_val);
+                                sm[filled] = cand_sm;
+                                filled++;
+                                if (filled == S32_C_PER_LANE) {
+                                    worst_c = -1.0f;
+                                    for (uint i = 0u; i < S32_C_PER_LANE; i++) {
+                                        const float ci = as_type<float>(cc[i]);
+                                        if (ci > worst_c) { worst_c = ci; worst_k = i; }
+                                    }
+                                }
+                            } else if (c_val < worst_c) {
+                                cc[worst_k] = as_type<uint>(c_val);
+                                sm[worst_k] = cand_sm;
+                                worst_c = -1.0f;
+                                for (uint i = 0u; i < S32_C_PER_LANE; i++) {
+                                    const float ci = as_type<float>(cc[i]);
+                                    if (ci > worst_c) { worst_c = ci; worst_k = i; }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (uint s_idx = 0u; s_idx < S32_S_PER_LANE; s_idx++) {
+                        const uint pi = lane + s_idx * 32u;
+                        const float pc = as_type<float>(beam_c[s_idx]);
+                        if (pc < 1e29f) {
+                            const uint ps = s32_sm_state(beam_sm[s_idx]);
+                            const uint base_win = (ps << KS) & 0xFFFFFFu;
+                            _Pragma("clang loop unroll(full)")
+                            for (uint h = 0u; h < 2u; h++) {
+                                const uint b_start = h * HALF_N;
+                                uint a = (base_win + b_start) * k0;
+                                float e0 = inf, e1 = inf;
+                                uint b0 = 0xFFFFFFFFu, b1 = 0xFFFFFFFFu;
+                                if (req_mask == 0u) {
+                                    for (uint b = 0u; b < HALF_N; b += 2u, a += 2u * k0) {
+                                        const float ea = s32_eval_lut_sq(a, s->d2);
+                                        if (ea < e1) {
+                                            const uint br0 = b_start + b;
+                                            if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = br0; }
+                                            else { e1 = ea; b1 = br0; }
+                                        }
+                                        const float eb = s32_eval_lut_sq(a + k0, s->d2);
+                                        if (eb < e1) {
+                                            const uint br1 = b_start + b + 1u;
+                                            if (eb < e0) { e1 = e0; b1 = b0; e0 = eb; b0 = br1; }
+                                            else { e1 = eb; b1 = br1; }
+                                        }
+                                    }
+                                } else {
+                                    for (uint b = 0u; b < HALF_N; b++, a += k0) {
+                                        const uint branch = b_start + b;
+                                        if ((branch & req_mask) != req_val) continue;
+                                        const float ea = s32_eval_lut_sq(a, s->d2);
+                                        if (ea < e1) {
+                                            if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = branch; }
+                                            else { e1 = ea; b1 = branch; }
+                                        }
+                                    }
+                                }
+                                const uint out_base = s_idx * 4u + h * 2u;
+                                if (b0 != 0xFFFFFFFFu) {
+                                    cc[out_base] = as_type<uint>(pc + e0);
+                                    sm[out_base] = s32_sm_make((base_win | b0) & STATE_MASK, s32_meta_pack(pi, b0));
+                                }
+                                if (b1 != 0xFFFFFFFFu) {
+                                    cc[out_base + 1u] = as_type<uint>(pc + e1);
+                                    sm[out_base + 1u] = s32_sm_make((base_win | b1) & STATE_MASK, s32_meta_pack(pi, b1));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (tag_seq >= 16383u) {
+                    for (uint i = lane; i < S32_HT_N; i += 32u) {
+                        atomic_store_explicit(&ht_st[i], 0u, memory_order_relaxed);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    tag_seq = 1u;
+                }
+                const uint tag = tag_seq++;
+
+                ushort slot[16];
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                    slot[k] = 0xFFFFu;
+                    if (cc[k] <= S32_FINITE_MAX) {
+                        const uint st = s32_sm_state(sm[k]);
+                        const uint tagged_st = (tag << 18u) | st;
+                        uint h = ((st * 0x9E3779B1u) >> 22u) & S32_HT_MASK;
+                        for (uint p = 0u; p < S32_HT_N; p++) {
+                            uint cur = atomic_load_explicit(&ht_st[h], memory_order_relaxed);
+                            if (cur == tagged_st) { slot[k] = (ushort)h; break; }
+                            if ((cur >> 18u) != tag) {
+                                if (atomic_compare_exchange_weak_explicit(
+                                        &ht_st[h], &cur, tagged_st,
+                                        memory_order_relaxed, memory_order_relaxed)) {
+                                    atomic_store_explicit(&ht_min[h], 0x7F800000u, memory_order_relaxed);
+                                    slot[k] = (ushort)h;
+                                    break;
+                                }
+                                if (cur == tagged_st) { slot[k] = (ushort)h; break; }
+                            }
+                            h = (h + 1u) & S32_HT_MASK;
+                        }
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                    if (slot[k] != 0xFFFFu) {
+                        atomic_fetch_min_explicit(&ht_min[slot[k]], cc[k], memory_order_relaxed);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint local_alive = 0u;
+                uint lmin = 0x7F800000u;
+                uint lmax = 0u;
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                    if (slot[k] != 0xFFFFu) {
+                        const uint sl = (uint)slot[k];
+                        const uint mc = atomic_load_explicit(&ht_min[sl], memory_order_relaxed);
+                        if (cc[k] == mc) {
+                            const uint tagged_st = (tag << 18u) | s32_sm_state(sm[k]);
+                            uint expected = tagged_st;
+                            bool won = false;
+                            while (expected == tagged_st) {
+                                if (atomic_compare_exchange_weak_explicit(
+                                        &ht_st[sl], &expected, 0u,
+                                        memory_order_relaxed, memory_order_relaxed)) {
+                                    won = true;
+                                    break;
+                                }
+                            }
+                            if (won) {
+                                local_alive++;
+                                lmin = min(lmin, cc[k]);
+                                lmax = max(lmax, cc[k]);
+                                continue;
+                            }
+                        }
+                        cc[k] = 0x7F800000u;
+                    }
+                }
+
+                const uint total_alive = simd_sum(local_alive);
+                if (total_alive <= S32_BEAM) {
+                    uint out_p = simd_prefix_exclusive_sum(local_alive);
+                    _Pragma("clang loop unroll(full)")
+                    for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                        if (cc[k] <= S32_FINITE_MAX) {
+                            s->beam_c[out_p] = cc[k];
+                            s->beam_sm[out_p] = sm[k];
+                            out_p++;
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint s_idx = 0u; s_idx < S32_S_PER_LANE; s_idx++) {
+                        const uint bi = lane + s_idx * 32u;
+                        if (bi >= total_alive) {
+                            s->beam_c[bi] = 0x7F800000u;
+                            s->beam_sm[bi] = s32_sm_make(STATE_MASK, 0u);
+                        }
+                    }
+                } else {
+                    threadgroup uint* tie_c = (threadgroup uint*)s->d2;
+                    threadgroup uint* tie_sm = tie_c + 64u;
+                    uint cmin = simd_min(lmin);
+                    uint cmax = simd_max(lmax);
+                    uint write_base = 0u;
+                    uint rem = S32_BEAM;
+                    for (uint iter = 0u; iter < 6u && rem > 0u; iter++) {
+                        if (cmin == cmax) {
+                            uint lcnt = 0u;
+                            _Pragma("clang loop unroll(full)")
+                            for (uint k = 0u; k < S32_C_PER_LANE; k++) { if (cc[k] <= S32_FINITE_MAX) lcnt++; }
+                            uint off = simd_prefix_exclusive_sum(lcnt);
+                            _Pragma("clang loop unroll(full)")
+                            for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                                if (cc[k] <= S32_FINITE_MAX) {
+                                    if (off < rem) {
+                                        s->beam_c[write_base + off] = cc[k];
+                                        s->beam_sm[write_base + off] = sm[k];
+                                    }
+                                    off++;
+                                }
+                            }
+                            rem = 0u;
+                            break;
+                        }
+                        const uint span = cmax - cmin;
+                        const uint sh = (span >> 6u) == 0u ? 0u : (32u - clz(span >> 6u));
+                        atomic_store_explicit(&s->hist[lane], 0u, memory_order_relaxed);
+                        atomic_store_explicit(&s->hist[lane + 32u], 0u, memory_order_relaxed);
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        uchar bins[16];
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                            if (cc[k] <= S32_FINITE_MAX) {
+                                const uint bin = min((cc[k] - cmin) >> sh, 63u);
+                                bins[k] = (uchar)bin;
+                                atomic_fetch_add_explicit(&s->hist[bin], 1u, memory_order_relaxed);
+                            } else {
+                                bins[k] = 64u;
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        const uint c0 = atomic_load_explicit(&s->hist[lane], memory_order_relaxed);
+                        const uint c1 = atomic_load_explicit(&s->hist[lane + 32u], memory_order_relaxed);
+                        const uint sum0 = simd_sum(c0);
+                        const uint off0 = simd_prefix_exclusive_sum(c0);
+                        const uint off1 = sum0 + simd_prefix_exclusive_sum(c1);
+
+                        const bool is_B0 = (c0 != 0u) && (off0 < rem) && (off0 + c0 >= rem);
+                        const bool is_B1 = (c1 != 0u) && (off1 < rem) && (off1 + c1 >= rem);
+                        const uint m0 = (uint)(simd_vote::vote_t)simd_ballot(is_B0);
+                        const uint m1 = (uint)(simd_vote::vote_t)simd_ballot(is_B1);
+                        const uint B = (m0 != 0u) ? (uint)ctz(m0) : (32u + (uint)ctz(m1));
+                        const uint base_B = (B < 32u) ? simd_shuffle(off0, (ushort)B) : simd_shuffle(off1, (ushort)(B - 32u));
+                        const uint cnt_B  = (B < 32u) ? simd_shuffle(c0, (ushort)B)   : simd_shuffle(c1, (ushort)(B - 32u));
+
+                        uint local_lt = 0u;
+                        uint local_eq = 0u;
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                            if ((uint)bins[k] < B) local_lt++;
+                            else if ((uint)bins[k] == B) local_eq++;
+                        }
+                        uint out_lt = write_base + simd_prefix_exclusive_sum(local_lt);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                            if ((uint)bins[k] < B) {
+                                s->beam_c[out_lt] = cc[k];
+                                s->beam_sm[out_lt] = sm[k];
+                                out_lt++;
+                                cc[k] = 0x7F800000u;
+                            } else if ((uint)bins[k] > B) {
+                                cc[k] = 0x7F800000u;
+                            }
+                        }
+                        write_base += base_B;
+                        rem -= base_B;
+                        if (cnt_B <= 64u) {
+                            uint tie_p = simd_prefix_exclusive_sum(local_eq);
+                            _Pragma("clang loop unroll(full)")
+                            for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                                if ((uint)bins[k] == B) {
+                                    tie_c[tie_p] = cc[k];
+                                    tie_sm[tie_p] = sm[k];
+                                    tie_p++;
+                                }
+                            }
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                            for (uint j = lane; j < cnt_B; j += 32u) {
+                                const uint my_c = tie_c[j];
+                                uint r = 0u;
+                                for (uint m = 0u; m < cnt_B; m++) {
+                                    const uint oc = tie_c[m];
+                                    if (oc < my_c || (oc == my_c && m < j)) r++;
+                                }
+                                if (r < rem) {
+                                    s->beam_c[write_base + r] = my_c;
+                                    s->beam_sm[write_base + r] = tie_sm[j];
+                                }
+                            }
+                            rem = 0u;
+                            break;
+                        }
+                        uint bmin = 0x7F800000u, bmax = 0u;
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                            if (cc[k] <= S32_FINITE_MAX) {
+                                bmin = min(bmin, cc[k]);
+                                bmax = max(bmax, cc[k]);
+                            }
+                        }
+                        cmin = simd_min(bmin);
+                        cmax = simd_max(bmax);
+                    }
+                    if (rem > 0u) {
+                        uint lcnt = 0u;
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) { if (cc[k] <= S32_FINITE_MAX) lcnt++; }
+                        uint off = simd_prefix_exclusive_sum(lcnt);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint k = 0u; k < S32_C_PER_LANE; k++) {
+                            if (cc[k] <= S32_FINITE_MAX) {
+                                if (off < rem) {
+                                    s->beam_c[write_base + off] = cc[k];
+                                    s->beam_sm[write_base + off] = sm[k];
+                                }
+                                off++;
+                            }
+                        }
+                    }
+                }
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("clang loop unroll(full)")
+                for (uint s_idx = 0u; s_idx < S32_S_PER_LANE; s_idx++) {
+                    const uint bi = lane + s_idx * 32u;
+                    beam_c[s_idx] = s->beam_c[bi];
+                    beam_sm[s_idx] = s->beam_sm[bi];
+                    if (pass == 1u) {
+                        bt_buf[t * S32_BEAM + bi] = s32_sm_meta(beam_sm[s_idx]);
+                    }
+                }
+            }
+
+            uint best_c = 0x7F800000u;
+            uint best_st = 0u;
+            uint best_idx = 0u;
+            for (uint s_idx = 0u; s_idx < S32_S_PER_LANE; s_idx++) {
+                if (beam_c[s_idx] < best_c) {
+                    best_c = beam_c[s_idx];
+                    best_st = s32_sm_state(beam_sm[s_idx]);
+                    best_idx = lane + s_idx * 32u;
+                }
+            }
+            const uint gmin_c = simd_min(best_c);
+            const uint win_mask = (uint)(simd_vote::vote_t)simd_ballot(best_c == gmin_c);
+            const uint win_lane = (uint)ctz(win_mask);
+            if (pass == 0u) {
+                s0_state = simd_shuffle(best_st, (ushort)win_lane) & STATE_MASK;
+            } else {
+                uint cur = simd_shuffle(best_idx, (ushort)win_lane);
+                if (lane == 0u) {
+                    for (int t = 63; t >= 0; t--) {
+                        const uint mt = bt_buf[(uint)t * S32_BEAM + cur];
+                        s->win[(uint)t] = (ushort)s32_meta_branch(mt);
+                        cur = s32_meta_prev(mt);
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint h = 0u; h < 2u; h++) {
+            const uint step = lane + h * 32u;
+            uint win = 0u;
+            for (int k = 3; k >= 0; k--) {
+                const uint st = (step + 64u - (uint)k) & 63u;
+                win = (win << KS) | (uint)s->win[st];
+            }
+            win &= 0xFFFFFFu;
+            const float4 yt = (h == 0u) ? y_lo : y_hi;
+            (void)s32_eval_step_fb0(win, K0[step & 3u], yt,
+                                    qout + (size_t)tile * 256u, step);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane < NW) {
+            uint cw = 0u;
+            for (uint bit = 0u; bit < 32u; bit++) {
+                const uint pos = lane * 32u + bit;
+                if (pos >= 64u * KS) break;
+                const uint st = pos / KS;
+                const uint j = pos % KS;
+                const uint b = ((uint)s->win[st] >> (KS - 1u - j)) & 1u;
+                cw |= b << (31u - bit);
+            }
+            words[(size_t)tile * NW + lane] = cw;
+        }
+    }
+}
