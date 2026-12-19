@@ -46,6 +46,7 @@ const std = @import("std");
 const v6 = @import("hi2_v6");
 const kir = @import("kir_compute");
 const safetensors_write = @import("safetensors_write");
+const qad_pool = @import("qad_pool.zig");
 const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 pub const QAD_RFS_A: f64 = 0.06;
@@ -226,6 +227,42 @@ fn validateRotTile(tile: usize) !void {
     if (tile < 2 or tile > 512 or !std.math.isPowerOfTwo(tile)) return error.InvalidRotationTile;
 }
 
+fn runParallelRows(
+    rows: usize,
+    work_elems: usize,
+    ctx: anytype,
+    comptime workerFn: fn (@TypeOf(ctx), usize, usize) void,
+) void {
+    if (rows == 0) return;
+    if (rows < 32 or work_elems < 1_048_576) {
+        workerFn(ctx, 0, rows);
+        return;
+    }
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+    const n_workers = @min(@min(@as(usize, 24), rows / 8), cpu_n);
+    if (n_workers <= 1) {
+        workerFn(ctx, 0, rows);
+        return;
+    }
+    const State = struct {
+        ctx: @TypeOf(ctx),
+        rows: usize,
+        fn dispatch(raw: *anyopaque, wi: usize, total: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const chunk = (st.rows + total - 1) / total;
+            const lo = wi * chunk;
+            if (lo >= st.rows) return;
+            const hi = @min(st.rows, lo + chunk);
+            workerFn(st.ctx, lo, hi);
+        }
+    };
+    var st = State{
+        .ctx = ctx,
+        .rows = rows,
+    };
+    qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
+}
+
 /// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
 /// Uses `kir_compute` for 128-wide tiles and the shared `hi2_v6` f64 FWHT for
 /// 256/512-wide tiles.
@@ -233,28 +270,34 @@ pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, c
     if (x.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = x[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = col_off +% @as(u32, @intCast(base));
-                kir.rotate128Inplace(block, off, col_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| {
-                    const idx: u32 = col_off +% @as(u32, @intCast(base + j));
-                    tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, col_seed);
+    const Ctx = struct { x: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const work = struct {
+        fn run(c: Ctx, r0: usize, r1: usize) void {
+            for (r0..r1) |r| {
+                const row = c.x[r * c.cols ..][0..c.cols];
+                if (c.tile == ROT_TILE) {
+                    var base: usize = 0;
+                    while (base < c.cols) : (base += ROT_TILE) {
+                        const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
+                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
+                        kir.rotate128Inplace(block, off, c.col_seed);
+                    }
+                } else {
+                    var base: usize = 0;
+                    var tmp: [512]f64 = undefined;
+                    while (base < c.cols) : (base += c.tile) {
+                        for (0..c.tile) |j| {
+                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
+                            tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, c.col_seed);
+                        }
+                        v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
+                        for (0..c.tile) |j| row[base + j] = @floatCast(tmp[j]);
+                    }
                 }
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| row[base + j] = @floatCast(tmp[j]);
             }
         }
-    }
+    };
+    runParallelRows(rows, rows * cols, Ctx{ .x = x, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
 }
 
 /// Backward transpose of `rotActivationInPlace`: normalized FWHT then signs.
@@ -262,28 +305,34 @@ pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_s
     if (grad.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = grad[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = col_off +% @as(u32, @intCast(base));
-                kir.unrotate128Inplace(block, off, col_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| tmp[j] = @as(f64, row[base + j]);
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| {
-                    const idx: u32 = col_off +% @as(u32, @intCast(base + j));
-                    row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, col_seed));
+    const Ctx = struct { grad: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const work = struct {
+        fn run(c: Ctx, r0: usize, r1: usize) void {
+            for (r0..r1) |r| {
+                const row = c.grad[r * c.cols ..][0..c.cols];
+                if (c.tile == ROT_TILE) {
+                    var base: usize = 0;
+                    while (base < c.cols) : (base += ROT_TILE) {
+                        const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
+                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
+                        kir.unrotate128Inplace(block, off, c.col_seed);
+                    }
+                } else {
+                    var base: usize = 0;
+                    var tmp: [512]f64 = undefined;
+                    while (base < c.cols) : (base += c.tile) {
+                        for (0..c.tile) |j| tmp[j] = @as(f64, row[base + j]);
+                        v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
+                        for (0..c.tile) |j| {
+                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
+                            row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, c.col_seed));
+                        }
+                    }
                 }
             }
         }
-    }
+    };
+    runParallelRows(rows, rows * cols, Ctx{ .grad = grad, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
 }
 
 /// Output rotation (`unrot_output`): normalized FWHT then row signs.
@@ -360,50 +409,80 @@ pub fn rfsActPertokForward(
     if (x_rot.len != rows * cols or out_q.len != rows * cols or out_g.len != rows * cols) {
         return error.InvalidInputShape;
     }
-    const c: f32 = @floatCast(@sqrt(2.0) * std.math.pi * rfs_a);
-    const pi_f32: f32 = @floatCast(std.math.pi);
-    for (0..rows) |r| {
-        const row = x_rot[r * cols ..][0..cols];
-        const q_row = out_q[r * cols ..][0..cols];
-        const g_row = out_g[r * cols ..][0..cols];
-        var amax: f32 = 0.0;
-        for (row) |v| amax = @max(amax, @abs(v));
-        if (!std.math.isFinite(amax)) {
-            // A non-finite element poisons the row mean in torch too.
-            const nan = std.math.nan(f32);
-            for (q_row) |*q| q.* = nan;
-            for (g_row) |*g| g.* = nan;
-            continue;
-        }
-        amax = @max(amax, QAD_ACT_AMAX_MIN);
-        const dx: f32 = amax / 127.0;
-        var sum_g: f64 = 0.0;
-        for (row, 0..) |v, i| {
-            const z: f32 = v / dx;
-            const z_clamped: f32 = clampF32(z, -127.0, 127.0);
-            const q: f32 = roundHalfEvenF32(z_clamped);
-            const in_range: f32 = if (@abs(z) <= 127.5) 1.0 else 0.0;
-            q_row[i] = q * dx;
-            if (rfs_a > 0.0) {
-                const x_norm: f32 = z - @floor(z);
-                const cs: f32 = @cos(pi_f32 * (x_norm + q));
-                const g: f32 = (1.0 - c * cs) / (1.0 + c * cs);
-                g_row[i] = g;
-                sum_g += @as(f64, g);
-            } else {
-                g_row[i] = in_range;
+    const Ctx = struct {
+        x_rot: []const f32,
+        cols: usize,
+        rfs_a: f64,
+        c: f32,
+        pi_f32: f32,
+        out_q: []f32,
+        out_g: []f32,
+    };
+    const work = struct {
+        fn run(ctx: Ctx, r0: usize, r1: usize) void {
+            for (r0..r1) |r| {
+                const row = ctx.x_rot[r * ctx.cols ..][0..ctx.cols];
+                const q_row = ctx.out_q[r * ctx.cols ..][0..ctx.cols];
+                const g_row = ctx.out_g[r * ctx.cols ..][0..ctx.cols];
+                var amax_v: SimdVec8 = @splat(0.0);
+                var ki: usize = 0;
+                while (ki + 8 <= ctx.cols) : (ki += 8) {
+                    const vv: SimdVec8 = row[ki..][0..8].*;
+                    amax_v = @max(amax_v, @abs(vv));
+                }
+                var amax: f32 = @reduce(.Max, amax_v);
+                while (ki < ctx.cols) : (ki += 1) amax = @max(amax, @abs(row[ki]));
+                if (!std.math.isFinite(amax)) {
+                    const nan = std.math.nan(f32);
+                    for (q_row) |*q| q.* = nan;
+                    for (g_row) |*g| g.* = nan;
+                    continue;
+                }
+                amax = @max(amax, QAD_ACT_AMAX_MIN);
+                const dx: f32 = amax / 127.0;
+                var sum_g: f64 = 0.0;
+                for (row, 0..) |v, i| {
+                    const z: f32 = v / dx;
+                    const z_clamped: f32 = clampF32(z, -127.0, 127.0);
+                    const q: f32 = roundHalfEvenF32(z_clamped);
+                    const in_range: f32 = if (@abs(z) <= 127.5) 1.0 else 0.0;
+                    q_row[i] = q * dx;
+                    if (ctx.rfs_a > 0.0) {
+                        const x_norm: f32 = z - @floor(z);
+                        const cs: f32 = @cos(ctx.pi_f32 * (x_norm + q));
+                        const g: f32 = (1.0 - ctx.c * cs) / (1.0 + ctx.c * cs);
+                        g_row[i] = g;
+                        sum_g += @as(f64, g);
+                    } else {
+                        g_row[i] = in_range;
+                    }
+                }
+                if (ctx.rfs_a > 0.0) {
+                    const mean: f32 = @floatCast(sum_g / @as(f64, @floatFromInt(ctx.cols)));
+                    const denom: f32 = @max(mean, QAD_RFS_MEAN_MIN);
+                    for (0..ctx.cols) |i| {
+                        const z: f32 = row[i] / dx;
+                        const in_range: f32 = if (@abs(z) <= 127.5) 1.0 else 0.0;
+                        g_row[i] = (g_row[i] / denom) * in_range;
+                    }
+                }
             }
         }
-        if (rfs_a > 0.0) {
-            const mean: f32 = @floatCast(sum_g / @as(f64, @floatFromInt(cols)));
-            const denom: f32 = @max(mean, QAD_RFS_MEAN_MIN);
-            for (0..cols) |i| {
-                const z: f32 = row[i] / dx;
-                const in_range: f32 = if (@abs(z) <= 127.5) 1.0 else 0.0;
-                g_row[i] = (g_row[i] / denom) * in_range;
-            }
-        }
-    }
+    };
+    runParallelRows(
+        rows,
+        rows * cols,
+        Ctx{
+            .x_rot = x_rot,
+            .cols = cols,
+            .rfs_a = rfs_a,
+            .c = @floatCast(@sqrt(2.0) * std.math.pi * rfs_a),
+            .pi_f32 = @floatCast(std.math.pi),
+            .out_q = out_q,
+            .out_g = out_g,
+        },
+        work.run,
+    );
 }
 
 pub fn rfsActPertokBackward(grad_out: []const f32, g_saved: []const f32, out: []f32) !void {
@@ -423,24 +502,41 @@ pub fn quantizeActivationPertokNoGrad(
     if (x_rot.len != rows * cols or x_q_out.len != rows * cols or dx_out.len != rows) {
         return error.InvalidInputShape;
     }
-    for (0..rows) |r| {
-        const row = x_rot[r * cols ..][0..cols];
-        const q_row = x_q_out[r * cols ..][0..cols];
-        var amax: f32 = 0.0;
-        for (row) |v| amax = @max(amax, @abs(v));
-        if (!std.math.isFinite(amax)) {
-            dx_out[r] = std.math.inf(f32);
-            for (q_row) |*q| q.* = std.math.nan(f32);
-            continue;
+    const Ctx = struct {
+        x_rot: []const f32,
+        cols: usize,
+        x_q_out: []f32,
+        dx_out: []f32,
+    };
+    const work = struct {
+        fn run(ctx: Ctx, r0: usize, r1: usize) void {
+            for (r0..r1) |r| {
+                const row = ctx.x_rot[r * ctx.cols ..][0..ctx.cols];
+                const q_row = ctx.x_q_out[r * ctx.cols ..][0..ctx.cols];
+                var amax_v: SimdVec8 = @splat(0.0);
+                var ki: usize = 0;
+                while (ki + 8 <= ctx.cols) : (ki += 8) {
+                    const vv: SimdVec8 = row[ki..][0..8].*;
+                    amax_v = @max(amax_v, @abs(vv));
+                }
+                var amax: f32 = @reduce(.Max, amax_v);
+                while (ki < ctx.cols) : (ki += 1) amax = @max(amax, @abs(row[ki]));
+                if (!std.math.isFinite(amax)) {
+                    ctx.dx_out[r] = std.math.inf(f32);
+                    for (q_row) |*q| q.* = std.math.nan(f32);
+                    continue;
+                }
+                amax = @max(amax, QAD_ACT_AMAX_MIN);
+                const dx: f32 = amax / 127.0;
+                ctx.dx_out[r] = dx;
+                for (row, 0..) |v, i| {
+                    const z: f32 = v / dx;
+                    q_row[i] = clampF32(roundHalfEvenF32(z), -127.0, 127.0);
+                }
+            }
         }
-        amax = @max(amax, QAD_ACT_AMAX_MIN);
-        const dx: f32 = amax / 127.0;
-        dx_out[r] = dx;
-        for (row, 0..) |v, i| {
-            const z: f32 = v / dx;
-            q_row[i] = clampF32(roundHalfEvenF32(z), -127.0, 127.0);
-        }
-    }
+    };
+    runParallelRows(rows, rows * cols, Ctx{ .x_rot = x_rot, .cols = cols, .x_q_out = x_q_out, .dx_out = dx_out }, work.run);
 }
 
 /// Unbiased per-row std with clamp(min=1e-6), matching
@@ -955,6 +1051,7 @@ pub const QadLinear = struct {
     // Weight caches.
     q_i8: ?[]i8,
     w_eff: ?[]f32,
+    gpu_weight: ?hi4_calib_accel.GpuWeightHandle = null,
 
     pub fn init(allocator: std.mem.Allocator, t: V6TensorView, opts: QadInitOptions) !QadLinear {
         try validateTensorView(t);
@@ -1079,6 +1176,10 @@ pub const QadLinear = struct {
     }
 
     pub fn deinit(self: *QadLinear) void {
+        if (self.gpu_weight) |gw| {
+            hi4_calib_accel.freeWeight(gw);
+            self.gpu_weight = null;
+        }
         self.allocator.free(self.codes);
         self.allocator.free(self.tile_off);
         self.allocator.free(self.tile_code_id);
@@ -1094,10 +1195,20 @@ pub const QadLinear = struct {
 
     /// Matches `_free_weight_buffers`: drop dequantized weight caches only.
     pub fn freeWeightBuffers(self: *QadLinear) void {
+        if (self.gpu_weight) |gw| {
+            hi4_calib_accel.freeWeight(gw);
+            self.gpu_weight = null;
+        }
         if (self.q_i8) |q| self.allocator.free(q);
         if (self.w_eff) |w| self.allocator.free(w);
         self.q_i8 = null;
         self.w_eff = null;
+    }
+
+    /// Pin immutable `w_eff` in VRAM (via `gpu_hint` striping) when cb3 is frozen.
+    pub fn cacheWeightOnGpu(self: *QadLinear, gpu_hint: usize) void {
+        if (self.idx6_u8 != null or self.w_eff == null or self.gpu_weight != null) return;
+        self.gpu_weight = hi4_calib_accel.uploadWeight(self.w_eff.?, self.rows, self.cols, gpu_hint);
     }
 
     pub fn blkScaleAt(self: *const QadLinear, r: usize, k: usize) f32 {
@@ -1259,21 +1370,42 @@ pub const QadLinear = struct {
         defer allocator.free(dx);
         try quantizeActivationPertokNoGrad(x_rot, tokens, self.cols, x_q, dx);
 
-        const w_q = try allocator.alloc(f32, self.rows * self.cols);
-        defer allocator.free(w_q);
-        try self.buildEffectiveWeight(w_q);
+        const owns_w = !(self.idx6_u8 == null and self.w_eff != null);
+        const w_q: []f32 = if (owns_w) blk: {
+            const buf = try allocator.alloc(f32, self.rows * self.cols);
+            errdefer allocator.free(buf);
+            try self.buildEffectiveWeight(buf);
+            break :blk buf;
+        } else self.w_eff.?;
+        defer if (owns_w) allocator.free(w_q);
 
         const y_raw = try allocator.alloc(f32, tokens * self.rows);
         defer allocator.free(y_raw);
-        const used_gpu = hi4_calib_accel.gemmF32Auto(
-            x_q,
-            w_q,
-            y_raw,
-            tokens,
-            self.rows,
-            self.cols,
-            .{ .transpose_right = true },
-        ) catch false;
+        var used_gpu = false;
+        if (!owns_w) {
+            if (self.gpu_weight) |gw| {
+                used_gpu = hi4_calib_accel.gemmF32ResidentB(
+                    x_q,
+                    gw,
+                    y_raw,
+                    tokens,
+                    self.rows,
+                    self.cols,
+                    .{ .transpose_right = true },
+                ) catch false;
+            }
+        }
+        if (!used_gpu) {
+            used_gpu = hi4_calib_accel.gemmF32Auto(
+                x_q,
+                w_q,
+                y_raw,
+                tokens,
+                self.rows,
+                self.cols,
+                .{ .transpose_right = true },
+            ) catch false;
+        }
         if (used_gpu) {
             for (0..tokens) |t| {
                 const dxt = dx[t];
@@ -1281,38 +1413,50 @@ pub const QadLinear = struct {
                 for (row) |*v| v.* *= dxt;
             }
         } else {
-            for (0..tokens) |t| {
-                const xq = x_q[t * self.cols ..][0..self.cols];
-                const dxt = dx[t];
-                for (0..self.rows) |r| {
-                    const wrow = w_q[r * self.cols ..][0..self.cols];
-                    var acc: f32 = 0.0;
-                    for (0..self.cols) |k| acc += xq[k] * wrow[k];
-                    y_raw[t * self.rows + r] = acc * dxt;
-                }
-            }
+            simdGemmTransposeRightRange(x_q, w_q, y_raw, dx, tokens, self.rows, self.cols, 0, self.rows);
         }
+
+        const eff_buf = try allocator.alloc(f32, self.rows);
+        defer allocator.free(eff_buf);
+        for (0..self.rows) |r| eff_buf[r] = self.row_scale[r] * self.scale_mult[r];
 
         const out = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(out);
+        const EffMul = struct {
+            fn mulRange(src_slice: []const f32, dst_slice: []f32, eff: []const f32, rows: usize, t0: usize, t1: usize) void {
+                for (t0..t1) |t| {
+                    const srow = src_slice[t * rows ..][0..rows];
+                    const drow = dst_slice[t * rows ..][0..rows];
+                    var r: usize = 0;
+                    while (r + 8 <= rows) : (r += 8) {
+                        const sv: SimdVec8 = srow[r..][0..8].*;
+                        const ev: SimdVec8 = eff[r..][0..8].*;
+                        drow[r..][0..8].* = sv * ev;
+                    }
+                    while (r < rows) : (r += 1) drow[r] = srow[r] * eff[r];
+                }
+            }
+        };
         if (self.outer_svh) {
             @memcpy(out, y_raw);
             if (self.rot_out > 1) {
                 try unrotOutputInPlace(out, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    out[t * self.rows + r] *= eff;
+            const Ctx = struct { dst: []f32, eff: []const f32, rows: usize };
+            const work = struct {
+                fn run(c: Ctx, t0: usize, t1: usize) void {
+                    EffMul.mulRange(c.dst, c.dst, c.eff, c.rows, t0, t1);
                 }
-            }
+            };
+            runParallelRows(tokens, tokens * self.rows, Ctx{ .dst = out, .eff = eff_buf, .rows = self.rows }, work.run);
         } else {
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    out[t * self.rows + r] = y_raw[t * self.rows + r] * eff;
+            const Ctx = struct { src: []const f32, dst: []f32, eff: []const f32, rows: usize };
+            const work = struct {
+                fn run(c: Ctx, t0: usize, t1: usize) void {
+                    EffMul.mulRange(c.src, c.dst, c.eff, c.rows, t0, t1);
                 }
-            }
+            };
+            runParallelRows(tokens, tokens * self.rows, Ctx{ .src = y_raw, .dst = out, .eff = eff_buf, .rows = self.rows }, work.run);
             if (self.rot_out > 1) {
                 try unrotOutputInPlace(out, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
@@ -1335,31 +1479,44 @@ pub const QadLinear = struct {
         errdefer allocator.free(g_saved);
         try rfsActPertokForward(x_rot, tokens, self.cols, self.rfs_a, x_q, g_saved);
 
-        const w_q = try allocator.alloc(f32, self.rows * self.cols);
-        errdefer allocator.free(w_q);
-        try self.buildEffectiveWeight(w_q);
+        const owns_w = !(self.idx6_u8 == null and self.w_eff != null);
+        const w_q: []f32 = if (owns_w) blk: {
+            const buf = try allocator.alloc(f32, self.rows * self.cols);
+            errdefer allocator.free(buf);
+            try self.buildEffectiveWeight(buf);
+            break :blk buf;
+        } else self.w_eff.?;
+        errdefer if (owns_w) allocator.free(w_q);
 
         const y_raw = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(y_raw);
-        const used_gpu = hi4_calib_accel.gemmF32Auto(
-            x_q,
-            w_q,
-            y_raw,
-            tokens,
-            self.rows,
-            self.cols,
-            .{ .transpose_right = true },
-        ) catch false;
-        if (!used_gpu) {
-            for (0..tokens) |t| {
-                const xq = x_q[t * self.cols ..][0..self.cols];
-                for (0..self.rows) |r| {
-                    const wrow = w_q[r * self.cols ..][0..self.cols];
-                    var acc: f32 = 0.0;
-                    for (0..self.cols) |k| acc += xq[k] * wrow[k];
-                    y_raw[t * self.rows + r] = acc;
-                }
+        var used_gpu = false;
+        if (!owns_w) {
+            if (self.gpu_weight) |gw| {
+                used_gpu = hi4_calib_accel.gemmF32ResidentB(
+                    x_q,
+                    gw,
+                    y_raw,
+                    tokens,
+                    self.rows,
+                    self.cols,
+                    .{ .transpose_right = true },
+                ) catch false;
             }
+        }
+        if (!used_gpu) {
+            used_gpu = hi4_calib_accel.gemmF32Auto(
+                x_q,
+                w_q,
+                y_raw,
+                tokens,
+                self.rows,
+                self.cols,
+                .{ .transpose_right = true },
+            ) catch false;
+        }
+        if (!used_gpu) {
+            simdGemmTransposeRightRange(x_q, w_q, y_raw, null, tokens, self.rows, self.cols, 0, self.rows);
         }
 
         // y_pre_scale is the value entering the eff_scale multiply in
@@ -1370,14 +1527,29 @@ pub const QadLinear = struct {
         if (self.outer_svh and self.rot_out > 1) {
             try unrotOutputInPlace(y_pre, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
         }
+        const eff_buf = try allocator.alloc(f32, self.rows);
+        defer allocator.free(eff_buf);
+        for (0..self.rows) |r| eff_buf[r] = self.row_scale[r] * self.scale_mult[r];
+
         const out = try allocator.alloc(f32, tokens * self.rows);
         errdefer allocator.free(out);
-        for (0..tokens) |t| {
-            for (0..self.rows) |r| {
-                const eff = self.row_scale[r] * self.scale_mult[r];
-                out[t * self.rows + r] = y_pre[t * self.rows + r] * eff;
+        const Ctx = struct { y_pre: []const f32, out: []f32, eff: []const f32, rows: usize };
+        const work = struct {
+            fn run(c: Ctx, t0: usize, t1: usize) void {
+                for (t0..t1) |t| {
+                    const yrow = c.y_pre[t * c.rows ..][0..c.rows];
+                    const orow = c.out[t * c.rows ..][0..c.rows];
+                    var r: usize = 0;
+                    while (r + 8 <= c.rows) : (r += 8) {
+                        const yv: SimdVec8 = yrow[r..][0..8].*;
+                        const ev: SimdVec8 = c.eff[r..][0..8].*;
+                        orow[r..][0..8].* = yv * ev;
+                    }
+                    while (r < c.rows) : (r += 1) orow[r] = yrow[r] * c.eff[r];
+                }
             }
-        }
+        };
+        runParallelRows(tokens, tokens * self.rows, Ctx{ .y_pre = y_pre, .out = out, .eff = eff_buf, .rows = self.rows }, work.run);
         if (!self.outer_svh and self.rot_out > 1) {
             try unrotOutputInPlace(out, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
         }
@@ -1393,6 +1565,7 @@ pub const QadLinear = struct {
                 .x_q = x_q,
                 .g_saved = g_saved,
                 .w_q = w_q,
+                .owns_w_q = owns_w,
                 .y_pre_scale = y_pre,
             },
         };
@@ -1426,15 +1599,12 @@ pub const QadLinear = struct {
         defer allocator.free(grad_eff);
         @memset(grad_eff, 0.0);
 
+        const eff_buf = try allocator.alloc(f32, self.rows);
+        defer allocator.free(eff_buf);
+        for (0..self.rows) |r| eff_buf[r] = self.row_scale[r] * self.scale_mult[r];
+
         if (self.outer_svh) {
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const g = grad_out[t * self.rows + r];
-                    grad_eff[r] += g * cache.y_pre_scale[t * self.rows + r];
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    grad_raw[t * self.rows + r] = g * eff;
-                }
-            }
+            accumScaleAndGradRaw(grad_out, cache.y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, self.rows);
             if (self.rot_out > 1) {
                 try unrotOutputBackwardInPlace(grad_raw, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
@@ -1443,47 +1613,31 @@ pub const QadLinear = struct {
             if (self.rot_out > 1) {
                 try unrotOutputBackwardInPlace(grad_raw, tokens, self.rows, self.row_seed, self.row_off, self.rot_out);
             }
-            for (0..tokens) |t| {
-                for (0..self.rows) |r| {
-                    const gm = grad_raw[t * self.rows + r];
-                    grad_eff[r] += gm * cache.y_pre_scale[t * self.rows + r];
-                    const eff = self.row_scale[r] * self.scale_mult[r];
-                    grad_raw[t * self.rows + r] = gm * eff;
-                }
-            }
+            accumScaleAndGradRaw(grad_raw, cache.y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, self.rows);
         }
 
         for (0..self.rows) |r| {
             grads.scale_mult[r] += grad_eff[r] * self.row_scale[r];
         }
 
-        const grad_w = try allocator.alloc(f32, self.rows * self.cols);
-        defer allocator.free(grad_w);
-        @memset(grad_w, 0.0);
-        const used_dw_gpu = hi4_calib_accel.gemmF32Auto(
-            grad_raw,
-            cache.x_q,
-            grad_w,
-            self.rows,
-            self.cols,
-            tokens,
-            .{ .transpose_left = true },
-        ) catch false;
-        if (!used_dw_gpu) {
-            // Discard any partial GPU result before the CPU accumulation.
-            @memset(grad_w, 0.0);
-            for (0..tokens) |t| {
-                const xq = cache.x_q[t * self.cols ..][0..self.cols];
-                for (0..self.rows) |r| {
-                    const g = grad_raw[t * self.rows + r];
-                    if (g == 0.0) continue;
-                    const grow = grad_w[r * self.cols ..][0..self.cols];
-                    for (0..self.cols) |k| grow[k] += g * xq[k];
-                }
-            }
-        }
-
         if (self.idx6_u8 != null and (grads.cb3_a_pos != null or grads.cb3_b_pos != null)) {
+            const grad_w = try allocator.alloc(f32, self.rows * self.cols);
+            defer allocator.free(grad_w);
+            @memset(grad_w, 0.0);
+            const used_dw_gpu = hi4_calib_accel.gemmF32Auto(
+                grad_raw,
+                cache.x_q,
+                grad_w,
+                self.rows,
+                self.cols,
+                tokens,
+                .{ .transpose_left = true },
+            ) catch false;
+            if (!used_dw_gpu) {
+                // Discard any partial GPU result before the CPU accumulation.
+                @memset(grad_w, 0.0);
+                simdAccumGradW(grad_raw, cache.x_q, grad_w, tokens, self.rows, self.cols);
+            }
             if (self.base_blk_scale != null) {
                 for (0..self.rows) |r| {
                     for (0..self.cols) |k| {
@@ -1502,33 +1656,309 @@ pub const QadLinear = struct {
 
         if (grads.grad_x) |grad_x| {
             @memset(grad_x, 0.0);
-            const used_dx_gpu = hi4_calib_accel.gemmF32Auto(
-                grad_raw,
-                cache.w_q,
-                grad_x,
-                tokens,
-                self.cols,
-                self.rows,
-                .{},
-            ) catch false;
+            var used_dx_gpu = false;
+            if (self.idx6_u8 == null and !cache.owns_w_q) {
+                if (self.gpu_weight) |gw| {
+                    used_dx_gpu = hi4_calib_accel.gemmF32ResidentB(
+                        grad_raw,
+                        gw,
+                        grad_x,
+                        tokens,
+                        self.cols,
+                        self.rows,
+                        .{},
+                    ) catch false;
+                }
+            }
+            if (!used_dx_gpu) {
+                used_dx_gpu = hi4_calib_accel.gemmF32Auto(
+                    grad_raw,
+                    cache.w_q,
+                    grad_x,
+                    tokens,
+                    self.cols,
+                    self.rows,
+                    .{},
+                ) catch false;
+            }
             if (!used_dx_gpu) {
                 // Discard any partial GPU result before the CPU accumulation.
                 @memset(grad_x, 0.0);
-                for (0..tokens) |t| {
-                    const gx = grad_x[t * self.cols ..][0..self.cols];
-                    for (0..self.rows) |r| {
-                        const g = grad_raw[t * self.rows + r];
-                        if (g == 0.0) continue;
-                        const wrow = cache.w_q[r * self.cols ..][0..self.cols];
-                        for (0..self.cols) |k| gx[k] += g * wrow[k];
-                    }
-                }
+                simdAccumGradX(grad_raw, cache.w_q, grad_x, tokens, self.rows, self.cols);
             }
             for (0..tokens * self.cols) |i| grad_x[i] *= cache.g_saved[i];
             try rotActivationBackwardInPlace(grad_x, tokens, self.cols, self.col_seed, self.col_off, self.rot_in);
         }
     }
 };
+
+const SimdVec8 = @Vector(8, f32);
+
+fn accumScaleAndGradRawRange(
+    grad_in: []const f32,
+    y_pre_scale: []const f32,
+    eff_buf: []const f32,
+    grad_eff: []f32,
+    grad_raw: []f32,
+    tokens: usize,
+    rows: usize,
+    r0: usize,
+    r1: usize,
+) void {
+    for (0..tokens) |t| {
+        const gi = grad_in[t * rows ..][0..rows];
+        const yrow = y_pre_scale[t * rows ..][0..rows];
+        const gr = grad_raw[t * rows ..][0..rows];
+        var r: usize = r0;
+        while (r + 8 <= r1) : (r += 8) {
+            const gv: SimdVec8 = gi[r..][0..8].*;
+            const yv: SimdVec8 = yrow[r..][0..8].*;
+            const ev: SimdVec8 = eff_buf[r..][0..8].*;
+            const ge_v: SimdVec8 = grad_eff[r..][0..8].*;
+            grad_eff[r..][0..8].* = @mulAdd(SimdVec8, gv, yv, ge_v);
+            gr[r..][0..8].* = gv * ev;
+        }
+        while (r < r1) : (r += 1) {
+            const g = gi[r];
+            grad_eff[r] += g * yrow[r];
+            gr[r] = g * eff_buf[r];
+        }
+    }
+}
+
+fn accumScaleAndGradRaw(
+    grad_in: []const f32,
+    y_pre_scale: []const f32,
+    eff_buf: []const f32,
+    grad_eff: []f32,
+    grad_raw: []f32,
+    tokens: usize,
+    rows: usize,
+) void {
+    if (tokens * rows < 1_048_576 or rows < 64) {
+        accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, 0, rows);
+        return;
+    }
+    const cpu_n = @min(@as(usize, 24), std.Thread.getCpuCount() catch 4);
+    const n_blocks = (rows + 7) / 8;
+    const n_workers = @min(cpu_n, n_blocks);
+    if (n_workers <= 1) {
+        accumScaleAndGradRawRange(grad_in, y_pre_scale, eff_buf, grad_eff, grad_raw, tokens, rows, 0, rows);
+        return;
+    }
+    const State = struct {
+        grad_in: []const f32,
+        y_pre_scale: []const f32,
+        eff_buf: []const f32,
+        grad_eff: []f32,
+        grad_raw: []f32,
+        tokens: usize,
+        rows: usize,
+        n_blocks: usize,
+        fn dispatch(raw: *anyopaque, wi: usize, total: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const blocks_per_worker = (st.n_blocks + total - 1) / total;
+            const chunk = blocks_per_worker * 8;
+            const r0 = wi * chunk;
+            if (r0 >= st.rows) return;
+            const r1 = @min(st.rows, r0 + chunk);
+            accumScaleAndGradRawRange(st.grad_in, st.y_pre_scale, st.eff_buf, st.grad_eff, st.grad_raw, st.tokens, st.rows, r0, r1);
+        }
+    };
+    var st = State{
+        .grad_in = grad_in,
+        .y_pre_scale = y_pre_scale,
+        .eff_buf = eff_buf,
+        .grad_eff = grad_eff,
+        .grad_raw = grad_raw,
+        .tokens = tokens,
+        .rows = rows,
+        .n_blocks = n_blocks,
+    };
+    qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
+}
+
+pub fn simdGemmTransposeRightRange(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    dx_opt: ?[]const f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+) void {
+    var t: usize = 0;
+    while (t + 4 <= tokens) : (t += 4) {
+        const x0 = x[(t + 0) * cols ..][0..cols];
+        const x1 = x[(t + 1) * cols ..][0..cols];
+        const x2 = x[(t + 2) * cols ..][0..cols];
+        const x3 = x[(t + 3) * cols ..][0..cols];
+        const d0: f32 = if (dx_opt) |d| d[t + 0] else 1.0;
+        const d1: f32 = if (dx_opt) |d| d[t + 1] else 1.0;
+        const d2: f32 = if (dx_opt) |d| d[t + 2] else 1.0;
+        const d3: f32 = if (dx_opt) |d| d[t + 3] else 1.0;
+        for (r0..r1) |r| {
+            const wrow = w[r * cols ..][0..cols];
+            var acc0: SimdVec8 = @splat(0.0);
+            var acc1: SimdVec8 = @splat(0.0);
+            var acc2: SimdVec8 = @splat(0.0);
+            var acc3: SimdVec8 = @splat(0.0);
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                const wv: SimdVec8 = wrow[k..][0..8].*;
+                acc0 = @mulAdd(SimdVec8, x0[k..][0..8].*, wv, acc0);
+                acc1 = @mulAdd(SimdVec8, x1[k..][0..8].*, wv, acc1);
+                acc2 = @mulAdd(SimdVec8, x2[k..][0..8].*, wv, acc2);
+                acc3 = @mulAdd(SimdVec8, x3[k..][0..8].*, wv, acc3);
+            }
+            var s0: f32 = @reduce(.Add, acc0);
+            var s1: f32 = @reduce(.Add, acc1);
+            var s2: f32 = @reduce(.Add, acc2);
+            var s3: f32 = @reduce(.Add, acc3);
+            while (k < cols) : (k += 1) {
+                const wk = wrow[k];
+                s0 += x0[k] * wk;
+                s1 += x1[k] * wk;
+                s2 += x2[k] * wk;
+                s3 += x3[k] * wk;
+            }
+            out[(t + 0) * rows + r] = s0 * d0;
+            out[(t + 1) * rows + r] = s1 * d1;
+            out[(t + 2) * rows + r] = s2 * d2;
+            out[(t + 3) * rows + r] = s3 * d3;
+        }
+    }
+    while (t < tokens) : (t += 1) {
+        const xt = x[t * cols ..][0..cols];
+        const dt: f32 = if (dx_opt) |d| d[t] else 1.0;
+        for (r0..r1) |r| {
+            const wrow = w[r * cols ..][0..cols];
+            var acc: SimdVec8 = @splat(0.0);
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                acc = @mulAdd(SimdVec8, xt[k..][0..8].*, wrow[k..][0..8].*, acc);
+            }
+            var s: f32 = @reduce(.Add, acc);
+            while (k < cols) : (k += 1) s += xt[k] * wrow[k];
+            out[t * rows + r] = s * dt;
+        }
+    }
+}
+
+fn simdAccumGradW(
+    grad_raw: []const f32,
+    x_q: []const f32,
+    grad_w: []f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+) void {
+    var t: usize = 0;
+    while (t + 4 <= tokens) : (t += 4) {
+        const x0 = x_q[(t + 0) * cols ..][0..cols];
+        const x1 = x_q[(t + 1) * cols ..][0..cols];
+        const x2 = x_q[(t + 2) * cols ..][0..cols];
+        const x3 = x_q[(t + 3) * cols ..][0..cols];
+        for (0..rows) |r| {
+            const g0 = grad_raw[(t + 0) * rows + r];
+            const g1 = grad_raw[(t + 1) * rows + r];
+            const g2 = grad_raw[(t + 2) * rows + r];
+            const g3 = grad_raw[(t + 3) * rows + r];
+            if (g0 == 0.0 and g1 == 0.0 and g2 == 0.0 and g3 == 0.0) continue;
+            const gv0: SimdVec8 = @splat(g0);
+            const gv1: SimdVec8 = @splat(g1);
+            const gv2: SimdVec8 = @splat(g2);
+            const gv3: SimdVec8 = @splat(g3);
+            const grow = grad_w[r * cols ..][0..cols];
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                var v: SimdVec8 = grow[k..][0..8].*;
+                v = @mulAdd(SimdVec8, gv0, x0[k..][0..8].*, v);
+                v = @mulAdd(SimdVec8, gv1, x1[k..][0..8].*, v);
+                v = @mulAdd(SimdVec8, gv2, x2[k..][0..8].*, v);
+                v = @mulAdd(SimdVec8, gv3, x3[k..][0..8].*, v);
+                grow[k..][0..8].* = v;
+            }
+            while (k < cols) : (k += 1) {
+                grow[k] += g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+            }
+        }
+    }
+    while (t < tokens) : (t += 1) {
+        const xq = x_q[t * cols ..][0..cols];
+        for (0..rows) |r| {
+            const g = grad_raw[t * rows + r];
+            if (g == 0.0) continue;
+            const gv: SimdVec8 = @splat(g);
+            const grow = grad_w[r * cols ..][0..cols];
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                grow[k..][0..8].* = @mulAdd(SimdVec8, gv, xq[k..][0..8].*, grow[k..][0..8].*);
+            }
+            while (k < cols) : (k += 1) grow[k] += g * xq[k];
+        }
+    }
+}
+
+fn simdAccumGradX(
+    grad_raw: []const f32,
+    w_q: []const f32,
+    grad_x: []f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+) void {
+    var t: usize = 0;
+    while (t + 4 <= tokens) : (t += 4) {
+        const gx0 = grad_x[(t + 0) * cols ..][0..cols];
+        const gx1 = grad_x[(t + 1) * cols ..][0..cols];
+        const gx2 = grad_x[(t + 2) * cols ..][0..cols];
+        const gx3 = grad_x[(t + 3) * cols ..][0..cols];
+        for (0..rows) |r| {
+            const g0 = grad_raw[(t + 0) * rows + r];
+            const g1 = grad_raw[(t + 1) * rows + r];
+            const g2 = grad_raw[(t + 2) * rows + r];
+            const g3 = grad_raw[(t + 3) * rows + r];
+            if (g0 == 0.0 and g1 == 0.0 and g2 == 0.0 and g3 == 0.0) continue;
+            const wrow = w_q[r * cols ..][0..cols];
+            const gv0: SimdVec8 = @splat(g0);
+            const gv1: SimdVec8 = @splat(g1);
+            const gv2: SimdVec8 = @splat(g2);
+            const gv3: SimdVec8 = @splat(g3);
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                const wv: SimdVec8 = wrow[k..][0..8].*;
+                gx0[k..][0..8].* = @mulAdd(SimdVec8, gv0, wv, gx0[k..][0..8].*);
+                gx1[k..][0..8].* = @mulAdd(SimdVec8, gv1, wv, gx1[k..][0..8].*);
+                gx2[k..][0..8].* = @mulAdd(SimdVec8, gv2, wv, gx2[k..][0..8].*);
+                gx3[k..][0..8].* = @mulAdd(SimdVec8, gv3, wv, gx3[k..][0..8].*);
+            }
+            while (k < cols) : (k += 1) {
+                const wk = wrow[k];
+                gx0[k] += g0 * wk;
+                gx1[k] += g1 * wk;
+                gx2[k] += g2 * wk;
+                gx3[k] += g3 * wk;
+            }
+        }
+    }
+    while (t < tokens) : (t += 1) {
+        const gx = grad_x[t * cols ..][0..cols];
+        for (0..rows) |r| {
+            const g = grad_raw[t * rows + r];
+            if (g == 0.0) continue;
+            const wrow = w_q[r * cols ..][0..cols];
+            const gv: SimdVec8 = @splat(g);
+            var k: usize = 0;
+            while (k + 8 <= cols) : (k += 8) {
+                gx[k..][0..8].* = @mulAdd(SimdVec8, gv, wrow[k..][0..8].*, gx[k..][0..8].*);
+            }
+            while (k < cols) : (k += 1) gx[k] += g * wrow[k];
+        }
+    }
+}
 
 pub const QadLinearGrads = struct {
     scale_mult: []f32,
@@ -1545,6 +1975,7 @@ pub const QadForwardCache = struct {
     x_q: []f32,
     g_saved: []f32,
     w_q: []f32,
+    owns_w_q: bool = true,
     /// Input to the eff_scale/unrot block: unrotated raw for outer_svh,
     /// scaled-before-unrot raw for !outer_svh.
     y_pre_scale: []f32,
@@ -1552,7 +1983,7 @@ pub const QadForwardCache = struct {
     pub fn deinit(self: *QadForwardCache) void {
         self.allocator.free(self.x_q);
         self.allocator.free(self.g_saved);
-        self.allocator.free(self.w_q);
+        if (self.owns_w_q) self.allocator.free(self.w_q);
         self.allocator.free(self.y_pre_scale);
         self.* = undefined;
     }

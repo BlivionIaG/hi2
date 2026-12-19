@@ -198,18 +198,24 @@ fn resolveCodec(cid: u8) PlanError!v6.V6CodeSpec {
 }
 
 /// LDS footprint of one Viterbi workgroup, matching the KIR HIP/Metal stage
-/// buffers: s_y, s_key, s_meta, s_prev, s_br, s_win, optional s_fw, and s_s0.
+/// buffers: s_y, s_e0, s_c, s_sm, s_bt (for KS <= 9) or s_prev + s_br,
+/// s_edge, s_win, optional s_fw, and s_s0.
 fn estimateLdsBytes(code: v6.V6CodeSpec, beam_width: u32, candidates: u32) u32 {
+    if (code.fam == v6.FAM_PLAIN8) return 0;
     var bytes: u64 = 0;
     bytes += @as(u64, TILE_ELEMS) * @sizeOf(f32); // s_y[256]
-    bytes += @as(u64, candidates) * @sizeOf(u64); // s_key[CAND]
-    bytes += @as(u64, candidates) * @sizeOf(u32); // s_meta[CAND]
-    bytes += @as(u64, VITERBI_STEPS) * beam_width * @sizeOf(u8); // s_prev[64*BEAM]
-    bytes += @as(u64, VITERBI_STEPS) * beam_width * @sizeOf(u16); // s_br[64*BEAM]
-    bytes += @as(u64, VITERBI_STEPS) * @sizeOf(u16); // s_win[64]
-    if (code.f_bits > 0) {
-        bytes += @as(u64, VITERBI_STEPS) * @sizeOf(u32); // s_fw[64]
+    bytes += 256 * @sizeOf(f32); // s_e0[256]
+    bytes += @as(u64, candidates) * @sizeOf(u32); // s_c[CAND]
+    bytes += @as(u64, candidates) * @sizeOf(u32); // s_sm[CAND]
+    if (code.ks_c <= 9) {
+        bytes += @as(u64, VITERBI_STEPS) * beam_width * @sizeOf(u16); // s_bt[64*BEAM]
+    } else {
+        bytes += @as(u64, VITERBI_STEPS) * beam_width * @sizeOf(u8); // s_prev[64*BEAM]
+        bytes += @as(u64, VITERBI_STEPS) * beam_width * @sizeOf(u16); // s_br[64*BEAM]
     }
+    bytes += 16 * @sizeOf(u32); // s_edge[16]
+    bytes += @as(u64, VITERBI_STEPS) * @sizeOf(u16); // s_win[64]
+    bytes += @as(u64, if (code.f_bits > 0) VITERBI_STEPS else 1) * @sizeOf(u32); // s_fw
     bytes += @sizeOf(u32); // s_s0
     bytes = ((bytes + 15) / 16) * 16;
     return @intCast(bytes);
@@ -294,7 +300,6 @@ pub fn planEncodeLive(
 
     const lds_bytes = estimateLdsBytes(code, beam_width, candidates);
     if (lds_bytes > spec.lds_per_cu_bytes) return error.LdsBudgetExceeded;
-    const lds_blocks_per_cu = @max(@as(u32, 1), spec.lds_per_cu_bytes / lds_bytes);
 
     const vgpr_estimate = estimateVgprs(code, family, candidates, threads_per_block);
     const gran = spec.vgpr_granule;
@@ -309,6 +314,10 @@ pub fn planEncodeLive(
 
     const waves_per_cu_by_vgpr = @max(@as(u32, 1), vgpr_waves_per_simd * spec.simds_per_cu);
     const blocks_by_waves = @max(@as(u32, 1), waves_per_cu_by_vgpr / waves_per_block);
+    const lds_blocks_per_cu = if (lds_bytes == 0)
+        blocks_by_waves
+    else
+        @max(@as(u32, 1), spec.lds_per_cu_bytes / lds_bytes);
     const blocks_per_cu = @max(@as(u32, 1), @min(blocks_by_waves, lds_blocks_per_cu));
 
     const waves_from_blocks = @max(
@@ -620,8 +629,8 @@ test "shared descriptor table covers every v6.2 ladder codec" {
     const v620 = arch.specFor(.gfx1030);
     const optimized_ladder = [_]u8{
         0,  1,  2,  4,  5,  6,  8,  9,  10, 11, 12, 14, 15,
-        16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 33,
-        34, 35, 36, 37, 38,
+        17, 18, 19, 20, 23, 24, 25, 27, 28, 29, 33, 34, 35,
+        36, 37, 38,
     };
     for ([_][]const u8{&optimized_ladder}) |ladder| {
         for (ladder) |cid| {

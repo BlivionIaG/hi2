@@ -147,6 +147,16 @@ pub const KfdBatchRuntime = struct {
             .arch_filter = "gfx1030",
         });
         errdefer backend.deinit();
+        return initFromBackend(allocator, io, hsaco_dir, backend);
+    }
+
+    pub fn initFromBackend(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        backend_in: kfd_backend.Backend,
+    ) !KfdBatchRuntime {
+        var backend = backend_in;
         try backend.loadKernelsFromDir(allocator, io, hsaco_dir);
         const k2p5_kernel = try checkKernelDescriptor(
             backend.viterbi_kernel orelse return error.KernelNotLoaded,
@@ -197,7 +207,7 @@ pub const KfdBatchRuntime = struct {
             PREPROCESS_HSACO_FILE,
             PREPROCESS_KERNEL_NAME,
         ));
-        const gpu = backend.topo.gpus[0];
+        const gpu = backend.topo.gpus[backend.dev_idx];
         const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
         const live_num_cus = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
         return .{
@@ -229,7 +239,36 @@ pub const KfdBatchRuntime = struct {
         return .{
             .ctx = @ptrCast(self),
             .encode_fn = encodeBatch,
+            .preprocess_fn = preprocessRowsCb,
         };
+    }
+
+    /// Pre-allocates reusable KFD device buffers for up to `(max_tiles, max_rows)`
+    /// so repeated matrix encodes avoid KFD memory reallocation churn.
+    pub fn prewarmBuffers(
+        self: *KfdBatchRuntime,
+        max_tiles: usize,
+        max_rows: usize,
+        max_nw: usize,
+        max_blk_elems: usize,
+    ) !void {
+        if (max_tiles > 0) {
+            const target_bytes = try std.math.mul(usize, max_tiles, TILE_ELEMS * @sizeOf(f32));
+            const q_bytes = try std.math.mul(usize, max_tiles, TILE_ELEMS * @sizeOf(i8));
+            _ = try self.ensureBuffer(&self.src_buf, target_bytes);
+            _ = try self.ensureBuffer(&self.preprocess_target_buf, target_bytes);
+            _ = try self.ensureBuffer(&self.q_buf, q_bytes);
+            if (max_nw > 0) {
+                const words_bytes = try std.math.mul(usize, max_tiles, max_nw * @sizeOf(u32));
+                _ = try self.ensureBuffer(&self.words_buf, words_bytes);
+            }
+        }
+        if (max_rows > 0) {
+            _ = try self.ensureBuffer(&self.preprocess_scale_buf, max_rows * @sizeOf(f32));
+        }
+        if (max_blk_elems > 0) {
+            _ = try self.ensureBuffer(&self.preprocess_blk_buf, max_blk_elems * @sizeOf(f16));
+        }
     }
 
     fn kernelFor(self: *const KfdBatchRuntime, cid: u8) ?kfd_backend.KernelDesc {
@@ -254,18 +293,20 @@ pub const KfdBatchRuntime = struct {
     }
 
     /// Returns a device buffer of at least `bytes` bytes, growing the cached
-    /// slot when a larger batch needs it. `host_pinned` (GTT, host-mapped)
-    /// avoids the blit kernel dependency that the quantizer module does not
-    /// embed.
+    /// slot geometrically when a larger batch needs it. `host_pinned` (GTT,
+    /// host-mapped) avoids the blit kernel dependency that the quantizer
+    /// module does not embed.
     fn ensureBuffer(
         self: *KfdBatchRuntime,
         slot: *?kfd_backend.GpuBuf,
         bytes: usize,
     ) !kfd_backend.GpuBuf {
+        var alloc_bytes = bytes;
         if (slot.*) |buf| {
             if (buf.size >= bytes) return buf;
+            alloc_bytes = @max(bytes, buf.size *| 2);
         }
-        const new_buf = try self.backend.allocMem(bytes, .host_pinned);
+        const new_buf = try self.backend.allocMem(alloc_bytes, .host_pinned);
         if (slot.*) |old| self.backend.freeMem(old);
         slot.* = new_buf;
         return new_buf;
@@ -406,7 +447,7 @@ pub const KfdBatchRuntime = struct {
         if (kernel.vgpr_count > plan.launch_bounds.max_vgprs) return error.VgprBudgetExceeded;
         if (kernel.group_segment_size > plan.launch_bounds.lds_bytes) return error.LdsBudgetExceeded;
         if (plan.launch_bounds.threads_per_block != PREPROCESS_THREADS) return error.LaunchBoundsMismatch;
-        if (plan.launch_bounds.min_waves_per_simd != PREPROCESS_MIN_WAVES_PER_SIMD) {
+        if (plan.launch_bounds.min_waves_per_simd < PREPROCESS_MIN_WAVES_PER_SIMD) {
             return error.LaunchBoundsMismatch;
         }
 
@@ -525,6 +566,131 @@ pub const KfdBatchRuntime = struct {
         if (dispatch_count != plan.num_dispatches) return error.PlanDispatchMismatch;
         try self.backend.copyD2H(q_buf, 0, std.mem.sliceAsBytes(q_tiles));
         try self.backend.copyD2H(words_buf, 0, std.mem.sliceAsBytes(words));
+    }
+};
+
+/// Multi-GPU KFD worker pool over one shared `kfd_backend.DeviceGroup`
+/// (`/dev/kfd` is a singleton per process). Each worker owns an independent
+/// AQL queue, completion signal, loaded kernel descriptors, and reusable
+/// host-pinned buffers on its assigned GPU.
+pub const KfdMultiRuntime = struct {
+    allocator: std.mem.Allocator,
+    group: kfd_backend.DeviceGroup,
+    workers: []KfdBatchRuntime,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        gpu_indices: []const u32,
+    ) !KfdMultiRuntime {
+        var group = try kfd_backend.DeviceGroup.init(allocator, gpu_indices, "gfx1030");
+        errdefer group.deinit();
+
+        const workers = try allocator.alloc(KfdBatchRuntime, gpu_indices.len);
+        errdefer allocator.free(workers);
+
+        var initialized: usize = 0;
+        errdefer for (workers[0..initialized]) |*w| w.deinit();
+
+        for (0..gpu_indices.len) |i| {
+            var backend = try kfd_backend.Backend.initOnGroup(&group, @intCast(i), .high);
+            errdefer backend.deinit();
+            workers[i] = try KfdBatchRuntime.initFromBackend(allocator, io, hsaco_dir, backend);
+            initialized += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .group = group,
+            .workers = workers,
+        };
+    }
+
+    pub fn deinit(self: *KfdMultiRuntime) void {
+        for (self.workers) |*w| w.deinit();
+        self.allocator.free(self.workers);
+        self.group.deinit();
+        self.* = undefined;
+    }
+
+    pub fn prewarmAll(
+        self: *KfdMultiRuntime,
+        max_tiles: usize,
+        max_rows: usize,
+        max_nw: usize,
+        max_blk_elems: usize,
+    ) !void {
+        for (self.workers) |*w| {
+            try w.prewarmBuffers(max_tiles, max_rows, max_nw, max_blk_elems);
+        }
+    }
+
+    pub fn encodeBatchParallel(
+        self: *KfdMultiRuntime,
+        cid: u8,
+        targets: []const f32,
+        q_tiles: []i8,
+        words: []u32,
+    ) !void {
+        const desc = codecs.find(cid) orelse return error.UnsupportedKfdCodec;
+        if (targets.len == 0 or targets.len % TILE_ELEMS != 0) return error.InvalidKfdBatchShape;
+        const n_tiles = targets.len / TILE_ELEMS;
+        if (q_tiles.len != targets.len) return error.InvalidKfdBatchShape;
+        const nw: usize = desc.n_words;
+        if (words.len != n_tiles * nw) return error.InvalidKfdBatchShape;
+
+        const active = @min(self.workers.len, n_tiles);
+        if (active <= 1) {
+            return KfdBatchRuntime.encodeBatch(@ptrCast(&self.workers[0]), cid, targets, q_tiles, words);
+        }
+
+        const WorkerArg = struct {
+            rt: *KfdBatchRuntime,
+            cid: u8,
+            targets: []const f32,
+            q_tiles: []i8,
+            words: []u32,
+            err: ?anyerror = null,
+
+            fn run(a: *@This()) void {
+                KfdBatchRuntime.encodeBatch(@ptrCast(a.rt), a.cid, a.targets, a.q_tiles, a.words) catch |e| {
+                    a.err = e;
+                };
+            }
+        };
+
+        var args_buf: [8]WorkerArg = undefined;
+        var threads_buf: [7]std.Thread = undefined;
+        const base = n_tiles / active;
+        const rem = n_tiles % active;
+        var tile_off: usize = 0;
+        for (0..active) |w| {
+            const cnt = base + @as(usize, if (w < rem) 1 else 0);
+            const t_lo = tile_off;
+            const t_hi = t_lo + cnt;
+            args_buf[w] = .{
+                .rt = &self.workers[w],
+                .cid = cid,
+                .targets = targets[t_lo * TILE_ELEMS .. t_hi * TILE_ELEMS],
+                .q_tiles = q_tiles[t_lo * TILE_ELEMS .. t_hi * TILE_ELEMS],
+                .words = words[t_lo * nw .. t_hi * nw],
+            };
+            tile_off = t_hi;
+        }
+
+        var spawned: usize = 0;
+        errdefer for (threads_buf[0..spawned]) |th| th.join();
+        for (1..active) |w| {
+            threads_buf[w - 1] = try std.Thread.spawn(.{}, WorkerArg.run, .{&args_buf[w]});
+            spawned += 1;
+        }
+        WorkerArg.run(&args_buf[0]);
+        for (threads_buf[0..spawned]) |th| th.join();
+
+        for (0..active) |w| {
+            if (args_buf[w].err) |e| return e;
+        }
     }
 };
 

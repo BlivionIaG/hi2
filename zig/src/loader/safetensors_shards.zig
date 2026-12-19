@@ -14,6 +14,7 @@ const sw = @import("safetensors_write");
 pub const Field = sw.Field;
 
 pub const INDEX_FILE_NAME = "model.safetensors.index.json";
+pub const CONSOLIDATED_INDEX_FILE_NAME = "consolidated.safetensors.index.json";
 pub const SHARD_NAME_BUF_LEN = 96;
 
 pub const ShardRange = struct {
@@ -553,8 +554,9 @@ pub const SourceReader = struct {
         const payload_len = hdr.file_size - hdr.payload_start;
 
         const shards = try a.alloc(SourceShard, 1);
+        const base_name = std.fs.path.basename(root);
         shards[0] = .{
-            .name = try a.dupe(u8, "model.safetensors"),
+            .name = try a.dupe(u8, if (base_name.len > 0) base_name else "model.safetensors"),
             .path = root,
             .file_size = hdr.file_size,
             .payload_start = hdr.payload_start,
@@ -602,6 +604,15 @@ pub const SourceReader = struct {
         return try SourceReader.finish(allocator, io, arena, root, options.filter, shards, fields, stats);
     }
 
+    fn fileExists(io: std.Io, path: []const u8) !bool {
+        var file = openFileAny(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return false,
+            else => return err,
+        };
+        file.close(io);
+        return true;
+    }
+
     fn openDirectory(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -610,28 +621,28 @@ pub const SourceReader = struct {
         options: OpenOptions,
     ) !SourceReader {
         const a = arena.allocator();
-        const index_path = try std.fs.path.join(a, &.{ root, INDEX_FILE_NAME });
-        const index_exists = blk: {
-            var file = openFileAny(io, index_path, .{}) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => break :blk false,
-                error.IsDir => break :blk false,
-                else => return err,
-            };
-            file.close(io);
-            break :blk true;
-        };
-        if (!index_exists) {
-            const single_path = try std.fs.path.join(a, &.{ root, "model.safetensors" });
-            var file = openFileAny(io, single_path, .{}) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => return error.ModelNotFound,
-                else => return err,
-            };
-            file.close(io);
-            return try openSingleFile(allocator, io, arena, single_path, options);
+        const model_index_path = try std.fs.path.join(a, &.{ root, INDEX_FILE_NAME });
+        const consolidated_index_path = try std.fs.path.join(a, &.{ root, CONSOLIDATED_INDEX_FILE_NAME });
+        const index_path: ?[]const u8 = if (try fileExists(io, model_index_path))
+            model_index_path
+        else if (try fileExists(io, consolidated_index_path))
+            consolidated_index_path
+        else
+            null;
+        if (index_path == null) {
+            const single_names = [_][]const u8{ "model.safetensors", "consolidated.safetensors" };
+            for (single_names) |single_name| {
+                const single_path = try std.fs.path.join(a, &.{ root, single_name });
+                if (try fileExists(io, single_path)) {
+                    return try openSingleFile(allocator, io, arena, single_path, options);
+                }
+            }
+            return error.ModelNotFound;
         }
+        const resolved_index_path = index_path.?;
 
         var stats = SourceStats{};
-        const idx_bytes = try readWholeFileAlloc(allocator, io, index_path, 256 * 1024 * 1024);
+        const idx_bytes = try readWholeFileAlloc(allocator, io, resolved_index_path, 256 * 1024 * 1024);
         defer allocator.free(idx_bytes);
         stats.index_bytes_read = @intCast(idx_bytes.len);
         var parsed_idx = std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{
@@ -945,4 +956,98 @@ test "SourceReader skips excluded fields in a mixed shard" {
     defer alloc.free(body);
     try std.testing.expectEqual(@as(u64, body_data.len), reader.stats.payload_bytes_read);
     try std.testing.expectError(error.TensorExcluded, reader.readByName(alloc, "model.layers.0.engram.embed.weight"));
+}
+
+test "SourceReader discovers consolidated.safetensors.index.json and consolidated.safetensors with priority" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const shape = [_]usize{ 2, 4 };
+    const data_a = try a.alloc(u8, 2 * 4 * 4);
+    @memset(data_a, 1);
+    const data_b = try a.alloc(u8, 2 * 4 * 4);
+    @memset(data_b, 2);
+
+    // 1. Directory with consolidated.safetensors only.
+    const single_dir = try std.fs.path.join(a, &.{ root, "single_consolidated" });
+    try std.Io.Dir.cwd().createDirPath(io, single_dir);
+    const single_path = try std.fs.path.join(a, &.{ single_dir, "consolidated.safetensors" });
+    try sw.write(alloc, io, single_path, &.{.{
+        .name = "tok_embeddings.weight",
+        .dtype = "F32",
+        .shape = &shape,
+        .data = data_a,
+    }});
+    {
+        var r = try SourceReader.open(alloc, io, single_dir, .{});
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.count());
+        try std.testing.expect(r.getField("tok_embeddings.weight") != null);
+        try std.testing.expectEqualStrings("consolidated.safetensors", r.shards[0].name);
+    }
+
+    // 2. Directory with consolidated.safetensors.index.json (takes precedence over single files).
+    const idx_dir = try std.fs.path.join(a, &.{ root, "indexed_consolidated" });
+    try std.Io.Dir.cwd().createDirPath(io, idx_dir);
+    const shard_name = "consolidated-00001-of-00001.safetensors";
+    const shard_path = try std.fs.path.join(a, &.{ idx_dir, shard_name });
+    try sw.write(alloc, io, shard_path, &.{.{
+        .name = "layers.0.attention.wq.weight",
+        .dtype = "F32",
+        .shape = &shape,
+        .data = data_a,
+    }});
+    // Also place a stale model.safetensors to verify consolidated index wins over single model.safetensors.
+    const stale_model = try std.fs.path.join(a, &.{ idx_dir, "model.safetensors" });
+    try sw.write(alloc, io, stale_model, &.{.{
+        .name = "stale.weight",
+        .dtype = "F32",
+        .shape = &shape,
+        .data = data_b,
+    }});
+    const idx_path = try std.fs.path.join(a, &.{ idx_dir, CONSOLIDATED_INDEX_FILE_NAME });
+    const idx_json = try std.fmt.allocPrint(
+        a,
+        "{{\"metadata\":{{\"total_size\":{d}}},\"weight_map\":{{\"layers.0.attention.wq.weight\":\"{s}\"}}}}",
+        .{ data_a.len, shard_name },
+    );
+    try writeTestFile(io, idx_path, idx_json);
+    {
+        var r = try SourceReader.open(alloc, io, idx_dir, .{});
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.count());
+        try std.testing.expect(r.getField("layers.0.attention.wq.weight") != null);
+        try std.testing.expect(r.getField("stale.weight") == null);
+    }
+
+    // 3. Adding model.safetensors.index.json takes precedence over consolidated.safetensors.index.json.
+    const m_shard_name = "model-00001-of-00001.safetensors";
+    const m_shard_path = try std.fs.path.join(a, &.{ idx_dir, m_shard_name });
+    try sw.write(alloc, io, m_shard_path, &.{.{
+        .name = "model.preferred.weight",
+        .dtype = "F32",
+        .shape = &shape,
+        .data = data_b,
+    }});
+    const m_idx_path = try std.fs.path.join(a, &.{ idx_dir, INDEX_FILE_NAME });
+    const m_idx_json = try std.fmt.allocPrint(
+        a,
+        "{{\"metadata\":{{\"total_size\":{d}}},\"weight_map\":{{\"model.preferred.weight\":\"{s}\"}}}}",
+        .{ data_b.len, m_shard_name },
+    );
+    try writeTestFile(io, m_idx_path, m_idx_json);
+    {
+        var r = try SourceReader.open(alloc, io, idx_dir, .{});
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.count());
+        try std.testing.expect(r.getField("model.preferred.weight") != null);
+    }
 }

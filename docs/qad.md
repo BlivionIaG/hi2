@@ -17,14 +17,14 @@ trainer.
 
 | Item | Value |
 | --- | --- |
-| Production command | `hi2-zig qad-dsv41 <ptq_ckpt> <corpus> <out>` |
+| Production command | `hi2-zig qad-dsv41` / `hi2-zig qad-mistral5 <ptq_ckpt> <corpus> <out>` |
 | Default steps | **200** (quality choice over the Python streaming default 64) |
 | Batch / held-out | `4` / `8` sequences |
-| Window | `2048` tokens |
-| LR | `default_qad_lr_v6` = `5e-4` at 2.75 bpw; `lr_cb=1e-2` |
+| Window | `2048` (`qad-dsv41`) / `1024` (`qad-mistral5`) tokens |
+| LR | `default_qad_lr_v6` = `5e-4` at 2.75 bpw, `1e-4` at 3.90 bpw; `lr_cb=1e-2` |
 | Surrogate | RFS-Act, `rfs_a=0.06` |
 | Calibration floor | `524,288` MoE / `262,144` dense tokens |
-| Output | checkpoint + `qad.json` report (no `hi2v6_qad_manifest.json` yet) |
+| Output | checkpoint + `qad.json` report (and optional `--report`) |
 
 `quantize-model --qad 1` is **not** this implementation. It is only the
 closed-form `qadRefineRowScalesForCodec` row-scale polish. A checkpoint built
@@ -40,6 +40,9 @@ The exact port lives in:
 - `zig/src/quantizer/port/qad_dsv41_layer.zig` / `qad_dsv41_model.zig` -
   DeepSeek-V4.1 layer and checkpoint bridge.
 - `zig/src/quantizer/port/qad_dsv41_run.zig` - `qad-dsv41` orchestration.
+- `zig/src/quantizer/port/mistral5_config.zig` / `qad_mistral5_*.zig` -
+  Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`, Tekken v15, GDP + DSA + 3-stream
+  wide residual + shortcut latent MoE) `qad-mistral5` orchestration.
 
 ## Quick start
 

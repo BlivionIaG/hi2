@@ -25,7 +25,7 @@ const lfm3_feed = @import("lfm3_activation_feed");
 const expert_plan = @import("expert_plan.zig");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
-    pub const KfdBatchRuntime = struct {
+    const StubBatchRuntime = struct {
         codec_id: u8 = 2,
         fn init(_: std.mem.Allocator, _: std.Io, _: []const u8) !@This() {
             unreachable;
@@ -34,6 +34,29 @@ const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else
         fn deinit(_: *@This()) void {}
 
         fn encoder(_: *@This()) q.BatchEncoder {
+            unreachable;
+        }
+
+        fn prewarmBuffers(_: *@This(), _: usize, _: usize, _: usize, _: usize) !void {
+            unreachable;
+        }
+    };
+    pub const KfdBatchRuntime = StubBatchRuntime;
+
+    pub const KfdMultiRuntime = struct {
+        workers: []StubBatchRuntime = &.{},
+
+        pub fn init(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u32) !@This() {
+            unreachable;
+        }
+
+        pub fn deinit(_: *@This()) void {}
+
+        pub fn prewarmAll(_: *@This(), _: usize, _: usize, _: usize, _: usize) !void {
+            unreachable;
+        }
+
+        pub fn encodeBatchParallel(_: *@This(), _: u8, _: []const f32, _: []i8, _: []u32) !void {
             unreachable;
         }
     };
@@ -53,6 +76,7 @@ const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else
     }
 };
 const KfdBatchRuntime = kfd_encoder.KfdBatchRuntime;
+const KfdMultiRuntime = kfd_encoder.KfdMultiRuntime;
 test {
     _ = hq;
 }
@@ -564,6 +588,39 @@ fn maybeMetalBatch(
     };
 }
 
+fn parseGpuCsv(allocator: std.mem.Allocator, csv: []const u8) ![]u32 {
+    const trimmed_all = std.mem.trim(u8, csv, " \t\r\n");
+    if (trimmed_all.len == 0) return error.InvalidGpuList;
+    var list = std.ArrayList(u32).empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, trimmed_all, ',');
+    while (it.next()) |tok_raw| {
+        const tok = std.mem.trim(u8, tok_raw, " \t\r\n");
+        if (tok.len == 0) return error.InvalidGpuList;
+        const idx = std.fmt.parseInt(u32, tok, 10) catch return error.InvalidGpuList;
+        for (list.items) |prev| {
+            if (prev == idx) return error.DuplicateGpuIndex;
+        }
+        if (list.items.len >= 8) return error.TooManyGpus;
+        try list.append(allocator, idx);
+    }
+    if (list.items.len == 0) return error.InvalidGpuList;
+    return list.toOwnedSlice(allocator);
+}
+
+fn resolveKfdGpus(allocator: std.mem.Allocator, cli_gpus: ?[]const u8) ![]u32 {
+    if (cli_gpus) |csv| {
+        return parseGpuCsv(allocator, csv);
+    }
+    if (std.c.getenv("HI2_KFD_GPUS")) |raw| {
+        const env_csv = std.mem.span(raw);
+        if (env_csv.len != 0) {
+            return parseGpuCsv(allocator, env_csv);
+        }
+    }
+    return parseGpuCsv(allocator, "0");
+}
+
 fn maybeKfdBatch(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -632,9 +689,10 @@ const QuantBatchSet = struct {
     metal_low: ?MetalBatchRuntime = null,
     metal_high: ?MetalBatchRuntime = null,
     metal_any: ?MetalBatchRuntime = null,
-    kfd_runtime: ?KfdBatchRuntime = null,
+    kfd_pool: ?KfdMultiRuntime = null,
     kfd_low_ctx: ?KfdEncoderCtx = null,
     kfd_high_ctx: ?KfdEncoderCtx = null,
+    kfd_any_ctx: ?KfdEncoderCtx = null,
     low: ?q.BatchEncoder = null,
     high: ?q.BatchEncoder = null,
     any: ?q.BatchEncoder = null,
@@ -646,6 +704,7 @@ const QuantBatchSet = struct {
         low_id: u8,
         high_id: u8,
         kfd_hsaco: ?[]const u8,
+        kfd_gpus_csv: ?[]const u8,
     ) !void {
         if (try maybeMetalBatch(allocator, io, low_id)) |rt| {
             self.metal_low = rt;
@@ -668,35 +727,61 @@ const QuantBatchSet = struct {
             self.high = rt.encoder();
         }
 
-        const need_low = kfdKernelSupports(low_id);
-        const need_high = kfdKernelSupports(high_id);
-        if (need_low or need_high) {
-            const seed_cid: u8 = if (need_low) low_id else high_id;
-            if (try maybeKfdBatch(allocator, io, seed_cid, kfd_hsaco)) |rt| {
-                self.kfd_runtime = rt;
-                const runtime = &self.kfd_runtime.?;
-                const base = runtime.encoder();
-                if (need_low) {
-                    self.kfd_low_ctx = .{ .runtime = runtime, .cid = low_id, .base = base };
-                    self.low = .{
-                        .ctx = @ptrCast(&self.kfd_low_ctx.?),
+        if (kfd_hsaco) |dir| {
+            if (comptime !build_options.kfd_available) {
+                std.debug.print("quantizer error: --kfd-hsaco requires a Linux build\n", .{});
+                return error.KfdHsacoRequiresLinuxBuild;
+            }
+            const gpu_indices = try resolveKfdGpus(allocator, kfd_gpus_csv);
+            defer allocator.free(gpu_indices);
+
+            self.kfd_pool = try KfdMultiRuntime.init(allocator, io, dir, gpu_indices);
+            const runtime = &self.kfd_pool.?.workers[0];
+            const base = runtime.encoder();
+            const need_low = kfdKernelSupports(low_id);
+            const need_high = kfdKernelSupports(high_id);
+            if (need_low) {
+                self.kfd_low_ctx = .{ .runtime = runtime, .cid = low_id, .base = base };
+                self.low = .{
+                    .ctx = @ptrCast(&self.kfd_low_ctx.?),
+                    .encode_fn = kfdEncodeWithCodec,
+                    .preprocess_fn = kfdPreprocessWithCodec,
+                };
+            }
+            if (need_high) {
+                if (high_id == low_id) {
+                    self.high = self.low;
+                } else {
+                    self.kfd_high_ctx = .{ .runtime = runtime, .cid = high_id, .base = base };
+                    self.high = .{
+                        .ctx = @ptrCast(&self.kfd_high_ctx.?),
                         .encode_fn = kfdEncodeWithCodec,
                         .preprocess_fn = kfdPreprocessWithCodec,
                     };
                 }
-                if (need_high) {
-                    if (high_id == low_id) {
-                        self.high = self.low;
-                    } else {
-                        self.kfd_high_ctx = .{ .runtime = runtime, .cid = high_id, .base = base };
-                        self.high = .{
-                            .ctx = @ptrCast(&self.kfd_high_ctx.?),
-                            .encode_fn = kfdEncodeWithCodec,
-                            .preprocess_fn = kfdPreprocessWithCodec,
-                        };
-                    }
-                }
             }
+            self.kfd_any_ctx = .{
+                .runtime = runtime,
+                .cid = if (need_low) low_id else if (need_high) high_id else 23,
+                .base = base,
+            };
+            self.any = .{
+                .ctx = @ptrCast(&self.kfd_any_ctx.?),
+                .encode_fn = kfdEncodeWithCodec,
+                .preprocess_fn = kfdPreprocessWithCodec,
+            };
+        }
+    }
+
+    fn prewarmKfd(
+        self: *QuantBatchSet,
+        max_tiles: usize,
+        max_rows: usize,
+        max_nw: usize,
+        max_blk_elems: usize,
+    ) !void {
+        if (self.kfd_pool) |*pool| {
+            try pool.prewarmAll(max_tiles, max_rows, max_nw, max_blk_elems);
         }
     }
 
@@ -704,7 +789,7 @@ const QuantBatchSet = struct {
         if (self.metal_any) |*rt| rt.deinit(allocator);
         if (self.metal_high) |*rt| rt.deinit(allocator);
         if (self.metal_low) |*rt| rt.deinit(allocator);
-        if (self.kfd_runtime) |*rt| rt.deinit();
+        if (self.kfd_pool) |*pool| pool.deinit();
         self.* = undefined;
     }
 
@@ -773,6 +858,7 @@ const QuantCli = struct {
     bpw_map_file: ?[]const u8 = null,
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
+    gpus: ?[]const u8 = null,
     codec: ?[]const u8 = null,
     format: QuantFormat = .v6_2,
     text_only: bool = false,
@@ -889,6 +975,7 @@ const QuantOptions = struct {
     codec_plan: ?ModelCodecPlan = null,
     shard_bytes: ?usize = null,
     kfd_hsaco: ?[]const u8 = null,
+    gpus: ?[]const u8 = null,
     format: QuantFormat = .v6_2,
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
@@ -1087,6 +1174,15 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             const v = a[eq + 1 ..];
             if (v.len == 0) return error.InvalidValueForKfdHsacoOption;
             cli.kfd_hsaco = v;
+        } else if (std.mem.eql(u8, a, "--gpus")) {
+            if (i + 1 >= raw.len) return error.MissingValueForGpusOption;
+            i += 1;
+            if (raw[i].len == 0) return error.InvalidValueForGpusOption;
+            cli.gpus = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--gpus=")) {
+            const v = a["--gpus=".len..];
+            if (v.len == 0) return error.InvalidValueForGpusOption;
+            cli.gpus = v;
         } else if (std.mem.eql(u8, a, "--codec")) {
             if (i + 1 >= raw.len) return error.MissingValueForCodecOption;
             i += 1;
@@ -1177,6 +1273,7 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .bpw_map = cli.bpw_map_file,
         .shard_bytes = cli.shard_bytes,
         .kfd_hsaco = cli.kfd_hsaco,
+        .gpus = cli.gpus,
         .hessian_accumulate = cli.hessian_accumulate,
         .calib = cli.calib,
         .format = cli.format,
@@ -3079,6 +3176,7 @@ fn sourceFieldToF32(
 }
 
 fn isEightBitRole(name: []const u8) bool {
+    if (port.mistral5_config.classifyTensor(name).role == .quant_plain8) return true;
     // Non-expert linear work stays at plain8: attention/MLA/indexer/compressor
     // and the always-active shared expert. Static tensors are already skipped.
     const needles = [_][]const u8{
@@ -3096,8 +3194,13 @@ fn isEightBitRole(name: []const u8) bool {
 }
 
 fn cliMXSkipName(name: []const u8) bool {
+    const m5 = port.mistral5_config;
+    if (m5.shouldDropTensor(name) or m5.isMtpTensor(name) or m5.isVisionTensor(name)) return true;
+    if (m5.classifyTensor(name).role == .static_bf16) return true;
     return std.mem.indexOf(u8, name, "embed_tokens") != null or
+        std.mem.startsWith(u8, name, "tok_embeddings.") or
         std.mem.indexOf(u8, name, "lm_head") != null or
+        std.mem.startsWith(u8, name, "output.") or
         std.mem.indexOf(u8, name, "norm") != null or
         std.mem.startsWith(u8, name, "embed.") or
         std.mem.startsWith(u8, name, "head.") or
@@ -3109,15 +3212,25 @@ fn cliMXSkipName(name: []const u8) bool {
         std.mem.indexOf(u8, name, "aligner.") != null or
         std.mem.indexOf(u8, name, "mtp.") != null or
         std.mem.indexOf(u8, name, "router") != null or
+        std.mem.endsWith(u8, name, ".gate.weight") or
         std.mem.indexOf(u8, name, ".ffn.gate.") != null or
         std.mem.indexOf(u8, name, "shared_expert_gate") != null or
         std.mem.indexOf(u8, name, "visual.") != null or
         std.mem.indexOf(u8, name, "vision_tower.") != null or
         std.mem.indexOf(u8, name, "dfly_layers.") != null or
         std.mem.indexOf(u8, name, "conv1d") != null or
+        std.mem.indexOf(u8, name, ".w_beta.") != null or
+        std.mem.indexOf(u8, name, ".w_decay.") != null or
+        std.mem.indexOf(u8, name, ".decay.") != null or
+        std.mem.indexOf(u8, name, "wide_residual_readout") != null or
+        std.mem.indexOf(u8, name, "attention_connection.") != null or
+        std.mem.indexOf(u8, name, "ffn_connection.") != null or
+        std.mem.indexOf(u8, name, "shortcut_moe_") != null or
+        std.mem.indexOf(u8, name, "weights_proj") != null or
         std.mem.indexOf(u8, name, "hyper_connection") != null or
         std.mem.indexOf(u8, name, "hc_head") != null or
-        std.mem.indexOf(u8, name, ".ple.") != null;
+        std.mem.indexOf(u8, name, ".ple.") != null or
+        std.mem.endsWith(u8, name, ".bias");
 }
 
 const V62ConfigInfo = struct {
@@ -3273,9 +3386,7 @@ fn measureModelQuantWeights(reader: *const shards.SourceReader, use_source_packe
         for (reader.fields) |*field| {
             const name = field.name;
             const is_weight = std.mem.endsWith(u8, name, ".weight");
-            const skip = std.mem.indexOf(u8, name, "embed_tokens") != null or
-                std.mem.indexOf(u8, name, "lm_head") != null or
-                std.mem.indexOf(u8, name, "norm") != null;
+            const skip = cliMXSkipName(name);
             const can = is_weight and !skip and field.shape.len == 2 and
                 field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
                 (std.mem.eql(u8, field.dtype, "F32") or
@@ -3288,6 +3399,151 @@ fn measureModelQuantWeights(reader: *const shards.SourceReader, use_source_packe
         }
     }
     return total;
+}
+
+const Mutex = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn lock(self: *Mutex) void {
+        while (self.locked.swap(true, .acquire)) {
+            while (self.locked.load(.monotonic)) {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn unlock(self: *Mutex) void {
+        self.locked.store(false, .release);
+    }
+};
+
+const MatrixEncodePlan = struct {
+    single_cid: ?u8,
+    low_cid: u8,
+    high_cid: u8,
+    strip_ids: ?[]u8 = null,
+
+    fn deinit(self: *MatrixEncodePlan, alloc: std.mem.Allocator) void {
+        if (self.strip_ids) |s| alloc.free(s);
+        self.* = undefined;
+    }
+};
+
+fn workerCodecContext(worker: *KfdBatchRuntime, low_cid: u8, high_cid: u8) q.CodecContext {
+    const enc = worker.encoder();
+    return .{
+        .low_cid = low_cid,
+        .high_cid = high_cid,
+        .low_batch = if (kfdKernelSupports(low_cid)) enc else null,
+        .high_batch = if (kfdKernelSupports(high_cid)) enc else null,
+        .any_batch = enc,
+    };
+}
+
+fn encodeMatrixWithPlan(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    plan: *const MatrixEncodePlan,
+    base_codec_ctx: q.CodecContext,
+    blk_k: u32,
+    do_qad: bool,
+    hessian_accumulate: bool,
+    hess_bytes: ?RawF32BytesConst,
+    hess_hinv: *?[]f32,
+    hess_hinv_cols: *usize,
+    hess_mu: ?*Mutex,
+) !q.MatrixEncoded {
+    var codec_ctx = base_codec_ctx;
+    codec_ctx.low_cid = plan.low_cid;
+    codec_ctx.high_cid = plan.high_cid;
+    codec_ctx.low_batch = base_codec_ctx.batchFor(plan.low_cid);
+    codec_ctx.high_batch = base_codec_ctx.batchFor(plan.high_cid);
+
+    var enc_owned = true;
+    var enc = if (plan.single_cid) |cid| blk: {
+        if (hess_bytes) |hb| {
+            var local_hinv: ?[]f32 = null;
+            defer if (local_hinv) |lh| alloc.free(lh);
+            const hinv_slice: []const f32 = if (hess_mu) |mu| h_blk: {
+                mu.lock();
+                defer mu.unlock();
+                if (hess_hinv.* == null or hess_hinv_cols.* != cols) {
+                    if (hess_hinv.*) |old| {
+                        alloc.free(old);
+                        hess_hinv.* = null;
+                    }
+                    if (!hessian_accumulate and hb.len != cols * cols * 4) {
+                        return error.InvalidModelHessianShapeForHessianOption;
+                    }
+                    hess_hinv.* = if (hessian_accumulate)
+                        try computeHessianInverseFromSamples(alloc, io, hb, cols)
+                    else
+                        try computeHessianInverse(alloc, hb, cols);
+                    hess_hinv_cols.* = cols;
+                }
+                local_hinv = try alloc.dupe(f32, hess_hinv.*.?);
+                break :h_blk local_hinv.?;
+            } else h_blk: {
+                if (!hessian_accumulate and hb.len != cols * cols * 4) {
+                    return error.InvalidModelHessianShapeForHessianOption;
+                }
+                if (hess_hinv.* == null or hess_hinv_cols.* != cols) {
+                    if (hess_hinv.*) |old| {
+                        alloc.free(old);
+                        hess_hinv.* = null;
+                    }
+                    hess_hinv.* = if (hessian_accumulate)
+                        try computeHessianInverseFromSamples(alloc, io, hb, cols)
+                    else
+                        try computeHessianInverse(alloc, hb, cols);
+                    hess_hinv_cols.* = cols;
+                }
+                break :h_blk hess_hinv.*.?;
+            };
+            break :blk try encodeMatrixGptqForCodec(
+                alloc,
+                cid,
+                rows,
+                cols,
+                data,
+                hinv_slice,
+                codec_ctx.batchFor(cid),
+            );
+        }
+        break :blk try encodeMatrixBlkForCodec(
+            alloc,
+            cid,
+            rows,
+            cols,
+            data,
+            blk_k,
+            codec_ctx.batchFor(cid),
+        );
+    } else blk: {
+        if (hess_bytes != null) return error.MixedCodePlanUnsupportedWithHessian;
+        break :blk try q.encodeMatrixBlkWithPlan(
+            alloc,
+            codec_ctx,
+            rows,
+            cols,
+            data,
+            blk_k,
+            plan.strip_ids.?,
+        );
+    };
+    errdefer if (enc_owned) enc.deinit(alloc);
+    if (do_qad) {
+        if (plan.single_cid) |cid| {
+            try qadRefineRowScalesForCodec(alloc, cid, rows, cols, data, &enc);
+        } else {
+            try q.qadRefineRowScalesPlan(alloc, rows, cols, data, &enc);
+        }
+    }
+    enc_owned = false;
+    return enc;
 }
 
 const QuantModelBuildCtx = struct {
@@ -3312,6 +3568,7 @@ const QuantModelBuildCtx = struct {
     hess_hinv: *?[]f32,
     hess_hinv_cols: *usize,
     fields: *std.ArrayList(sw.Field),
+    mtp_fields: *std.ArrayList(sw.Field),
     encoded: *std.ArrayList(q.MatrixEncoded),
     owned_names: *std.ArrayList([]u8),
     owned_raw_data: *std.ArrayList([]u8),
@@ -3319,44 +3576,35 @@ const QuantModelBuildCtx = struct {
     nq: usize = 0,
     ncopy: usize = 0,
 
-    fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
-        const profile_t0: i128 = if (self.profile) std.Io.Timestamp.now(self.io, .awake).nanoseconds else 0;
+    fn planMatrixEncode(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize) !MatrixEncodePlan {
         const n_rt = rows / 16;
         const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
         const mapped_plan: ?MapCodecPlan = if (role_cid == null)
             (if (self.bpw_plan_map) |m| m.get(name) else null)
         else
             null;
-        var codec_ctx = self.codec_ctx;
-        if (mapped_plan) |p| {
-            // A fractional 0.25 width uses its two neighbouring quality
-            // codecs. The tile strip below records the requested high share.
-            codec_ctx.low_cid = p.low_id;
-            codec_ctx.high_cid = p.high_id;
-            codec_ctx.low_batch = self.codec_ctx.batchFor(p.low_id);
-            codec_ctx.high_batch = self.codec_ctx.batchFor(p.high_id);
-        }
+        const plan_low_cid: u8 = if (mapped_plan) |p| p.low_id else self.low_cid;
+        const plan_high_cid: u8 = if (mapped_plan) |p| p.high_id else self.high_cid;
         const map_mixed = mapped_plan != null and mapped_plan.?.low_id != mapped_plan.?.high_id and
             mapped_plan.?.high_frac > 0.0 and mapped_plan.?.high_frac < 1.0;
         const global_mixed = role_cid == null and mapped_plan == null and
             self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
-        var strip_ids_owned: ?[]u8 = null;
-        defer if (strip_ids_owned) |s| self.alloc.free(s);
-        var strip_ids: []const u8 = &[_]u8{};
+
+        var strip_ids: ?[]u8 = null;
+        errdefer if (strip_ids) |s| self.alloc.free(s);
         var single_cid: ?u8 = null;
         if (map_mixed) {
             const ids = try self.alloc.alloc(u8, n_rt);
-            strip_ids_owned = ids;
+            strip_ids = ids;
             @memset(ids, mapped_plan.?.low_id);
             var n_high: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(n_rt)) * mapped_plan.?.high_frac + 0.5));
             if (n_high > n_rt) n_high = n_rt;
             for (0..n_high) |i| ids[i] = mapped_plan.?.high_id;
-            strip_ids = ids;
             if (n_high == 0) single_cid = mapped_plan.?.low_id;
             if (n_high == n_rt) single_cid = mapped_plan.?.high_id;
         } else if (global_mixed) {
             const ids = try self.alloc.alloc(u8, n_rt);
-            strip_ids_owned = ids;
+            strip_ids = ids;
             @memset(ids, self.low_cid);
             const tensor_weight: f64 = @floatFromInt(rows * cols);
             const strip_weight: f64 = @floatFromInt(16 * cols);
@@ -3375,7 +3623,6 @@ const QuantModelBuildCtx = struct {
                     if (self.remaining_high_weight < 0.0) self.remaining_high_weight = 0.0;
                 }
             }
-            strip_ids = ids;
             var uniform = true;
             for (ids[1..]) |cid| {
                 if (cid != ids[0]) {
@@ -3388,77 +3635,30 @@ const QuantModelBuildCtx = struct {
             single_cid = if (mapped_plan) |p| p.low_id else role_cid orelse
                 if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
         }
-
-        var enc_owned = true;
-        var enc = if (single_cid) |cid| blk: {
-            if (self.hess_bytes) |hb| {
-                if (self.hessian_accumulate) {
-                    if (self.hess_hinv.* == null or self.hess_hinv_cols.* != cols) {
-                        if (self.hess_hinv.*) |old| {
-                            self.alloc.free(old);
-                            self.hess_hinv.* = null;
-                        }
-                        self.hess_hinv.* = try computeHessianInverseFromSamples(self.alloc, self.io, hb, cols);
-                        self.hess_hinv_cols.* = cols;
-                    }
-                    break :blk try encodeMatrixGptqForCodec(
-                        self.alloc,
-                        cid,
-                        rows,
-                        cols,
-                        data,
-                        self.hess_hinv.*.?,
-                        codec_ctx.batchFor(cid),
-                    );
-                }
-                if (hb.len != cols * cols * 4) return error.InvalidModelHessianShapeForHessianOption;
-                if (self.hess_hinv.* == null or self.hess_hinv_cols.* != cols) {
-                    if (self.hess_hinv.*) |old| {
-                        self.alloc.free(old);
-                        self.hess_hinv.* = null;
-                    }
-                    self.hess_hinv.* = try computeHessianInverse(self.alloc, hb, cols);
-                    self.hess_hinv_cols.* = cols;
-                }
-                break :blk try encodeMatrixGptqForCodec(
-                    self.alloc,
-                    cid,
-                    rows,
-                    cols,
-                    data,
-                    self.hess_hinv.*.?,
-                    if (role_cid != null) null else codec_ctx.batchFor(cid),
-                );
-            }
-            break :blk try encodeMatrixBlkForCodec(
-                self.alloc,
-                cid,
-                rows,
-                cols,
-                data,
-                self.blk_k,
-                if (role_cid != null) null else codec_ctx.batchFor(cid),
-            );
-        } else blk: {
-            if (self.hess_bytes != null) return error.MixedCodePlanUnsupportedWithHessian;
-            break :blk try q.encodeMatrixBlkWithPlan(
-                self.alloc,
-                codec_ctx,
-                rows,
-                cols,
-                data,
-                self.blk_k,
-                strip_ids,
-            );
-        };
-        errdefer if (enc_owned) enc.deinit(self.alloc);
-        if (self.do_qad) {
-            if (single_cid) |cid| {
-                try qadRefineRowScalesForCodec(self.alloc, cid, rows, cols, data, &enc);
-            } else {
-                try q.qadRefineRowScalesPlan(self.alloc, rows, cols, data, &enc);
-            }
+        if (single_cid != null and strip_ids != null) {
+            self.alloc.free(strip_ids.?);
+            strip_ids = null;
         }
+        return .{
+            .single_cid = single_cid,
+            .low_cid = plan_low_cid,
+            .high_cid = plan_high_cid,
+            .strip_ids = strip_ids,
+        };
+    }
+
+    fn commitEncodedMatrix(
+        self: *QuantModelBuildCtx,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        enc_in: q.MatrixEncoded,
+        profile_t0: i128,
+    ) !void {
+        var enc = enc_in;
+        var enc_owned = true;
+        errdefer if (enc_owned) enc.deinit(self.alloc);
+
         self.total_quant_weights += @intCast(rows * cols);
         self.total_code_words += @intCast(enc.codes.len);
         if (self.low_cid != self.high_cid) {
@@ -3499,7 +3699,36 @@ const QuantModelBuildCtx = struct {
         }
     }
 
+    fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
+        const profile_t0: i128 = if (self.profile) std.Io.Timestamp.now(self.io, .awake).nanoseconds else 0;
+        var plan = try self.planMatrixEncode(name, rows, cols);
+        defer plan.deinit(self.alloc);
+        const enc = try encodeMatrixWithPlan(
+            self.alloc,
+            self.io,
+            rows,
+            cols,
+            data,
+            &plan,
+            self.codec_ctx,
+            self.blk_k,
+            self.do_qad,
+            self.hessian_accumulate,
+            self.hess_bytes,
+            self.hess_hinv,
+            self.hess_hinv_cols,
+            null,
+        );
+        try self.commitEncodedMatrix(name, rows, cols, enc, profile_t0);
+    }
+
     fn copyRaw(self: *QuantModelBuildCtx, name: []const u8, dtype_name: []const u8, shape: []const usize, data: []u8) !void {
+        // Source fake-quant `.qscale_weight` metadata describes already-unscaled
+        // BF16 weights and must not be emitted into HI2 v6.2 checkpoints.
+        if (port.mistral5_config.shouldDropTensor(name)) {
+            self.alloc.free(data);
+            return;
+        }
         if (!sw.supportsDType(dtype_name)) {
             self.alloc.free(data);
             return error.UnsupportedSourceDType;
@@ -3508,12 +3737,19 @@ const QuantModelBuildCtx = struct {
             self.alloc.free(data);
             return err;
         };
-        try self.fields.append(self.alloc, .{
+        const field = sw.Field{
             .name = name,
             .dtype = dtype_name,
             .shape = shape,
             .data = data,
-        });
+        };
+        // Keep MTP weights out of the main body shards (Rule 12); quantizeModelV62
+        // writes them to a companion `mtp.safetensors` alongside the output.
+        if (port.mistral5_config.isMtpTensor(name)) {
+            try self.mtp_fields.append(self.alloc, field);
+            return;
+        }
+        try self.fields.append(self.alloc, field);
         self.ncopy += 1;
     }
 };
@@ -3592,9 +3828,7 @@ fn quantizeModelV62FromSourcePlain(ctx: *QuantModelBuildCtx, reader: *shards.Sou
         const name = field.name;
         const data = try reader.readField(ctx.alloc, field);
         const is_weight = std.mem.endsWith(u8, name, ".weight");
-        const skip = std.mem.indexOf(u8, name, "embed_tokens") != null or
-            std.mem.indexOf(u8, name, "lm_head") != null or
-            std.mem.indexOf(u8, name, "norm") != null;
+        const skip = cliMXSkipName(name);
         const can = is_weight and !skip and field.shape.len == 2 and
             field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
             (std.mem.eql(u8, field.dtype, "F32") or
@@ -3612,6 +3846,400 @@ fn quantizeModelV62FromSourcePlain(ctx: *QuantModelBuildCtx, reader: *shards.Sou
     }
 }
 
+const ModelMatrixJob = struct {
+    name: []const u8,
+    field: *const shards.SourceField,
+    scale_field: ?*const shards.SourceField = null,
+    is_packed: bool = false,
+    rows: usize,
+    cols: usize,
+    plan: MatrixEncodePlan,
+};
+
+fn computeMaxKfdPrewarmFromReader(
+    reader: *const shards.SourceReader,
+    use_source_packed: bool,
+    blk_k: u32,
+) struct { max_tiles: usize, max_rows: usize, max_blk_elems: usize } {
+    var max_tiles: usize = 0;
+    var max_rows: usize = 0;
+    var max_blk_elems: usize = 0;
+    if (use_source_packed) {
+        for (reader.names()) |name| {
+            const field = reader.getField(name) orelse continue;
+            const weight_suffix = std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
+            if (weight_suffix and sourceFieldPacked(field)) {
+                if (cliMXSkipName(name) or std.mem.endsWith(u8, name, "_weight")) continue;
+                if (!std.mem.endsWith(u8, name, ".weight")) continue;
+                const shape = packedDecodedShape(field) orelse continue;
+                if (shape.rows % 16 == 0 and shape.cols % 128 == 0) {
+                    const tiles = (shape.rows / 16) * (shape.cols / 16);
+                    if (tiles > max_tiles) max_tiles = tiles;
+                    if (shape.rows > max_rows) max_rows = shape.rows;
+                    if (blk_k != 0) {
+                        const be = shape.rows * (shape.cols / blk_k);
+                        if (be > max_blk_elems) max_blk_elems = be;
+                    }
+                }
+            } else if (weight_suffix and
+                (std.mem.eql(u8, field.dtype, "F32") or
+                    std.mem.eql(u8, field.dtype, "F16") or
+                    std.mem.eql(u8, field.dtype, "BF16")))
+            {
+                if (std.mem.endsWith(u8, name, ".weight") and !cliMXSkipName(name) and
+                    field.shape.len == 2 and
+                    field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0)
+                {
+                    const tiles = (field.shape[0] / 16) * (field.shape[1] / 16);
+                    if (tiles > max_tiles) max_tiles = tiles;
+                    if (field.shape[0] > max_rows) max_rows = field.shape[0];
+                    if (blk_k != 0) {
+                        const be = field.shape[0] * (field.shape[1] / blk_k);
+                        if (be > max_blk_elems) max_blk_elems = be;
+                    }
+                }
+            }
+        }
+    } else {
+        for (reader.fields) |*field| {
+            const name = field.name;
+            const is_weight = std.mem.endsWith(u8, name, ".weight");
+            const skip = cliMXSkipName(name);
+            const can = is_weight and !skip and field.shape.len == 2 and
+                field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
+                (std.mem.eql(u8, field.dtype, "F32") or
+                    std.mem.eql(u8, field.dtype, "F16") or
+                    std.mem.eql(u8, field.dtype, "BF16"));
+            if (!can) continue;
+            const tiles = (field.shape[0] / 16) * (field.shape[1] / 16);
+            if (tiles > max_tiles) max_tiles = tiles;
+            if (field.shape[0] > max_rows) max_rows = field.shape[0];
+            if (blk_k != 0) {
+                const be = field.shape[0] * (field.shape[1] / blk_k);
+                if (be > max_blk_elems) max_blk_elems = be;
+            }
+        }
+    }
+    return .{ .max_tiles = max_tiles, .max_rows = max_rows, .max_blk_elems = max_blk_elems };
+}
+
+fn quantizeModelV62Parallel(
+    ctx: *QuantModelBuildCtx,
+    reader: *shards.SourceReader,
+    use_source_packed: bool,
+    pool: *KfdMultiRuntime,
+) !void {
+    var jobs = std.ArrayList(ModelMatrixJob).empty;
+    defer {
+        for (jobs.items) |*j| j.plan.deinit(ctx.alloc);
+        jobs.deinit(ctx.alloc);
+    }
+
+    var consumed = std.StringHashMap(void).init(ctx.alloc);
+    defer consumed.deinit();
+
+    var field_job_idx: ?[]?usize = null;
+    defer if (field_job_idx) |fji| ctx.alloc.free(fji);
+
+    if (use_source_packed) {
+        for (reader.names()) |name| {
+            const field = reader.getField(name) orelse continue;
+            const weight_suffix = std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
+            if (weight_suffix and sourceFieldPacked(field)) {
+                const skip = cliMXSkipName(name) or std.mem.endsWith(u8, name, "_weight");
+                if (skip) continue;
+                var matches: usize = 0;
+                const scale_name_opt = try findSourceScaleCompanion(reader, name, &matches);
+                if (matches == 0) return error.MissingScalePair;
+                if (matches > 1) return error.DuplicateScalePair;
+                const scale = scale_name_opt orelse return error.MissingScalePair;
+                const shape = packedDecodedShape(field) orelse return error.PackedSourceMatrixNotQuantizable;
+                if (!std.mem.endsWith(u8, name, ".weight") or
+                    shape.rows % 16 != 0 or shape.cols % 128 != 0)
+                {
+                    return error.PackedSourceMatrixNotQuantizable;
+                }
+                var plan = try ctx.planMatrixEncode(name, shape.rows, shape.cols);
+                errdefer plan.deinit(ctx.alloc);
+                try jobs.append(ctx.alloc, .{
+                    .name = name,
+                    .field = field,
+                    .scale_field = scale,
+                    .is_packed = true,
+                    .rows = shape.rows,
+                    .cols = shape.cols,
+                    .plan = plan,
+                });
+                try consumed.put(name, {});
+                try consumed.put(scale.name, {});
+                continue;
+            }
+            if (weight_suffix and std.mem.eql(u8, field.dtype, "F8_E8M0")) return error.UnsupportedSourceDType;
+            if (weight_suffix and
+                (std.mem.eql(u8, field.dtype, "F32") or
+                    std.mem.eql(u8, field.dtype, "F16") or
+                    std.mem.eql(u8, field.dtype, "BF16")))
+            {
+                if (std.mem.endsWith(u8, name, ".weight") and !cliMXSkipName(name) and
+                    field.shape.len == 2 and
+                    field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0)
+                {
+                    var plan = try ctx.planMatrixEncode(name, field.shape[0], field.shape[1]);
+                    errdefer plan.deinit(ctx.alloc);
+                    try jobs.append(ctx.alloc, .{
+                        .name = name,
+                        .field = field,
+                        .scale_field = null,
+                        .is_packed = false,
+                        .rows = field.shape[0],
+                        .cols = field.shape[1],
+                        .plan = plan,
+                    });
+                    try consumed.put(name, {});
+                }
+            }
+        }
+    } else {
+        const fji = try ctx.alloc.alloc(?usize, reader.fields.len);
+        field_job_idx = fji;
+        @memset(fji, null);
+        for (reader.fields, 0..) |*field, fi| {
+            const name = field.name;
+            const is_weight = std.mem.endsWith(u8, name, ".weight");
+            const skip = cliMXSkipName(name);
+            const can = is_weight and !skip and field.shape.len == 2 and
+                field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
+                (std.mem.eql(u8, field.dtype, "F32") or
+                    std.mem.eql(u8, field.dtype, "F16") or
+                    std.mem.eql(u8, field.dtype, "BF16"));
+            if (!can) {
+                if (std.mem.eql(u8, field.dtype, "F8_E5M2")) return error.UnsupportedSourceDType;
+                continue;
+            }
+            var plan = try ctx.planMatrixEncode(name, field.shape[0], field.shape[1]);
+            errdefer plan.deinit(ctx.alloc);
+            const j_idx = jobs.items.len;
+            try jobs.append(ctx.alloc, .{
+                .name = name,
+                .field = field,
+                .scale_field = null,
+                .is_packed = false,
+                .rows = field.shape[0],
+                .cols = field.shape[1],
+                .plan = plan,
+            });
+            fji[fi] = j_idx;
+        }
+    }
+
+    const n_jobs = jobs.items.len;
+    const results = try ctx.alloc.alloc(?q.MatrixEncoded, n_jobs);
+    defer {
+        for (results) |*r| {
+            if (r.*) |*enc| enc.deinit(ctx.alloc);
+        }
+        ctx.alloc.free(results);
+    }
+    @memset(results, null);
+
+    const start_times = try ctx.alloc.alloc(i128, n_jobs);
+    defer ctx.alloc.free(start_times);
+    @memset(start_times, 0);
+
+    if (n_jobs > 0) {
+        const n_workers = @min(pool.workers.len, n_jobs);
+        var next_job = std.atomic.Value(usize).init(0);
+        var abort_flag = std.atomic.Value(bool).init(false);
+        var reader_mu: Mutex = .{};
+        var hess_mu: Mutex = .{};
+        var err_mu: Mutex = .{};
+        var first_err: ?anyerror = null;
+
+        const WorkerCtx = struct {
+            ctx: *QuantModelBuildCtx,
+            reader: *shards.SourceReader,
+            jobs: []const ModelMatrixJob,
+            results: []?q.MatrixEncoded,
+            start_times: []i128,
+            worker: *KfdBatchRuntime,
+            next_job: *std.atomic.Value(usize),
+            abort_flag: *std.atomic.Value(bool),
+            reader_mu: *Mutex,
+            hess_mu: *Mutex,
+            err_mu: *Mutex,
+            first_err: *?anyerror,
+
+            fn run(w: *@This()) void {
+                while (!w.abort_flag.load(.acquire)) {
+                    const idx = w.next_job.fetchAdd(1, .acq_rel);
+                    if (idx >= w.jobs.len) break;
+                    const job = w.jobs[idx];
+                    w.processJob(idx, job) catch |e| {
+                        w.abort_flag.store(true, .release);
+                        w.err_mu.lock();
+                        if (w.first_err.* == null) w.first_err.* = e;
+                        w.err_mu.unlock();
+                        break;
+                    };
+                }
+            }
+
+            fn processJob(w: *@This(), idx: usize, job: ModelMatrixJob) !void {
+                const c = w.ctx;
+                const data: []f32 = if (job.is_packed) blk: {
+                    const p_read0: i128 = if (c.profile) std.Io.Timestamp.now(c.io, .awake).nanoseconds else 0;
+                    const weight_data, const scale_data = r_blk: {
+                        w.reader_mu.lock();
+                        defer w.reader_mu.unlock();
+                        const wd = try w.reader.readField(c.alloc, job.field);
+                        errdefer c.alloc.free(wd);
+                        const sd = try w.reader.readField(c.alloc, job.scale_field.?);
+                        break :r_blk .{ wd, sd };
+                    };
+                    defer c.alloc.free(weight_data);
+                    defer c.alloc.free(scale_data);
+                    const p_decode0: i128 = if (c.profile) std.Io.Timestamp.now(c.io, .awake).nanoseconds else 0;
+                    const decoded = try decodeMxSourceFields(c.alloc, job.field, weight_data, job.scale_field.?, scale_data);
+                    if (c.profile) {
+                        const now = std.Io.Timestamp.now(c.io, .awake).nanoseconds;
+                        std.debug.print("ptq-profile source {s} read_ns={d} decode_ns={d}\n", .{ job.name, p_decode0 - p_read0, now - p_decode0 });
+                    }
+                    if (decoded.rows != job.rows or decoded.cols != job.cols) {
+                        c.alloc.free(decoded.data);
+                        return error.PackedSourceMatrixNotQuantizable;
+                    }
+                    break :blk decoded.data;
+                } else blk: {
+                    const weight_data = r_blk: {
+                        w.reader_mu.lock();
+                        defer w.reader_mu.unlock();
+                        break :r_blk try w.reader.readField(c.alloc, job.field);
+                    };
+                    defer c.alloc.free(weight_data);
+                    break :blk try sourceFieldToF32(c.alloc, job.field, weight_data);
+                };
+                defer c.alloc.free(data);
+
+                const t0: i128 = if (c.profile) std.Io.Timestamp.now(c.io, .awake).nanoseconds else 0;
+                w.start_times[idx] = t0;
+                w.worker.codec_id = job.plan.single_cid orelse job.plan.low_cid;
+                const w_codec_ctx = workerCodecContext(w.worker, job.plan.low_cid, job.plan.high_cid);
+                const enc = try encodeMatrixWithPlan(
+                    c.alloc,
+                    c.io,
+                    job.rows,
+                    job.cols,
+                    data,
+                    &job.plan,
+                    w_codec_ctx,
+                    c.blk_k,
+                    c.do_qad,
+                    c.hessian_accumulate,
+                    c.hess_bytes,
+                    c.hess_hinv,
+                    c.hess_hinv_cols,
+                    &w.hess_mu.*,
+                );
+                w.results[idx] = enc;
+            }
+        };
+
+        var worker_ctxs: [8]WorkerCtx = undefined;
+        var threads: [7]std.Thread = undefined;
+        for (0..n_workers) |wi| {
+            worker_ctxs[wi] = .{
+                .ctx = ctx,
+                .reader = reader,
+                .jobs = jobs.items,
+                .results = results,
+                .start_times = start_times,
+                .worker = &pool.workers[wi],
+                .next_job = &next_job,
+                .abort_flag = &abort_flag,
+                .reader_mu = &reader_mu,
+                .hess_mu = &hess_mu,
+                .err_mu = &err_mu,
+                .first_err = &first_err,
+            };
+        }
+
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |th| th.join();
+        for (1..n_workers) |wi| {
+            threads[wi - 1] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&worker_ctxs[wi]});
+            spawned += 1;
+        }
+        WorkerCtx.run(&worker_ctxs[0]);
+        for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
+
+        if (first_err) |e| return e;
+    }
+
+    if (use_source_packed) {
+        for (jobs.items, 0..) |job, idx| {
+            const enc = results[idx] orelse return error.MissingEncodedResult;
+            results[idx] = null;
+            try ctx.commitEncodedMatrix(job.name, job.rows, job.cols, enc, start_times[idx]);
+        }
+        for (reader.names()) |name| {
+            if (consumed.contains(name)) continue;
+            const field = reader.getField(name) orelse continue;
+            if (std.mem.eql(u8, field.dtype, "F8_E5M2")) return error.UnsupportedSourceDType;
+            const data = try reader.readField(ctx.alloc, field);
+            try ctx.copyRaw(field.name, field.dtype, field.shape, data);
+        }
+        if (ctx.nq == 0) return error.NoEligibleWeights;
+    } else {
+        const fji = field_job_idx.?;
+        for (reader.fields, 0..) |*field, fi| {
+            if (fji[fi]) |idx| {
+                const job = jobs.items[idx];
+                const enc = results[idx] orelse return error.MissingEncodedResult;
+                results[idx] = null;
+                try ctx.commitEncodedMatrix(job.name, job.rows, job.cols, enc, start_times[idx]);
+            } else {
+                const data = try reader.readField(ctx.alloc, field);
+                try ctx.copyRaw(field.name, field.dtype, field.shape, data);
+            }
+        }
+    }
+}
+
+fn copySupportFile(io: std.Io, src_p: []const u8, dst_p: []const u8) !void {
+    if (std.fs.path.isAbsolute(src_p) and std.fs.path.isAbsolute(dst_p)) {
+        try std.Io.Dir.copyFileAbsolute(src_p, dst_p, io, .{ .replace = true });
+    } else {
+        try std.Io.Dir.cwd().copyFile(src_p, std.Io.Dir.cwd(), dst_p, io, .{ .replace = true });
+    }
+}
+
+fn copyMistralSupportFiles(allocator: std.mem.Allocator, io: std.Io, src_cfg: []const u8, out_cfg: []const u8) !void {
+    const src_dir = std.fs.path.dirname(src_cfg) orelse return;
+    const out_dir = std.fs.path.dirname(out_cfg) orelse ".";
+    if (std.mem.eql(u8, src_dir, out_dir)) return;
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    for ([_][]const u8{ "tekken.json", "params.json", "LICENSE.md", "README.md" }) |fname| {
+        const src_p = try std.fs.path.join(allocator, &.{ src_dir, fname });
+        defer allocator.free(src_p);
+        const dst_p = try std.fs.path.join(allocator, &.{ out_dir, fname });
+        defer allocator.free(dst_p);
+        const required_tekken = std.mem.eql(u8, fname, "tekken.json");
+        const is_required = required_tekken or std.mem.eql(u8, fname, "params.json");
+        copySupportFile(io, src_p, dst_p) catch |err| {
+            if (!is_required and err == error.FileNotFound) continue;
+            if (required_tekken and err == error.FileNotFound) {
+                const tok_p = try std.fs.path.join(allocator, &.{ src_dir, "tokenizer.json" });
+                defer allocator.free(tok_p);
+                if (std.Io.Dir.cwd().access(io, tok_p, .{})) |_| {
+                    continue;
+                } else |_| {}
+            }
+            return err;
+        };
+    }
+}
+
 fn quantizeModelV62(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3623,9 +4251,7 @@ fn quantizeModelV62(
 ) !void {
     const out_profile = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
     const low_id: u8 = if (opts.codec_plan) |p| p.low_id else opts.codec_id;
-    // Plain8 is a separate CPU lane for attention/MLA/compressor/shared. The
-    // high batch must stay the plan's high codec so a 2.8 target still mixes
-    // cid5/cid6 by weight.
+    // Plain8 is used for attention/MLA/compressor/shared and runs on GPU via any_batch when available.
     const eight_spec = try profiles.codecByName("plain8");
     const high_id: u8 = if (opts.codec_plan) |p| p.high_id else low_id;
     const high_frac: f64 = if (opts.codec_plan) |p| p.high_frac else 0.0;
@@ -3650,7 +4276,7 @@ fn quantizeModelV62(
     }
     var batches = QuantBatchSet{};
     defer batches.deinit(allocator);
-    try batches.init(allocator, io, low_id, high_id, opts.kfd_hsaco);
+    try batches.init(allocator, io, low_id, high_id, opts.kfd_hsaco, opts.gpus);
     var drop_filter = try port_pipeline.DropFilter.compile(allocator, opts.text_only, opts.exclude_tensors);
     defer drop_filter.deinit();
     if (hess_path != null and blk_k != 0) {
@@ -3672,6 +4298,8 @@ fn quantizeModelV62(
 
     var fields = std.ArrayList(sw.Field).empty;
     defer fields.deinit(allocator);
+    var mtp_fields = std.ArrayList(sw.Field).empty;
+    defer mtp_fields.deinit(allocator);
     var encoded = std.ArrayList(q.MatrixEncoded).empty;
     defer {
         for (encoded.items) |*enc| enc.deinit(allocator);
@@ -3720,6 +4348,7 @@ fn quantizeModelV62(
         .hess_hinv = &hess_hinv,
         .hess_hinv_cols = &hess_hinv_cols,
         .fields = &fields,
+        .mtp_fields = &mtp_fields,
         .encoded = &encoded,
         .owned_names = &owned_names,
         .owned_raw_data = &owned_raw_data,
@@ -3744,7 +4373,19 @@ fn quantizeModelV62(
     }
     const total_plan_weights = try measureModelQuantWeights(&reader, use_source_packed);
     ctx.remaining_high_weight = high_frac * @as(f64, @floatFromInt(total_plan_weights));
-    if (use_source_packed) {
+    if (batches.kfd_pool != null) {
+        const pw = computeMaxKfdPrewarmFromReader(&reader, use_source_packed, blk_k);
+        try batches.prewarmKfd(pw.max_tiles, pw.max_rows, 64, pw.max_blk_elems);
+    }
+    if (batches.kfd_pool) |*pool| {
+        if (pool.workers.len > 1) {
+            try quantizeModelV62Parallel(&ctx, &reader, use_source_packed, pool);
+        } else if (use_source_packed) {
+            try quantizeModelV62FromSourcePacked(&ctx, &reader);
+        } else {
+            try quantizeModelV62FromSourcePlain(&ctx, &reader);
+        }
+    } else if (use_source_packed) {
         try quantizeModelV62FromSourcePacked(&ctx, &reader);
     } else {
         try quantizeModelV62FromSourcePlain(&ctx, &reader);
@@ -3761,6 +4402,14 @@ fn quantizeModelV62(
         shard_plan = try shards.writeShards(allocator, io, shard_dir, fields.items, budget_bytes);
     } else {
         try sw.write(allocator, io, out_st, fields.items);
+    }
+    if (mtp_fields.items.len > 0) {
+        const out_dir = try shardOutputDir(allocator, out_st);
+        defer allocator.free(out_dir);
+        try std.Io.Dir.cwd().createDirPath(io, out_dir);
+        const mtp_path = try std.fs.path.join(allocator, &.{ out_dir, "mtp.safetensors" });
+        defer allocator.free(mtp_path);
+        try sw.write(allocator, io, mtp_path, mtp_fields.items);
     }
 
     const cfg_data = try std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(4 * 1024 * 1024));
@@ -3789,7 +4438,24 @@ fn quantizeModelV62(
         .qad = do_qad,
         .blk_k = blk_k,
     };
-    if (drop_filter.active()) {
+    const is_mistral_params = std.mem.indexOf(u8, cfg_data, "\"hybrid_layer_pattern\"") != null;
+    var m5_cfg_opt: ?port.mistral5_config.Config = if (is_mistral_params)
+        port.mistral5_config.parse(allocator, cfg_data) catch null
+    else
+        null;
+    defer if (m5_cfg_opt) |*c| c.deinit();
+    if (m5_cfg_opt) |*m5_cfg| {
+        const synth = try port.mistral5_config.synthesizeHfConfigJson(allocator, m5_cfg, .{
+            .qad = do_qad,
+            .actual_bpw = actual_encoded_bpw,
+            .quantized_tensors = ctx.nq,
+            .total_weights = ctx.total_quant_weights,
+            .text_only = drop_filter.text_only,
+        });
+        defer allocator.free(synth);
+        try out_cfg_data.appendSlice(allocator, synth);
+        try copyMistralSupportFiles(allocator, io, src_cfg, out_cfg);
+    } else if (drop_filter.active()) {
         var cfg_arena = std.heap.ArenaAllocator.init(allocator);
         defer cfg_arena.deinit();
         const ac = cfg_arena.allocator();
@@ -4579,6 +5245,168 @@ fn buildEngramManifest(
     return out.written();
 }
 
+const BenchCli = struct {
+    n_tiles: usize = 64,
+    iters: usize = 1,
+    cid: u8 = 2,
+    kfd_hsaco: ?[]const u8 = null,
+    gpus: ?[]const u8 = null,
+    verify: bool = false,
+};
+
+fn parseBenchCli(raw: []const []const u8) !BenchCli {
+    var cli = BenchCli{};
+    var pos_count: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const a = raw[i];
+        if (std.mem.eql(u8, a, "--kfd-hsaco") or std.mem.eql(u8, a, "--kfd_hsaco")) {
+            if (i + 1 >= raw.len) return error.MissingValueForKfdHsacoOption;
+            i += 1;
+            if (raw[i].len == 0) return error.InvalidValueForKfdHsacoOption;
+            cli.kfd_hsaco = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--kfd-hsaco=") or std.mem.startsWith(u8, a, "--kfd_hsaco=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            const v = a[eq + 1 ..];
+            if (v.len == 0) return error.InvalidValueForKfdHsacoOption;
+            cli.kfd_hsaco = v;
+        } else if (std.mem.eql(u8, a, "--gpus")) {
+            if (i + 1 >= raw.len) return error.MissingValueForGpusOption;
+            i += 1;
+            if (raw[i].len == 0) return error.InvalidValueForGpusOption;
+            cli.gpus = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--gpus=")) {
+            const v = a["--gpus=".len..];
+            if (v.len == 0) return error.InvalidValueForGpusOption;
+            cli.gpus = v;
+        } else if (std.mem.eql(u8, a, "--codec")) {
+            if (i + 1 >= raw.len) return error.MissingValueForCodecOption;
+            i += 1;
+            cli.cid = (try profiles.codecByName(raw[i])).code_id;
+        } else if (std.mem.startsWith(u8, a, "--codec=")) {
+            cli.cid = (try profiles.codecByName(a["--codec=".len..])).code_id;
+        } else if (std.mem.eql(u8, a, "--cid")) {
+            if (i + 1 >= raw.len) return error.MissingValueForCodecOption;
+            i += 1;
+            cli.cid = try std.fmt.parseInt(u8, raw[i], 10);
+        } else if (std.mem.startsWith(u8, a, "--cid=")) {
+            cli.cid = try std.fmt.parseInt(u8, a["--cid=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--iters")) {
+            if (i + 1 >= raw.len) return error.MissingValueForItersOption;
+            i += 1;
+            cli.iters = try std.fmt.parseInt(usize, raw[i], 10);
+        } else if (std.mem.startsWith(u8, a, "--iters=")) {
+            cli.iters = try std.fmt.parseInt(usize, a["--iters=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--verify")) {
+            cli.verify = true;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            std.debug.print("bench error: unknown option {s}\n", .{a});
+            return error.UnknownOptionForQuantizerCli;
+        } else {
+            if (pos_count > 0) return error.TooManyPositionalArgumentsForQuantizerCli;
+            cli.n_tiles = try std.fmt.parseInt(usize, a, 10);
+            pos_count += 1;
+        }
+    }
+    if (cli.n_tiles == 0 or cli.iters == 0) return error.InvalidCount;
+    return cli;
+}
+
+fn runBenchCli(allocator: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
+    const cli = try parseBenchCli(raw_args);
+    const spec = try v6.codeSpec(cli.cid);
+    const nw: usize = spec.n_words;
+
+    if (cli.kfd_hsaco) |hsaco_dir| {
+        if (comptime !build_options.kfd_available) {
+            std.debug.print("quantizer error: --kfd-hsaco requires a Linux build\n", .{});
+            return error.KfdHsacoRequiresLinuxBuild;
+        }
+        const gpu_indices = try resolveKfdGpus(allocator, cli.gpus);
+        defer allocator.free(gpu_indices);
+
+        var pool = try KfdMultiRuntime.init(allocator, io, hsaco_dir, gpu_indices);
+        defer pool.deinit();
+
+        const per_worker_tiles = (cli.n_tiles + pool.workers.len - 1) / pool.workers.len;
+        try pool.prewarmAll(per_worker_tiles, per_worker_tiles * 16, nw, 0);
+
+        const targets = try allocator.alloc(f32, cli.n_tiles * 256);
+        defer allocator.free(targets);
+        const qv = try allocator.alloc(i8, cli.n_tiles * 256);
+        defer allocator.free(qv);
+        const words = try allocator.alloc(u32, cli.n_tiles * nw);
+        defer allocator.free(words);
+
+        var prng = std.Random.DefaultPrng.init(0x7e11_2026);
+        const rand = prng.random();
+        for (targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+
+        // Warmup dispatch before timing so queues/clocks are active.
+        try pool.encodeBatchParallel(cli.cid, targets, qv, words);
+
+        var ts0: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+        for (0..cli.iters) |_| {
+            try pool.encodeBatchParallel(cli.cid, targets, qv, words);
+        }
+        var ts1: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
+
+        if (cli.verify) {
+            var cpu_q: [256]i8 = undefined;
+            const cpu_words = try allocator.alloc(u32, nw);
+            defer allocator.free(cpu_words);
+            for (0..cli.n_tiles) |t| {
+                const tp: *const [256]f32 = @ptrCast(targets[t * 256 ..][0..256].ptr);
+                try q.encodeTile(allocator, cli.cid, tp, &cpu_q, cpu_words);
+                if (!std.mem.eql(i8, &cpu_q, qv[t * 256 ..][0..256]) or
+                    !std.mem.eql(u32, cpu_words, words[t * nw ..][0..nw]))
+                {
+                    std.debug.print("bench verify mismatch at tile {d} cid {d}\n", .{ t, cli.cid });
+                    return error.KfdVerifyMismatch;
+                }
+            }
+        }
+
+        const total_tiles = cli.n_tiles * cli.iters;
+        const dt_ns: f64 = @floatFromInt((ts1.sec - ts0.sec) * 1_000_000_000 + (ts1.nsec - ts0.nsec));
+        std.debug.print("{d} tiles in {d:.3} s ({d:.3} ms/tile, {d:.1} tiles/s) [kfd gpus={d} cid={d}{s}]\n", .{
+            total_tiles,
+            dt_ns / 1e9,
+            dt_ns / (1e6 * @as(f64, @floatFromInt(total_tiles))),
+            @as(f64, @floatFromInt(total_tiles)) / (dt_ns / 1e9),
+            gpu_indices.len,
+            cli.cid,
+            if (cli.verify) " verified" else "",
+        });
+        return;
+    }
+
+    var target: [256]f32 = undefined;
+    var qv: [256]i8 = undefined;
+    var words: [64]u32 = undefined;
+    for (0..256) |i| {
+        target[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 17)) - 8)) / 4.0;
+    }
+    const total_tiles = cli.n_tiles * cli.iters;
+    var ts0: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+    var i: usize = 0;
+    while (i < total_tiles) : (i += 1) {
+        try q.encodeTile(allocator, cli.cid, &target, &qv, words[0..nw]);
+    }
+    var ts1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
+    const dt_ns: f64 = @floatFromInt((ts1.sec - ts0.sec) * 1_000_000_000 + (ts1.nsec - ts0.nsec));
+    std.debug.print("{d} tiles in {d:.3} s ({d:.3} ms/tile, {d:.1} tiles/s)\n", .{
+        total_tiles,
+        dt_ns / 1e9,
+        dt_ns / (1e6 * @as(f64, @floatFromInt(total_tiles))),
+        @as(f64, @floatFromInt(total_tiles)) / (dt_ns / 1e9),
+    });
+}
+
 fn runQuantizeEngramCli(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4616,29 +5444,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "bench")) {
-        const n_s = args.next() orelse "64";
-        const n = try std.fmt.parseInt(usize, n_s, 10);
-        if (n == 0) return error.InvalidCount;
-        var target: [256]f32 = undefined;
-        var qv: [256]i8 = undefined;
-        var words: [32]u32 = undefined;
-        const spec = try v6.codeSpec(2);
-        for (0..256) |i| {
-            target[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 17)) - 8)) / 4.0;
-        }
-        var ts0: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            try q.encodeTriTile(alloc, 2, &target, &qv, words[0..spec.n_words]);
-        }
-        var ts1: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts1);
-        const dt_ns: f64 = @floatFromInt((ts1.sec - ts0.sec) * 1_000_000_000 + (ts1.nsec - ts0.nsec));
-        std.debug.print("{d} tiles in {d:.3} s ({d:.3} ms/tile, {d:.1} tiles/s)\n", .{
-            n,                                          dt_ns / 1e9, dt_ns / (1e6 * @as(f64, @floatFromInt(n))),
-            @as(f64, @floatFromInt(n)) / (dt_ns / 1e9),
-        });
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try runBenchCli(alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "inspect")) {
@@ -4731,6 +5540,18 @@ pub fn main(init: std.process.Init) !void {
         try port.qad_dsv41_run.runCli(alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "qad-mistral5")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        // Use libc malloc (per-thread arenas) for multi-threaded QAD to avoid SmpAllocator/mmap_lock contention.
+        const qad_alloc = if (comptime build_options.kfd_available or build_options.metal_available)
+            std.heap.c_allocator
+        else
+            alloc;
+        try port.qad_mistral5_run.runCli(qad_alloc, init.io, raw_args.items);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "expert-plan")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -4782,7 +5603,7 @@ pub fn main(init: std.process.Init) !void {
         }
         var batches = QuantBatchSet{};
         defer batches.deinit(alloc);
-        try batches.init(alloc, init.io, low_id, high_id, opts.kfd_hsaco);
+        try batches.init(alloc, init.io, low_id, high_id, opts.kfd_hsaco, opts.gpus);
         const codec_ctx = batches.codecContext(low_id, high_id);
         var sf = try sfp.SafetensorsFile.open(alloc, init.io, path);
         defer sf.deinit();
@@ -4792,6 +5613,12 @@ pub fn main(init: std.process.Init) !void {
         const cols = meta.shape[1];
         if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 128 != 0)
             return error.InvalidMatrixShape;
+        try batches.prewarmKfd(
+            (rows / 16) * (cols / 16),
+            rows,
+            64,
+            if (blk_k != 0) rows * (cols / blk_k) else 0,
+        );
         const n: usize = rows * cols;
         const data = try alloc.alloc(f32, n);
         defer alloc.free(data);
@@ -4993,7 +5820,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|encode-row|mcp> ...\n",
         .{},
     );
 }
@@ -7150,4 +7977,421 @@ test "quantize-model text-only skips engram shard and reloads finite" {
             else => {},
         }
     }
+}
+
+test "parseGpuCsv and parseBenchCli accept valid GPU lists and reject duplicates" {
+    const allocator = std.testing.allocator;
+    const gpus = try parseGpuCsv(allocator, "0, 1,2,7");
+    defer allocator.free(gpus);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 7 }, gpus);
+
+    try std.testing.expectError(error.InvalidGpuList, parseGpuCsv(allocator, ""));
+    try std.testing.expectError(error.InvalidGpuList, parseGpuCsv(allocator, "0,,1"));
+    try std.testing.expectError(error.DuplicateGpuIndex, parseGpuCsv(allocator, "0,1,0"));
+    try std.testing.expectError(error.TooManyGpus, parseGpuCsv(allocator, "0,1,2,3,4,5,6,7,8"));
+
+    const bcli = try parseBenchCli(&.{ "4096", "--kfd-hsaco", "zig-out/hsaco", "--gpus=0,1", "--cid", "38", "--iters", "3", "--verify" });
+    try std.testing.expectEqual(@as(usize, 4096), bcli.n_tiles);
+    try std.testing.expectEqualStrings("zig-out/hsaco", bcli.kfd_hsaco.?);
+    try std.testing.expectEqualStrings("0,1", bcli.gpus.?);
+    try std.testing.expectEqual(@as(u8, 38), bcli.cid);
+    try std.testing.expectEqual(@as(usize, 3), bcli.iters);
+    try std.testing.expect(bcli.verify);
+
+    var qcli = try parseQuantCli(allocator, &.{ "in.st", "cfg.json", "out.st", "out.json", "--gpus", "0,1,2,3" });
+    defer qcli.deinit(allocator);
+    try std.testing.expectEqualStrings("0,1,2,3", qcli.gpus.?);
+}
+
+fn findKfdTestHsacoDir(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
+    if (std.c.getenv("HI2_KFD_HSACO")) |raw| {
+        const s = std.mem.span(raw);
+        if (s.len != 0) return allocator.dupe(u8, s) catch null;
+    }
+    const candidates = [_][]const u8{
+        "zig-out/hsaco",
+        "../../zig-out/hsaco",
+    };
+    for (candidates) |cand| {
+        const probe = std.fmt.allocPrint(allocator, "{s}/viterbi_u24_generic.hsaco", .{cand}) catch continue;
+        defer allocator.free(probe);
+        if (std.Io.Dir.cwd().openFile(io, probe, .{})) |f| {
+            f.close(io);
+            return allocator.dupe(u8, cand) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
+fn runInIsolatedProcess(comptime func: anytype, ctx: anytype) !void {
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        func(ctx) catch |err| {
+            std.debug.print("kfd child test failed: {s}\n", .{@errorName(err)});
+            std.c._exit(1);
+        };
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    const waited = std.c.waitpid(pid, &status, 0);
+    if (waited != pid) return error.WaitPidFailed;
+    try std.testing.expectEqual(@as(c_int, 0), status);
+}
+
+const KfdChildHsacoArgs = struct {
+    hsaco_dir: []const u8,
+    gpus_csv: ?[]const u8,
+};
+
+fn kfdViterbiPoolChild(args: KfdChildHsacoArgs) !void {
+    const allocator = std.heap.c_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpus = try resolveKfdGpus(allocator, args.gpus_csv);
+    defer allocator.free(gpus);
+
+    var pool = try KfdMultiRuntime.init(allocator, io, args.hsaco_dir, gpus);
+    defer pool.deinit();
+
+    // Verify all discovered KFD nodes match gfx1030 (V620) and never gfx1100.
+    for (0..pool.group.gpu_count) |i| {
+        const info = pool.group.topo.gpus[i];
+        try std.testing.expectEqual(@as(u32, 100300), info.gfx_target);
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x7e11_c0de);
+    const rand = prng.random();
+    const n_tiles: usize = 16;
+    var targets: [n_tiles * 256]f32 = undefined;
+    for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+
+    var qv: [n_tiles * 256]i8 = undefined;
+    var words: [n_tiles * 64]u32 = undefined;
+    for (kir_plan.viterbi_codecs.descriptors) |desc| {
+        const nw: usize = desc.n_words;
+        try pool.encodeBatchParallel(desc.cid, &targets, &qv, words[0 .. n_tiles * nw]);
+        for (0..n_tiles) |t| {
+            var cpu_q: [256]i8 = undefined;
+            var cpu_words: [64]u32 = undefined;
+            try q.encodeTile(allocator, desc.cid, targets[t * 256 ..][0..256], &cpu_q, cpu_words[0..nw]);
+            try std.testing.expectEqualSlices(i8, &cpu_q, qv[t * 256 ..][0..256]);
+            try std.testing.expectEqualSlices(u32, cpu_words[0..nw], words[t * nw ..][0..nw]);
+        }
+    }
+}
+
+fn kfdQuantBatchSetChild(args: KfdChildHsacoArgs) !void {
+    const allocator = std.heap.c_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var batches = QuantBatchSet{};
+    defer batches.deinit(allocator);
+    try batches.init(allocator, io, 2, 5, args.hsaco_dir, args.gpus_csv);
+    try std.testing.expect(batches.low != null);
+    try std.testing.expect(batches.high != null);
+    try std.testing.expect(batches.any != null);
+    const cctx = batches.codecContext(2, 5);
+    try std.testing.expect(cctx.batchFor(23) != null);
+    try std.testing.expect(cctx.batchFor(38) != null);
+
+    var prng = std.Random.DefaultPrng.init(0x7e11_beef);
+    const rand = prng.random();
+    const rows: usize = 32;
+    const cols: usize = 256;
+    const mat = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(mat);
+    for (mat) |*x| x.* = rand.floatNorm(f32) * 0.05;
+    for ([_]u8{ 2, 5, 23, 38 }) |cid| {
+        var cpu_enc = try q.encodeMatrixBlkWith(allocator, cid, rows, cols, mat, 0, null);
+        defer cpu_enc.deinit(allocator);
+        // Disable GPU preprocess here so row_scale matches CPU bit-for-bit
+        // while any_batch / encodeMatrixBlkForCodec exercise KFD Viterbi.
+        var batch = cctx.batchFor(cid).?;
+        batch.preprocess_fn = null;
+        var gpu_enc = try encodeMatrixBlkForCodec(allocator, cid, rows, cols, mat, 0, batch);
+        defer gpu_enc.deinit(allocator);
+        try std.testing.expectEqualSlices(u32, cpu_enc.codes, gpu_enc.codes);
+        try std.testing.expectEqualSlices(u8, cpu_enc.tile_code_id, gpu_enc.tile_code_id);
+        try std.testing.expectEqualSlices(f32, cpu_enc.row_scale, gpu_enc.row_scale);
+    }
+}
+
+test "kfd Viterbi words and preprocess match CPU reference across all KIR codecs" {
+    if (comptime !build_options.kfd_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const hsaco_dir = findKfdTestHsacoDir(allocator, io) orelse return error.SkipZigTest;
+    defer allocator.free(hsaco_dir);
+    const gpus_csv: ?[]const u8 = if (std.c.getenv("HI2_KFD_GPUS")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk if (s.len != 0) s else null;
+    } else null;
+
+    // Each live KFD run gets its own child PID because Linux AMDKFD ties
+    // IOC_ACQUIRE_VM to the process mm_struct until exit.
+    try runInIsolatedProcess(kfdViterbiPoolChild, KfdChildHsacoArgs{ .hsaco_dir = hsaco_dir, .gpus_csv = gpus_csv });
+    try runInIsolatedProcess(kfdQuantBatchSetChild, KfdChildHsacoArgs{ .hsaco_dir = hsaco_dir, .gpus_csv = gpus_csv });
+}
+
+const KfdQuantizeModelArgs = struct {
+    src_st: []const u8,
+    src_cfg: []const u8,
+    gpu_st: []const u8,
+    gpu_cfg: []const u8,
+    opts: QuantOptions,
+};
+
+fn kfdQuantizeModelChild(args: KfdQuantizeModelArgs) !void {
+    const allocator = std.heap.c_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try quantizeModelV62(allocator, io, args.src_st, args.src_cfg, args.gpu_st, args.gpu_cfg, &args.opts);
+}
+
+test "kfd multi-gpu quantizeModelV62 matches CPU with plain8 roles and bpw-map" {
+    if (comptime !build_options.kfd_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const hsaco_dir = findKfdTestHsacoDir(allocator, io) orelse return error.SkipZigTest;
+    defer allocator.free(hsaco_dir);
+    const gpus_csv: ?[]const u8 = if (std.c.getenv("HI2_KFD_GPUS")) |raw| blk: {
+        const s = std.mem.span(raw);
+        break :blk if (s.len != 0) s else null;
+    } else null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    const src_st = try std.fmt.allocPrint(allocator, "{s}/src.safetensors", .{root});
+    defer allocator.free(src_st);
+    const src_cfg = try std.fmt.allocPrint(allocator, "{s}/config.json", .{root});
+    defer allocator.free(src_cfg);
+    const bpw_map_path = try std.fmt.allocPrint(allocator, "{s}/bpw.map", .{root});
+    defer allocator.free(bpw_map_path);
+    const cpu_st = try std.fmt.allocPrint(allocator, "{s}/cpu.safetensors", .{root});
+    defer allocator.free(cpu_st);
+    const cpu_cfg = try std.fmt.allocPrint(allocator, "{s}/cpu.json", .{root});
+    defer allocator.free(cpu_cfg);
+    const gpu_st = try std.fmt.allocPrint(allocator, "{s}/gpu.safetensors", .{root});
+    defer allocator.free(gpu_st);
+    const gpu_cfg = try std.fmt.allocPrint(allocator, "{s}/gpu.json", .{root});
+    defer allocator.free(gpu_cfg);
+
+    var prng = std.Random.DefaultPrng.init(0x5150_a11);
+    const rand = prng.random();
+    const rows: usize = 32;
+    const cols: usize = 256;
+    const w_q = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(w_q);
+    const w_e0 = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(w_e0);
+    const w_e1 = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(w_e1);
+    for (w_q) |*x| x.* = rand.floatNorm(f32) * 0.05;
+    for (w_e0) |*x| x.* = rand.floatNorm(f32) * 0.05;
+    for (w_e1) |*x| x.* = rand.floatNorm(f32) * 0.05;
+    var norm_w: [cols]f32 = undefined;
+    for (&norm_w) |*x| x.* = 1.0;
+
+    const w_shape = [_]usize{ rows, cols };
+    const n_shape = [_]usize{cols};
+    try sw.write(allocator, io, src_st, &.{
+        .{ .name = "model.layers.0.self_attn.q_proj.weight", .dtype = "F32", .shape = &w_shape, .data = std.mem.sliceAsBytes(w_q) },
+        .{ .name = "model.layers.0.ffn.experts.0.w1.weight", .dtype = "F32", .shape = &w_shape, .data = std.mem.sliceAsBytes(w_e0) },
+        .{ .name = "model.layers.0.ffn.experts.1.w1.weight", .dtype = "F32", .shape = &w_shape, .data = std.mem.sliceAsBytes(w_e1) },
+        .{ .name = "model.norm.weight", .dtype = "F32", .shape = &n_shape, .data = std.mem.sliceAsBytes(&norm_w) },
+    });
+    try writeFileBytes(io, src_cfg, "{\"model_type\":\"qwen3\"}");
+    try writeFileBytes(
+        io,
+        bpw_map_path,
+        "model.layers.0.ffn.experts.0.w1.weight=3.5\nmodel.layers.0.ffn.experts.1.w1.weight=4.5\n",
+    );
+
+    const plan = try selectModelCodecPlan(2.5);
+    const cpu_opts = QuantOptions{
+        .allow_nonproduction = true,
+        .qad = false,
+        .blk_k_auto = false,
+        .blk_k = 0,
+        .target_bpw = 2.5,
+        .target_bpw_text = "2.5",
+        .bpw_map = bpw_map_path,
+        .codec_id = plan.low_id,
+        .codec_plan = plan,
+        .eight_bit_roles = true,
+    };
+    try quantizeModelV62(allocator, io, src_st, src_cfg, cpu_st, cpu_cfg, &cpu_opts);
+
+    var gpu_opts = cpu_opts;
+    gpu_opts.kfd_hsaco = hsaco_dir;
+    gpu_opts.gpus = gpus_csv;
+    try runInIsolatedProcess(kfdQuantizeModelChild, KfdQuantizeModelArgs{
+        .src_st = src_st,
+        .src_cfg = src_cfg,
+        .gpu_st = gpu_st,
+        .gpu_cfg = gpu_cfg,
+        .opts = gpu_opts,
+    });
+
+    var cpu_sf = try sfp.SafetensorsFile.open(allocator, io, cpu_st);
+    defer cpu_sf.deinit();
+    var gpu_sf = try sfp.SafetensorsFile.open(allocator, io, gpu_st);
+    defer gpu_sf.deinit();
+    try std.testing.expectEqual(cpu_sf.tensors.len, gpu_sf.tensors.len);
+    for (cpu_sf.tensors, gpu_sf.tensors) |*ct, *gt| {
+        try std.testing.expectEqualStrings(ct.name, gt.name);
+        try std.testing.expectEqual(ct.dtype, gt.dtype);
+        try std.testing.expectEqualSlices(usize, ct.shapeSlice(), gt.shapeSlice());
+        if (std.mem.endsWith(u8, ct.name, ".hi2v6_row_scale")) {
+            const cb = cpu_sf.data(ct);
+            const gb = gpu_sf.data(gt);
+            try std.testing.expectEqual(cb.len, gb.len);
+            var off: usize = 0;
+            while (off + 4 <= cb.len) : (off += 4) {
+                const cv: f32 = @bitCast(std.mem.readInt(u32, cb[off..][0..4], .little));
+                const gv: f32 = @bitCast(std.mem.readInt(u32, gb[off..][0..4], .little));
+                try std.testing.expectApproxEqAbs(cv, gv, 1e-5);
+            }
+        } else if (!std.mem.endsWith(u8, ct.name, ".hi2v6_codes")) {
+            try std.testing.expectEqualSlices(u8, cpu_sf.data(ct), gpu_sf.data(gt));
+        }
+    }
+
+    var cpu_rep = try verify.verifyModel(allocator, io, src_st, cpu_st);
+    defer cpu_rep.deinit(allocator);
+    var gpu_rep = try verify.verifyModel(allocator, io, src_st, gpu_st);
+    defer gpu_rep.deinit(allocator);
+    try std.testing.expectEqual(cpu_rep.tensors.len, gpu_rep.tensors.len);
+    for (cpu_rep.tensors, gpu_rep.tensors) |cr, gr| {
+        try std.testing.expectEqualStrings(cr.name, gr.name);
+        try std.testing.expectApproxEqAbs(cr.sqnr_db, gr.sqnr_db, 0.25);
+    }
+}
+
+test "mistral5 skip, 8-bit role, qscale drop, mtp split, and params synthesis" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(isEightBitRole("layers.0.attention.wq.weight"));
+    try std.testing.expect(isEightBitRole("layers.0.attention.wo_gate.weight"));
+    try std.testing.expect(isEightBitRole("layers.1.ffn.ffn.w1.weight"));
+    try std.testing.expect(isEightBitRole("layers.5.shared_experts.w2.weight"));
+    try std.testing.expect(isEightBitRole("layers.5.routed_expert_down_proj.weight"));
+    try std.testing.expect(isEightBitRole("layers.5.routed_expert_up_proj.weight"));
+    try std.testing.expect(isEightBitRole("layers.5.attention.indexer.wk.weight"));
+    try std.testing.expect(!isEightBitRole("layers.5.experts.0.w1.weight"));
+
+    for ([_][]const u8{
+        "tok_embeddings.weight",
+        "output.weight",
+        "wide_residual_readout.read_logit",
+        "layers.0.attention.q_conv1d.weight",
+        "layers.0.attention.w_beta.weight",
+        "layers.0.attention.decay.A_log",
+        "layers.0.attention_connection.writer.write_logit",
+        "layers.5.gate.weight",
+        "layers.5.router_biases",
+        "layers.5.attention.indexer.weights_proj.weight",
+        "layers.1.ffn.ffn.w1.qscale_weight",
+        "mtp_layers.0.experts.0.w1.weight",
+        "vision_encoder.transformer.layers.0.attention.wq.weight",
+    }) |nm| {
+        try std.testing.expect(cliMXSkipName(nm));
+    }
+    try std.testing.expect(!cliMXSkipName("layers.1.ffn.ffn.w1.weight"));
+    try std.testing.expect(!cliMXSkipName("layers.5.experts.0.w1.weight"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_dir = try std.fs.path.join(allocator, &.{ dir_path, "src" });
+    defer allocator.free(src_dir);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir_path, "out" });
+    defer allocator.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const src_st = try std.fs.path.join(allocator, &.{ src_dir, "consolidated.safetensors" });
+    defer allocator.free(src_st);
+    const src_cfg = try std.fs.path.join(allocator, &.{ src_dir, "params.json" });
+    defer allocator.free(src_cfg);
+    const out_st = try std.fs.path.join(allocator, &.{ out_dir, "model.safetensors" });
+    defer allocator.free(out_st);
+    const out_cfg = try std.fs.path.join(allocator, &.{ out_dir, "config.json" });
+    defer allocator.free(out_cfg);
+
+    const params_json =
+        \\{"dim":128,"n_layers":2,"head_dim":128,"hidden_dim":256,"n_heads":4,"n_kv_heads":1,"vocab_size":32,"hybrid_layer_pattern":"*E","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":64,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"dsa":{"topk":16,"n_heads":2,"head_dim":64},"moe":{"num_experts":2,"num_experts_per_tok":1,"routed_scale":3.16,"expert_hidden_dim":128,"expert_latent_dim":128,"num_shared_experts":1},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/params.json", .data = params_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tekken.json", .data = "{}" });
+
+    const w_data = try allocator.alloc(u16, 16 * 128);
+    defer allocator.free(w_data);
+    for (w_data, 0..) |*v, idx| {
+        const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((idx % 17))) - 8)) * 0.05;
+        v.* = @truncate(@as(u32, @bitCast(val)) >> 16);
+    }
+    const qs_data: [64]f32 = @splat(0.001);
+    const gate_data = try allocator.alloc(u16, 2 * 128);
+    defer allocator.free(gate_data);
+    @memset(gate_data, 0);
+    const mtp_w: [16]u16 = @splat(0x3f80);
+
+    const w_shape = [_]usize{ 16, 128 };
+    const qs_shape = [_]usize{ 16, 4 };
+    const g_shape = [_]usize{ 2, 128 };
+    const m_shape = [_]usize{ 4, 4 };
+    try sw.write(allocator, io, src_st, &.{
+        .{ .name = "layers.0.ffn.ffn.w1.weight", .dtype = "BF16", .shape = &w_shape, .data = std.mem.sliceAsBytes(w_data) },
+        .{ .name = "layers.0.ffn.ffn.w1.qscale_weight", .dtype = "F32", .shape = &qs_shape, .data = std.mem.sliceAsBytes(&qs_data) },
+        .{ .name = "layers.0.gate.weight", .dtype = "BF16", .shape = &g_shape, .data = std.mem.sliceAsBytes(gate_data) },
+        .{ .name = "mtp_linear.weight", .dtype = "BF16", .shape = &m_shape, .data = std.mem.sliceAsBytes(&mtp_w) },
+    });
+
+    const spec = try profiles.codecById(18);
+    const opts = QuantOptions{
+        .allow_nonproduction = true,
+        .qad = false,
+        .blk_k = 0,
+        .blk_k_auto = false,
+        .eight_bit_roles = true,
+        .target_bpw = 3.75,
+        .codec_id = spec.code_id,
+        .codec_plan = .{
+            .low_id = spec.code_id,
+            .high_id = spec.code_id,
+            .low_code = spec.name,
+            .high_code = spec.name,
+            .high_frac = 0.0,
+        },
+    };
+    try quantizeModelV62(allocator, io, src_st, src_cfg, out_st, out_cfg, &opts);
+
+    var out_sf = try sfp.SafetensorsFile.open(allocator, io, out_st);
+    defer out_sf.deinit();
+    try std.testing.expect(out_sf.get("layers.0.ffn.ffn.w1.hi2v6_codes") != null);
+    try std.testing.expect(out_sf.get("layers.0.gate.weight") != null);
+    try std.testing.expect(out_sf.get("layers.0.ffn.ffn.w1.qscale_weight") == null);
+    try std.testing.expect(out_sf.get("mtp_linear.weight") == null);
+
+    const mtp_path = try std.fs.path.join(allocator, &.{ out_dir, "mtp.safetensors" });
+    defer allocator.free(mtp_path);
+    var mtp_sf = try sfp.SafetensorsFile.open(allocator, io, mtp_path);
+    defer mtp_sf.deinit();
+    try std.testing.expect(mtp_sf.get("mtp_linear.weight") != null);
+
+    const cfg_written = try std.Io.Dir.cwd().readFileAlloc(io, out_cfg, allocator, .limited(1 << 20));
+    defer allocator.free(cfg_written);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"model_type\": \"mistral5_nano\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"qad\": false") != null);
+
+    // Missing required tekken.json without tokenizer.json must fail copyMistralSupportFiles.
+    const bad_out = try std.fs.path.join(allocator, &.{ dir_path, "out_missing_tok", "config.json" });
+    defer allocator.free(bad_out);
+    try tmp.dir.deleteFile(io, "src/tekken.json");
+    try std.testing.expectError(error.FileNotFound, copyMistralSupportFiles(allocator, io, src_cfg, bad_out));
 }

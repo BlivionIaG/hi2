@@ -16,6 +16,8 @@ pub const BpeTokenizer = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     vocab: std.StringHashMap(u32),
+    tekken_bytes_vocab: std.StringHashMap(u32),
+    is_tekken: bool = false,
     id_to_token: [][]const u8,
     id_to_bytes: [][]const u8,
     id_is_special: []bool,
@@ -57,17 +59,237 @@ pub const BpeTokenizer = struct {
         return false;
     }
 
+    fn readFilePortable(allocator: std.mem.Allocator, io: std.Io, path: []const u8, max_bytes: usize) ![]u8 {
+        const file = if (std.fs.path.isAbsolute(path))
+            try std.Io.Dir.openFileAbsolute(io, path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        var fr = file.reader(io, &.{});
+        return fr.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| switch (err) {
+            error.ReadFailed => return fr.err.?,
+            error.OutOfMemory, error.StreamTooLong => |e| return e,
+        };
+    }
+
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
-        const data = try util.common.readFileMalloc(allocator, path, 128 * 1024 * 1024);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const data = try readFilePortable(allocator, io, path, 128 * 1024 * 1024);
         defer allocator.free(data);
         return loadFromSlice(allocator, data);
     }
 
+    pub fn loadTekkenFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return loadTekkenFromFileIo(allocator, io, path);
+    }
+
+    pub fn loadTekkenFromFileIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !BpeTokenizer {
+        const data = try readFilePortable(allocator, io, path, 128 * 1024 * 1024);
+        defer allocator.free(data);
+        return loadTekkenFromSlice(allocator, data);
+    }
+
+    pub fn loadAutoFromDir(allocator: std.mem.Allocator, dir_path: []const u8) !BpeTokenizer {
+        return loadAutoFromDirIo(allocator, std.Io.Threaded.global_single_threaded.io(), dir_path);
+    }
+
+    pub fn loadAutoFromDirIo(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !BpeTokenizer {
+        const tekken_path = try std.fs.path.join(allocator, &.{ dir_path, "tekken.json" });
+        defer allocator.free(tekken_path);
+        if (loadTekkenFromFileIo(allocator, io, tekken_path)) |tok| {
+            return tok;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        const tok_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
+        defer allocator.free(tok_path);
+        const data = try readFilePortable(allocator, io, tok_path, 128 * 1024 * 1024);
+        defer allocator.free(data);
+        return loadFromSlice(allocator, data);
+    }
+
+    fn looksLikeTekkenJson(json_bytes: []const u8) bool {
+        const head = json_bytes[0..@min(json_bytes.len, 4096)];
+        const has_model = std.mem.indexOf(u8, head, "\"model\"") != null;
+        const has_tekken_marker = std.mem.indexOf(u8, head, "\"token_bytes\"") != null or
+            std.mem.indexOf(u8, head, "\"default_num_special_tokens\"") != null or
+            std.mem.indexOf(u8, head, "\"num_vocab_tokens\"") != null;
+        return !has_model and has_tekken_marker;
+    }
+
+    const TekkenConfigJson = struct {
+        pattern: ?[]const u8 = null,
+        num_vocab_tokens: ?u32 = null,
+        default_vocab_size: ?u32 = null,
+        default_num_special_tokens: ?u32 = null,
+        version: ?[]const u8 = null,
+    };
+
+    const TekkenVocabEntryJson = struct {
+        rank: u32,
+        token_bytes: []const u8,
+        token_str: ?[]const u8 = null,
+    };
+
+    const TekkenSpecialTokenJson = struct {
+        rank: u32,
+        token_str: []const u8,
+        is_control: bool = false,
+    };
+
+    const TekkenJson = struct {
+        config: ?TekkenConfigJson = null,
+        vocab: []const TekkenVocabEntryJson = &.{},
+        special_tokens: []const TekkenSpecialTokenJson = &.{},
+    };
+
+    pub fn loadTekkenFromSlice(allocator: std.mem.Allocator, json_bytes: []const u8) !BpeTokenizer {
+        var parse_arena = std.heap.ArenaAllocator.init(allocator);
+        defer parse_arena.deinit();
+
+        const parsed = std.json.parseFromSlice(TekkenJson, parse_arena.allocator(), json_bytes, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidTokenizerJson,
+        };
+        const root = parsed.value;
+        if (root.vocab.len == 0) return error.InvalidTokenizerJson;
+
+        const cfg = root.config orelse TekkenConfigJson{};
+        const num_special: u32 = cfg.default_num_special_tokens orelse 1000;
+        const target_vocab_size: usize = if (cfg.default_vocab_size) |v|
+            v
+        else if (cfg.num_vocab_tokens) |v|
+            v
+        else
+            @as(usize, num_special) + root.vocab.len;
+        const inner_vocab_limit: usize = if (target_vocab_size > num_special)
+            @min(root.vocab.len, target_vocab_size - num_special)
+        else
+            root.vocab.len;
+
+        var max_id: u32 = if (target_vocab_size > 0) @intCast(target_vocab_size - 1) else 0;
+        for (root.special_tokens) |st| {
+            if (st.rank > max_id) max_id = st.rank;
+        }
+        for (root.vocab[0..inner_vocab_limit]) |entry| {
+            const id = std.math.add(u32, num_special, entry.rank) catch return error.InvalidTokenizerJson;
+            if (id > max_id) max_id = id;
+        }
+        const total_ids: usize = @as(usize, max_id) + 1;
+
+        var self = BpeTokenizer{
+            .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .vocab = std.StringHashMap(u32).init(allocator),
+            .tekken_bytes_vocab = std.StringHashMap(u32).init(allocator),
+            .is_tekken = true,
+            .id_to_token = &.{},
+            .id_to_bytes = &.{},
+            .id_is_special = &.{},
+            .merges = std.AutoHashMap(u64, MergeInfo).init(allocator),
+            .added_buckets = @splat(std.ArrayList(AddedToken).empty),
+            .byte_to_id = @splat(null),
+            .bos_id = null,
+            .eos_id = null,
+            .image_token_id = null,
+            .byte_to_utf8 = undefined,
+            .byte_to_utf8_len = undefined,
+            .cp_to_byte = @splat(-1),
+        };
+        errdefer self.deinit();
+
+        self.initByteLevelTables();
+        const aa = self.arena.allocator();
+
+        self.id_to_token = try aa.alloc([]const u8, total_ids);
+        @memset(self.id_to_token, "");
+        self.id_to_bytes = try aa.alloc([]const u8, total_ids);
+        @memset(self.id_to_bytes, "");
+        self.id_is_special = try aa.alloc(bool, total_ids);
+        @memset(self.id_is_special, false);
+
+        try self.vocab.ensureTotalCapacity(@intCast(inner_vocab_limit + root.special_tokens.len + 64));
+        try self.tekken_bytes_vocab.ensureTotalCapacity(@intCast(inner_vocab_limit + 64));
+
+        // 1. Register special tokens (IDs 0 .. num_special - 1).
+        for (root.special_tokens) |st| {
+            const id_u = st.rank;
+            if (id_u >= total_ids) return error.InvalidTokenizerJson;
+            const s_dup = try aa.dupe(u8, st.token_str);
+            self.id_to_token[id_u] = s_dup;
+            self.id_to_bytes[id_u] = s_dup;
+            self.id_is_special[id_u] = true;
+            if (s_dup.len > 0) {
+                try self.vocab.put(s_dup, id_u);
+                try self.added_buckets[s_dup[0]].append(self.allocator, .{
+                    .id = id_u,
+                    .content = s_dup,
+                    .special = true,
+                });
+                if (std.mem.eql(u8, s_dup, "<s>") or std.mem.eql(u8, s_dup, "<|begin_of_text|>")) {
+                    if (self.bos_id == null) self.bos_id = id_u;
+                }
+                if (std.mem.eql(u8, s_dup, "</s>") or
+                    std.mem.eql(u8, s_dup, "<|end_of_text|>") or
+                    std.mem.eql(u8, s_dup, "<|endoftext|>"))
+                {
+                    self.addEosId(id_u);
+                }
+                if (std.mem.eql(u8, s_dup, "[IMG]") or
+                    std.mem.eql(u8, s_dup, "<image>") or
+                    std.mem.eql(u8, s_dup, "<|image_pad|>"))
+                {
+                    if (self.image_token_id == null) self.image_token_id = id_u;
+                }
+            }
+        }
+        for (&self.added_buckets) |*b| {
+            if (b.items.len > 1) {
+                std.mem.sort(AddedToken, b.items, {}, struct {
+                    fn lessThan(_: void, x: AddedToken, y: AddedToken) bool {
+                        return x.content.len > y.content.len;
+                    }
+                }.lessThan);
+            }
+        }
+
+        // 2. Register regular Tekken vocab tokens (base64 token_bytes -> ID = num_special + rank).
+        const decoder = std.base64.standard.Decoder;
+        for (root.vocab[0..inner_vocab_limit]) |entry| {
+            if (entry.rank >= inner_vocab_limit) continue;
+            const id_u = num_special + entry.rank;
+            const dec_len = decoder.calcSizeForSlice(entry.token_bytes) catch return error.InvalidTokenizerJson;
+            const raw = try aa.alloc(u8, dec_len);
+            decoder.decode(raw, entry.token_bytes) catch return error.InvalidTokenizerJson;
+            self.id_to_bytes[id_u] = raw;
+            self.id_to_token[id_u] = if (entry.token_str) |ts| try aa.dupe(u8, ts) else raw;
+            self.id_is_special[id_u] = false;
+            try self.tekken_bytes_vocab.put(raw, id_u);
+            if (!self.vocab.contains(raw)) {
+                try self.vocab.put(raw, id_u);
+            }
+            if (raw.len == 1) {
+                self.byte_to_id[raw[0]] = id_u;
+            }
+        }
+
+        return self;
+    }
+
     pub fn loadFromSlice(allocator: std.mem.Allocator, json_bytes: []const u8) !BpeTokenizer {
+        if (looksLikeTekkenJson(json_bytes)) {
+            return loadTekkenFromSlice(allocator, json_bytes);
+        }
         var self = BpeTokenizer{
             .allocator = allocator,
             .arena = std.heap.ArenaAllocator.init(allocator),
             .vocab = undefined,
+            .tekken_bytes_vocab = std.StringHashMap(u32).init(allocator),
+            .is_tekken = false,
             .id_to_token = &.{},
             .id_to_bytes = &.{},
             .id_is_special = &.{},
@@ -305,6 +527,7 @@ pub const BpeTokenizer = struct {
     pub fn deinit(self: *BpeTokenizer) void {
         self.merges.deinit();
         for (&self.added_buckets) |*b| b.deinit(self.allocator);
+        self.tekken_bytes_vocab.deinit();
         self.vocab.deinit();
         self.arena.deinit();
     }
@@ -369,6 +592,9 @@ pub const BpeTokenizer = struct {
     }
 
     fn encodeNormalSpan(self: *const BpeTokenizer, allocator: std.mem.Allocator, span: []const u8, out: *std.ArrayList(u32)) !void {
+        if (self.is_tekken) {
+            return self.pretokTekken(allocator, span, out);
+        }
         // Stage 1 + Stage 2: isolate \p{N}{1,3} (or \p{N} for Qwen4) and CJK/Kana runs (exact HF Sequence pretokenizer),
         // then apply Stage 3 ByteLevel regex splitting within remaining chunks.
         const max_digits: usize = if (self.single_digit_numbers) 1 else 3;
@@ -537,6 +763,9 @@ pub const BpeTokenizer = struct {
 
     fn bpeChunk(self: *const BpeTokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         if (chunk.len == 0) return;
+        if (self.is_tekken) {
+            return self.bpeChunkTekken(allocator, chunk, out);
+        }
 
         // Fast exact check when entire chunk has <= 64 bytes and matches a single vocab symbol
         if (chunk.len <= 32) {
@@ -676,6 +905,229 @@ pub const BpeTokenizer = struct {
                 } else {
                     cur = nx;
                 }
+            }
+        }
+
+        var emit: i32 = head;
+        while (emit >= 0) {
+            const c: usize = @intCast(emit);
+            try out.append(allocator, toks[c]);
+            emit = next[c];
+        }
+    }
+
+    /// Tekken v15 regex pretokenizer:
+    /// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    fn pretokTekken(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+        var i: usize = 0;
+        while (i < text.len) {
+            const start = i;
+            const c0 = text[i];
+            const cp0_len = utf8SeqLen(text[i..]);
+            const cp0 = decodeUtf8Safe(text[i..][0..cp0_len]);
+
+            // Branches 1 & 2 (starting directly on \p{L}|\p{M}, or 1-char prefix [^\r\n\p{L}\p{N}] followed by \p{L}|\p{M}).
+            if (isTekkenLetterOrMark(cp0)) {
+                const end_pos = matchTekkenLetterRun(text, i);
+                i = end_pos;
+                try self.bpeChunkTekken(allocator, text[start..i], out);
+                continue;
+            }
+            if (c0 != '\r' and c0 != '\n' and !isTekkenNumber(cp0)) {
+                if (i + cp0_len < text.len) {
+                    const l1 = utf8SeqLen(text[i + cp0_len ..]);
+                    const cp1 = decodeUtf8Safe(text[i + cp0_len ..][0..l1]);
+                    if (isTekkenLetterOrMark(cp1)) {
+                        i = matchTekkenLetterRun(text, i + cp0_len);
+                        try self.bpeChunkTekken(allocator, text[start..i], out);
+                        continue;
+                    }
+                }
+            }
+
+            // Branches 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+            if (isTekkenNumber(cp0)) {
+                var num_cps: usize = 0;
+                var j = i;
+                while (j < text.len) {
+                    const l = utf8SeqLen(text[j..]);
+                    const cp = decodeUtf8Safe(text[j..][0..l]);
+                    if (!isTekkenNumber(cp)) break;
+                    j += l;
+                    num_cps += 1;
+                }
+                const rem = num_cps % 3;
+                const take = if (rem == 0) 3 else rem;
+                var taken: usize = 0;
+                while (taken < take and i < text.len) : (taken += 1) {
+                    i += utf8SeqLen(text[i..]);
+                }
+                try self.bpeChunkTekken(allocator, text[start..i], out);
+                continue;
+            }
+
+            // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (!isTekkenWhitespace(cp0) and !isTekkenLetterOrMark(cp0) and !isTekkenNumber(cp0)) {
+                i += cp0_len;
+                while (i < text.len) {
+                    const l = utf8SeqLen(text[i..]);
+                    const cp = decodeUtf8Safe(text[i..][0..l]);
+                    if (isTekkenWhitespace(cp) or isTekkenLetterOrMark(cp) or isTekkenNumber(cp)) break;
+                    i += l;
+                }
+                while (i < text.len and (text[i] == '\r' or text[i] == '\n' or text[i] == '/')) i += 1;
+                try self.bpeChunkTekken(allocator, text[start..i], out);
+                continue;
+            }
+            if (c0 == ' ' and i + 1 < text.len) {
+                const l1 = utf8SeqLen(text[i + 1 ..]);
+                const cp1 = decodeUtf8Safe(text[i + 1 ..][0..l1]);
+                if (!isTekkenWhitespace(cp1) and !isTekkenLetterOrMark(cp1) and !isTekkenNumber(cp1)) {
+                    i += 1 + l1;
+                    while (i < text.len) {
+                        const l = utf8SeqLen(text[i..]);
+                        const cp = decodeUtf8Safe(text[i..][0..l]);
+                        if (isTekkenWhitespace(cp) or isTekkenLetterOrMark(cp) or isTekkenNumber(cp)) break;
+                        i += l;
+                    }
+                    while (i < text.len and (text[i] == '\r' or text[i] == '\n' or text[i] == '/')) i += 1;
+                    try self.bpeChunkTekken(allocator, text[start..i], out);
+                    continue;
+                }
+            }
+
+            // Branches 6, 7, 8: \s*[\r\n]+|\s+(?!\S)|\s+
+            if (isTekkenWhitespace(cp0)) {
+                var j = i + cp0_len;
+                var last_nl_end: ?usize = if (c0 == '\r' or c0 == '\n') j else null;
+                while (j < text.len) {
+                    const l = utf8SeqLen(text[j..]);
+                    const cp = decodeUtf8Safe(text[j..][0..l]);
+                    if (!isTekkenWhitespace(cp)) break;
+                    j += l;
+                    if (cp == '\r' or cp == '\n') last_nl_end = j;
+                }
+                if (last_nl_end) |nl_end| {
+                    i = nl_end;
+                    try self.bpeChunkTekken(allocator, text[start..i], out);
+                    continue;
+                }
+                if (j < text.len and j > start + cp0_len) {
+                    i = prevUtf8Start(text, j);
+                    try self.bpeChunkTekken(allocator, text[start..i], out);
+                    continue;
+                }
+                i = j;
+                try self.bpeChunkTekken(allocator, text[start..i], out);
+                continue;
+            }
+
+            i += cp0_len;
+            try self.bpeChunkTekken(allocator, text[start..i], out);
+        }
+    }
+
+    fn tekkenPairLookup(self: *const BpeTokenizer, id_a: u32, id_b: u32, scratch: *std.ArrayList(u8)) !u32 {
+        const ba = self.id_to_bytes[id_a];
+        const bb = self.id_to_bytes[id_b];
+        const total = ba.len + bb.len;
+        if (total <= 256) {
+            var stack_buf: [256]u8 = undefined;
+            @memcpy(stack_buf[0..ba.len], ba);
+            @memcpy(stack_buf[ba.len..total], bb);
+            return self.tekken_bytes_vocab.get(stack_buf[0..total]) orelse std.math.maxInt(u32);
+        }
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(self.allocator, ba);
+        try scratch.appendSlice(self.allocator, bb);
+        return self.tekken_bytes_vocab.get(scratch.items) orelse std.math.maxInt(u32);
+    }
+
+    fn bpeChunkTekken(self: *const BpeTokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        if (chunk.len == 0) return;
+        if (self.tekken_bytes_vocab.get(chunk)) |direct_id| {
+            try out.append(allocator, direct_id);
+            return;
+        }
+
+        const n = chunk.len;
+        if (n == 1) {
+            const bid = self.byte_to_id[chunk[0]] orelse return error.MissingByteToken;
+            try out.append(allocator, bid);
+            return;
+        }
+
+        const STACK_CAP: usize = 64;
+        var stack_toks: [STACK_CAP]u32 = undefined;
+        var stack_prev: [STACK_CAP]i32 = undefined;
+        var stack_next: [STACK_CAP]i32 = undefined;
+        var stack_pair: [STACK_CAP]u32 = undefined;
+
+        const heap_toks: ?[]u32 = if (n > STACK_CAP) try allocator.alloc(u32, n) else null;
+        defer if (heap_toks) |ht| allocator.free(ht);
+        const heap_prev: ?[]i32 = if (n > STACK_CAP) try allocator.alloc(i32, n) else null;
+        defer if (heap_prev) |hp| allocator.free(hp);
+        const heap_next: ?[]i32 = if (n > STACK_CAP) try allocator.alloc(i32, n) else null;
+        defer if (heap_next) |hn| allocator.free(hn);
+        const heap_pair: ?[]u32 = if (n > STACK_CAP) try allocator.alloc(u32, n) else null;
+        defer if (heap_pair) |hp| allocator.free(hp);
+
+        const toks = if (heap_toks) |ht| ht else stack_toks[0..n];
+        const prev = if (heap_prev) |hp| hp else stack_prev[0..n];
+        const next = if (heap_next) |hn| hn else stack_next[0..n];
+        const pair_id = if (heap_pair) |hp| hp else stack_pair[0..n];
+
+        for (chunk, 0..) |b, idx| {
+            toks[idx] = self.byte_to_id[b] orelse return error.MissingByteToken;
+        }
+
+        var concat_scratch = std.ArrayList(u8).empty;
+        defer concat_scratch.deinit(self.allocator);
+
+        for (0..n) |i| {
+            prev[i] = @as(i32, @intCast(i)) - 1;
+            next[i] = if (i + 1 < n) @as(i32, @intCast(i + 1)) else -1;
+            pair_id[i] = if (i + 1 < n)
+                try self.tekkenPairLookup(toks[i], toks[i + 1], &concat_scratch)
+            else
+                std.math.maxInt(u32);
+        }
+
+        const head: i32 = 0;
+        var live: usize = n;
+        while (live >= 2) {
+            var best_id: u32 = std.math.maxInt(u32);
+            var best_pos: i32 = -1;
+            var cur: i32 = head;
+            while (cur >= 0) {
+                const c: usize = @intCast(cur);
+                const pid = pair_id[c];
+                if (pid < best_id) {
+                    best_id = pid;
+                    best_pos = cur;
+                }
+                cur = next[c];
+            }
+            if (best_id == std.math.maxInt(u32) or best_pos < 0) break;
+
+            const c: usize = @intCast(best_pos);
+            const nx = next[c];
+            if (nx < 0) break;
+            const nxu: usize = @intCast(nx);
+            const nnx = next[nxu];
+
+            toks[c] = best_id;
+            next[c] = nnx;
+            if (nnx >= 0) prev[@intCast(nnx)] = best_pos;
+            live -= 1;
+
+            pair_id[c] = if (nnx >= 0)
+                try self.tekkenPairLookup(toks[c], toks[@intCast(nnx)], &concat_scratch)
+            else
+                std.math.maxInt(u32);
+            if (prev[c] >= 0) {
+                const pc: usize = @intCast(prev[c]);
+                pair_id[pc] = try self.tekkenPairLookup(toks[pc], toks[c], &concat_scratch);
             }
         }
 
@@ -852,6 +1304,74 @@ fn isWhitespace(cp: u21) bool {
     return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or cp == 0xA0;
 }
 
+const tekken_unicode = @import("tekken_unicode.zig");
+
+fn isTekkenUpper(cp: u21) bool {
+    if (cp >= 'A' and cp <= 'Z') return true;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.UPPER_OR_TITLE_RANGES, cp);
+}
+
+fn isTekkenLower(cp: u21) bool {
+    if (cp >= 'a' and cp <= 'z') return true;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.LOWER_RANGES, cp);
+}
+
+fn isTekkenOtherLetterOrMark(cp: u21) bool {
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.OTHER_LETTER_OR_MARK_RANGES, cp);
+}
+
+fn isTekkenLetterOrMark(cp: u21) bool {
+    return isTekkenUpper(cp) or isTekkenLower(cp) or isTekkenOtherLetterOrMark(cp);
+}
+
+fn isTekkenNumber(cp: u21) bool {
+    if (cp >= '0' and cp <= '9') return true;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.NUMBER_RANGES, cp);
+}
+
+fn isTekkenWhitespace(cp: u21) bool {
+    return isWhitespace(cp) or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x3000;
+}
+
+/// Match Branches 1 & 2 of Tekken's regex starting at the first letter/mark in a run:
+/// Branch 1: `[Lu|Lt|Lm|Lo|M]*[Ll|Lm|Lo|M]+`
+/// Branch 2: `[Lu|Lt|Lm|Lo|M]+[Ll|Lm|Lo|M]*`
+fn matchTekkenLetterRun(text: []const u8, start: usize) usize {
+    var run_end = start;
+    var first_ll: ?usize = null;
+    var last_lo_or_m: ?usize = null;
+    while (run_end < text.len) {
+        const l = utf8SeqLen(text[run_end..]);
+        const cp = decodeUtf8Safe(text[run_end..][0..l]);
+        if (!isTekkenLetterOrMark(cp)) break;
+        if (isTekkenLower(cp) and first_ll == null) {
+            first_ll = run_end;
+        }
+        if (isTekkenOtherLetterOrMark(cp)) {
+            last_lo_or_m = run_end + l;
+        }
+        run_end += l;
+    }
+    if (first_ll) |ll_pos| {
+        var end1 = ll_pos;
+        while (end1 < run_end) {
+            const l = utf8SeqLen(text[end1..]);
+            const cp = decodeUtf8Safe(text[end1..][0..l]);
+            if (isTekkenUpper(cp)) break;
+            end1 += l;
+        }
+        return end1;
+    }
+    if (last_lo_or_m) |lo_end| {
+        return lo_end;
+    }
+    return run_end;
+}
+
 pub fn runTokenizerSelfTest(allocator: std.mem.Allocator, tok_path: []const u8, out: anytype) !void {
     var tok = try BpeTokenizer.loadFromFile(allocator, tok_path);
     defer tok.deinit();
@@ -1003,4 +1523,147 @@ test "BpeTokenizer single-digit \\p{N}| regex pretokenizer splits multi-digit ru
     const ids_def = try tok_def.encode(allocator, "15", false);
     defer allocator.free(ids_def);
     try std.testing.expectEqualSlices(u32, &.{99}, ids_def);
+}
+
+test "BpeTokenizer loads Tekken v15 JSON, merges by lowest rank, handles specials and byte tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const enc = std.base64.standard.Encoder;
+
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator,
+        \\{
+        \\  "config": {
+        \\    "pattern": "tekken",
+        \\    "num_vocab_tokens": 1265,
+        \\    "default_vocab_size": 1265,
+        \\    "default_num_special_tokens": 1000,
+        \\    "version": "v15"
+        \\  },
+        \\  "special_tokens": [
+        \\    {"rank": 0, "token_str": "<unk>", "is_control": true},
+        \\    {"rank": 1, "token_str": "<s>", "is_control": true},
+        \\    {"rank": 2, "token_str": "</s>", "is_control": true},
+        \\    {"rank": 3, "token_str": "[INST]", "is_control": true},
+        \\    {"rank": 4, "token_str": "[/INST]", "is_control": true},
+        \\    {"rank": 10, "token_str": "[IMG]", "is_control": true}
+        \\  ],
+        \\  "vocab": [
+    );
+
+    // Ranks 0..255 = single raw bytes 0..255 (IDs 1000..1255).
+    for (0..256) |b| {
+        const raw = [_]u8{@intCast(b)};
+        var b64: [8]u8 = undefined;
+        const encoded = enc.encode(&b64, &raw);
+        if (b > 0) try buf.append(allocator, ',');
+        const item = try std.fmt.allocPrint(
+            allocator,
+            "{{\"rank\":{d},\"token_bytes\":\"{s}\",\"token_str\":null}}",
+            .{ b, encoded },
+        );
+        defer allocator.free(item);
+        try buf.appendSlice(allocator, item);
+    }
+
+    // Extra multi-byte merges with explicit rank ordering:
+    // rank 256 (ID 1256): "ab"
+    // rank 257 (ID 1257): "bc"
+    // rank 258 (ID 1258): "abc"
+    // rank 259 (ID 1259): "12"
+    // rank 260 (ID 1260): "234"
+    // rank 261 (ID 1261): "aaaa"
+    // rank 262 (ID 1262): "aa"
+    // rank 263 (ID 1263): "aaa"
+    // rank 264 (ID 1264): " hi"
+    const extras = [_]struct { rank: u32, bytes: []const u8 }{
+        .{ .rank = 256, .bytes = "ab" },
+        .{ .rank = 257, .bytes = "bc" },
+        .{ .rank = 258, .bytes = "abc" },
+        .{ .rank = 259, .bytes = "12" },
+        .{ .rank = 260, .bytes = "234" },
+        .{ .rank = 261, .bytes = "aaaa" },
+        .{ .rank = 262, .bytes = "aa" },
+        .{ .rank = 263, .bytes = "aaa" },
+        .{ .rank = 264, .bytes = " hi" },
+    };
+    for (extras) |ex| {
+        var b64: [32]u8 = undefined;
+        const encoded = enc.encode(&b64, ex.bytes);
+        const item = try std.fmt.allocPrint(
+            allocator,
+            ",{{\"rank\":{d},\"token_bytes\":\"{s}\",\"token_str\":null}}",
+            .{ ex.rank, encoded },
+        );
+        defer allocator.free(item);
+        try buf.appendSlice(allocator, item);
+    }
+    try buf.appendSlice(allocator, "]}");
+
+    var tok = try BpeTokenizer.loadTekkenFromSlice(allocator, buf.items);
+    defer tok.deinit();
+
+    try std.testing.expect(tok.is_tekken);
+    try std.testing.expectEqual(@as(?u32, 1), tok.bos_id);
+    try std.testing.expect(tok.isEos(2));
+    try std.testing.expectEqual(@as(?u32, 10), tok.image_token_id);
+    try std.testing.expect(tok.id_is_special[0]);
+    try std.testing.expect(tok.id_is_special[3]);
+    try std.testing.expect(!tok.id_is_special[1000 + 'a']);
+    try std.testing.expectEqual(@as(?u32, 1000 + 'a'), tok.byte_to_id['a']);
+
+    // Special token + Tekken pretokenization + BPE merge by lowest rank + raw roundtrip.
+    const prompt = "[INST]abc hi 1234[/INST]";
+    const ids = try tok.encode(allocator, prompt, true);
+    defer allocator.free(ids);
+    // Expected:
+    // <s>=1, [INST]=3, "abc"=1258, " hi"=1264, " "=1032, "1"=1049, "234"=1260, [/INST]=4
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 1258, 1264, 1032, 1049, 1260, 4 }, ids);
+
+    const dec_full = try tok.decode(allocator, ids, false);
+    defer allocator.free(dec_full);
+    try std.testing.expectEqualStrings("<s>[INST]abc hi 1234[/INST]", dec_full);
+
+    const dec_nospec = try tok.decode(allocator, ids, true);
+    defer allocator.free(dec_nospec);
+    try std.testing.expectEqualStrings("abc hi 1234", dec_nospec);
+
+    // Check raw non-ASCII UTF-8 byte roundtrip without GPT-2 unicode remapping.
+    const utf8_sample = "你好";
+    const utf8_ids = try tok.encode(allocator, utf8_sample, false);
+    defer allocator.free(utf8_ids);
+    try std.testing.expectEqual(@as(usize, utf8_sample.len), utf8_ids.len);
+    for (utf8_sample, 0..) |byte, idx| {
+        try std.testing.expectEqual(@as(u32, 1000 + @as(u32, byte)), utf8_ids[idx]);
+    }
+    const utf8_dec = try tok.decode(allocator, utf8_ids, false);
+    defer allocator.free(utf8_dec);
+    try std.testing.expectEqualStrings(utf8_sample, utf8_dec);
+
+    // Check loadAutoFromDir with tekken.json on disk.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+    const tekken_path = try std.fs.path.join(allocator, &.{ dir_path, "tekken.json" });
+    defer allocator.free(tekken_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = buf.items });
+
+    var tok_auto = try BpeTokenizer.loadAutoFromDir(allocator, dir_path);
+    defer tok_auto.deinit();
+    const auto_ids = try tok_auto.encode(allocator, "aaaaaaa", false);
+    defer allocator.free(auto_ids);
+    // "aa" (1262) merges before "aaa" (1263), then "aaaa" (1261) + "aaa" (1263)
+    try std.testing.expectEqualSlices(u32, &.{ 1261, 1263 }, auto_ids);
+}
+
+test "tekken pretokenizer splits Arabic punctuation using exact Unicode categories" {
+    // Arabic word + U+060C (Arabic comma, Po) + Arabic word must split at U+060C
+    // instead of merging across punctuation.
+    try std.testing.expect(!isTekkenLetterOrMark(0x060C));
+    try std.testing.expect(isTekkenLetterOrMark(0x0627)); // ARABIC LETTER ALEF
+    const w1 = "مرحبا";
+    const text = w1 ++ "\u{060C}بك";
+    try std.testing.expectEqual(w1.len, matchTekkenLetterRun(text, 0));
 }

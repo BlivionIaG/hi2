@@ -112,8 +112,9 @@ comptime {
 pub const InitOptions = struct {
     /// Physical discovered GPU index passed to `initDevices`.
     gpu_index: u32 = 0,
-    /// Optional gfx target filter, e.g. `"gfx1030"` for V620.
-    arch_filter: ?[]const u8 = null,
+    /// Optional gfx target filter, defaulting to `"gfx1030"` for V620 so
+    /// non-V620 nodes (e.g. W7800 gfx1100) are never enumerated or touched.
+    arch_filter: ?[]const u8 = "gfx1030",
     priority: QueuePriority = .high,
 };
 
@@ -175,12 +176,50 @@ pub const ViterbiKernelDispatch = struct {
     timeout_ns: u64 = DEFAULT_TIMEOUT_NS,
 };
 
+/// Shared KFD/AQL HAL handle managing 1..8 GPUs in a single process
+/// (`/dev/kfd` is a singleton per process).
+pub const DeviceGroup = struct {
+    allocator: std.mem.Allocator,
+    aql: *kfd_aql.KfdAql,
+    device: HalDevice,
+    topo: TopologyInfo,
+    gpu_count: u32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        gpu_indices: []const u32,
+        arch_filter: ?[]const u8,
+    ) !DeviceGroup {
+        if (gpu_indices.len == 0 or gpu_indices.len > 8) return error.InvalidGpu;
+        const aql = try kfd_aql.KfdAql.createWithArch(allocator, arch_filter orelse "gfx1030");
+        const device = aql.halHandle();
+        errdefer device.deinit();
+
+        const topo = try device.initDevices(gpu_indices);
+        if (topo.num_gpus != gpu_indices.len) return error.InvalidGpu;
+        return .{
+            .allocator = allocator,
+            .aql = aql,
+            .device = device,
+            .topo = topo,
+            .gpu_count = @intCast(gpu_indices.len),
+        };
+    }
+
+    pub fn deinit(self: *DeviceGroup) void {
+        self.device.deinit();
+        self.* = undefined;
+    }
+};
+
 /// KFD/AQL backed quantizer on a single V620-class GPU.
 ///
-/// The backend owns one KFD device handle, one AQL dispatch queue, and one
-/// completion signal. Dispatch methods are synchronous (submit + wait) and
-/// therefore serialize on that signal; callers must not invoke two dispatches
-/// concurrently on the same backend instance.
+/// The backend owns one AQL dispatch queue and one completion signal.
+/// When created via `init`, it also owns the underlying `KfdAql` device handle;
+/// when created via `initOnGroup`, it borrows the shared `DeviceGroup`.
+/// Dispatch methods are synchronous (submit + wait) and therefore serialize on
+/// that signal; callers must not invoke two dispatches concurrently on the same
+/// backend instance.
 pub const Backend = struct {
     allocator: std.mem.Allocator,
     aql: *kfd_aql.KfdAql,
@@ -189,6 +228,7 @@ pub const Backend = struct {
     dev_idx: u32,
     queue: QueueHandle,
     signal: Signal,
+    owns_device: bool = true,
     fwht_kernel: ?KernelDesc = null,
     viterbi_kernel: ?KernelDesc = null,
 
@@ -196,7 +236,7 @@ pub const Backend = struct {
     /// selected GPU, creates the dispatch queue, and allocates its completion
     /// signal. No HSACO is loaded here; call `loadHsaco` / `loadKernelsFromDir`.
     pub fn init(allocator: std.mem.Allocator, opts: InitOptions) !Backend {
-        const aql = try kfd_aql.KfdAql.createWithArch(allocator, opts.arch_filter);
+        const aql = try kfd_aql.KfdAql.createWithArch(allocator, opts.arch_filter orelse "gfx1030");
         const device = aql.halHandle();
         errdefer device.deinit();
 
@@ -218,14 +258,42 @@ pub const Backend = struct {
             .dev_idx = 0,
             .queue = queue,
             .signal = signal,
+            .owns_device = true,
         };
     }
 
-    /// Releases the signal, queue, loaded modules, and KFD device.
+    /// Creates an independent AQL queue and completion signal on GPU `dev_idx`
+    /// of an already-initialized shared `DeviceGroup`.
+    pub fn initOnGroup(
+        group: *const DeviceGroup,
+        dev_idx: u32,
+        priority: QueuePriority,
+    ) !Backend {
+        if (dev_idx >= group.gpu_count) return error.InvalidGpu;
+
+        const queue = try group.device.createQueue(dev_idx, priority);
+        errdefer group.device.destroyQueue(queue);
+
+        const signal = try group.device.allocSignal(dev_idx);
+        errdefer group.device.freeSignal(dev_idx, signal);
+
+        return .{
+            .allocator = group.allocator,
+            .aql = group.aql,
+            .device = group.device,
+            .topo = group.topo,
+            .dev_idx = dev_idx,
+            .queue = queue,
+            .signal = signal,
+            .owns_device = false,
+        };
+    }
+
+    /// Releases the signal, queue, and (if owned) loaded modules and KFD device.
     pub fn deinit(self: *Backend) void {
         self.device.freeSignal(self.dev_idx, self.signal);
         self.device.destroyQueue(self.queue);
-        self.device.deinit();
+        if (self.owns_device) self.device.deinit();
     }
 
     /// Underlying hix2 HAL device handle (for advanced callers that need

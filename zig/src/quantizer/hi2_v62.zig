@@ -288,7 +288,7 @@ pub fn plain8AmaxScaleEnabled() bool {
 }
 
 fn deriveRowScaleForCid(row: []const f32, cid: u8) f32 {
-    if (cid == 23 and plain8AmaxScaleEnabled()) {
+    if (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled()) {
         const sc = kir_compute.rowScaleFromAmax(kir_compute.rowAmax(row));
         return if (sc > 0.0) sc else 1.0;
     }
@@ -567,7 +567,7 @@ pub fn encodeMatrixBlkWith(
         null;
     defer if (batch_q) |buf| allocator.free(buf);
 
-    const use_custom_plain8 = (cid == 23 and plain8AmaxScaleEnabled());
+    const use_custom_plain8 = (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled());
     if (batch) |encoder| {
         if (encoder.preprocess_fn != null and !use_custom_plain8) {
             try encoder.preprocess(
@@ -1051,7 +1051,7 @@ pub fn encodeMatrixBlkWithPlan(
         if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
         if (ctx.batchFor(cid)) |encoder| {
             if (!batchCodecSupported(cid, spec)) return error.UnsupportedCodec;
-            if (encoder.preprocess_fn == null or (cid == 23 and plain8AmaxScaleEnabled())) all_preprocess = false;
+            if (encoder.preprocess_fn == null or (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled())) all_preprocess = false;
         } else {
             all_preprocess = false;
         }
@@ -1208,7 +1208,7 @@ pub fn encodeMatrixBlkWithPlan(
             const spec = try v6.codeSpec(cid);
             const nw: usize = spec.n_words;
             const encoder = ctx.batchFor(cid);
-            if (encoder != null and encoder.?.preprocess_fn != null and !(cid == 23 and plain8AmaxScaleEnabled())) {
+            if (encoder != null and encoder.?.preprocess_fn != null and !(cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled())) {
                 const target_dest: []f32 = if (cid == ctx.low_cid)
                     low_targets.?[(low_cursor_tiles * 256)..][0 .. n_kt * 256]
                 else
