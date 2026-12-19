@@ -241,6 +241,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const port_mx_source_decode = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    const port_dsv_source = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/dsv_source.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    port_dsv_source.addImport("mx_source_decode", port_mx_source_decode);
     const port_qad_dsv41_model = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_model.zig"),
         .target = target,
@@ -252,6 +265,7 @@ pub fn build(b: *std.Build) void {
     port_qad_dsv41_model.addImport("kir_compute", kir_compute);
     port_qad_dsv41_model.addImport("safetensors_write", sfw);
     port_qad_dsv41_model.addImport("safetensors_shards", sf_shards);
+    port_qad_dsv41_model.addImport("dsv_source", port_dsv_source);
     const port_mistral5_config = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mistral5_config.zig"),
         .target = target,
@@ -262,12 +276,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_ops.zig"),
         .target = target,
         .optimize = optimize,
-    });
-    const port_mx_source_decode = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/mx_source_decode.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = is_macos or is_linux,
     });
     const configureMistral5TestMod = struct {
         fn apply(
@@ -350,13 +358,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const port_dsv_source = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/port/dsv_source.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = is_macos or is_linux,
-    });
-    port_dsv_source.addImport("mx_source_decode", port_mx_source_decode);
     const port_pipeline = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/pipeline.zig"),
         .target = target,

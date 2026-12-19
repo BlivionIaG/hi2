@@ -15,6 +15,304 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ops = @import("qad_dsv41_ops.zig");
+const hi4_calib_accel = @import("hi4_calib_accel.zig");
+
+/// Vectorized f32 dot product over contiguous slices of equal length.
+pub fn dotF32Simd(a: []const f32, b: []const f32) f32 {
+    const n = a.len;
+    const Vec = @Vector(8, f32);
+    var acc0: Vec = @splat(0.0);
+    var acc1: Vec = @splat(0.0);
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const va0: Vec = a[i..][0..8].*;
+        const vb0: Vec = b[i..][0..8].*;
+        const va1: Vec = a[i + 8 ..][0..8].*;
+        const vb1: Vec = b[i + 8 ..][0..8].*;
+        acc0 = @mulAdd(Vec, va0, vb0, acc0);
+        acc1 = @mulAdd(Vec, va1, vb1, acc1);
+    }
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
+    while (i + 8 <= n) : (i += 8) {
+        const va: Vec = a[i..][0..8].*;
+        const vb: Vec = b[i..][0..8].*;
+        sum += @reduce(.Add, va * vb);
+    }
+    while (i < n) : (i += 1) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+fn matmulTransposeBRowsRange(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    start_row: usize,
+    end_row: usize,
+    out_dim: usize,
+    in_dim: usize,
+) void {
+    const Vec = @Vector(8, f32);
+    var r = start_row;
+    // Tile 2 rows of x against 4 rows of w when possible to cut weight/activation traffic.
+    while (r + 2 <= end_row) : (r += 2) {
+        const x0 = x[r * in_dim ..][0..in_dim];
+        const x1 = x[(r + 1) * in_dim ..][0..in_dim];
+        const y0 = out[r * out_dim ..][0..out_dim];
+        const y1 = out[(r + 1) * out_dim ..][0..out_dim];
+        var o: usize = 0;
+        while (o + 4 <= out_dim) : (o += 4) {
+            const w0 = w[o * in_dim ..][0..in_dim];
+            const w1 = w[(o + 1) * in_dim ..][0..in_dim];
+            const w2 = w[(o + 2) * in_dim ..][0..in_dim];
+            const w3 = w[(o + 3) * in_dim ..][0..in_dim];
+            var a00: Vec = @splat(0.0);
+            var a01: Vec = @splat(0.0);
+            var a02: Vec = @splat(0.0);
+            var a03: Vec = @splat(0.0);
+            var a10: Vec = @splat(0.0);
+            var a11: Vec = @splat(0.0);
+            var a12: Vec = @splat(0.0);
+            var a13: Vec = @splat(0.0);
+            var k: usize = 0;
+            while (k + 8 <= in_dim) : (k += 8) {
+                const xv0: Vec = x0[k..][0..8].*;
+                const xv1: Vec = x1[k..][0..8].*;
+                const wv0: Vec = w0[k..][0..8].*;
+                const wv1: Vec = w1[k..][0..8].*;
+                const wv2: Vec = w2[k..][0..8].*;
+                const wv3: Vec = w3[k..][0..8].*;
+                a00 = @mulAdd(Vec, xv0, wv0, a00);
+                a01 = @mulAdd(Vec, xv0, wv1, a01);
+                a02 = @mulAdd(Vec, xv0, wv2, a02);
+                a03 = @mulAdd(Vec, xv0, wv3, a03);
+                a10 = @mulAdd(Vec, xv1, wv0, a10);
+                a11 = @mulAdd(Vec, xv1, wv1, a11);
+                a12 = @mulAdd(Vec, xv1, wv2, a12);
+                a13 = @mulAdd(Vec, xv1, wv3, a13);
+            }
+            var s00: f32 = @reduce(.Add, a00);
+            var s01: f32 = @reduce(.Add, a01);
+            var s02: f32 = @reduce(.Add, a02);
+            var s03: f32 = @reduce(.Add, a03);
+            var s10: f32 = @reduce(.Add, a10);
+            var s11: f32 = @reduce(.Add, a11);
+            var s12: f32 = @reduce(.Add, a12);
+            var s13: f32 = @reduce(.Add, a13);
+            while (k < in_dim) : (k += 1) {
+                const vx0 = x0[k];
+                const vx1 = x1[k];
+                const vw0 = w0[k];
+                const vw1 = w1[k];
+                const vw2 = w2[k];
+                const vw3 = w3[k];
+                s00 += vx0 * vw0;
+                s01 += vx0 * vw1;
+                s02 += vx0 * vw2;
+                s03 += vx0 * vw3;
+                s10 += vx1 * vw0;
+                s11 += vx1 * vw1;
+                s12 += vx1 * vw2;
+                s13 += vx1 * vw3;
+            }
+            y0[o] = s00;
+            y0[o + 1] = s01;
+            y0[o + 2] = s02;
+            y0[o + 3] = s03;
+            y1[o] = s10;
+            y1[o + 1] = s11;
+            y1[o + 2] = s12;
+            y1[o + 3] = s13;
+        }
+        while (o < out_dim) : (o += 1) {
+            const wr = w[o * in_dim ..][0..in_dim];
+            y0[o] = dotF32Simd(x0, wr);
+            y1[o] = dotF32Simd(x1, wr);
+        }
+    }
+    while (r < end_row) : (r += 1) {
+        const xr = x[r * in_dim ..][0..in_dim];
+        const yr = out[r * out_dim ..][0..out_dim];
+        var o: usize = 0;
+        while (o + 4 <= out_dim) : (o += 4) {
+            const w0 = w[o * in_dim ..][0..in_dim];
+            const w1 = w[(o + 1) * in_dim ..][0..in_dim];
+            const w2 = w[(o + 2) * in_dim ..][0..in_dim];
+            const w3 = w[(o + 3) * in_dim ..][0..in_dim];
+            var a0: Vec = @splat(0.0);
+            var a1: Vec = @splat(0.0);
+            var a2: Vec = @splat(0.0);
+            var a3: Vec = @splat(0.0);
+            var k: usize = 0;
+            while (k + 8 <= in_dim) : (k += 8) {
+                const xv: Vec = xr[k..][0..8].*;
+                a0 = @mulAdd(Vec, xv, w0[k..][0..8].*, a0);
+                a1 = @mulAdd(Vec, xv, w1[k..][0..8].*, a1);
+                a2 = @mulAdd(Vec, xv, w2[k..][0..8].*, a2);
+                a3 = @mulAdd(Vec, xv, w3[k..][0..8].*, a3);
+            }
+            var s0: f32 = @reduce(.Add, a0);
+            var s1: f32 = @reduce(.Add, a1);
+            var s2: f32 = @reduce(.Add, a2);
+            var s3: f32 = @reduce(.Add, a3);
+            while (k < in_dim) : (k += 1) {
+                const vx = xr[k];
+                s0 += vx * w0[k];
+                s1 += vx * w1[k];
+                s2 += vx * w2[k];
+                s3 += vx * w3[k];
+            }
+            yr[o] = s0;
+            yr[o + 1] = s1;
+            yr[o + 2] = s2;
+            yr[o + 3] = s3;
+        }
+        while (o < out_dim) : (o += 1) {
+            yr[o] = dotF32Simd(xr, w[o * in_dim ..][0..in_dim]);
+        }
+    }
+}
+
+fn matmulTransposeBOutColsRange(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    rows: usize,
+    start_out: usize,
+    end_out: usize,
+    out_dim: usize,
+    in_dim: usize,
+) void {
+    const Vec = @Vector(8, f32);
+    for (0..rows) |r| {
+        const xr = x[r * in_dim ..][0..in_dim];
+        const yr = out[r * out_dim ..][0..out_dim];
+        var o = start_out;
+        while (o + 4 <= end_out) : (o += 4) {
+            const w0 = w[o * in_dim ..][0..in_dim];
+            const w1 = w[(o + 1) * in_dim ..][0..in_dim];
+            const w2 = w[(o + 2) * in_dim ..][0..in_dim];
+            const w3 = w[(o + 3) * in_dim ..][0..in_dim];
+            var a0: Vec = @splat(0.0);
+            var a1: Vec = @splat(0.0);
+            var a2: Vec = @splat(0.0);
+            var a3: Vec = @splat(0.0);
+            var k: usize = 0;
+            while (k + 8 <= in_dim) : (k += 8) {
+                const xv: Vec = xr[k..][0..8].*;
+                a0 = @mulAdd(Vec, xv, w0[k..][0..8].*, a0);
+                a1 = @mulAdd(Vec, xv, w1[k..][0..8].*, a1);
+                a2 = @mulAdd(Vec, xv, w2[k..][0..8].*, a2);
+                a3 = @mulAdd(Vec, xv, w3[k..][0..8].*, a3);
+            }
+            var s0: f32 = @reduce(.Add, a0);
+            var s1: f32 = @reduce(.Add, a1);
+            var s2: f32 = @reduce(.Add, a2);
+            var s3: f32 = @reduce(.Add, a3);
+            while (k < in_dim) : (k += 1) {
+                const vx = xr[k];
+                s0 += vx * w0[k];
+                s1 += vx * w1[k];
+                s2 += vx * w2[k];
+                s3 += vx * w3[k];
+            }
+            yr[o] = s0;
+            yr[o + 1] = s1;
+            yr[o + 2] = s2;
+            yr[o + 3] = s3;
+        }
+        while (o < end_out) : (o += 1) {
+            yr[o] = dotF32Simd(xr, w[o * in_dim ..][0..in_dim]);
+        }
+    }
+}
+
+/// CPU-only multi-threaded SIMD `out = x @ w^T` (safe to call concurrently from worker threads).
+pub fn matmulTransposeBSimdCpu(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+    allow_threads: bool,
+) void {
+    const work = rows *| out_dim *| in_dim;
+    if (!allow_threads or work < 131072) {
+        matmulTransposeBRowsRange(x, w, out, 0, rows, out_dim, in_dim);
+        return;
+    }
+    const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+    if (cpus <= 1) {
+        matmulTransposeBRowsRange(x, w, out, 0, rows, out_dim, in_dim);
+        return;
+    }
+    if (rows >= cpus * 2) {
+        const n_workers = @min(cpus, rows);
+        const chunk = (rows + n_workers - 1) / n_workers;
+        var threads: [32]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (1..n_workers) |wi| {
+            const s = wi * chunk;
+            if (s >= rows) break;
+            const e = @min(s + chunk, rows);
+            threads[spawned] = std.Thread.spawn(.{}, matmulTransposeBRowsRange, .{
+                x, w, out, s, e, out_dim, in_dim,
+            }) catch break;
+            spawned += 1;
+        }
+        matmulTransposeBRowsRange(x, w, out, 0, @min(chunk, rows), out_dim, in_dim);
+        for (threads[0..spawned]) |th| th.join();
+    } else if (out_dim >= 8) {
+        const n_workers = @min(cpus, out_dim / 4);
+        const chunk = (out_dim + n_workers - 1) / n_workers;
+        var threads: [32]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (1..n_workers) |wi| {
+            const s = wi * chunk;
+            if (s >= out_dim) break;
+            const e = @min(s + chunk, out_dim);
+            threads[spawned] = std.Thread.spawn(.{}, matmulTransposeBOutColsRange, .{
+                x, w, out, rows, s, e, out_dim, in_dim,
+            }) catch break;
+            spawned += 1;
+        }
+        matmulTransposeBOutColsRange(x, w, out, rows, 0, @min(chunk, out_dim), out_dim, in_dim);
+        for (threads[0..spawned]) |th| th.join();
+    } else {
+        matmulTransposeBRowsRange(x, w, out, 0, rows, out_dim, in_dim);
+    }
+}
+
+/// Accelerated `out = x @ w^T` using Metal/KFD GEMM when beneficial, else multi-threaded SIMD.
+pub fn matmulTransposeBAuto(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+) !void {
+    if (rows == 0 or out_dim == 0 or in_dim == 0) return error.InvalidShape;
+    if (x.len != rows * in_dim or w.len != out_dim * in_dim or out.len != rows * out_dim) {
+        return error.InvalidShape;
+    }
+    const work = rows *| out_dim *| in_dim;
+    if (rows >= 16 and work >= 65536) {
+        const used_gpu = hi4_calib_accel.gemmF32Auto(
+            x,
+            w,
+            out,
+            rows,
+            out_dim,
+            in_dim,
+            .{ .transpose_right = true },
+        ) catch false;
+        if (used_gpu) return;
+    }
+    matmulTransposeBSimdCpu(x, w, out, rows, out_dim, in_dim, true);
+}
 
 /// Dense frozen-weight projection `out = x @ w^T`.
 /// `x` is `[rows, in_dim]`, `w` is `[out_dim, in_dim]`, result `[rows, out_dim]`.
@@ -30,17 +328,22 @@ pub fn denseLinearForward(
     if (x.len != rows * in_dim) return error.InvalidShape;
     if (w.len != out_dim * in_dim) return error.InvalidShape;
     const out = try allocator.alloc(f32, rows * out_dim);
-    for (0..rows) |r| {
-        const xr = x[r * in_dim ..][0..in_dim];
-        for (0..out_dim) |o| {
-            const wr = w[o * in_dim ..][0..in_dim];
-            var acc: f64 = 0.0;
-            for (0..in_dim) |k| {
-                acc += @as(f64, @floatCast(xr[k])) * @as(f64, @floatCast(wr[k]));
+    errdefer allocator.free(out);
+    if ((rows *| out_dim *| in_dim) < 65536) {
+        for (0..rows) |r| {
+            const xr = x[r * in_dim ..][0..in_dim];
+            for (0..out_dim) |o| {
+                const wr = w[o * in_dim ..][0..in_dim];
+                var acc: f64 = 0.0;
+                for (0..in_dim) |k| {
+                    acc += @as(f64, @floatCast(xr[k])) * @as(f64, @floatCast(wr[k]));
+                }
+                out[r * out_dim + o] = @floatCast(acc);
             }
-            out[r * out_dim + o] = @floatCast(acc);
         }
+        return out;
     }
+    try matmulTransposeBAuto(x, w, out, rows, out_dim, in_dim);
     return out;
 }
 
@@ -200,11 +503,10 @@ pub fn indexerSelect(
             for (0..ih) |h| {
                 const q_off = (t * ih + h) * id;
                 const k_off = g * id;
-                var dot: f64 = 0.0;
-                for (0..id) |d| {
-                    dot += @as(f64, @floatCast(q_rope.out[q_off + d])) *
-                        @as(f64, @floatCast(k_rope.out[k_off + d]));
-                }
+                const dot: f64 = @floatCast(dotF32Simd(
+                    q_rope.out[q_off..][0..id],
+                    k_rope.out[k_off..][0..id],
+                ));
                 if (dot > 0.0) {
                     score += @as(f64, @floatCast(tok_weights[t * ih + h])) * dot;
                 }

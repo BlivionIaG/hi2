@@ -144,7 +144,7 @@ static void trace_cb(const char *what, id<MTLCommandBuffer> cb, double wait_s) {
 // (the Viterbi words output is still zeroed, it is small).
 // ---------------------------------------------------------------------------
 
-#define KIR_POOL_SLOTS 48
+#define KIR_POOL_SLOTS 64
 #define KIR_POOL_ALIGN ((size_t)1 << 16)
 
 typedef struct {
@@ -283,19 +283,76 @@ typedef struct {
     uint32_t fam;
     uint32_t fb;
     uint32_t delta;
+    uint32_t beam;
+    uint32_t ht_n;
+    uint32_t nsg;
+    bool simd32;
     char path[4096];
 } BatchCache;
 
-static BatchCache g_cache[64];
+static BatchCache g_cache[128];
 static size_t g_cache_count = 0;
+
+static bool g_beam_initialized = false;
+static uint32_t g_beam_cands = 512u;
+static bool g_exact_legacy = false;
+
+static uint32_t normalize_beam_cands(uint32_t beam_cands) {
+    if (beam_cands <= 128u) return 128u;
+    if (beam_cands <= 256u) return 256u;
+    return 512u;
+}
+
+void kir_metal_set_beam_mode(uint32_t beam_cands, bool exact_legacy) {
+    g_beam_initialized = true;
+    g_beam_cands = exact_legacy ? 512u : normalize_beam_cands(beam_cands);
+    g_exact_legacy = exact_legacy;
+}
+
+static void resolve_beam_mode(uint32_t *beam_cands_out, bool *exact_legacy_out) {
+    if (!g_beam_initialized) {
+        const char *ex = getenv("HI2_METAL_EXACT_BEAM");
+        const char *bm = getenv("HI2_METAL_BEAM");
+        g_exact_legacy = (ex != NULL && ex[0] != 0 && strcmp(ex, "0") != 0 &&
+                          strcasecmp(ex, "false") != 0);
+        if (bm != NULL && bm[0] != 0 && !g_exact_legacy) {
+            char *end = NULL;
+            const unsigned long long x = strtoull(bm, &end, 10);
+            if (end != bm && x > 0) g_beam_cands = normalize_beam_cands((uint32_t)x);
+        }
+        g_beam_initialized = true;
+    }
+    *beam_cands_out = g_beam_cands;
+    *exact_legacy_out = g_exact_legacy;
+}
 
 static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
                              char *err, size_t err_cap) {
+    uint32_t beam_cands = 512u;
+    bool exact_legacy = false;
+    resolve_beam_mode(&beam_cands, &exact_legacy);
+    const uint32_t cand_beam = exact_legacy ? 128u : (beam_cands / 4u);
+    // At full 512 candidates (beam=128) on KS=10, the 8-warp/tile s_head kernel
+    // keeps higher core occupancy across the 1024-branch inner loop. All other
+    // widths (KS<=9, KS>=11) and reduced-beam runs use simd32.
+    const bool use_simd32 = (!exact_legacy && spec->fam != 6u &&
+                             !(cand_beam == 128u && spec->ks == 10u));
+    const uint32_t beam = use_simd32 ? cand_beam : 128u;
+    const uint32_t ht_n = use_simd32 ? (beam * 8u) : 1024u;
+    uint32_t nsg = 8u;
+    if (use_simd32) {
+        if (spec->fam == 4u && beam == 128u) nsg = 2u;
+        else if (beam <= 64u) nsg = (spec->fam == 4u) ? 3u : 4u;
+        else nsg = 3u;
+    }
+
     for (size_t i = 0; i < g_cache_count; i++) {
         BatchCache *c = &g_cache[i];
         if (c->cid == spec->cid && c->ks == spec->ks && c->nw == spec->nw &&
             c->fam == spec->fam && c->fb == spec->fb &&
-            c->delta == spec->delta && strcmp(c->path, path) == 0) {
+            c->delta == spec->delta && c->beam == beam && c->ht_n == ht_n &&
+            c->nsg == nsg && c->simd32 == use_simd32 &&
+            strcmp(c->path, path) == 0) {
             return c;
         }
     }
@@ -320,20 +377,30 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         return NULL;
     }
     NSString *source = [NSString stringWithFormat:
-        @"#define KIR_KS %uu\n#define KIR_NW %uu\n#define KIR_FAM %uu\n#define KIR_FB %uu\n#define KIR_DELTA %uu\n%@",
-        spec->ks, spec->nw, spec->fam, spec->fb, spec->delta, body];
+        @"#define KIR_KS %uu\n#define KIR_NW %uu\n#define KIR_FAM %uu\n"
+        @"#define KIR_FB %uu\n#define KIR_DELTA %uu\n"
+        @"#define KIR_BEAM %uu\n#define KIR_HT_N %uu\n#define KIR_NSG %uu\n%@",
+        spec->ks, spec->nw, spec->fam, spec->fb, spec->delta,
+        beam, ht_n, nsg, body];
     id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&e];
     if (lib == nil) {
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to compile MSL");
         return NULL;
     }
-    // The generic MSL exports one kernel for every family. A generic-path
-    // batch is shared by map codecs, so its cid descriptor may name a
-    // codec-specific kernel that this library does not contain.
-    const char *kernel_name = spec->kernel_name;
+    // The generic MSL exports one kernel for every family except plain8 (fam 6).
+    // A generic-path batch is shared by map codecs, so its cid descriptor may
+    // name a codec-specific kernel that this library does not contain.
+    const char *base_name = spec->kernel_name;
     if (strstr(path, "viterbi_u24_generic.metal") != NULL && spec->fam != 6u) {
-        kernel_name = "kir_metal_viterbi_u24_generic";
+        base_name = "kir_metal_viterbi_u24_generic";
     }
+    char kernel_buf[128];
+    if (use_simd32) {
+        snprintf(kernel_buf, sizeof(kernel_buf), "%s_simd32", base_name);
+    } else {
+        snprintf(kernel_buf, sizeof(kernel_buf), "%s", base_name);
+    }
+    const char *kernel_name = kernel_buf;
     id<MTLFunction> fn = [lib newFunctionWithName:
         [NSString stringWithUTF8String:kernel_name]];
     if (fn == nil) {
@@ -346,12 +413,13 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to create pipeline");
         return NULL;
     }
-    // The Viterbi kernels exchange sort elements with simdgroup shuffles and
-    // assume 32-wide simdgroups.
-    if (ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256) {
+    // The Viterbi kernels exchange sort/top-k elements with simdgroup shuffles
+    // and assume 32-wide simdgroups.
+    const uint32_t req_threads = use_simd32 ? (nsg * 32u) : 256u;
+    if (ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < req_threads) {
         set_error(err, err_cap, [NSString stringWithFormat:
-            @"kernel %s needs 32-wide simdgroups and 256 threads (got %lu, %lu)",
-            kernel_name, (unsigned long)ps.threadExecutionWidth,
+            @"kernel %s needs 32-wide simdgroups and %u threads (got %lu, %lu)",
+            kernel_name, req_threads, (unsigned long)ps.threadExecutionWidth,
             (unsigned long)ps.maxTotalThreadsPerThreadgroup]);
         return NULL;
     }
@@ -365,6 +433,10 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     c->fam = spec->fam;
     c->fb = spec->fb;
     c->delta = spec->delta;
+    c->beam = beam;
+    c->ht_n = ht_n;
+    c->nsg = nsg;
+    c->simd32 = use_simd32;
     memcpy(c->path, path, path_len + 1);
     g_cache_count++;
     return c;
@@ -380,7 +452,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
 // Callers may therefore free those host slices before kir_metal_session_end.
 // ---------------------------------------------------------------------------
 
-#define KIR_SESSION_MAX_BUFFERS 64
+#define KIR_SESSION_MAX_BUFFERS 96
 #define KIR_SESSION_MAX_COPIES 64
 #define KIR_SESSION_MAX_SOURCES 16
 
@@ -617,6 +689,35 @@ static int encode_batch_impl(const char *msl_path,
             call_hold(&held, bw);
         }
 
+        id<MTLBuffer> bbt = nil;
+        uint32_t n_tgs = n_tiles;
+        uint32_t tpg = 256u;
+        if (c->simd32) {
+            const uint32_t max_tgs = (c->beam <= 64u) ? 384u : 512u;
+            const uint32_t need_tgs = (n_tiles + c->nsg - 1u) / c->nsg;
+            n_tgs = need_tgs < max_tgs ? need_tgs : max_tgs;
+            if (n_tgs == 0u) n_tgs = 1u;
+            tpg = c->nsg * 32u;
+            const size_t total_sg = (size_t)n_tgs * (size_t)c->nsg;
+            const size_t bt_bytes = total_sg * 64u * (size_t)c->beam * sizeof(uint32_t);
+            bbt = shared_buffer(bt_bytes, NULL, false, err, err_cap);
+            if (bbt == nil) {
+                if (in_session) session_clear();
+                call_release(&held);
+                return 3;
+            }
+            if (in_session) {
+                if (session_add_buffer(bbt) < 0) {
+                    pool_release(bbt);
+                    set_error(err, err_cap, @"Metal session buffer table is full");
+                    session_clear();
+                    return 3;
+                }
+            } else {
+                call_hold(&held, bbt);
+            }
+        }
+
         id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
@@ -635,8 +736,12 @@ static int encode_batch_impl(const char *msl_path,
         [enc setBuffer:bs offset:0 atIndex:0];
         [enc setBuffer:bq offset:0 atIndex:1];
         [enc setBuffer:bw offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (c->simd32) {
+            [enc setBuffer:bbt offset:0 atIndex:3];
+            [enc setBytes:&n_tiles length:sizeof(n_tiles) atIndex:4];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
         [enc endEncoding];
         if (in_session) {
             // q stays device-only inside a session (see the session notes).

@@ -127,6 +127,7 @@ extern fn kir_metal_session_end(err: [*]u8, err_cap: usize) c_int;
 extern fn kir_metal_session_abort() void;
 extern fn kir_metal_wait_count() u64;
 extern fn kir_metal_wait_count_reset() void;
+extern fn kir_metal_set_beam_mode(beam_cands: u32, exact_legacy: bool) void;
 
 const KIR_HESSIAN_ACCUM_PATH_NAX: c_int = 2;
 
@@ -863,6 +864,10 @@ const QuantCli = struct {
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
     eight_bit_roles: bool = false,
+    beam_set: bool = false,
+    metal_beam: u32 = 512,
+    exact_beam_set: bool = false,
+    exact_beam: bool = false,
     plain8_amax_scale: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
@@ -888,29 +893,30 @@ const MapCodecPlan = struct {
     high_frac: f64,
 };
 
-fn bpwMapPlan(map: ?[]const u8, name: []const u8) !?MapCodecPlan {
-    const raw = map orelse return null;
+fn buildBpwPlanMap(allocator: std.mem.Allocator, raw: []const u8) !std.StringHashMap(MapCodecPlan) {
+    var map = std.StringHashMap(MapCodecPlan).init(allocator);
+    errdefer map.deinit();
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..eq], " \t");
-        if (!std.mem.eql(u8, key, name)) continue;
         const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
         const bpw = std.fmt.parseFloat(f64, value) catch return error.InvalidBpwMap;
         if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
-        // RDNA2 quality-first policy: use the measured quality codec at exact
-        // anchors, and its neighbouring anchors for fractional 0.25 widths.
         const plan = port_pipeline.selectV6CodePlan(bpw) catch return error.InvalidBpwMap;
         if (plan.low_id != plan.high_id) return error.UnsupportedFractionalBpw;
-        return .{
-            .low_id = plan.low_id,
-            .high_id = plan.high_id,
-            .high_frac = 0.0,
-        };
+        const gop = try map.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .low_id = plan.low_id,
+                .high_id = plan.high_id,
+                .high_frac = 0.0,
+            };
+        }
     }
-    return null;
+    return map;
 }
 
 fn bpwMapCid(map: ?[]const u8, name: []const u8) !?u8 {
@@ -974,8 +980,18 @@ const QuantOptions = struct {
     text_only: bool = false,
     exclude_tensors: ?[]const u8 = null,
     eight_bit_roles: bool = false,
+    beam_set: bool = false,
+    metal_beam: u32 = 512,
+    exact_beam_set: bool = false,
+    exact_beam: bool = false,
     plain8_amax_scale: bool = false,
 };
+
+fn parseBeamToken(s: []const u8) !u32 {
+    const v = std.fmt.parseInt(u32, s, 10) catch return error.InvalidBeamWidthOption;
+    if (v != 128 and v != 256 and v != 512) return error.InvalidBeamWidthOption;
+    return v;
+}
 
 fn parseQadToken(s: []const u8) !bool {
     if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or
@@ -1204,6 +1220,25 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             const v = a[eq + 1 ..];
             if (v.len == 0) return error.InvalidValueForExcludeTensorsOption;
             cli.exclude_tensors = v;
+        } else if (std.mem.eql(u8, a, "--exact-beam") or
+            std.mem.eql(u8, a, "--exact_beam"))
+        {
+            cli.exact_beam_set = true;
+            cli.exact_beam = true;
+        } else if (std.mem.startsWith(u8, a, "--exact-beam=") or
+            std.mem.startsWith(u8, a, "--exact_beam="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.exact_beam_set = true;
+            cli.exact_beam = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--beam")) {
+            if (i + 1 >= raw.len) return error.MissingValueForBeamOption;
+            i += 1;
+            cli.beam_set = true;
+            cli.metal_beam = try parseBeamToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--beam=")) {
+            cli.beam_set = true;
+            cli.metal_beam = try parseBeamToken(a["--beam=".len..]);
         } else if (std.mem.eql(u8, a, "--plain8-amax-scale") or
             std.mem.eql(u8, a, "--plain8_amax_scale"))
         {
@@ -1245,6 +1280,10 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .text_only = cli.text_only,
         .exclude_tensors = cli.exclude_tensors,
         .eight_bit_roles = cli.eight_bit_roles,
+        .beam_set = cli.beam_set,
+        .metal_beam = cli.metal_beam,
+        .exact_beam_set = cli.exact_beam_set,
+        .exact_beam = cli.exact_beam,
         .plain8_amax_scale = cli.plain8_amax_scale,
     };
     if (optional.len > 0) {
@@ -3514,7 +3553,7 @@ const QuantModelBuildCtx = struct {
     high_cid: u8,
     high_frac: f64,
     profile: bool = false,
-    bpw_map: ?[]const u8 = null,
+    bpw_plan_map: ?*const std.StringHashMap(MapCodecPlan) = null,
     eight_cid: ?u8 = null,
     eight_bit_roles: bool = false,
     codec_ctx: q.CodecContext,
@@ -3540,7 +3579,10 @@ const QuantModelBuildCtx = struct {
     fn planMatrixEncode(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize) !MatrixEncodePlan {
         const n_rt = rows / 16;
         const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
-        const mapped_plan: ?MapCodecPlan = if (role_cid == null) try bpwMapPlan(self.bpw_map, name) else null;
+        const mapped_plan: ?MapCodecPlan = if (role_cid == null)
+            (if (self.bpw_plan_map) |m| m.get(name) else null)
+        else
+            null;
         const plan_low_cid: u8 = if (mapped_plan) |p| p.low_id else self.low_cid;
         const plan_high_cid: u8 = if (mapped_plan) |p| p.high_id else self.high_cid;
         const map_mixed = mapped_plan != null and mapped_plan.?.low_id != mapped_plan.?.high_id and
@@ -4227,6 +4269,11 @@ fn quantizeModelV62(
     }
     q.setPlain8AmaxScale(opts.plain8_amax_scale);
     defer q.setPlain8AmaxScale(false);
+    if (opts.beam_set or opts.exact_beam_set) {
+        if (comptime build_options.metal_available) {
+            kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
+        }
+    }
     var batches = QuantBatchSet{};
     defer batches.deinit(allocator);
     try batches.init(allocator, io, low_id, high_id, opts.kfd_hsaco, opts.gpus);
@@ -4276,8 +4323,11 @@ fn quantizeModelV62(
 
     var bpw_map_data: ?[]u8 = null;
     defer if (bpw_map_data) |m| allocator.free(m);
+    var bpw_plan_map: ?std.StringHashMap(MapCodecPlan) = null;
+    defer if (bpw_plan_map) |*m| m.deinit();
     if (opts.bpw_map) |map_path| {
         bpw_map_data = try std.Io.Dir.cwd().readFileAlloc(io, map_path, allocator, .limited(64 * 1024 * 1024));
+        bpw_plan_map = try buildBpwPlanMap(allocator, bpw_map_data.?);
     }
 
     var ctx = QuantModelBuildCtx{
@@ -4287,7 +4337,7 @@ fn quantizeModelV62(
         .high_cid = high_id,
         .high_frac = high_frac,
         .profile = std.c.getenv("HI2_PTQ_PROFILE") != null,
-        .bpw_map = if (bpw_map_data) |m| m else null,
+        .bpw_plan_map = if (bpw_plan_map) |*m| m else null,
         .eight_cid = eight_spec.code_id,
         .eight_bit_roles = opts.eight_bit_roles,
         .codec_ctx = batches.codecContext(low_id, high_id),
@@ -5378,7 +5428,7 @@ fn runQuantizeEngramCli(
 }
 
 pub fn main(init: std.process.Init) !void {
-    const alloc = init.gpa;
+    const alloc = std.heap.c_allocator;
     var args = std.process.Args.iterate(init.minimal.args);
     _ = args.next();
     const cmd = args.next() orelse "selftest";
@@ -5546,6 +5596,11 @@ pub fn main(init: std.process.Init) !void {
         if (mixed_plan and hess_path != null) return error.MixedCodePlanUnsupportedWithHessian;
         q.setPlain8AmaxScale(opts.plain8_amax_scale);
         defer q.setPlain8AmaxScale(false);
+        if (opts.beam_set or opts.exact_beam_set) {
+            if (comptime build_options.metal_available) {
+                kir_metal_set_beam_mode(opts.metal_beam, opts.exact_beam);
+            }
+        }
         var batches = QuantBatchSet{};
         defer batches.deinit(alloc);
         try batches.init(alloc, init.io, low_id, high_id, opts.kfd_hsaco, opts.gpus);
@@ -6135,6 +6190,8 @@ test "metal single-codec session matches the two-wait path with one wait" {
 
 test "metal Viterbi words match the CPU scalar encoder" {
     if (comptime !build_options.metal_available) return error.SkipZigTest;
+    kir_metal_set_beam_mode(512, true);
+    defer kir_metal_set_beam_mode(512, false);
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x7e11);
     const rand = prng.random();
@@ -6206,6 +6263,187 @@ test "metal batch codecs decode to q" {
         try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
         try std.testing.expectEqualSlices(i8, &qv, &decoded);
     }
+}
+
+test "metal simd32 codecs match wire decode and CPU SQNR parity" {
+    if (comptime !build_options.metal_available) return error.SkipZigTest;
+    kir_metal_set_beam_mode(512, false);
+    defer kir_metal_set_beam_mode(512, false);
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5132);
+    const rand = prng.random();
+
+    for ([_]u8{ 1, 2, 5, 6, 9, 11, 15, 18, 23, 24, 38 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+        const n_tiles = 4;
+        var targets: [n_tiles * 256]f32 = undefined;
+        for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+        var qv: [n_tiles * 256]i8 = undefined;
+        var words: [n_tiles * 64]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &targets,
+            n_tiles,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+
+        const nw: usize = spec.n_words;
+        var metal_sse: f64 = 0;
+        var cpu_sse: f64 = 0;
+        var sig_ss: f64 = 0;
+        for (0..n_tiles) |t| {
+            var decoded: [256]i8 = undefined;
+            try v6.decodeTileV6(cid, words[t * nw ..][0..nw], null, null, true, &decoded);
+            try std.testing.expectEqualSlices(i8, qv[t * 256 ..][0..256], &decoded);
+
+            var cpu_q: [256]i8 = undefined;
+            var cpu_words: [64]u32 = undefined;
+            try q.encodeTile(allocator, cid, targets[t * 256 ..][0..256], &cpu_q, cpu_words[0..nw]);
+            for (0..256) |i| {
+                const y: f64 = targets[t * 256 + i];
+                const dm = y - @as(f64, @floatFromInt(qv[t * 256 + i]));
+                const dc = y - @as(f64, @floatFromInt(cpu_q[i]));
+                sig_ss += y * y;
+                metal_sse += dm * dm;
+                cpu_sse += dc * dc;
+            }
+        }
+        const sqnr_metal = 10.0 * @log10(sig_ss / @max(metal_sse, 1e-12));
+        const sqnr_cpu = 10.0 * @log10(sig_ss / @max(cpu_sse, 1e-12));
+        try std.testing.expect(sqnr_metal >= sqnr_cpu - 0.01);
+    }
+
+    kir_metal_set_beam_mode(256, false);
+    for ([_]u8{ 2, 5, 8, 38 }) |cid| {
+        const spec = try v6.codeSpec(cid);
+        const path = try resolveMetalMslPath(allocator, std.testing.io, cid);
+        defer allocator.free(path);
+        var targets: [256]f32 = undefined;
+        for (&targets) |*x| x.* = rand.floatNorm(f32) * 5.196;
+        var qv: [256]i8 = undefined;
+        var words: [64]u32 = undefined;
+        var err_buf: [1024]u8 = undefined;
+        err_buf[0] = 0;
+        const rc = kir_metal_encode_batch_codec(
+            path.ptr,
+            &targets,
+            1,
+            cid,
+            &qv,
+            &words,
+            err_buf[0..].ptr,
+            err_buf.len,
+        );
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        var decoded: [256]i8 = undefined;
+        try v6.decodeTileV6(cid, words[0..spec.n_words], null, null, true, &decoded);
+        try std.testing.expectEqualSlices(i8, &qv, &decoded);
+    }
+}
+
+test "parseQuantCli accepts beam and exact-beam options" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--beam", "256", "--exact-beam",
+    });
+    defer cli.deinit(allocator);
+    try std.testing.expect(cli.beam_set);
+    try std.testing.expectEqual(@as(u32, 256), cli.metal_beam);
+    try std.testing.expect(cli.exact_beam_set);
+    try std.testing.expect(cli.exact_beam);
+
+    var cli_eq = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--beam=128", "--exact-beam=0",
+    });
+    defer cli_eq.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 128), cli_eq.metal_beam);
+    try std.testing.expect(!cli_eq.exact_beam);
+
+    try std.testing.expectError(
+        error.InvalidBeamWidthOption,
+        parseQuantCli(allocator, &.{ "src", "cfg", "out", "out.json", "--beam", "64" }),
+    );
+}
+
+fn testEncodedSqnrDb(
+    allocator: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    data: []const f32,
+    enc: *const q.MatrixEncoded,
+) !f64 {
+    const spec = try v6.codeSpec(cid);
+    const n_tiles = (rows / 16) * (cols / 16);
+    const tile_off = try allocator.alloc(u32, n_tiles + 1);
+    defer allocator.free(tile_off);
+    for (0..n_tiles) |t| tile_off[t] = @intCast(t * @as(usize, spec.n_words));
+    tile_off[n_tiles] = @intCast(enc.codes.len);
+    const tile_ids = try allocator.alloc(u8, n_tiles);
+    defer allocator.free(tile_ids);
+    @memset(tile_ids, cid);
+    const decoded = try v6.dequantizeLinearV6F64(
+        allocator,
+        enc.codes,
+        tile_off,
+        tile_ids,
+        enc.row_scale,
+        @intCast(rows),
+        @intCast(cols),
+        .{},
+    );
+    defer allocator.free(decoded);
+    var err: f64 = 0;
+    var ref: f64 = 0;
+    for (data, decoded) |x, y| {
+        const d = @as(f64, x) - y;
+        err += d * d;
+        ref += @as(f64, x) * @as(f64, x);
+    }
+    return 10.0 * @log10(ref / @max(err, 1e-18));
+}
+
+test "plain8 amax scale eliminates outlier clipping and improves SQNR cleanly" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src", "cfg", "out", "out.json", "--plain8-amax-scale",
+    });
+    defer cli.deinit(allocator);
+    try std.testing.expect(cli.plain8_amax_scale);
+
+    const rows: usize = 16;
+    const cols: usize = 256;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    var prng = std.Random.DefaultPrng.init(0x7018);
+    for (data) |*x| x.* = prng.random().floatNorm(f32) * 0.05;
+
+    var base_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
+    defer base_enc.deinit(allocator);
+
+    q.setPlain8AmaxScale(true);
+    defer q.setPlain8AmaxScale(false);
+    var amax_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
+    defer amax_enc.deinit(allocator);
+    var amax_for_codec_enc = try encodeMatrixBlkForCodec(allocator, 23, rows, cols, data, 0, null);
+    defer amax_for_codec_enc.deinit(allocator);
+
+    const sqnr_base = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &base_enc);
+    const sqnr_amax = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_enc);
+    const sqnr_for_codec = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_for_codec_enc);
+    try std.testing.expect(sqnr_base < 20.0);
+    try std.testing.expect(sqnr_amax > 35.0);
+    try std.testing.expect(sqnr_for_codec > 35.0);
+    try std.testing.expect(sqnr_amax - sqnr_base > 20.0);
 }
 
 const LoadedTestFields = struct {
@@ -8156,76 +8394,4 @@ test "mistral5 skip, 8-bit role, qscale drop, mtp split, and params synthesis" {
     defer allocator.free(bad_out);
     try tmp.dir.deleteFile(io, "src/tekken.json");
     try std.testing.expectError(error.FileNotFound, copyMistralSupportFiles(allocator, io, src_cfg, bad_out));
-}
-
-fn testEncodedSqnrDb(
-    allocator: std.mem.Allocator,
-    cid: u8,
-    rows: usize,
-    cols: usize,
-    data: []const f32,
-    enc: *const q.MatrixEncoded,
-) !f64 {
-    const spec = try v6.codeSpec(cid);
-    const n_tiles = (rows / 16) * (cols / 16);
-    const tile_off = try allocator.alloc(u32, n_tiles + 1);
-    defer allocator.free(tile_off);
-    for (0..n_tiles) |t| tile_off[t] = @intCast(t * @as(usize, spec.n_words));
-    tile_off[n_tiles] = @intCast(enc.codes.len);
-    const tile_ids = try allocator.alloc(u8, n_tiles);
-    defer allocator.free(tile_ids);
-    @memset(tile_ids, cid);
-    const decoded = try v6.dequantizeLinearV6F64(
-        allocator,
-        enc.codes,
-        tile_off,
-        tile_ids,
-        enc.row_scale,
-        @intCast(rows),
-        @intCast(cols),
-        .{},
-    );
-    defer allocator.free(decoded);
-    var err: f64 = 0;
-    var ref: f64 = 0;
-    for (data, decoded) |x, y| {
-        const d = @as(f64, x) - y;
-        err += d * d;
-        ref += @as(f64, x) * @as(f64, x);
-    }
-    return 10.0 * @log10(ref / @max(err, 1e-18));
-}
-
-test "plain8 amax scale eliminates outlier clipping and improves SQNR cleanly" {
-    const allocator = std.testing.allocator;
-    var cli = try parseQuantCli(allocator, &.{
-        "src", "cfg", "out", "out.json", "--plain8-amax-scale",
-    });
-    defer cli.deinit(allocator);
-    try std.testing.expect(cli.plain8_amax_scale);
-
-    const rows: usize = 16;
-    const cols: usize = 256;
-    const data = try allocator.alloc(f32, rows * cols);
-    defer allocator.free(data);
-    var prng = std.Random.DefaultPrng.init(0x7018);
-    for (data) |*x| x.* = prng.random().floatNorm(f32) * 0.05;
-
-    var base_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
-    defer base_enc.deinit(allocator);
-
-    q.setPlain8AmaxScale(true);
-    defer q.setPlain8AmaxScale(false);
-    var amax_enc = try q.encodeMatrixBlk(allocator, 23, rows, cols, data, 0);
-    defer amax_enc.deinit(allocator);
-    var amax_for_codec_enc = try encodeMatrixBlkForCodec(allocator, 23, rows, cols, data, 0, null);
-    defer amax_for_codec_enc.deinit(allocator);
-
-    const sqnr_base = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &base_enc);
-    const sqnr_amax = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_enc);
-    const sqnr_for_codec = try testEncodedSqnrDb(allocator, 23, rows, cols, data, &amax_for_codec_enc);
-    try std.testing.expect(sqnr_base < 20.0);
-    try std.testing.expect(sqnr_amax > 35.0);
-    try std.testing.expect(sqnr_for_codec > 35.0);
-    try std.testing.expect(sqnr_amax - sqnr_base > 20.0);
 }

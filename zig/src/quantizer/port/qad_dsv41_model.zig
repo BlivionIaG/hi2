@@ -43,6 +43,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const hi2_v6 = @import("hi2_v6");
 const safetensors_write = @import("safetensors_write");
+const dsv_source = @import("dsv_source");
 const qad = @import("qad_v6.zig");
 const ds_cfg = @import("qad_dsv41_config.zig");
 const tensor_map = @import("qad_dsv41_tensor_map.zig");
@@ -3772,8 +3773,12 @@ pub const QadLayerOptions = struct {
     layerwise: layerwise.Config = .{},
     /// Optional precomputed clean targets matched elementwise to
     /// `hidden_states`. When null a dense teacher snapshot of the layer's
-    /// PTQ weights is used.
+    /// PTQ weights is used unless `target_store` is supplied.
     targets: ?[]const f32 = null,
+    /// Optional disk-backed precomputed clean targets (for example from an
+    /// unquantized `--teacher` checkpoint). When set, `qadLayerStreaming`
+    /// reads targets per sequence and skips snapshotting PTQ weights.
+    target_store: ?*CalibStore = null,
     overlay: ?*QadOverlay = null,
     exporter: ?*CheckpointExporter = null,
 };
@@ -3793,11 +3798,13 @@ pub const QadLayer = struct {
     /// Legacy in-memory calibration batches (kept for Model tests).
     inputs: []f32 = &.{},
     targets: []f32 = &.{},
-    /// Streaming QAD uses a disk-backed store and computes the teacher
-    /// target one sequence at a time.
+    /// Streaming QAD uses a disk-backed store and either reads targets from
+    /// `target_store` or computes the teacher target one sequence at a time.
     store: ?*CalibStore = null,
+    target_store: ?*CalibStore = null,
     teacher: ?ds_layer.TeacherLayer = null,
     x_buf: []f32 = &.{},
+    tgt_buf: []f32 = &.{},
     grad_out: []f32 = &.{},
     grads: *ds_layer.LayerGrads,
     params: []layerwise.Param,
@@ -3812,6 +3819,7 @@ pub const QadLayer = struct {
         if (self.inputs.len > 0) self.allocator.free(self.inputs);
         if (self.targets.len > 0) self.allocator.free(self.targets);
         if (self.x_buf.len > 0) self.allocator.free(self.x_buf);
+        if (self.tgt_buf.len > 0) self.allocator.free(self.tgt_buf);
         if (self.grad_out.len > 0) self.allocator.free(self.grad_out);
         if (self.teacher) |*t| t.deinit();
         self.* = undefined;
@@ -3851,11 +3859,27 @@ pub const QadLayer = struct {
     }
 
     fn computeTargetSeq(self: *QadLayer, x: []const f32, seq_elems: usize, seq: usize) !?[]f32 {
+        if (self.target_store != null) return null;
         if (self.store == null) return null;
         const teacher_ptr = if (self.teacher) |*t| t else return error.InvalidStreamingState;
         _ = seq_elems;
         _ = seq;
         return try teacher_ptr.forward(std.heap.page_allocator, x, self.tokens);
+    }
+
+    fn loadTargetSeq(self: *QadLayer, x: []const f32, seq_elems: usize, seq: usize, owned_out: *?[]f32) ![]const f32 {
+        owned_out.* = null;
+        if (self.target_store) |ts| {
+            if (self.tgt_buf.len != seq_elems) return error.InvalidShape;
+            try ts.readSeqInto(seq, self.tgt_buf);
+            return self.tgt_buf;
+        }
+        const tgt_owned = try self.computeTargetSeq(x, seq_elems, seq);
+        if (tgt_owned) |tbuf| {
+            owned_out.* = tbuf;
+            return tbuf;
+        }
+        return self.targets[seq * seq_elems ..][0..seq_elems];
     }
 
     fn microbatchCb(
@@ -3881,9 +3905,9 @@ pub const QadLayer = struct {
         for (seq_indices) |seq| {
             if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
             const x = try self.loadInputSeq(seq, seq_elems);
-            const tgt_owned = try self.computeTargetSeq(x, seq_elems, seq);
+            var tgt_owned: ?[]f32 = null;
+            const tgt = try self.loadTargetSeq(x, seq_elems, seq, &tgt_owned);
             defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-            const tgt: []const f32 = if (tgt_owned) |tbuf| tbuf else self.targets[seq * seq_elems ..][0..seq_elems];
             var fwd = try layer.forwardGrad(self.allocator, x, self.tokens);
             defer fwd.deinit();
             const mse = try qad.mseLoss(fwd.out, tgt);
@@ -3900,9 +3924,9 @@ pub const QadLayer = struct {
         const layer = self.layer;
         const seq_elems = self.seqElems();
         const x = try self.loadInputSeq(seq_index, seq_elems);
-        const tgt_owned = try self.computeTargetSeq(x, seq_elems, seq_index);
+        var tgt_owned: ?[]f32 = null;
+        const tgt = try self.loadTargetSeq(x, seq_elems, seq_index, &tgt_owned);
         defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-        const tgt: []const f32 = if (tgt_owned) |tbuf| tbuf else self.targets[seq_index * seq_elems ..][0..seq_elems];
         const out = try layer.forwardNoGrad(self.allocator, x, self.tokens);
         defer self.allocator.free(out);
         return qad.mseLoss(out, tgt);
@@ -4694,7 +4718,9 @@ fn loadQadSlotWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const data = try loadQadViewData(arena_state.allocator(), sf, slot.base, rows, cols, qmeta);
-    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, qopts);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
+    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, slot_qopts);
     errdefer qm.deinit();
     try overlay.applyToQadRows(slot.base, 0, &qm);
     return qm;
@@ -4715,6 +4741,8 @@ fn loadQadGroupsWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const full = try loadQadViewData(arena_state.allocator(), sf, slot.base, total_rows, cols, qmeta);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
     const arr = try allocator.alloc(qad.QadLinear, o_groups);
     var built: usize = 0;
     errdefer {
@@ -4723,7 +4751,7 @@ fn loadQadGroupsWithOverlay(
     }
     for (0..o_groups) |g| {
         const gd = try rowGroupViewData(arena_state.allocator(), &full, g, group_rank, cols, qmeta);
-        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, qopts);
+        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, slot_qopts);
         built = g + 1;
         try overlay.applyToQadRows(slot.base, g * group_rank, &arr[g]);
     }
@@ -5454,6 +5482,120 @@ pub const ModelShell = struct {
         }
     }
 
+    /// Initialize persistent `.f32` mHC residual + pre-mix scratch stores from
+    /// token embeddings once before the streaming layer loop (O(L) prefix capture).
+    pub fn initPrefixStreams(
+        self: *const ModelShell,
+        allocator: Allocator,
+        token_ids: []const u32,
+        seq_len: usize,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        const res_elems = std.math.mul(usize, seq_len, hc_hidden) catch return error.InvalidShape;
+        const pp_elems = std.math.mul(usize, seq_len, hc) catch return error.InvalidShape;
+        if (res_store.num_sequences != pp_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const expected_tokens = std.math.mul(usize, res_store.num_sequences, seq_len) catch return error.InvalidShape;
+        if (token_ids.len != expected_tokens) return error.InvalidShape;
+
+        const res_win = try allocator.alloc(f32, res_elems);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, pp_elems);
+        defer allocator.free(pp_win);
+        @memset(pp_win, 0.0);
+
+        for (0..res_store.num_sequences) |wi| {
+            const base_tok = wi * seq_len;
+            for (0..seq_len) |t| {
+                const id = token_ids[base_tok + t];
+                if (id >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
+                const src = self.embed_weight[@as(usize, id) * hidden ..][0..hidden];
+                const tok_base = t * hc_hidden;
+                for (0..hc) |h| {
+                    @memcpy(res_win[tok_base + h * hidden ..][0..hidden], src);
+                }
+            }
+            try res_store.writeSeq(wi, res_win);
+            try pp_store.writeSeq(wi, pp_win);
+        }
+    }
+
+    /// Collapse persisted mHC streams from `res_store`/`pp_store` into the
+    /// per-layer `CalibStore` without recomputing earlier layers.
+    pub fn collapsePrefixToStore(
+        self: *const ModelShell,
+        allocator: Allocator,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+        seq_len: usize,
+        out_store: *CalibStore,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        if (out_store.hidden != hidden or out_store.seq_len != seq_len or
+            res_store.num_sequences != out_store.num_sequences or
+            pp_store.num_sequences != out_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, seq_len * hc);
+        defer allocator.free(pp_win);
+        for (0..out_store.num_sequences) |wi| {
+            try res_store.readSeqInto(wi, res_win);
+            try pp_store.readSeqInto(wi, pp_win);
+            const out = try Model.collapseStreams(allocator, res_win, pp_win, seq_len, hc, hidden);
+            defer allocator.free(out);
+            try out_store.writeSeq(wi, out);
+        }
+    }
+
+    /// Advance persistent mHC streams across one already-loaded (and QAD-updated)
+    /// decoder layer so layer `li + 1` avoids reloading layers `0..li`.
+    pub fn advancePrefixStreams(
+        self: *const ModelShell,
+        allocator: Allocator,
+        layer: *const ds_layer.Layer,
+        mhc: *const LayerMhc,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+        seq_len: usize,
+        use_prev_pre: bool,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        if (res_store.num_sequences != pp_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, seq_len * hc);
+        defer allocator.free(pp_win);
+        for (0..res_store.num_sequences) |wi| {
+            try res_store.readSeqInto(wi, res_win);
+            try pp_store.readSeqInto(wi, pp_win);
+            try self.applyLayerToWindow(layer, mhc, allocator, res_win, pp_win, seq_len, use_prev_pre);
+            try res_store.writeSeq(wi, res_win);
+            try pp_store.writeSeq(wi, pp_win);
+        }
+    }
+
     pub fn qadLayerStreaming(
         self: *ModelShell,
         allocator: Allocator,
@@ -5465,9 +5607,19 @@ pub const ModelShell = struct {
         if (tokens_per_sequence == 0) return error.InvalidShape;
         const hidden = self.cfg.hidden_size;
         if (store.hidden != hidden or store.seq_len != tokens_per_sequence) return error.InvalidShape;
+        if (options.target_store) |ts| {
+            if (ts.hidden != hidden or ts.seq_len != tokens_per_sequence or ts.num_sequences != store.num_sequences) {
+                return error.InvalidShape;
+            }
+        }
         const seq_elems = std.math.mul(usize, tokens_per_sequence, hidden) catch return error.InvalidShape;
         const x_buf = try allocator.alloc(f32, seq_elems);
         errdefer allocator.free(x_buf);
+        const tgt_buf: []f32 = if (options.target_store != null)
+            try allocator.alloc(f32, seq_elems)
+        else
+            &.{};
+        errdefer if (tgt_buf.len > 0) allocator.free(tgt_buf);
         const grad_out = try allocator.alloc(f32, seq_elems);
         errdefer allocator.free(grad_out);
 
@@ -5476,13 +5628,15 @@ pub const ModelShell = struct {
         errdefer {
             if (teacher_opt) |*t| t.deinit();
         }
-        if (loader.layer.batched.isUnbatched()) {
-            try loader.layer.batched.materializeEffectiveWeights();
-            errdefer loader.layer.batched.releaseEffectiveWeights();
-            teacher_opt = try loader.layer.makeTeacher(teacher_alloc);
-            loader.layer.batched.releaseEffectiveWeights();
-        } else {
-            teacher_opt = try loader.layer.makeTeacher(teacher_alloc);
+        if (options.target_store == null) {
+            if (loader.layer.batched.isUnbatched()) {
+                try loader.layer.batched.materializeEffectiveWeights();
+                errdefer loader.layer.batched.releaseEffectiveWeights();
+                teacher_opt = try loader.layer.makeTeacher(teacher_alloc);
+                loader.layer.batched.releaseEffectiveWeights();
+            } else {
+                teacher_opt = try loader.layer.makeTeacher(teacher_alloc);
+            }
         }
 
         const grads = try allocator.create(ds_layer.LayerGrads);
@@ -5512,14 +5666,683 @@ pub const ModelShell = struct {
             .tokens = tokens_per_sequence,
             .num_sequences = store.num_sequences,
             .store = store,
+            .target_store = options.target_store,
             .teacher = teacher_opt,
             .x_buf = x_buf,
+            .tgt_buf = tgt_buf,
             .grad_out = grad_out,
             .grads = grads,
             .params = params,
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Unquantized teacher source (`--teacher`) for clean QAD targets
+// ---------------------------------------------------------------------------
+
+const TeacherExpertSlots = struct {
+    gate: ?[]const u8 = null,
+    up: ?[]const u8 = null,
+    down: ?[]const u8 = null,
+    gate_up: ?[]const u8 = null,
+};
+
+const TeacherLayerSlots = struct {
+    q_a: ?[]const u8 = null,
+    q_b: ?[]const u8 = null,
+    kv_a: ?[]const u8 = null,
+    kv_b: ?[]const u8 = null,
+    o_a: ?[]const u8 = null,
+    o_b: ?[]const u8 = null,
+    shared_gate: ?[]const u8 = null,
+    shared_up: ?[]const u8 = null,
+    shared_down: ?[]const u8 = null,
+    experts: []TeacherExpertSlots = &.{},
+    fused_gate_up: ?[]const u8 = null,
+
+    compressor_wkv: ?[]const u8 = null,
+    compressor_wgate: ?[]const u8 = null,
+    compressor_norm: ?[]const u8 = null,
+    indexer_wq_b: ?[]const u8 = null,
+    indexer_wk: ?[]const u8 = null,
+    indexer_weights_proj: ?[]const u8 = null,
+    indexer_k_norm: ?[]const u8 = null,
+    attn_sink: ?[]const u8 = null,
+
+    input_norm: ?[]const u8 = null,
+    post_norm: ?[]const u8 = null,
+    q_norm: ?[]const u8 = null,
+    kv_norm: ?[]const u8 = null,
+    router_gate: ?[]const u8 = null,
+    router_bias: ?[]const u8 = null,
+};
+
+fn setTeacherSlot(dst: *?[]const u8, name: []const u8) !void {
+    if (dst.* != null) return error.DuplicateTensorForRole;
+    dst.* = name;
+}
+
+fn dsvDTypeToLocal(dt: dsv_source.DType) !DType {
+    return switch (dt) {
+        .f32 => .f32,
+        .f16 => .f16,
+        .bf16 => .bf16,
+        .f64 => .f64,
+        else => error.UnsupportedTensorDType,
+    };
+}
+
+fn readTeacherDenseF32Exact(
+    allocator: Allocator,
+    src: *const dsv_source.Source,
+    name: []const u8,
+    expected_shape: []const usize,
+) ![]f32 {
+    const meta = src.tensorMeta(name) orelse return error.MissingTensor;
+    if (meta.ndim != expected_shape.len) return error.UnexpectedTensorShape;
+    for (expected_shape, 0..) |dim, i| {
+        if (meta.shape[i] != dim) return error.UnexpectedTensorShape;
+    }
+    const dt = try dsvDTypeToLocal(meta.dtype);
+    const n = meta.numel();
+    const raw = try src.readTensorBytes(allocator, name);
+    defer allocator.free(raw);
+    const out = try allocator.alloc(f32, n);
+    errdefer allocator.free(out);
+    for (0..n) |i| out[i] = readElemF32(raw, dt, i);
+    return out;
+}
+
+fn decodeTeacherMatrixOwned(
+    allocator: Allocator,
+    src: *const dsv_source.Source,
+    name: []const u8,
+    expected_rows: usize,
+    logical_cols: usize,
+    pad_cols: usize,
+) ![]f32 {
+    const binding = src.bindingForWeight(name) orelse return error.MissingTensor;
+    var mat = try src.decodeBinding(binding, allocator);
+    if (mat.rows != expected_rows or mat.cols != logical_cols or logical_cols > pad_cols) {
+        mat.deinit();
+        return error.UnexpectedTensorShape;
+    }
+    if (mat.cols == pad_cols) {
+        return mat.data;
+    }
+    defer mat.deinit();
+    const out = try allocator.alloc(f32, expected_rows * pad_cols);
+    @memset(out, 0.0);
+    for (0..expected_rows) |r| {
+        @memcpy(out[r * pad_cols ..][0..logical_cols], mat.data[r * logical_cols ..][0..logical_cols]);
+    }
+    return out;
+}
+
+fn decodeTeacherMatrixLinear(
+    allocator: Allocator,
+    src: *const dsv_source.Source,
+    name: []const u8,
+    expected_rows: usize,
+    logical_cols: usize,
+    pad_cols: usize,
+) !ds_layer.DenseLinear {
+    const w = try decodeTeacherMatrixOwned(allocator, src, name, expected_rows, logical_cols, pad_cols);
+    return ds_layer.DenseLinear.initRawOwned(allocator, expected_rows, pad_cols, w);
+}
+
+fn decodeTeacherExpertInto(
+    scratch: Allocator,
+    src: *const dsv_source.Source,
+    binding_name: []const u8,
+    expert_id: usize,
+    dst: []f32,
+    expected_rows: usize,
+    logical_cols: usize,
+    pad_cols: usize,
+) !void {
+    const binding = src.bindingForWeight(binding_name) orelse return error.MissingTensor;
+    var mat = if (binding.stacked)
+        try src.decodeExpertMatrix(binding, expert_id, scratch)
+    else
+        try src.decodeBinding(binding, scratch);
+    defer mat.deinit();
+    if (mat.rows != expected_rows or mat.cols != logical_cols or logical_cols > pad_cols) {
+        return error.UnexpectedTensorShape;
+    }
+    if (dst.len != expected_rows * pad_cols) return error.InvalidShape;
+    if (pad_cols == logical_cols) {
+        @memcpy(dst, mat.data);
+    } else {
+        @memset(dst, 0.0);
+        for (0..expected_rows) |r| {
+            @memcpy(dst[r * pad_cols ..][0..logical_cols], mat.data[r * logical_cols ..][0..logical_cols]);
+        }
+    }
+}
+
+fn teacherHasCompressorSlot(sl: *const TeacherLayerSlots) bool {
+    return sl.compressor_wkv != null or sl.compressor_wgate != null or sl.compressor_norm != null;
+}
+
+fn teacherHasIndexerSlot(sl: *const TeacherLayerSlots) bool {
+    return sl.indexer_wq_b != null or sl.indexer_wk != null or
+        sl.indexer_weights_proj != null or sl.indexer_k_norm != null;
+}
+
+const ResolvedTeacherSparse = struct {
+    slots: TeacherLayerSlots,
+    has_sparse: bool,
+    has_compressor: bool,
+    has_indexer: bool,
+    has_local_compressor: bool,
+};
+
+fn resolveTeacherSparseSlots(
+    all_slots: []const TeacherLayerSlots,
+    layer_index: usize,
+    cfg: *const ds_cfg.Config,
+    compress_ratio: u32,
+) ResolvedTeacherSparse {
+    const sl = &all_slots[layer_index];
+    var out = sl.*;
+    const has_local_compressor = teacherHasCompressorSlot(sl);
+    const has_local_indexer = teacherHasIndexerSlot(sl);
+    var compressor_source: ?usize = if (has_local_compressor) layer_index else null;
+    var indexer_source: ?usize = if (has_local_indexer) layer_index else null;
+
+    if (compress_ratio > 0) {
+        if (compressor_source == null) {
+            var s = layer_index;
+            while (s > 0) {
+                s -= 1;
+                if (teacherHasCompressorSlot(&all_slots[s])) {
+                    compressor_source = s;
+                    break;
+                }
+            }
+        }
+        if (indexer_source == null and cfg.index_topk > 0) {
+            var s = layer_index;
+            while (s > 0) {
+                s -= 1;
+                if (teacherHasIndexerSlot(&all_slots[s])) {
+                    indexer_source = s;
+                    break;
+                }
+            }
+        }
+    }
+    if (compressor_source) |src_idx| {
+        const src_sl = &all_slots[src_idx];
+        out.compressor_wkv = src_sl.compressor_wkv;
+        out.compressor_wgate = src_sl.compressor_wgate;
+        out.compressor_norm = src_sl.compressor_norm;
+    }
+    if (indexer_source) |src_idx| {
+        const src_sl = &all_slots[src_idx];
+        out.indexer_wq_b = src_sl.indexer_wq_b;
+        out.indexer_wk = src_sl.indexer_wk;
+        out.indexer_weights_proj = src_sl.indexer_weights_proj;
+        out.indexer_k_norm = src_sl.indexer_k_norm;
+    }
+    const has_compressor = teacherHasCompressorSlot(&out);
+    const has_indexer = teacherHasIndexerSlot(&out);
+    return .{
+        .slots = out,
+        .has_sparse = has_compressor or has_indexer or out.attn_sink != null,
+        .has_compressor = has_compressor,
+        .has_indexer = has_indexer,
+        .has_local_compressor = has_local_compressor,
+    };
+}
+
+/// Unquantized raw source checkpoint (`--teacher`) used to compute clean FP32
+/// layer targets instead of snapshotting quantized PTQ student weights.
+pub const TeacherSource = struct {
+    allocator: Allocator,
+    cfg: ds_cfg.Config,
+    owns_cfg: bool,
+    src: dsv_source.Source,
+    slots_arena: std.heap.ArenaAllocator,
+    slots: []TeacherLayerSlots,
+
+    pub fn init(
+        allocator: Allocator,
+        io: std.Io,
+        teacher_dir: []const u8,
+        student_cfg: *const ds_cfg.Config,
+    ) !TeacherSource {
+        if (teacher_dir.len == 0) return error.InvalidTeacherDirectory;
+
+        var parsed_cfg_opt: ?ds_cfg.Config = null;
+        errdefer if (parsed_cfg_opt) |*c| c.deinit();
+        const cfg_path = try std.fs.path.join(allocator, &.{ teacher_dir, "config.json" });
+        defer allocator.free(cfg_path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(4 << 20))) |cfg_bytes| {
+            defer allocator.free(cfg_bytes);
+            parsed_cfg_opt = try ds_cfg.parse(allocator, cfg_bytes);
+            const tc = &parsed_cfg_opt.?;
+            if (tc.hidden_size != student_cfg.hidden_size or
+                tc.num_hidden_layers != student_cfg.num_hidden_layers or
+                tc.n_routed_experts != student_cfg.n_routed_experts or
+                tc.moe_intermediate_size != student_cfg.moe_intermediate_size or
+                tc.num_attention_heads != student_cfg.num_attention_heads or
+                tc.q_lora_rank != student_cfg.q_lora_rank or
+                tc.kv_lora_rank != student_cfg.kv_lora_rank or
+                tc.o_lora_rank != student_cfg.o_lora_rank or
+                tc.o_groups != student_cfg.o_groups or
+                tc.qk_nope_head_dim != student_cfg.qk_nope_head_dim or
+                tc.qk_rope_head_dim != student_cfg.qk_rope_head_dim or
+                tc.v_head_dim != student_cfg.v_head_dim)
+            {
+                return error.TeacherConfigMismatch;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        const active_cfg: *const ds_cfg.Config = if (parsed_cfg_opt) |*tc| tc else student_cfg;
+
+        var src = try dsv_source.Source.open(allocator, io, teacher_dir);
+        errdefer src.deinit();
+
+        var slots_arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer slots_arena.deinit();
+        const ia = slots_arena.allocator();
+        const slots = try ia.alloc(TeacherLayerSlots, active_cfg.num_hidden_layers);
+        for (slots) |*s| s.* = .{};
+
+        for (src.entries) |*entry| {
+            if (entry.cls.part != .weight and entry.cls.part != .bias and entry.cls.part != .other) {
+                continue;
+            }
+            if (std.mem.endsWith(u8, entry.name, ".bias_vl")) continue;
+            if (try qadFieldName(entry.name) != null) return error.TeacherMustBeUnquantized;
+
+            const info = tensor_map.classify(entry.name);
+            const li = info.layer orelse continue;
+            if (li >= active_cfg.num_hidden_layers) continue;
+            const sl = &slots[li];
+
+            switch (info.role) {
+                .q_a => try setTeacherSlot(&sl.q_a, entry.name),
+                .q_b => try setTeacherSlot(&sl.q_b, entry.name),
+                .kv_a => try setTeacherSlot(&sl.kv_a, entry.name),
+                .kv_b => try setTeacherSlot(&sl.kv_b, entry.name),
+                .o_a => try setTeacherSlot(&sl.o_a, entry.name),
+                .o_b => try setTeacherSlot(&sl.o_b, entry.name),
+                .shared_expert_gate => try setTeacherSlot(&sl.shared_gate, entry.name),
+                .shared_expert_up => try setTeacherSlot(&sl.shared_up, entry.name),
+                .shared_expert_down => try setTeacherSlot(&sl.shared_down, entry.name),
+                .routed_expert_gate, .routed_expert_up, .routed_expert_down, .routed_expert_gate_up => {
+                    if (info.fused_experts) {
+                        switch (info.role) {
+                            .routed_expert_gate_up => try setTeacherSlot(&sl.fused_gate_up, entry.name),
+                            .routed_expert_down => {
+                                if (sl.experts.len == 0) {
+                                    sl.experts = try ia.alloc(TeacherExpertSlots, active_cfg.n_routed_experts);
+                                    for (sl.experts) |*es| es.* = .{};
+                                }
+                                try setTeacherSlot(&sl.experts[0].down, entry.name);
+                            },
+                            else => return error.UnsupportedFusedExperts,
+                        }
+                    } else {
+                        const e = info.expert orelse return error.InvalidExpertTensor;
+                        if (e >= active_cfg.n_routed_experts) return error.ExpertIndexOutOfRange;
+                        if (sl.experts.len == 0) {
+                            sl.experts = try ia.alloc(TeacherExpertSlots, active_cfg.n_routed_experts);
+                            for (sl.experts) |*es| es.* = .{};
+                        }
+                        switch (info.role) {
+                            .routed_expert_gate => try setTeacherSlot(&sl.experts[e].gate, entry.name),
+                            .routed_expert_up => try setTeacherSlot(&sl.experts[e].up, entry.name),
+                            .routed_expert_down => try setTeacherSlot(&sl.experts[e].down, entry.name),
+                            .routed_expert_gate_up => try setTeacherSlot(&sl.experts[e].gate_up, entry.name),
+                            else => unreachable,
+                        }
+                    }
+                },
+                .compressor => switch (info.sparse) {
+                    .compressor_wkv => try setTeacherSlot(&sl.compressor_wkv, entry.name),
+                    .compressor_wgate => try setTeacherSlot(&sl.compressor_wgate, entry.name),
+                    .compressor_norm => try setTeacherSlot(&sl.compressor_norm, entry.name),
+                    else => return error.UnsupportedCompressorTensor,
+                },
+                .indexer => switch (info.sparse) {
+                    .indexer_wq_b => try setTeacherSlot(&sl.indexer_wq_b, entry.name),
+                    .indexer_wk => try setTeacherSlot(&sl.indexer_wk, entry.name),
+                    .indexer_weights_proj => try setTeacherSlot(&sl.indexer_weights_proj, entry.name),
+                    .indexer_k_norm => try setTeacherSlot(&sl.indexer_k_norm, entry.name),
+                    else => return error.UnsupportedIndexerTensor,
+                },
+                .attn_sink => try setTeacherSlot(&sl.attn_sink, entry.name),
+                .input_norm => try setTeacherSlot(&sl.input_norm, entry.name),
+                .post_attention_norm => try setTeacherSlot(&sl.post_norm, entry.name),
+                .q_a_norm => try setTeacherSlot(&sl.q_norm, entry.name),
+                .kv_a_norm => try setTeacherSlot(&sl.kv_norm, entry.name),
+                .router_gate => try setTeacherSlot(&sl.router_gate, entry.name),
+                .router_bias => try setTeacherSlot(&sl.router_bias, entry.name),
+                .hc_attn_fn, .hc_attn_base, .hc_attn_scale, .hc_ffn_fn, .hc_ffn_base, .hc_ffn_scale, .unknown, .engram, .vision => {},
+                else => {},
+            }
+        }
+
+        for (0..active_cfg.num_hidden_layers) |li| {
+            const sl = &slots[li];
+            if (sl.q_a == null or sl.q_b == null or sl.kv_a == null or
+                sl.o_a == null or sl.o_b == null or
+                sl.shared_gate == null or sl.shared_up == null or sl.shared_down == null or
+                sl.input_norm == null or sl.post_norm == null or sl.q_norm == null or sl.kv_norm == null or
+                sl.router_gate == null or sl.router_bias == null)
+            {
+                return error.MissingTensor;
+            }
+            if (sl.fused_gate_up == null) {
+                if (sl.experts.len != active_cfg.n_routed_experts) return error.MissingTensor;
+                for (sl.experts) |es| {
+                    if (es.down == null) return error.MissingTensor;
+                    if (es.gate_up == null and (es.gate == null or es.up == null)) return error.MissingTensor;
+                }
+            } else {
+                if (sl.experts.len == 0 or sl.experts[0].down == null) return error.MissingTensor;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .cfg = if (parsed_cfg_opt) |tc| tc else student_cfg.*,
+            .owns_cfg = parsed_cfg_opt != null,
+            .src = src,
+            .slots_arena = slots_arena,
+            .slots = slots,
+        };
+    }
+
+    pub fn deinit(self: *TeacherSource) void {
+        self.slots_arena.deinit();
+        self.src.deinit();
+        if (self.owns_cfg) self.cfg.deinit();
+        self.* = undefined;
+    }
+
+    pub fn loadLayer(
+        self: *const TeacherSource,
+        layer_alloc: Allocator,
+        quant_meta: QuantMeta,
+        layer_index: usize,
+    ) !ds_layer.TeacherLayer {
+        if (layer_index >= self.slots.len) return error.LayerIndexOutOfRange;
+        const sl = &self.slots[layer_index];
+
+        var layer_cfg = try buildLayerConfigAt(&self.cfg, quant_meta, layer_index);
+        const resolved_sparse = resolveTeacherSparseSlots(self.slots, layer_index, &self.cfg, layer_cfg.compress_ratio);
+        const rslots = resolved_sparse.slots;
+        if (resolved_sparse.has_sparse) {
+            layer_cfg.sparse_mla = true;
+            layer_cfg.indexer_topk = if (resolved_sparse.has_indexer) self.cfg.index_topk else 0;
+            try layer_cfg.validate();
+        } else if (sl.kv_b == null) {
+            return error.MissingTensor;
+        }
+        const shape = buildLayerShape(layer_cfg);
+
+        const input_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, sl.input_norm.?, &.{shape.hidden});
+        errdefer layer_alloc.free(input_norm);
+        const post_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, sl.post_norm.?, &.{shape.hidden});
+        errdefer layer_alloc.free(post_norm);
+        const q_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, sl.q_norm.?, &.{shape.q_lora});
+        errdefer layer_alloc.free(q_norm);
+        const kv_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, sl.kv_norm.?, &.{shape.kv_lora});
+        errdefer layer_alloc.free(kv_norm);
+        const router_weight = try decodeTeacherMatrixOwned(layer_alloc, &self.src, sl.router_gate.?, shape.num_experts, shape.hidden, shape.hidden);
+        errdefer layer_alloc.free(router_weight);
+        const router_bias = try readTeacherDenseF32Exact(layer_alloc, &self.src, sl.router_bias.?, &.{shape.num_experts});
+        errdefer layer_alloc.free(router_bias);
+
+        var q_a = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.q_a.?, shape.q_lora, shape.hidden, shape.pad_hidden);
+        errdefer q_a.deinit();
+        var q_b = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.q_b.?, shape.q_proj_rows, shape.q_lora, shape.pad_q_lora);
+        errdefer q_b.deinit();
+        var kv_a = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.kv_a.?, shape.kv_a_rows, shape.hidden, shape.pad_hidden);
+        errdefer kv_a.deinit();
+        var kv_b = if (sl.kv_b) |kv_b_name|
+            try decodeTeacherMatrixLinear(layer_alloc, &self.src, kv_b_name, shape.kv_b_rows, shape.kv_lora, shape.pad_kv_lora)
+        else
+            ds_layer.DenseLinear.initRawOwned(layer_alloc, 0, 0, try layer_alloc.alloc(f32, 0));
+        errdefer kv_b.deinit();
+
+        const o_a = try layer_alloc.alloc(ds_layer.DenseLinear, shape.o_groups);
+        var oa_built: usize = 0;
+        errdefer {
+            for (0..oa_built) |g| o_a[g].deinit();
+            layer_alloc.free(o_a);
+        }
+        {
+            const oa_full = try decodeTeacherMatrixOwned(
+                layer_alloc,
+                &self.src,
+                sl.o_a.?,
+                shape.o_lora,
+                shape.group_in,
+                shape.pad_group_in,
+            );
+            defer layer_alloc.free(oa_full);
+            const chunk_elems = shape.group_rank * shape.pad_group_in;
+            for (0..shape.o_groups) |g| {
+                const chunk = try layer_alloc.dupe(f32, oa_full[g * chunk_elems ..][0..chunk_elems]);
+                o_a[g] = ds_layer.DenseLinear.initRawOwned(layer_alloc, shape.group_rank, shape.pad_group_in, chunk);
+                oa_built = g + 1;
+            }
+        }
+
+        var o_b = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.o_b.?, shape.hidden, shape.o_lora, shape.pad_o_lora);
+        errdefer o_b.deinit();
+        var shared_gate = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.shared_gate.?, shape.shared_inter, shape.hidden, shape.pad_hidden);
+        errdefer shared_gate.deinit();
+        var shared_up = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.shared_up.?, shape.shared_inter, shape.hidden, shape.pad_hidden);
+        errdefer shared_up.deinit();
+        var shared_down = try decodeTeacherMatrixLinear(layer_alloc, &self.src, sl.shared_down.?, shape.hidden, shape.shared_inter, shape.pad_shared_inter);
+        errdefer shared_down.deinit();
+
+        const E = shape.num_experts;
+        const I = shape.expert_inter;
+        const EH = shape.expert_h;
+        const logical_inter = layer_cfg.moe_intermediate_size;
+        const expert_w_gu = try layer_alloc.alloc(f32, E * 2 * I * EH);
+        errdefer layer_alloc.free(expert_w_gu);
+        @memset(expert_w_gu, 0.0);
+        const expert_w_dn = try layer_alloc.alloc(f32, E * EH * I);
+        errdefer layer_alloc.free(expert_w_dn);
+        @memset(expert_w_dn, 0.0);
+
+        for (0..E) |e| {
+            const gu_base = e * 2 * I * EH;
+            const dn_base = e * EH * I;
+            if (sl.fused_gate_up) |fgu_name| {
+                const binding = self.src.bindingForWeight(fgu_name) orelse return error.MissingTensor;
+                var mat = try self.src.decodeExpertMatrix(binding, e, self.allocator);
+                defer mat.deinit();
+                if (mat.rows != 2 * logical_inter or mat.cols != shape.hidden) return error.UnexpectedTensorShape;
+                for (0..logical_inter) |r| {
+                    @memcpy(expert_w_gu[gu_base + r * EH ..][0..shape.hidden], mat.data[r * shape.hidden ..][0..shape.hidden]);
+                    @memcpy(expert_w_gu[gu_base + (I + r) * EH ..][0..shape.hidden], mat.data[(logical_inter + r) * shape.hidden ..][0..shape.hidden]);
+                }
+                try decodeTeacherExpertInto(
+                    self.allocator,
+                    &self.src,
+                    sl.experts[0].down.?,
+                    e,
+                    expert_w_dn[dn_base..][0 .. shape.hidden * I],
+                    shape.hidden,
+                    logical_inter,
+                    I,
+                );
+            } else {
+                const es = &sl.experts[e];
+                if (es.gate_up) |gu_name| {
+                    const binding = self.src.bindingForWeight(gu_name) orelse return error.MissingTensor;
+                    var mat = try self.src.decodeBinding(binding, self.allocator);
+                    defer mat.deinit();
+                    if (mat.rows != 2 * logical_inter or mat.cols != shape.hidden) return error.UnexpectedTensorShape;
+                    for (0..logical_inter) |r| {
+                        @memcpy(expert_w_gu[gu_base + r * EH ..][0..shape.hidden], mat.data[r * shape.hidden ..][0..shape.hidden]);
+                        @memcpy(expert_w_gu[gu_base + (I + r) * EH ..][0..shape.hidden], mat.data[(logical_inter + r) * shape.hidden ..][0..shape.hidden]);
+                    }
+                } else {
+                    try decodeTeacherExpertInto(
+                        self.allocator,
+                        &self.src,
+                        es.gate.?,
+                        e,
+                        expert_w_gu[gu_base..][0 .. logical_inter * EH],
+                        logical_inter,
+                        shape.hidden,
+                        EH,
+                    );
+                    try decodeTeacherExpertInto(
+                        self.allocator,
+                        &self.src,
+                        es.up.?,
+                        e,
+                        expert_w_gu[gu_base + I * EH ..][0 .. logical_inter * EH],
+                        logical_inter,
+                        shape.hidden,
+                        EH,
+                    );
+                }
+                try decodeTeacherExpertInto(
+                    self.allocator,
+                    &self.src,
+                    es.down.?,
+                    e,
+                    expert_w_dn[dn_base..][0 .. shape.hidden * I],
+                    shape.hidden,
+                    logical_inter,
+                    I,
+                );
+            }
+        }
+
+        var production: ?ds_layer.ProductionParams = null;
+        errdefer if (production) |*p| p.deinit(layer_alloc);
+        if (layer_cfg.sparse_mla) {
+            const D = layer_cfg.qkDim();
+            var sp = ds_layer.SparseParams{};
+            errdefer sp.deinit(layer_alloc);
+            const sink_name = rslots.attn_sink orelse return error.MissingSparseProductionTensor;
+            sp.sink = try readTeacherDenseF32Exact(layer_alloc, &self.src, sink_name, &.{layer_cfg.num_heads});
+            if (layer_cfg.compress_ratio > 0) {
+                var cp = ds_layer.CompressorParams{};
+                errdefer cp.deinit(layer_alloc);
+                cp.wkv = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.compressor_wkv orelse return error.MissingSparseProductionTensor, D, shape.hidden, shape.hidden);
+                if (layer_cfg.compress_ratio > 1 or rslots.compressor_wgate != null) {
+                    cp.wgate = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.compressor_wgate orelse return error.MissingSparseProductionTensor, D, shape.hidden, shape.hidden);
+                }
+                cp.norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, rslots.compressor_norm orelse return error.MissingSparseProductionTensor, &.{D});
+                sp.compressor = cp;
+            }
+            if (layer_cfg.indexer_topk > 0) {
+                const ih = layer_cfg.indexer_num_heads;
+                const id = layer_cfg.indexer_head_dim;
+                var ix = ds_layer.IndexerParams{};
+                errdefer ix.deinit(layer_alloc);
+                ix.wq = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wq_b orelse return error.MissingSparseProductionTensor, ih * id, layer_cfg.q_lora_rank, layer_cfg.q_lora_rank);
+                ix.wk = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wk orelse return error.MissingSparseProductionTensor, id, D, D);
+                ix.weights_proj = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_weights_proj orelse return error.MissingSparseProductionTensor, ih, shape.hidden, shape.hidden);
+                ix.k_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, rslots.indexer_k_norm orelse return error.MissingSparseProductionTensor, &.{id});
+                sp.indexer = ix;
+            }
+            production = .{ .sparse = sp };
+        }
+
+        return ds_layer.TeacherLayer{
+            .allocator = layer_alloc,
+            .cfg = layer_cfg,
+            .shape = shape,
+            .input_norm = input_norm,
+            .post_norm = post_norm,
+            .q_norm = q_norm,
+            .kv_norm = kv_norm,
+            .router_weight = router_weight,
+            .router_bias = router_bias,
+            .q_a = q_a,
+            .q_b = q_b,
+            .kv_a = kv_a,
+            .kv_b = kv_b,
+            .o_a = o_a,
+            .o_b = o_b,
+            .shared_gate = shared_gate,
+            .shared_up = shared_up,
+            .shared_down = shared_down,
+            .expert_w_gu = expert_w_gu,
+            .expert_w_dn = expert_w_dn,
+            .expert_eff_gu = &.{},
+            .expert_eff_dn = &.{},
+            .expert_num_experts = E,
+            .expert_inter = I,
+            .expert_h = EH,
+            .gu_rot_in = 1,
+            .gu_col_seed = 0,
+            .gu_col_off = 0,
+            .dn_rot_in = 1,
+            .dn_col_seed = 0,
+            .dn_col_off = 0,
+            .dn_outer_svh = false,
+            .dn_rot_out = 1,
+            .dn_row_seed = 0,
+            .dn_row_off = 0,
+            .is_raw = true,
+            .production = production,
+        };
+    }
+
+    /// Load unquantized `TeacherLayer` for `layer_index`, run batched parallel
+    /// forward passes over all windows in `in_store`, write clean outputs to
+    /// `target_store`, and release the teacher weights before QAD training begins.
+    pub fn computeLayerTargets(
+        self: *const TeacherSource,
+        allocator: Allocator,
+        student_shell: *const ModelShell,
+        layer_index: usize,
+        in_store: *CalibStore,
+        target_store: *CalibStore,
+        seq_len: usize,
+    ) !void {
+        const H = self.cfg.hidden_size;
+        if (in_store.seq_len != seq_len or target_store.seq_len != seq_len or
+            in_store.hidden != H or target_store.hidden != H or
+            in_store.num_sequences != target_store.num_sequences)
+        {
+            return error.InvalidShape;
+        }
+        var teacher = try self.loadLayer(std.heap.page_allocator, student_shell.quant, layer_index);
+        defer teacher.deinit();
+
+        const batch_cap: usize = 4;
+        const win_elems = std.math.mul(usize, seq_len, H) catch return error.InvalidShape;
+        const xs = try allocator.alloc(f32, @min(batch_cap, in_store.num_sequences) * win_elems);
+        defer allocator.free(xs);
+        const outs = try allocator.alloc(f32, @min(batch_cap, in_store.num_sequences) * win_elems);
+        defer allocator.free(outs);
+
+        var wi: usize = 0;
+        while (wi < in_store.num_sequences) {
+            const b = @min(batch_cap, in_store.num_sequences - wi);
+            for (0..b) |j| {
+                try in_store.readSeqInto(wi + j, xs[j * win_elems ..][0..win_elems]);
+            }
+            try teacher.forwardWindowBatch(allocator, xs[0 .. b * win_elems], b, seq_len, outs[0 .. b * win_elems]);
+            for (0..b) |j| {
+                try target_store.writeSeq(wi + j, outs[j * win_elems ..][0..win_elems]);
+            }
+            wi += b;
+        }
     }
 };
 
@@ -5647,7 +6470,7 @@ fn testConfigJson(arena: Allocator, dims: TestFixtureDims, num_layers: usize) ![
         dims.index_topk,
         dims.index_n_heads,
         dims.index_head_dim,
-        num_layers,
+        @min(num_layers, 2),
     });
 }
 
@@ -6672,4 +7495,230 @@ test "dsv41 qad model sharded checkpoint reads tensors across shards" {
     try testing.expectEqual(@as(usize, 1), sf.metadata.len);
     try testing.expectEqualStrings("format", sf.metadata[0].key);
     try testing.expectEqualStrings("hi2", sf.metadata[0].value);
+}
+
+test "dsv41 qad model O(L) prefix streams match O(L^2) captureLayerInputs bit-identically" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+    const src_dir = try std.fs.path.join(allocator, &.{ root, "src_prefix" });
+    defer allocator.free(src_dir);
+    try testBuildCheckpoint(allocator, io, src_dir, 3, .{});
+
+    var shell = try ModelShell.init(allocator, io, src_dir, .{});
+    defer shell.deinit();
+    var overlay = QadOverlay.init(allocator);
+    defer overlay.deinit();
+
+    const seq_len: usize = 4;
+    const n_windows: usize = 2;
+    const tokens = [_]u32{ 0, 1, 7, 13, 2, 5, 11, 19 };
+    const hidden = shell.hiddenSize();
+    const hc = shell.cfg.hc_mult;
+    const hc_hidden = hc * hidden;
+
+    const res_path = try std.fs.path.join(allocator, &.{ root, "res.f32" });
+    defer allocator.free(res_path);
+    const pp_path = try std.fs.path.join(allocator, &.{ root, "pp.f32" });
+    defer allocator.free(pp_path);
+    const ref_path = try std.fs.path.join(allocator, &.{ root, "ref.bf16" });
+    defer allocator.free(ref_path);
+    const stream_path = try std.fs.path.join(allocator, &.{ root, "stream.bf16" });
+    defer allocator.free(stream_path);
+
+    var res_store = try CalibStore.initFile(allocator, io, res_path, n_windows, seq_len, hc_hidden, .f32);
+    defer res_store.deinit();
+    var pp_store = try CalibStore.initFile(allocator, io, pp_path, n_windows, seq_len, hc, .f32);
+    defer pp_store.deinit();
+    try shell.initPrefixStreams(allocator, &tokens, seq_len, &res_store, &pp_store);
+
+    const ref_buf = try allocator.alloc(f32, seq_len * hidden);
+    defer allocator.free(ref_buf);
+    const stream_buf = try allocator.alloc(f32, seq_len * hidden);
+    defer allocator.free(stream_buf);
+
+    for (0..3) |li| {
+        var ref_store = try CalibStore.initFile(allocator, io, ref_path, n_windows, seq_len, hidden, .bf16);
+        defer ref_store.deinit();
+        try shell.captureLayerInputs(allocator, &tokens, seq_len, li, &ref_store, &overlay);
+
+        if (li > 0) {
+            var stream_store = try CalibStore.initFile(allocator, io, stream_path, n_windows, seq_len, hidden, .bf16);
+            defer stream_store.deinit();
+            try shell.collapsePrefixToStore(allocator, &res_store, &pp_store, seq_len, &stream_store);
+
+            for (0..n_windows) |wi| {
+                try ref_store.readSeqInto(wi, ref_buf);
+                try stream_store.readSeqInto(wi, stream_buf);
+                try testing.expectEqualSlices(f32, ref_buf, stream_buf);
+            }
+        }
+
+        if (li + 1 < 3) {
+            var loader = try LayerLoader.load(&shell, li, &overlay);
+            defer loader.deinit();
+            try shell.advancePrefixStreams(allocator, &loader.layer, &loader.mhc, &res_store, &pp_store, seq_len, li > 0);
+        }
+    }
+}
+
+fn testBuildUnquantizedCheckpoint(
+    allocator: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    num_layers: usize,
+    dims: TestFixtureDims,
+    amp: f32,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const cfg_json = try testConfigJson(a, dims, num_layers);
+    const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    try writeBytes(io, cfg_path, cfg_json);
+
+    var list = std.ArrayList(TestTensor).empty;
+    const embed_shape = [_]usize{ 64, dims.hidden };
+    const embed_bytes = try a.alloc(u8, embed_shape[0] * embed_shape[1] * 2);
+    for (0..embed_shape[0] * embed_shape[1]) |i| {
+        const v = (@as(f32, @floatFromInt(testMix32(@intCast(i + 3)) % 2000)) / 1000.0 - 1.0) * 0.05;
+        const bits: u32 = @bitCast(v);
+        const bf: u16 = @intCast(bits >> 16);
+        std.mem.writeInt(u16, embed_bytes[i * 2 ..][0..2], bf, .little);
+    }
+    try list.append(a, .{
+        .name = "embed.weight",
+        .dtype = "BF16",
+        .shape = try a.dupe(usize, &embed_shape),
+        .data = embed_bytes,
+    });
+
+    const hc_mult: usize = 4;
+    const mix_hc = (2 + hc_mult) * hc_mult;
+    const hc_dim = hc_mult * dims.hidden;
+    const group_heads = dims.num_heads / dims.o_groups;
+    const group_in = group_heads * dims.v_dim;
+    const qk_dim = dims.qk_nope + dims.qk_rope;
+
+    for (0..num_layers) |li| {
+        const prefix = try std.fmt.allocPrint(a, "layers.{d}", .{li});
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_fn", .{prefix}), &.{ mix_hc, hc_dim }, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_scale", .{prefix}), &.{3}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_base", .{prefix}), &.{mix_hc}, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_fn", .{prefix}), &.{ mix_hc, hc_dim }, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_scale", .{prefix}), &.{3}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_base", .{prefix}), &.{mix_hc}, 0.0);
+
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.q_norm.weight", .{prefix}), &.{dims.q_lora}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.kv_norm.weight", .{prefix}), &.{dims.kv_lora}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.gate.weight", .{prefix}), &.{ dims.num_experts, dims.hidden }, 0.01);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.gate.bias", .{prefix}), &.{dims.num_experts}, 0.0);
+
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wq_a.weight", .{prefix}), &.{ dims.q_lora, dims.hidden }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wq_b.weight", .{prefix}), &.{ dims.num_heads * qk_dim, dims.q_lora }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wkv.weight", .{prefix}), &.{ dims.kv_lora + dims.qk_rope, dims.hidden }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wkv_b.weight", .{prefix}), &.{ dims.num_heads * (dims.qk_nope + dims.v_dim), dims.kv_lora }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wo_a.weight", .{prefix}), &.{ dims.o_lora, group_in }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.wo_b.weight", .{prefix}), &.{ dims.hidden, dims.o_lora }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.shared_experts.w1.weight", .{prefix}), &.{ dims.shared_inter, dims.hidden }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.shared_experts.w3.weight", .{prefix}), &.{ dims.shared_inter, dims.hidden }, amp);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.shared_experts.w2.weight", .{prefix}), &.{ dims.hidden, dims.shared_inter }, amp);
+        for (0..dims.num_experts) |e| {
+            try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.experts.{d}.w1.weight", .{ prefix, e }), &.{ dims.moe_inter, dims.hidden }, amp);
+            try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.experts.{d}.w3.weight", .{ prefix, e }), &.{ dims.moe_inter, dims.hidden }, amp);
+            try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.experts.{d}.w2.weight", .{ prefix, e }), &.{ dims.hidden, dims.moe_inter }, amp);
+        }
+    }
+
+    const out_fields = try a.alloc(safetensors_write.Field, list.items.len);
+    for (list.items, 0..) |t, i| {
+        out_fields[i] = .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .data = t.data };
+    }
+    const st_path = try std.fs.path.join(a, &.{ dir, "model.safetensors" });
+    try safetensors_write.writeWithMetadata(allocator, io, st_path, out_fields, &.{.{ .key = "source", .value = "teacher_raw_test" }});
+}
+
+test "dsv41 qad model TeacherSource computes clean target_store and improves QAD" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    const ptq_dir = try std.fs.path.join(allocator, &.{ root, "ptq" });
+    defer allocator.free(ptq_dir);
+    const teacher_dir = try std.fs.path.join(allocator, &.{ root, "teacher" });
+    defer allocator.free(teacher_dir);
+
+    const dims = TestFixtureDims{};
+    try testBuildCheckpoint(allocator, io, ptq_dir, 2, .{ .dims = dims });
+    try testBuildUnquantizedCheckpoint(allocator, io, teacher_dir, 2, dims, 0.08);
+
+    var shell = try ModelShell.init(allocator, io, ptq_dir, .{});
+    defer shell.deinit();
+    var tsrc = try TeacherSource.init(allocator, io, teacher_dir, &shell.cfg);
+    defer tsrc.deinit();
+
+    const seq_len: usize = 4;
+    const n_windows: usize = 5;
+    const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+
+    const in_path = try std.fs.path.join(allocator, &.{ root, "in.bf16" });
+    defer allocator.free(in_path);
+    const tgt_path = try std.fs.path.join(allocator, &.{ root, "tgt.f32" });
+    defer allocator.free(tgt_path);
+
+    var in_store = try CalibStore.initFile(allocator, io, in_path, n_windows, seq_len, shell.hiddenSize(), .bf16);
+    defer in_store.deinit();
+    var tgt_store = try CalibStore.initFile(allocator, io, tgt_path, n_windows, seq_len, shell.hiddenSize(), .f32);
+    defer tgt_store.deinit();
+
+    var overlay = QadOverlay.init(allocator);
+    defer overlay.deinit();
+    try shell.captureLayerInputs(allocator, &tokens, seq_len, 0, &in_store, &overlay);
+    try tsrc.computeLayerTargets(allocator, &shell, 0, &in_store, &tgt_store, seq_len);
+
+    // Check target_store matches direct raw TeacherLayer.forward.
+    var raw_layer = try tsrc.loadLayer(allocator, shell.quant, 0);
+    defer raw_layer.deinit();
+    const x0 = try allocator.alloc(f32, seq_len * shell.hiddenSize());
+    defer allocator.free(x0);
+    const t0 = try allocator.alloc(f32, seq_len * shell.hiddenSize());
+    defer allocator.free(t0);
+    try in_store.readSeqInto(0, x0);
+    try tgt_store.readSeqInto(0, t0);
+    const direct0 = try raw_layer.forward(allocator, x0, seq_len);
+    defer allocator.free(direct0);
+    for (direct0, t0) |a_val, b_val| {
+        try testing.expectApproxEqRel(a_val, b_val, 1e-5);
+    }
+
+    var loader = try LayerLoader.load(&shell, 0, &overlay);
+    defer loader.deinit();
+    var ql = try shell.qadLayerStreaming(allocator, &loader, &in_store, seq_len, .{
+        .layerwise = .{
+            .steps = 8,
+            .val = 1,
+            .lr_scale = 0.05,
+            .lr_lut = 0.05,
+            .target_bpw = 2.75,
+        },
+        .target_store = &tgt_store,
+        .overlay = &overlay,
+    });
+    defer ql.deinit();
+    try testing.expect(ql.teacher == null);
+    const report = try ql.run();
+    try testing.expect(report.post_val_mse < report.base_val_mse);
+    try testing.expect(report.accepted);
 }
