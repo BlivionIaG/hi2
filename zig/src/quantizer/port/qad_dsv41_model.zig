@@ -3811,8 +3811,17 @@ pub const QadLayer = struct {
     params: []layerwise.Param,
     layerwise_cfg: layerwise.Config,
     exported: bool,
+    step_arena: ?std.heap.ArenaAllocator = null,
+
+    fn stepAlloc(self: *QadLayer) Allocator {
+        if (self.step_arena == null) {
+            self.step_arena = std.heap.ArenaAllocator.init(self.allocator);
+        }
+        return self.step_arena.?.allocator();
+    }
 
     pub fn deinit(self: *QadLayer) void {
+        if (self.step_arena) |*sa| sa.deinit();
         for (self.params) |p| self.allocator.free(p.name);
         self.allocator.free(self.params);
         self.grads.deinit();
@@ -3902,6 +3911,10 @@ pub const QadLayer = struct {
             grad_out = local_grad;
         }
         defer if (local_grad.len > 0) self.allocator.free(local_grad);
+        const sa = self.stepAlloc();
+        defer if (self.step_arena) |*ar| {
+            _ = ar.reset(.retain_capacity);
+        };
         var loss_f64: f64 = 0.0;
         for (seq_indices) |seq| {
             if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
@@ -3909,7 +3922,7 @@ pub const QadLayer = struct {
             var tgt_owned: ?[]f32 = null;
             const tgt = try self.loadTargetSeq(x, seq_elems, seq, &tgt_owned);
             defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-            var fwd = try layer.forwardGrad(self.allocator, x, self.tokens);
+            var fwd = try layer.forwardGrad(sa, x, self.tokens);
             defer fwd.deinit();
             const mse = try qad.mseLoss(fwd.out, tgt);
             loss_f64 += @as(f64, mse) * @as(f64, loss_scale);
@@ -3928,8 +3941,12 @@ pub const QadLayer = struct {
         var tgt_owned: ?[]f32 = null;
         const tgt = try self.loadTargetSeq(x, seq_elems, seq_index, &tgt_owned);
         defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-        const out = try layer.forwardNoGrad(self.allocator, x, self.tokens);
-        defer self.allocator.free(out);
+        const sa = self.stepAlloc();
+        defer if (self.step_arena) |*ar| {
+            _ = ar.reset(.retain_capacity);
+        };
+        const out = try layer.forwardNoGrad(sa, x, self.tokens);
+        defer sa.free(out);
         return qad.mseLoss(out, tgt);
     }
 
@@ -6347,13 +6364,17 @@ pub const TeacherSource = struct {
         const outs = try allocator.alloc(f32, @min(batch_cap, in_store.num_sequences) * win_elems);
         defer allocator.free(outs);
 
+        var tgt_arena = std.heap.ArenaAllocator.init(allocator);
+        defer tgt_arena.deinit();
+
         var wi: usize = 0;
         while (wi < in_store.num_sequences) {
             const b = @min(batch_cap, in_store.num_sequences - wi);
             for (0..b) |j| {
                 try in_store.readSeqInto(wi + j, xs[j * win_elems ..][0..win_elems]);
             }
-            try teacher.forwardWindowBatch(allocator, xs[0 .. b * win_elems], b, seq_len, outs[0 .. b * win_elems]);
+            try teacher.forwardWindowBatch(tgt_arena.allocator(), xs[0 .. b * win_elems], b, seq_len, outs[0 .. b * win_elems]);
+            _ = tgt_arena.reset(.retain_capacity);
             for (0..b) |j| {
                 try target_store.writeSeq(wi + j, outs[j * win_elems ..][0..win_elems]);
             }

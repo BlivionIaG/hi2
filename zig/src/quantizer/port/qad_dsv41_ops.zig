@@ -1927,6 +1927,111 @@ inline fn simdDotPairF32(q: []const f32, go: []const f32, kv: []const f32) struc
     return .{ .qk = sq, .gk = sg };
 }
 
+inline fn simdDotPair4F32(
+    q0: []const f32,
+    q1: []const f32,
+    q2: []const f32,
+    q3: []const f32,
+    go0: []const f32,
+    go1: []const f32,
+    go2: []const f32,
+    go3: []const f32,
+    kv: []const f32,
+) struct { qk: [4]f32, gk: [4]f32 } {
+    var aq0: SparseVec = @splat(0.0);
+    var aq1: SparseVec = @splat(0.0);
+    var aq2: SparseVec = @splat(0.0);
+    var aq3: SparseVec = @splat(0.0);
+    var ag0: SparseVec = @splat(0.0);
+    var ag1: SparseVec = @splat(0.0);
+    var ag2: SparseVec = @splat(0.0);
+    var ag3: SparseVec = @splat(0.0);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= kv.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        aq0 = @mulAdd(SparseVec, q0[i..][0..SPARSE_SIMD_LEN].*, vkv, aq0);
+        aq1 = @mulAdd(SparseVec, q1[i..][0..SPARSE_SIMD_LEN].*, vkv, aq1);
+        aq2 = @mulAdd(SparseVec, q2[i..][0..SPARSE_SIMD_LEN].*, vkv, aq2);
+        aq3 = @mulAdd(SparseVec, q3[i..][0..SPARSE_SIMD_LEN].*, vkv, aq3);
+        ag0 = @mulAdd(SparseVec, go0[i..][0..SPARSE_SIMD_LEN].*, vkv, ag0);
+        ag1 = @mulAdd(SparseVec, go1[i..][0..SPARSE_SIMD_LEN].*, vkv, ag1);
+        ag2 = @mulAdd(SparseVec, go2[i..][0..SPARSE_SIMD_LEN].*, vkv, ag2);
+        ag3 = @mulAdd(SparseVec, go3[i..][0..SPARSE_SIMD_LEN].*, vkv, ag3);
+    }
+    var qk = [_]f32{ @reduce(.Add, aq0), @reduce(.Add, aq1), @reduce(.Add, aq2), @reduce(.Add, aq3) };
+    var gk = [_]f32{ @reduce(.Add, ag0), @reduce(.Add, ag1), @reduce(.Add, ag2), @reduce(.Add, ag3) };
+    while (i < kv.len) : (i += 1) {
+        const k = kv[i];
+        qk[0] += q0[i] * k;
+        qk[1] += q1[i] * k;
+        qk[2] += q2[i] * k;
+        qk[3] += q3[i] * k;
+        gk[0] += go0[i] * k;
+        gk[1] += go1[i] * k;
+        gk[2] += go2[i] * k;
+        gk[3] += go3[i] * k;
+    }
+    return .{ .qk = qk, .gk = gk };
+}
+
+inline fn simdAccumBwdRow4(
+    dq0: []f32,
+    dq1: []f32,
+    dq2: []f32,
+    dq3: []f32,
+    kv_grad: []f32,
+    kv: []const f32,
+    go0: []const f32,
+    go1: []const f32,
+    go2: []const f32,
+    go3: []const f32,
+    q0: []const f32,
+    q1: []const f32,
+    q2: []const f32,
+    q3: []const f32,
+    p: [4]f32,
+    ds: [4]f32,
+) void {
+    const vp0: SparseVec = @splat(p[0]);
+    const vp1: SparseVec = @splat(p[1]);
+    const vp2: SparseVec = @splat(p[2]);
+    const vp3: SparseVec = @splat(p[3]);
+    const vds0: SparseVec = @splat(ds[0]);
+    const vds1: SparseVec = @splat(ds[1]);
+    const vds2: SparseVec = @splat(ds[2]);
+    const vds3: SparseVec = @splat(ds[3]);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= kv.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        dq0[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vds0, vkv, dq0[i..][0..SPARSE_SIMD_LEN].*);
+        dq1[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vds1, vkv, dq1[i..][0..SPARSE_SIMD_LEN].*);
+        dq2[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vds2, vkv, dq2[i..][0..SPARSE_SIMD_LEN].*);
+        dq3[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vds3, vkv, dq3[i..][0..SPARSE_SIMD_LEN].*);
+
+        var kg: SparseVec = kv_grad[i..][0..SPARSE_SIMD_LEN].*;
+        kg = @mulAdd(SparseVec, vp0, go0[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vds0, q0[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vp1, go1[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vds1, q1[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vp2, go2[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vds2, q2[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vp3, go3[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kg = @mulAdd(SparseVec, vds3, q3[i..][0..SPARSE_SIMD_LEN].*, kg);
+        kv_grad[i..][0..SPARSE_SIMD_LEN].* = kg;
+    }
+    while (i < kv.len) : (i += 1) {
+        const k = kv[i];
+        dq0[i] += ds[0] * k;
+        dq1[i] += ds[1] * k;
+        dq2[i] += ds[2] * k;
+        dq3[i] += ds[3] * k;
+        kv_grad[i] += (p[0] * go0[i] + ds[0] * q0[i]) +
+            (p[1] * go1[i] + ds[1] * q1[i]) +
+            (p[2] * go2[i] + ds[2] * q2[i]) +
+            (p[3] * go3[i] + ds[3] * q3[i]);
+    }
+}
+
 inline fn simdAccumBwdRow(
     dq: []f32,
     kv_grad: []f32,
@@ -1983,18 +2088,19 @@ const SparseFwdWorker = struct {
         const K = self.opts.topk;
         const scale_val = self.scale_val;
 
-        const swa_w = try self.allocator.alloc(f32, 4 * self.max_swa);
-        defer self.allocator.free(swa_w);
-        const ext_w = try self.allocator.alloc(f32, 4 * K);
-        defer self.allocator.free(ext_w);
-        const valid_ext = try self.allocator.alloc(usize, K);
-        defer self.allocator.free(valid_ext);
-        const acc = try self.allocator.alloc(f32, 4 * D);
-        defer self.allocator.free(acc);
-        const sc_swa = try self.allocator.alloc(f64, 4 * self.max_swa);
-        defer self.allocator.free(sc_swa);
-        const sc_ext = try self.allocator.alloc(f64, 4 * K);
-        defer self.allocator.free(sc_ext);
+        const alloc = std.heap.c_allocator;
+        const swa_w = try alloc.alloc(f32, 4 * self.max_swa);
+        defer alloc.free(swa_w);
+        const ext_w = try alloc.alloc(f32, 4 * K);
+        defer alloc.free(ext_w);
+        const valid_ext = try alloc.alloc(usize, K);
+        defer alloc.free(valid_ext);
+        const acc = try alloc.alloc(f32, 4 * D);
+        defer alloc.free(acc);
+        const sc_swa = try alloc.alloc(f64, 4 * self.max_swa);
+        defer alloc.free(sc_swa);
+        const sc_ext = try alloc.alloc(f64, 4 * K);
+        defer alloc.free(sc_ext);
 
         const chunk_t: usize = 2;
         while (true) {
@@ -2405,18 +2511,19 @@ const SparseBwdWorker = struct {
         const K = opts.topk;
         const scale_val = self.cache.scale_val;
 
-        const p_swa = try self.allocator.alloc(f64, self.max_swa);
-        defer self.allocator.free(p_swa);
-        const dp_swa = try self.allocator.alloc(f64, self.max_swa);
-        defer self.allocator.free(dp_swa);
-        const p_ext = try self.allocator.alloc(f64, K);
-        defer self.allocator.free(p_ext);
-        const dp_ext = try self.allocator.alloc(f64, K);
-        defer self.allocator.free(dp_ext);
-        const valid_ext = try self.allocator.alloc(usize, K);
-        defer self.allocator.free(valid_ext);
-        const dq = try self.allocator.alloc(f32, D);
-        defer self.allocator.free(dq);
+        const alloc = std.heap.c_allocator;
+        const p_swa = try alloc.alloc(f64, 4 * self.max_swa);
+        defer alloc.free(p_swa);
+        const dp_swa = try alloc.alloc(f64, 4 * self.max_swa);
+        defer alloc.free(dp_swa);
+        const p_ext = try alloc.alloc(f64, 4 * K);
+        defer alloc.free(p_ext);
+        const dp_ext = try alloc.alloc(f64, 4 * K);
+        defer alloc.free(dp_ext);
+        const valid_ext = try alloc.alloc(usize, K);
+        defer alloc.free(valid_ext);
+        const dq = try alloc.alloc(f32, 4 * D);
+        defer alloc.free(dq);
 
         const chunk_t: usize = 2;
         while (true) {
@@ -2433,7 +2540,140 @@ const SparseBwdWorker = struct {
                         n_ext += 1;
                     }
                 }
-                for (0..H) |h| {
+                var h: usize = 0;
+                while (h + 4 <= H) : (h += 4) {
+                    const lse0 = self.cache.lse[t * H + h + 0];
+                    const lse1 = self.cache.lse[t * H + h + 1];
+                    const lse2 = self.cache.lse[t * H + h + 2];
+                    const lse3 = self.cache.lse[t * H + h + 3];
+                    const fin0 = std.math.isFinite(lse0);
+                    const fin1 = std.math.isFinite(lse1);
+                    const fin2 = std.math.isFinite(lse2);
+                    const fin3 = std.math.isFinite(lse3);
+                    const lses = [_]f64{ lse0, lse1, lse2, lse3 };
+                    const fins = [_]bool{ fin0, fin1, fin2, fin3 };
+                    if (!(fin0 and fin1 and fin2 and fin3)) {
+                        // Fall back to per-head if any head in the 4-group has +inf sink.
+                        break;
+                    }
+                    const q0 = self.cache.q[(t * H + h + 0) * D ..][0..D];
+                    const q1 = self.cache.q[(t * H + h + 1) * D ..][0..D];
+                    const q2 = self.cache.q[(t * H + h + 2) * D ..][0..D];
+                    const q3 = self.cache.q[(t * H + h + 3) * D ..][0..D];
+                    const go0 = self.grad_out[(t * H + h + 0) * D ..][0..D];
+                    const go1 = self.grad_out[(t * H + h + 1) * D ..][0..D];
+                    const go2 = self.grad_out[(t * H + h + 2) * D ..][0..D];
+                    const go3 = self.grad_out[(t * H + h + 3) * D ..][0..D];
+
+                    var d_total = [_]f64{ 0.0, 0.0, 0.0, 0.0 };
+                    for (0..swa_count) |ci| {
+                        const kv_row = self.cache.kv_swa[(lo + ci) * D ..][0..D];
+                        const dots = simdDotPair4F32(q0, q1, q2, q3, go0, go1, go2, go3, kv_row);
+                        inline for (0..4) |j| {
+                            const p = @exp(@as(f64, dots.qk[j]) * scale_val - lses[j]);
+                            const dp: f64 = dots.gk[j];
+                            p_swa[j * self.max_swa + ci] = p;
+                            dp_swa[j * self.max_swa + ci] = dp;
+                            d_total[j] += p * dp;
+                        }
+                    }
+                    for (0..n_ext) |ei| {
+                        const kv_row = self.cache.kv_ext[valid_ext[ei] * D ..][0..D];
+                        const dots = simdDotPair4F32(q0, q1, q2, q3, go0, go1, go2, go3, kv_row);
+                        inline for (0..4) |j| {
+                            const p = @exp(@as(f64, dots.qk[j]) * scale_val - lses[j]);
+                            const dp: f64 = dots.gk[j];
+                            p_ext[j * K + ei] = p;
+                            dp_ext[j * K + ei] = dp;
+                            d_total[j] += p * dp;
+                        }
+                    }
+
+                    @memset(dq, 0.0);
+                    const dq0 = dq[0..D];
+                    const dq1 = dq[D .. 2 * D];
+                    const dq2 = dq[2 * D .. 3 * D];
+                    const dq3 = dq[3 * D .. 4 * D];
+                    for (0..swa_count) |ci| {
+                        const k_off = (lo + ci) * D;
+                        const p4 = [_]f32{
+                            @floatCast(p_swa[0 * self.max_swa + ci]),
+                            @floatCast(p_swa[1 * self.max_swa + ci]),
+                            @floatCast(p_swa[2 * self.max_swa + ci]),
+                            @floatCast(p_swa[3 * self.max_swa + ci]),
+                        };
+                        const ds4 = [_]f32{
+                            @floatCast(p_swa[0 * self.max_swa + ci] * (dp_swa[0 * self.max_swa + ci] - d_total[0]) * scale_val),
+                            @floatCast(p_swa[1 * self.max_swa + ci] * (dp_swa[1 * self.max_swa + ci] - d_total[1]) * scale_val),
+                            @floatCast(p_swa[2 * self.max_swa + ci] * (dp_swa[2 * self.max_swa + ci] - d_total[2]) * scale_val),
+                            @floatCast(p_swa[3 * self.max_swa + ci] * (dp_swa[3 * self.max_swa + ci] - d_total[3]) * scale_val),
+                        };
+                        simdAccumBwdRow4(
+                            dq0,
+                            dq1,
+                            dq2,
+                            dq3,
+                            self.kv_swa_buf[k_off..][0..D],
+                            self.cache.kv_swa[k_off..][0..D],
+                            go0,
+                            go1,
+                            go2,
+                            go3,
+                            q0,
+                            q1,
+                            q2,
+                            q3,
+                            p4,
+                            ds4,
+                        );
+                    }
+                    for (0..n_ext) |ei| {
+                        const e_off = valid_ext[ei] * D;
+                        const p4 = [_]f32{
+                            @floatCast(p_ext[0 * K + ei]),
+                            @floatCast(p_ext[1 * K + ei]),
+                            @floatCast(p_ext[2 * K + ei]),
+                            @floatCast(p_ext[3 * K + ei]),
+                        };
+                        const ds4 = [_]f32{
+                            @floatCast(p_ext[0 * K + ei] * (dp_ext[0 * K + ei] - d_total[0]) * scale_val),
+                            @floatCast(p_ext[1 * K + ei] * (dp_ext[1 * K + ei] - d_total[1]) * scale_val),
+                            @floatCast(p_ext[2 * K + ei] * (dp_ext[2 * K + ei] - d_total[2]) * scale_val),
+                            @floatCast(p_ext[3 * K + ei] * (dp_ext[3 * K + ei] - d_total[3]) * scale_val),
+                        };
+                        simdAccumBwdRow4(
+                            dq0,
+                            dq1,
+                            dq2,
+                            dq3,
+                            self.kv_ext_buf[e_off..][0..D],
+                            self.cache.kv_ext[e_off..][0..D],
+                            go0,
+                            go1,
+                            go2,
+                            go3,
+                            q0,
+                            q1,
+                            q2,
+                            q3,
+                            p4,
+                            ds4,
+                        );
+                    }
+                    inline for (0..4) |j| {
+                        const q_off = (t * H + h + j) * D;
+                        @memcpy(self.grad_q[q_off..][0..D], dq[j * D ..][0..D]);
+                        if (self.cache.sink) |s| {
+                            const sv = toF64(s[h + j]);
+                            if (sv > -std.math.inf(f64) and sv < std.math.inf(f64)) {
+                                const p_sink = @exp(sv - lses[j]);
+                                self.sink_buf[h + j] += @floatCast(-p_sink * d_total[j]);
+                            }
+                        }
+                    }
+                    _ = fins;
+                }
+                while (h < H) : (h += 1) {
                     const lse = self.cache.lse[t * H + h];
                     const q_off = (t * H + h) * D;
                     if (!std.math.isFinite(lse)) {
@@ -2464,23 +2704,24 @@ const SparseBwdWorker = struct {
                         d_total += p * dp;
                     }
 
-                    @memset(dq, 0.0);
+                    const dq0 = dq[0..D];
+                    @memset(dq0, 0.0);
                     for (0..swa_count) |ci| {
                         const k = lo + ci;
                         const k_off = k * D;
                         const p = p_swa[ci];
                         const ds_sc: f32 = @floatCast(p * (dp_swa[ci] - d_total) * scale_val);
                         const p_f32: f32 = @floatCast(p);
-                        simdAccumBwdRow(dq, self.kv_swa_buf[k_off..][0..D], self.cache.kv_swa[k_off..][0..D], go, q_row, p_f32, ds_sc);
+                        simdAccumBwdRow(dq0, self.kv_swa_buf[k_off..][0..D], self.cache.kv_swa[k_off..][0..D], go, q_row, p_f32, ds_sc);
                     }
                     for (0..n_ext) |ei| {
                         const e_off = valid_ext[ei] * D;
                         const p = p_ext[ei];
                         const ds_sc: f32 = @floatCast(p * (dp_ext[ei] - d_total) * scale_val);
                         const p_f32: f32 = @floatCast(p);
-                        simdAccumBwdRow(dq, self.kv_ext_buf[e_off..][0..D], self.cache.kv_ext[e_off..][0..D], go, q_row, p_f32, ds_sc);
+                        simdAccumBwdRow(dq0, self.kv_ext_buf[e_off..][0..D], self.cache.kv_ext[e_off..][0..D], go, q_row, p_f32, ds_sc);
                     }
-                    @memcpy(self.grad_q[q_off..][0..D], dq);
+                    @memcpy(self.grad_q[q_off..][0..D], dq0);
 
                     if (self.cache.sink) |s| {
                         const sv = toF64(s[h]);
