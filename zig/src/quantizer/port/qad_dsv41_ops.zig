@@ -43,6 +43,7 @@
 //! back to f32 at tensor writes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 // ---------------------------------------------------------------------------
@@ -2088,7 +2089,7 @@ const SparseFwdWorker = struct {
         const K = self.opts.topk;
         const scale_val = self.scale_val;
 
-        const alloc = std.heap.c_allocator;
+        const alloc = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
         const swa_w = try alloc.alloc(f32, 4 * self.max_swa);
         defer alloc.free(swa_w);
         const ext_w = try alloc.alloc(f32, 4 * K);
@@ -2511,7 +2512,7 @@ const SparseBwdWorker = struct {
         const K = opts.topk;
         const scale_val = self.cache.scale_val;
 
-        const alloc = std.heap.c_allocator;
+        const alloc = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
         const p_swa = try alloc.alloc(f64, 4 * self.max_swa);
         defer alloc.free(p_swa);
         const dp_swa = try alloc.alloc(f64, 4 * self.max_swa);
