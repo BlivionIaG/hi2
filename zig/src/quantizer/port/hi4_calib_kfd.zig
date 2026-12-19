@@ -284,12 +284,12 @@ pub const MoeExpertGpuDesc = struct {
 };
 
 pub const MoeBatchToken = struct {
-    slot_idx: usize,
-    generation: u64,
-    total_rows: usize,
-    num_experts: usize,
-    lat_d: usize,
-    hid_d: usize,
+    slot_idx: usize = 0,
+    generation: u64 = 0,
+    total_rows: usize = 0,
+    num_experts: usize = 0,
+    lat_d: usize = 0,
+    hid_d: usize = 0,
 };
 
 const MAX_POOL_GPUS: usize = 8;
@@ -1154,17 +1154,17 @@ pub fn moeGpuForwardBatch(
     const b_row_expert = try ensureBuf(pool, slot, &ws.row_expert, row_expert.len * @sizeOf(u32), .host_vram_bar);
     const b_row_offsets = try ensureBuf(pool, slot, &ws.row_offsets, row_offsets.len * @sizeOf(u32), .host_vram_bar);
 
-    const b_x1_q = try ensureBuf(pool, slot, &ws.x1_q, rows_lat_bytes, .vram);
-    const b_aux1 = try ensureBuf(pool, slot, &ws.aux1, aux1_bytes, .vram);
-    const b_w1_y_pre = try ensureBuf(pool, slot, &ws.w1_y_pre, rows_hid_bytes, .vram);
+    const b_x1_q = try ensureBuf(pool, slot, &ws.x1_q, rows_lat_bytes, .device_cached);
+    const b_aux1 = try ensureBuf(pool, slot, &ws.aux1, aux1_bytes, .device_cached);
+    const b_w1_y_pre = try ensureBuf(pool, slot, &ws.w1_y_pre, rows_hid_bytes, .device_cached);
     const b_w1_out_pre = if (want_grad)
-        try ensureBuf(pool, slot, &ws.w1_out_pre, rows_hid_bytes, .vram)
+        try ensureBuf(pool, slot, &ws.w1_out_pre, rows_hid_bytes, .device_cached)
     else
         null;
-    const b_x2_in = try ensureBuf(pool, slot, &ws.x2_in, rows_hid_bytes, .vram);
-    const b_x2_q = try ensureBuf(pool, slot, &ws.x2_q, rows_hid_bytes, .vram);
-    const b_aux2 = try ensureBuf(pool, slot, &ws.aux2, aux2_bytes, .vram);
-    const b_w2_y_pre = try ensureBuf(pool, slot, &ws.w2_y_pre, rows_lat_bytes, .vram);
+    const b_x2_in = try ensureBuf(pool, slot, &ws.x2_in, rows_hid_bytes, .device_cached);
+    const b_x2_q = try ensureBuf(pool, slot, &ws.x2_q, rows_hid_bytes, .device_cached);
+    const b_aux2 = try ensureBuf(pool, slot, &ws.aux2, aux2_bytes, .device_cached);
+    const b_w2_y_pre = try ensureBuf(pool, slot, &ws.w2_y_pre, rows_lat_bytes, .device_cached);
 
     try pool.device.copyH2D(b_x1_in, 0, std.mem.sliceAsBytes(x1_in));
     try pool.device.copyH2D(b_eff1, 0, std.mem.sliceAsBytes(eff1_table));
@@ -1473,7 +1473,7 @@ pub fn moeGpuBackwardBatch(
     const b_x2_q = ws.x2_q orelse return error.InvalidState;
     const b_x2_in = ws.x2_in orelse return error.InvalidState;
 
-    const b_grad_raw2 = try ensureBuf(pool, slot, &ws.grad_raw2, rows_lat_bytes, .vram);
+    const b_grad_raw2 = try ensureBuf(pool, slot, &ws.grad_raw2, rows_lat_bytes, .device_cached);
     const b_grad_eff1 = try ensureBuf(pool, slot, &ws.grad_eff1, experts.len * hid_d * @sizeOf(f32), .host_pinned);
     const b_grad_eff2 = try ensureBuf(pool, slot, &ws.grad_eff2, experts.len * lat_d * @sizeOf(f32), .host_pinned);
 
