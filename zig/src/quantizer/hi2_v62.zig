@@ -22,6 +22,45 @@ const Candidate = struct {
     meta: u32,
 };
 
+fn parallelWorkerCount(n_tasks: usize) usize {
+    if (comptime builtin.single_threaded) return 1;
+    if (n_tasks < 8) return 1;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @max(@as(usize, 1), @min(cpus, @min(@as(usize, 16), n_tasks / 4)));
+}
+
+fn runParallelRowTiles(
+    n_rt: usize,
+    comptime Ctx: type,
+    ctx: Ctx,
+    comptime runWorker: fn (Ctx, *std.atomic.Value(usize)) anyerror!void,
+) !void {
+    const n_workers = parallelWorkerCount(n_rt);
+    var next_rt = std.atomic.Value(usize).init(0);
+    if (n_workers <= 1) {
+        return runWorker(ctx, &next_rt);
+    }
+    var threads: [15]std.Thread = undefined;
+    var errs: [15]?anyerror = @splat(null);
+    const ThreadRunner = struct {
+        fn entry(c: Ctx, cursor: *std.atomic.Value(usize), err_out: *?anyerror) void {
+            runWorker(c, cursor) catch |err| {
+                err_out.* = err;
+            };
+        }
+    };
+    var spawned: usize = 0;
+    while (spawned < n_workers - 1) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, ThreadRunner.entry, .{ ctx, &next_rt, &errs[spawned] }) catch break;
+    }
+    const main_res = runWorker(ctx, &next_rt);
+    for (0..spawned) |i| threads[i].join();
+    try main_res;
+    for (0..spawned) |i| {
+        if (errs[i]) |err| return err;
+    }
+}
+
 fn keyOf(state: u32, cost: f32) u64 {
     return (@as(u64, state) << 32) | @as(u32, @bitCast(cost));
 }
@@ -533,58 +572,150 @@ pub fn encodeMatrixBlkWith(
         }
     }
 
-    const group = try allocator.alloc(f32, 16 * cols);
-    defer allocator.free(group);
-    var stack_target: [256]f32 = undefined;
-    var q: [256]i8 = undefined;
-    var rt: usize = 0;
-    while (rt < n_rt) : (rt += 1) {
-        for (0..16) |rr| {
-            const src = data[(rt * 16 + rr) * cols ..][0..cols];
-            const dst = group[rr * cols ..][0..cols];
-            @memcpy(dst, src);
-            try rot1d(dst, 0);
-            const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
-            scales[rt * 16 + rr] = sc;
-            if (blk_scales) |bs| {
-                var ss: f64 = 0;
-                for (dst) |x| ss += @as(f64, x) * @as(f64, x);
-                const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-                for (0..n_blk) |b| {
-                    const lo = b * blk_k;
-                    const hi = lo + blk_k;
-                    var sb: f64 = 0;
-                    for (dst[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
-                    const brms = @sqrt(sb / @as(f64, @floatFromInt(blk_k)));
-                    const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
-                    bs[(rt * 16 + rr) * n_blk + b] = @floatCast(rel);
-                }
-            }
-        }
-        for (0..n_kt) |kt| {
-            const tile_idx = rt * n_kt + kt;
-            const target: *[256]f32 = if (batch_targets) |buf|
-                @ptrCast(buf.ptr + tile_idx * 256)
-            else
-                &stack_target;
-            const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
-            for (0..16) |rr| {
-                const r = rt * 16 + rr;
-                const blk_rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
-                const sc = scales[r] * blk_rel;
-                for (0..16) |cc| {
-                    target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc] / sc;
-                }
-            }
-            if (batch == null) {
-                const out = codes[tile_idx * n_words ..][0..n_words];
-                try encodeTile(allocator, cid, target, &q, out);
-            }
-        }
-    }
     if (batch) |encoder| {
+        if (encoder.preprocess_fn != null) {
+            try encoder.preprocess(
+                data,
+                rows,
+                cols,
+                @floatCast(sigmaCFor(cid)),
+                blk_k,
+                batch_targets.?,
+                scales,
+                blk_scales,
+            );
+            try encoder.encode(cid, batch_targets.?, batch_q.?, codes);
+            return .{
+                .codes = codes,
+                .tile_code_id = ids,
+                .row_scale = scales,
+                .blk_scale = blk_scales,
+                .blk_k = blk_k,
+            };
+        }
+        const group = try allocator.alloc(f32, 16 * cols);
+        defer allocator.free(group);
+        var q: [256]i8 = undefined;
+        _ = &q;
+        var rt: usize = 0;
+        while (rt < n_rt) : (rt += 1) {
+            for (0..16) |rr| {
+                const src = data[(rt * 16 + rr) * cols ..][0..cols];
+                const dst = group[rr * cols ..][0..cols];
+                @memcpy(dst, src);
+                try rot1d(dst, 0);
+                const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
+                scales[rt * 16 + rr] = sc;
+                if (blk_scales) |bs| {
+                    var ss: f64 = 0;
+                    for (dst) |x| ss += @as(f64, x) * @as(f64, x);
+                    const rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+                    for (0..n_blk) |b| {
+                        const lo = b * blk_k;
+                        const hi = lo + blk_k;
+                        var sb: f64 = 0;
+                        for (dst[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
+                        const brms = @sqrt(sb / @as(f64, @floatFromInt(blk_k)));
+                        const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
+                        bs[(rt * 16 + rr) * n_blk + b] = @floatCast(rel);
+                    }
+                }
+            }
+            for (0..n_kt) |kt| {
+                const tile_idx = rt * n_kt + kt;
+                const target: *[256]f32 = @ptrCast(batch_targets.?.ptr + tile_idx * 256);
+                const b = if (blk_k == 0) 0 else (kt * 16) / blk_k;
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    const blk_rel: f32 = if (blk_scales) |bs| @floatCast(bs[r * n_blk + b]) else 1.0;
+                    const sc = scales[r] * blk_rel;
+                    for (0..16) |cc| {
+                        target[rr * 16 + cc] = group[rr * cols + kt * 16 + cc] / sc;
+                    }
+                }
+            }
+        }
         try encoder.encode(cid, batch_targets.?, batch_q.?, codes);
+        return .{ .codes = codes, .tile_code_id = ids, .row_scale = scales, .blk_scale = blk_scales, .blk_k = blk_k };
     }
+
+    const CpuEncodeCtx = struct {
+        allocator: std.mem.Allocator,
+        cid: u8,
+        cols: usize,
+        n_rt: usize,
+        n_kt: usize,
+        n_words: usize,
+        n_blk: usize,
+        blk_k: u32,
+        sigma_c: f32,
+        data: []const f32,
+        scales: []f32,
+        blk_scales: ?[]f16,
+        codes: []u32,
+
+        fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
+            const group = try c.allocator.alloc(f32, 16 * c.cols);
+            defer c.allocator.free(group);
+            var target: [256]f32 = undefined;
+            var q: [256]i8 = undefined;
+            while (true) {
+                const rt = cursor.fetchAdd(1, .monotonic);
+                if (rt >= c.n_rt) break;
+                for (0..16) |rr| {
+                    const src = c.data[(rt * 16 + rr) * c.cols ..][0..c.cols];
+                    const dst = group[rr * c.cols ..][0..c.cols];
+                    @memcpy(dst, src);
+                    try rot1d(dst, 0);
+                    const sc = kir_compute.deriveRowScale(dst, c.sigma_c);
+                    c.scales[rt * 16 + rr] = sc;
+                    if (c.blk_scales) |bs| {
+                        var ss: f64 = 0;
+                        for (dst) |x| ss += @as(f64, x) * @as(f64, x);
+                        const rms = @sqrt(ss / @as(f64, @floatFromInt(c.cols)));
+                        for (0..c.n_blk) |b| {
+                            const lo = b * c.blk_k;
+                            const hi = lo + c.blk_k;
+                            var sb: f64 = 0;
+                            for (dst[lo..hi]) |x| sb += @as(f64, x) * @as(f64, x);
+                            const brms = @sqrt(sb / @as(f64, @floatFromInt(c.blk_k)));
+                            const rel: f32 = if (rms == 0 or brms == 0) 1.0 else @floatCast(brms / rms);
+                            bs[(rt * 16 + rr) * c.n_blk + b] = @floatCast(rel);
+                        }
+                    }
+                }
+                for (0..c.n_kt) |kt| {
+                    const tile_idx = rt * c.n_kt + kt;
+                    const b = if (c.blk_k == 0) 0 else (kt * 16) / c.blk_k;
+                    for (0..16) |rr| {
+                        const r = rt * 16 + rr;
+                        const blk_rel: f32 = if (c.blk_scales) |bs| @floatCast(bs[r * c.n_blk + b]) else 1.0;
+                        const sc = c.scales[r] * blk_rel;
+                        for (0..16) |cc| {
+                            target[rr * 16 + cc] = group[rr * c.cols + kt * 16 + cc] / sc;
+                        }
+                    }
+                    const out = c.codes[tile_idx * c.n_words ..][0..c.n_words];
+                    try encodeTile(c.allocator, c.cid, &target, &q, out);
+                }
+            }
+        }
+    };
+    try runParallelRowTiles(n_rt, CpuEncodeCtx, .{
+        .allocator = allocator,
+        .cid = cid,
+        .cols = cols,
+        .n_rt = n_rt,
+        .n_kt = n_kt,
+        .n_words = n_words,
+        .n_blk = n_blk,
+        .blk_k = blk_k,
+        .sigma_c = @floatCast(sigmaCFor(cid)),
+        .data = data,
+        .scales = scales,
+        .blk_scales = blk_scales,
+        .codes = codes,
+    }, CpuEncodeCtx.work);
     return .{ .codes = codes, .tile_code_id = ids, .row_scale = scales, .blk_scale = blk_scales, .blk_k = blk_k };
 }
 
@@ -1218,33 +1349,64 @@ pub fn qadRefineRowScalesPlan(
         return error.InvalidMatrixData;
     if (enc.codes.len / total_strip_words != n_kt) return error.InvalidMatrixShape;
 
-    const row_buf = try allocator.alloc(f32, cols);
-    defer allocator.free(row_buf);
-    var q_tile: [256]i8 = undefined;
-    var word_base: usize = 0;
-    for (0..n_rt) |rt| {
-        const cid = enc.tile_code_id[rt];
+    const word_offsets = try allocator.alloc(usize, n_rt);
+    defer allocator.free(word_offsets);
+    var cur_off: usize = 0;
+    for (enc.tile_code_id, 0..) |cid, rt| {
         const spec = try v6.codeSpec(cid);
-        const nw: usize = spec.n_words;
-        for (0..16) |rr| {
-            const r = rt * 16 + rr;
-            @memcpy(row_buf, data[r * cols ..][0..cols]);
-            try rot1d(row_buf, 0);
-            var num: f64 = 0;
-            var den: f64 = 0;
-            for (0..n_kt) |kt| {
-                const words = enc.codes[word_base + kt * nw ..][0..nw];
-                try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
-                for (0..16) |cc| {
-                    const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
-                    num += @as(f64, row_buf[kt * 16 + cc]) * qv;
-                    den += qv * qv;
+        word_offsets[rt] = cur_off;
+        cur_off += @as(usize, spec.n_words) * n_kt;
+    }
+
+    const PlanQadCtx = struct {
+        allocator: std.mem.Allocator,
+        cols: usize,
+        n_rt: usize,
+        n_kt: usize,
+        data: []const f32,
+        enc: *MatrixEncoded,
+        word_offsets: []const usize,
+
+        fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
+            const row_buf = try c.allocator.alloc(f32, c.cols);
+            defer c.allocator.free(row_buf);
+            var q_tile: [256]i8 = undefined;
+            while (true) {
+                const rt = cursor.fetchAdd(1, .monotonic);
+                if (rt >= c.n_rt) break;
+                const cid = c.enc.tile_code_id[rt];
+                const spec = try v6.codeSpec(cid);
+                const nw: usize = spec.n_words;
+                const word_base = c.word_offsets[rt];
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    @memcpy(row_buf, c.data[r * c.cols ..][0..c.cols]);
+                    try rot1d(row_buf, 0);
+                    var num: f64 = 0;
+                    var den: f64 = 0;
+                    for (0..c.n_kt) |kt| {
+                        const words = c.enc.codes[word_base + kt * nw ..][0..nw];
+                        try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
+                        for (0..16) |cc| {
+                            const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
+                            num += @as(f64, row_buf[kt * 16 + cc]) * qv;
+                            den += qv * qv;
+                        }
+                    }
+                    if (den > 0) c.enc.row_scale[r] = @floatCast(num / den);
                 }
             }
-            if (den > 0) enc.row_scale[r] = @floatCast(num / den);
         }
-        word_base += nw * n_kt;
-    }
+    };
+    try runParallelRowTiles(n_rt, PlanQadCtx, .{
+        .allocator = allocator,
+        .cols = cols,
+        .n_rt = n_rt,
+        .n_kt = n_kt,
+        .data = data,
+        .enc = enc,
+        .word_offsets = word_offsets,
+    }, PlanQadCtx.work);
 }
 
 /// GPTQ block encoder: after each 16-column tile is quantized, propagate its
@@ -1417,43 +1579,92 @@ pub fn qadRefineRowScales(
             {
                 const q_all = try allocator.alloc(i8, total);
                 defer allocator.free(q_all);
-                var q_tile: [256]i8 = undefined;
-                for (0..n_rt) |rt| {
-                    for (0..n_kt) |kt| {
-                        const words = enc.codes[(rt * n_kt + kt) * n_words ..][0..n_words];
-                        try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
-                        for (0..16) |rr| {
-                            const dst = q_all[(rt * 16 + rr) * cols + kt * 16 ..][0..16];
-                            @memcpy(dst, q_tile[rr * 16 ..][0..16]);
+                const DecodeCtx = struct {
+                    cid: u8,
+                    cols: usize,
+                    n_rt: usize,
+                    n_kt: usize,
+                    n_words: usize,
+                    codes: []const u32,
+                    q_all: []i8,
+
+                    fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
+                        var q_tile: [256]i8 = undefined;
+                        while (true) {
+                            const rt = cursor.fetchAdd(1, .monotonic);
+                            if (rt >= c.n_rt) break;
+                            for (0..c.n_kt) |kt| {
+                                const words = c.codes[(rt * c.n_kt + kt) * c.n_words ..][0..c.n_words];
+                                try v6.decodeTileV6(c.cid, words, null, null, true, &q_tile);
+                                for (0..16) |rr| {
+                                    const dst = c.q_all[(rt * 16 + rr) * c.cols + kt * 16 ..][0..16];
+                                    @memcpy(dst, q_tile[rr * 16 ..][0..16]);
+                                }
+                            }
                         }
                     }
-                }
+                };
+                try runParallelRowTiles(n_rt, DecodeCtx, .{
+                    .cid = cid,
+                    .cols = cols,
+                    .n_rt = n_rt,
+                    .n_kt = n_kt,
+                    .n_words = n_words,
+                    .codes = enc.codes,
+                    .q_all = q_all,
+                }, DecodeCtx.work);
                 if (qad_refine_metal.refineRowScales(data, q_all, rows, cols, enc.row_scale)) return;
             }
         } else |_| {}
     }
 
-    const row_buf = try allocator.alloc(f32, cols);
-    defer allocator.free(row_buf);
-    var q_tile: [256]i8 = undefined;
-    for (0..rows) |r| {
-        @memcpy(row_buf, data[r * cols ..][0..cols]);
-        try rot1d(row_buf, 0);
-        const rt = r / 16;
-        const rr = r % 16;
-        var num: f64 = 0;
-        var den: f64 = 0;
-        for (0..n_kt) |kt| {
-            const words = enc.codes[(rt * n_kt + kt) * spec.n_words ..][0..spec.n_words];
-            try v6.decodeTileV6(cid, words, null, null, true, &q_tile);
-            for (0..16) |cc| {
-                const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
-                num += @as(f64, row_buf[kt * 16 + cc]) * qv;
-                den += qv * qv;
+    const CpuQadCtx = struct {
+        allocator: std.mem.Allocator,
+        cid: u8,
+        cols: usize,
+        n_rt: usize,
+        n_kt: usize,
+        n_words: usize,
+        data: []const f32,
+        enc: *MatrixEncoded,
+
+        fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
+            const row_buf = try c.allocator.alloc(f32, c.cols);
+            defer c.allocator.free(row_buf);
+            var q_tile: [256]i8 = undefined;
+            while (true) {
+                const rt = cursor.fetchAdd(1, .monotonic);
+                if (rt >= c.n_rt) break;
+                for (0..16) |rr| {
+                    const r = rt * 16 + rr;
+                    @memcpy(row_buf, c.data[r * c.cols ..][0..c.cols]);
+                    try rot1d(row_buf, 0);
+                    var num: f64 = 0;
+                    var den: f64 = 0;
+                    for (0..c.n_kt) |kt| {
+                        const words = c.enc.codes[(rt * c.n_kt + kt) * c.n_words ..][0..c.n_words];
+                        try v6.decodeTileV6(c.cid, words, null, null, true, &q_tile);
+                        for (0..16) |cc| {
+                            const qv: f64 = @floatFromInt(q_tile[rr * 16 + cc]);
+                            num += @as(f64, row_buf[kt * 16 + cc]) * qv;
+                            den += qv * qv;
+                        }
+                    }
+                    if (den > 0) c.enc.row_scale[r] = @floatCast(num / den);
+                }
             }
         }
-        if (den > 0) enc.row_scale[r] = @floatCast(num / den);
-    }
+    };
+    try runParallelRowTiles(rows / 16, CpuQadCtx, .{
+        .allocator = allocator,
+        .cid = cid,
+        .cols = cols,
+        .n_rt = rows / 16,
+        .n_kt = n_kt,
+        .n_words = spec.n_words,
+        .data = data,
+        .enc = enc,
+    }, CpuQadCtx.work);
 }
 
 /// Encode one 256-weight tile with the scalar CPU encoder.

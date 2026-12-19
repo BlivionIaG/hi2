@@ -801,29 +801,30 @@ const MapCodecPlan = struct {
     high_frac: f64,
 };
 
-fn bpwMapPlan(map: ?[]const u8, name: []const u8) !?MapCodecPlan {
-    const raw = map orelse return null;
+fn buildBpwPlanMap(allocator: std.mem.Allocator, raw: []const u8) !std.StringHashMap(MapCodecPlan) {
+    var map = std.StringHashMap(MapCodecPlan).init(allocator);
+    errdefer map.deinit();
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..eq], " \t");
-        if (!std.mem.eql(u8, key, name)) continue;
         const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
         const bpw = std.fmt.parseFloat(f64, value) catch return error.InvalidBpwMap;
         if (!(bpw >= 1.5 and bpw <= 8.0)) return error.InvalidBpwMap;
-        // RDNA2 quality-first policy: use the measured quality codec at exact
-        // anchors, and its neighbouring anchors for fractional 0.25 widths.
         const plan = port_pipeline.selectV6CodePlan(bpw) catch return error.InvalidBpwMap;
         if (plan.low_id != plan.high_id) return error.UnsupportedFractionalBpw;
-        return .{
-            .low_id = plan.low_id,
-            .high_id = plan.high_id,
-            .high_frac = 0.0,
-        };
+        const gop = try map.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .low_id = plan.low_id,
+                .high_id = plan.high_id,
+                .high_frac = 0.0,
+            };
+        }
     }
-    return null;
+    return map;
 }
 
 fn bpwMapCid(map: ?[]const u8, name: []const u8) !?u8 {
@@ -3240,7 +3241,7 @@ const QuantModelBuildCtx = struct {
     high_cid: u8,
     high_frac: f64,
     profile: bool = false,
-    bpw_map: ?[]const u8 = null,
+    bpw_plan_map: ?*const std.StringHashMap(MapCodecPlan) = null,
     eight_cid: ?u8 = null,
     eight_bit_roles: bool = false,
     codec_ctx: q.CodecContext,
@@ -3266,7 +3267,10 @@ const QuantModelBuildCtx = struct {
         const profile_t0: i128 = if (self.profile) std.Io.Timestamp.now(self.io, .awake).nanoseconds else 0;
         const n_rt = rows / 16;
         const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
-        const mapped_plan: ?MapCodecPlan = if (role_cid == null) try bpwMapPlan(self.bpw_map, name) else null;
+        const mapped_plan: ?MapCodecPlan = if (role_cid == null)
+            (if (self.bpw_plan_map) |m| m.get(name) else null)
+        else
+            null;
         var codec_ctx = self.codec_ctx;
         if (mapped_plan) |p| {
             // A fractional 0.25 width uses its two neighbouring quality
@@ -3628,8 +3632,11 @@ fn quantizeModelV62(
 
     var bpw_map_data: ?[]u8 = null;
     defer if (bpw_map_data) |m| allocator.free(m);
+    var bpw_plan_map: ?std.StringHashMap(MapCodecPlan) = null;
+    defer if (bpw_plan_map) |*m| m.deinit();
     if (opts.bpw_map) |map_path| {
         bpw_map_data = try std.Io.Dir.cwd().readFileAlloc(io, map_path, allocator, .limited(64 * 1024 * 1024));
+        bpw_plan_map = try buildBpwPlanMap(allocator, bpw_map_data.?);
     }
 
     var ctx = QuantModelBuildCtx{
@@ -3639,7 +3646,7 @@ fn quantizeModelV62(
         .high_cid = high_id,
         .high_frac = high_frac,
         .profile = std.c.getenv("HI2_PTQ_PROFILE") != null,
-        .bpw_map = if (bpw_map_data) |m| m else null,
+        .bpw_plan_map = if (bpw_plan_map) |*m| m else null,
         .eight_cid = eight_spec.code_id,
         .eight_bit_roles = opts.eight_bit_roles,
         .codec_ctx = batches.codecContext(low_id, high_id),
@@ -4530,7 +4537,7 @@ fn runQuantizeEngramCli(
 }
 
 pub fn main(init: std.process.Init) !void {
-    const alloc = init.gpa;
+    const alloc = std.heap.c_allocator;
     var args = std.process.Args.iterate(init.minimal.args);
     _ = args.next();
     const cmd = args.next() orelse "selftest";

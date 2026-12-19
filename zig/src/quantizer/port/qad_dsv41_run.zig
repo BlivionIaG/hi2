@@ -476,6 +476,25 @@ pub fn runQadDsv41(
         hidden,
         .bf16,
     );
+    const stream_prefix = layer_count > 1;
+    const prefix_res_total: u64 = if (stream_prefix)
+        try ds_model.CalibStore.totalBytesFor(
+            corpus.split.window_count,
+            opts.seq_len,
+            shell.cfg.hc_mult * hidden,
+            .f32,
+        )
+    else
+        0;
+    const prefix_pp_total: u64 = if (stream_prefix)
+        try ds_model.CalibStore.totalBytesFor(
+            corpus.split.window_count,
+            opts.seq_len,
+            shell.cfg.hc_mult,
+            .f32,
+        )
+    else
+        0;
     const patch_est = shell.estimateOutputPatchBytes();
     const out_probe = if (std.fs.path.dirname(opts.out_dir)) |p| p else ".";
     const out_free = try ds_model.freeSpaceAtNearestExisting(allocator, out_probe);
@@ -484,7 +503,9 @@ pub fn runQadDsv41(
     if (out_free < out_need) return error.InsufficientOutputSpace;
 
     const scratch_free = try ds_model.freeSpaceAtNearestExisting(allocator, scratch_file);
-    const scratch_with_patch = std.math.add(u64, store_total, patch_est) catch
+    const scratch_stores = std.math.add(u64, store_total, std.math.add(u64, prefix_res_total, prefix_pp_total) catch
+        return error.DiskSpaceOverflow) catch return error.DiskSpaceOverflow;
+    const scratch_with_patch = std.math.add(u64, scratch_stores, patch_est) catch
         return error.DiskSpaceOverflow;
     const scratch_need = std.math.add(u64, scratch_with_patch, ds_model.MIN_DISK_SAFETY_BYTES) catch
         return error.DiskSpaceOverflow;
@@ -496,6 +517,14 @@ pub fn runQadDsv41(
         if (scratch_dir_owned) std.Io.Dir.cwd().deleteDir(io, scratch_dir) catch {};
     }
     defer std.Io.Dir.cwd().deleteFile(io, scratch_file) catch {};
+    const res_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.f32" });
+    defer allocator.free(res_file);
+    const pp_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.f32" });
+    defer allocator.free(pp_file);
+    defer if (stream_prefix) {
+        std.Io.Dir.cwd().deleteFile(io, res_file) catch {};
+        std.Io.Dir.cwd().deleteFile(io, pp_file) catch {};
+    };
 
     var overlay = ds_model.QadOverlay.init(allocator);
     defer overlay.deinit();
@@ -520,6 +549,32 @@ pub fn runQadDsv41(
     defer allocator.free(reports);
     var expected_exports: usize = 0;
 
+    var res_store_opt: ?ds_model.CalibStore = null;
+    defer if (res_store_opt) |*rs| rs.deinit();
+    var pp_store_opt: ?ds_model.CalibStore = null;
+    defer if (pp_store_opt) |*ps| ps.deinit();
+    if (stream_prefix) {
+        res_store_opt = try ds_model.CalibStore.initFile(
+            allocator,
+            io,
+            res_file,
+            corpus.split.window_count,
+            opts.seq_len,
+            shell.cfg.hc_mult * hidden,
+            .f32,
+        );
+        pp_store_opt = try ds_model.CalibStore.initFile(
+            allocator,
+            io,
+            pp_file,
+            corpus.split.window_count,
+            opts.seq_len,
+            shell.cfg.hc_mult,
+            .f32,
+        );
+        try shell.initPrefixStreams(allocator, corpus.tokens, opts.seq_len, &res_store_opt.?, &pp_store_opt.?);
+    }
+
     for (0..layer_count) |li| {
         var store = try ds_model.CalibStore.initFile(
             allocator,
@@ -531,14 +586,24 @@ pub fn runQadDsv41(
             .bf16,
         );
         defer store.deinit();
-        try shell.captureLayerInputs(
-            allocator,
-            corpus.tokens,
-            opts.seq_len,
-            li,
-            &store,
-            &overlay,
-        );
+        if (li == 0 or !stream_prefix) {
+            try shell.captureLayerInputs(
+                allocator,
+                corpus.tokens,
+                opts.seq_len,
+                li,
+                &store,
+                &overlay,
+            );
+        } else {
+            try shell.collapsePrefixToStore(
+                allocator,
+                &res_store_opt.?,
+                &pp_store_opt.?,
+                opts.seq_len,
+                &store,
+            );
+        }
         var loader = try ds_model.LayerLoader.load(&shell, li, &overlay);
         defer loader.deinit();
         expected_exports += loader.exportEntryCount();
@@ -554,6 +619,17 @@ pub fn runQadDsv41(
         reports[li] = try ql.run();
         if (!ql.exported) {
             try loader.commitPatch(&shell, &overlay, &exporter);
+        }
+        if (stream_prefix and li + 1 < layer_count) {
+            try shell.advancePrefixStreams(
+                allocator,
+                &loader.layer,
+                &loader.mhc,
+                &res_store_opt.?,
+                &pp_store_opt.?,
+                opts.seq_len,
+                li > 0,
+            );
         }
     }
 

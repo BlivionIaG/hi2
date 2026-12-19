@@ -4694,7 +4694,9 @@ fn loadQadSlotWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const data = try loadQadViewData(arena_state.allocator(), sf, slot.base, rows, cols, qmeta);
-    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, qopts);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
+    var qm = try initQadFromViewData(allocator, &data, rows, cols, qmeta, slot_qopts);
     errdefer qm.deinit();
     try overlay.applyToQadRows(slot.base, 0, &qm);
     return qm;
@@ -4715,6 +4717,8 @@ fn loadQadGroupsWithOverlay(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const full = try loadQadViewData(arena_state.allocator(), sf, slot.base, total_rows, cols, qmeta);
+    var slot_qopts = qopts;
+    slot_qopts.tune_cb3 = qopts.tune_cb3 and slot.has_cb3;
     const arr = try allocator.alloc(qad.QadLinear, o_groups);
     var built: usize = 0;
     errdefer {
@@ -4723,7 +4727,7 @@ fn loadQadGroupsWithOverlay(
     }
     for (0..o_groups) |g| {
         const gd = try rowGroupViewData(arena_state.allocator(), &full, g, group_rank, cols, qmeta);
-        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, qopts);
+        arr[g] = try initQadFromViewData(allocator, &gd, group_rank, cols, qmeta, slot_qopts);
         built = g + 1;
         try overlay.applyToQadRows(slot.base, g * group_rank, &arr[g]);
     }
@@ -5454,6 +5458,120 @@ pub const ModelShell = struct {
         }
     }
 
+    /// Initialize persistent `.f32` mHC residual + pre-mix scratch stores from
+    /// token embeddings once before the streaming layer loop (O(L) prefix capture).
+    pub fn initPrefixStreams(
+        self: *const ModelShell,
+        allocator: Allocator,
+        token_ids: []const u32,
+        seq_len: usize,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        const res_elems = std.math.mul(usize, seq_len, hc_hidden) catch return error.InvalidShape;
+        const pp_elems = std.math.mul(usize, seq_len, hc) catch return error.InvalidShape;
+        if (res_store.num_sequences != pp_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const expected_tokens = std.math.mul(usize, res_store.num_sequences, seq_len) catch return error.InvalidShape;
+        if (token_ids.len != expected_tokens) return error.InvalidShape;
+
+        const res_win = try allocator.alloc(f32, res_elems);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, pp_elems);
+        defer allocator.free(pp_win);
+        @memset(pp_win, 0.0);
+
+        for (0..res_store.num_sequences) |wi| {
+            const base_tok = wi * seq_len;
+            for (0..seq_len) |t| {
+                const id = token_ids[base_tok + t];
+                if (id >= self.cfg.vocab_size) return error.TokenIdOutOfRange;
+                const src = self.embed_weight[@as(usize, id) * hidden ..][0..hidden];
+                const tok_base = t * hc_hidden;
+                for (0..hc) |h| {
+                    @memcpy(res_win[tok_base + h * hidden ..][0..hidden], src);
+                }
+            }
+            try res_store.writeSeq(wi, res_win);
+            try pp_store.writeSeq(wi, pp_win);
+        }
+    }
+
+    /// Collapse persisted mHC streams from `res_store`/`pp_store` into the
+    /// per-layer `CalibStore` without recomputing earlier layers.
+    pub fn collapsePrefixToStore(
+        self: *const ModelShell,
+        allocator: Allocator,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+        seq_len: usize,
+        out_store: *CalibStore,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        if (out_store.hidden != hidden or out_store.seq_len != seq_len or
+            res_store.num_sequences != out_store.num_sequences or
+            pp_store.num_sequences != out_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, seq_len * hc);
+        defer allocator.free(pp_win);
+        for (0..out_store.num_sequences) |wi| {
+            try res_store.readSeqInto(wi, res_win);
+            try pp_store.readSeqInto(wi, pp_win);
+            const out = try Model.collapseStreams(allocator, res_win, pp_win, seq_len, hc, hidden);
+            defer allocator.free(out);
+            try out_store.writeSeq(wi, out);
+        }
+    }
+
+    /// Advance persistent mHC streams across one already-loaded (and QAD-updated)
+    /// decoder layer so layer `li + 1` avoids reloading layers `0..li`.
+    pub fn advancePrefixStreams(
+        self: *const ModelShell,
+        allocator: Allocator,
+        layer: *const ds_layer.Layer,
+        mhc: *const LayerMhc,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+        seq_len: usize,
+        use_prev_pre: bool,
+    ) !void {
+        const hidden = self.cfg.hidden_size;
+        const hc = self.cfg.hc_mult;
+        const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
+        if (res_store.num_sequences != pp_store.num_sequences or
+            res_store.seq_len != seq_len or pp_store.seq_len != seq_len or
+            res_store.hidden != hc_hidden or pp_store.hidden != hc)
+        {
+            return error.InvalidShape;
+        }
+        const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
+        defer allocator.free(res_win);
+        const pp_win = try allocator.alloc(f32, seq_len * hc);
+        defer allocator.free(pp_win);
+        for (0..res_store.num_sequences) |wi| {
+            try res_store.readSeqInto(wi, res_win);
+            try pp_store.readSeqInto(wi, pp_win);
+            try self.applyLayerToWindow(layer, mhc, allocator, res_win, pp_win, seq_len, use_prev_pre);
+            try res_store.writeSeq(wi, res_win);
+            try pp_store.writeSeq(wi, pp_win);
+        }
+    }
+
     pub fn qadLayerStreaming(
         self: *ModelShell,
         allocator: Allocator,
@@ -5647,7 +5765,7 @@ fn testConfigJson(arena: Allocator, dims: TestFixtureDims, num_layers: usize) ![
         dims.index_topk,
         dims.index_n_heads,
         dims.index_head_dim,
-        num_layers,
+        @min(num_layers, 2),
     });
 }
 
@@ -6672,4 +6790,73 @@ test "dsv41 qad model sharded checkpoint reads tensors across shards" {
     try testing.expectEqual(@as(usize, 1), sf.metadata.len);
     try testing.expectEqualStrings("format", sf.metadata[0].key);
     try testing.expectEqualStrings("hi2", sf.metadata[0].value);
+}
+
+test "dsv41 qad model O(L) prefix streams match O(L^2) captureLayerInputs bit-identically" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+    const src_dir = try std.fs.path.join(allocator, &.{ root, "src_prefix" });
+    defer allocator.free(src_dir);
+    try testBuildCheckpoint(allocator, io, src_dir, 3, .{});
+
+    var shell = try ModelShell.init(allocator, io, src_dir, .{});
+    defer shell.deinit();
+    var overlay = QadOverlay.init(allocator);
+    defer overlay.deinit();
+
+    const seq_len: usize = 4;
+    const n_windows: usize = 2;
+    const tokens = [_]u32{ 0, 1, 7, 13, 2, 5, 11, 19 };
+    const hidden = shell.hiddenSize();
+    const hc = shell.cfg.hc_mult;
+    const hc_hidden = hc * hidden;
+
+    const res_path = try std.fs.path.join(allocator, &.{ root, "res.f32" });
+    defer allocator.free(res_path);
+    const pp_path = try std.fs.path.join(allocator, &.{ root, "pp.f32" });
+    defer allocator.free(pp_path);
+    const ref_path = try std.fs.path.join(allocator, &.{ root, "ref.bf16" });
+    defer allocator.free(ref_path);
+    const stream_path = try std.fs.path.join(allocator, &.{ root, "stream.bf16" });
+    defer allocator.free(stream_path);
+
+    var res_store = try CalibStore.initFile(allocator, io, res_path, n_windows, seq_len, hc_hidden, .f32);
+    defer res_store.deinit();
+    var pp_store = try CalibStore.initFile(allocator, io, pp_path, n_windows, seq_len, hc, .f32);
+    defer pp_store.deinit();
+    try shell.initPrefixStreams(allocator, &tokens, seq_len, &res_store, &pp_store);
+
+    const ref_buf = try allocator.alloc(f32, seq_len * hidden);
+    defer allocator.free(ref_buf);
+    const stream_buf = try allocator.alloc(f32, seq_len * hidden);
+    defer allocator.free(stream_buf);
+
+    for (0..3) |li| {
+        var ref_store = try CalibStore.initFile(allocator, io, ref_path, n_windows, seq_len, hidden, .bf16);
+        defer ref_store.deinit();
+        try shell.captureLayerInputs(allocator, &tokens, seq_len, li, &ref_store, &overlay);
+
+        if (li > 0) {
+            var stream_store = try CalibStore.initFile(allocator, io, stream_path, n_windows, seq_len, hidden, .bf16);
+            defer stream_store.deinit();
+            try shell.collapsePrefixToStore(allocator, &res_store, &pp_store, seq_len, &stream_store);
+
+            for (0..n_windows) |wi| {
+                try ref_store.readSeqInto(wi, ref_buf);
+                try stream_store.readSeqInto(wi, stream_buf);
+                try testing.expectEqualSlices(f32, ref_buf, stream_buf);
+            }
+        }
+
+        if (li + 1 < 3) {
+            var loader = try LayerLoader.load(&shell, li, &overlay);
+            defer loader.deinit();
+            try shell.advancePrefixStreams(allocator, &loader.layer, &loader.mhc, &res_store, &pp_store, seq_len, li > 0);
+        }
+    }
 }
