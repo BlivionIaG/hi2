@@ -16,6 +16,7 @@ const tokenizer = @import("tokenizer");
 const qad = @import("qad_v6.zig");
 const layerwise = @import("qad_layerwise.zig");
 const ds_model = @import("qad_dsv41_model.zig");
+const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 pub const DEFAULT_TEACHER_MAX_WINDOWS: usize = 180;
 pub const DEFAULT_TEACHER_MAX_SCRATCH_BYTES: u64 = 32 * 1024 * 1024 * 1024;
@@ -24,6 +25,7 @@ pub const usage =
     \\usage: hi2-zig qad-dsv41 <hi2v6_checkpoint_dir> <calibration_corpus> <out_dir> [options]
     \\  --teacher DIR      unquantized source checkpoint for clean teacher targets
     \\  --max-windows N    cap calibration windows (default when --teacher: <= 180 / 32 GiB)
+    \\  --max-layers N     cap decoder layers processed (useful for 1-layer preflight)
     \\  --steps N          layerwise QAD optimizer steps (default: 200)
     \\  --full-corpus      cover every training window for --epochs (overrides --steps)
     \\  --epochs N         full-corpus passes (default: 1)
@@ -45,6 +47,7 @@ pub const Options = struct {
     out_dir: []const u8,
     teacher_dir: ?[]const u8 = null,
     max_windows: ?usize = null,
+    max_layers: ?usize = null,
     steps: usize = 200,
     full_corpus: bool = false,
     epochs: usize = 1,
@@ -102,6 +105,9 @@ fn validateOptions(opts: Options) !void {
     }
     if (opts.max_windows) |mw| {
         if (mw <= opts.eval_seqs) return error.InvalidMaxWindows;
+    }
+    if (opts.max_layers) |ml| {
+        if (ml == 0) return error.InvalidMaxLayers;
     }
 }
 
@@ -169,6 +175,9 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "max-windows") or std.mem.eql(u8, name, "max_windows")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.max_windows = std.fmt.parseInt(usize, v, 10) catch return error.InvalidMaxWindows;
+        } else if (std.mem.eql(u8, name, "max-layers") or std.mem.eql(u8, name, "max_layers")) {
+            const v = try optionValue(raw_args, &i, inline_value);
+            opts.max_layers = std.fmt.parseInt(usize, v, 10) catch return error.InvalidMaxLayers;
         } else if (std.mem.eql(u8, name, "report")) {
             opts.report_path = try optionValue(raw_args, &i, inline_value);
         } else if (std.mem.eql(u8, name, "scratch") or
@@ -499,6 +508,7 @@ pub fn runQadDsv41(
     defer shell.deinit();
     const layer_count = shell.layerCount();
     if (layer_count == 0) return error.NoDecoderLayers;
+    const active_layers = if (opts.max_layers) |ml| @min(ml, layer_count) else layer_count;
 
     var teacher_src_opt: ?ds_model.TeacherSource = null;
     defer if (teacher_src_opt) |*ts| ts.deinit();
@@ -507,7 +517,7 @@ pub fn runQadDsv41(
     }
 
     const hidden = shell.hiddenSize();
-    const stream_prefix = layer_count > 1;
+    const stream_prefix = active_layers > 1;
     const res_dtype: ds_model.CalibDtype = if (opts.teacher_dir != null) .bf16 else .f32;
 
     const out_base = std.mem.trimEnd(u8, opts.out_dir, "/");
@@ -641,9 +651,25 @@ pub fn runQadDsv41(
     };
     try lw_cfg.validate();
 
-    const reports = try allocator.alloc(layerwise.LayerReport, layer_count);
+    const reports = try allocator.alloc(layerwise.LayerReport, active_layers);
     defer allocator.free(reports);
     var expected_exports: usize = 0;
+
+    std.debug.print(
+        "[qad-dsv41] accel=\"{s}\" layers={d}/{d} windows={d} (train={d} eval={d} seq_len={d}) steps={d} scratch={d} MiB teacher={s}\n",
+        .{
+            hi4_calib_accel.backendInfo(),
+            active_layers,
+            layer_count,
+            corpus.split.window_count,
+            corpus.split.train_windows,
+            corpus.split.eval_windows,
+            opts.seq_len,
+            lw_cfg.steps,
+            scratch_stores / (1024 * 1024),
+            opts.teacher_dir orelse "none(ptq-self)",
+        },
+    );
 
     var target_store_opt: ?ds_model.CalibStore = null;
     defer if (target_store_opt) |*ts| ts.deinit();
@@ -685,7 +711,8 @@ pub fn runQadDsv41(
         try shell.initPrefixStreams(allocator, corpus.tokens, opts.seq_len, &res_store_opt.?, &pp_store_opt.?);
     }
 
-    for (0..layer_count) |li| {
+    for (0..active_layers) |li| {
+        const layer_t0 = hi4_calib_accel.nowNs();
         var store = try ds_model.CalibStore.initFile(
             allocator,
             io,
@@ -696,6 +723,7 @@ pub fn runQadDsv41(
             .bf16,
         );
         defer store.deinit();
+        const input_t0 = hi4_calib_accel.nowNs();
         if (li == 0 or !stream_prefix) {
             try shell.captureLayerInputs(
                 allocator,
@@ -714,6 +742,8 @@ pub fn runQadDsv41(
                 &store,
             );
         }
+        const input_s = hi4_calib_accel.elapsedMs(input_t0) / 1000.0;
+        const tgt_t0 = hi4_calib_accel.nowNs();
         if (teacher_src_opt) |*tsrc| {
             try tsrc.computeLayerTargets(
                 allocator,
@@ -724,6 +754,8 @@ pub fn runQadDsv41(
                 opts.seq_len,
             );
         }
+        const tgt_s = hi4_calib_accel.elapsedMs(tgt_t0) / 1000.0;
+        const qad_t0 = hi4_calib_accel.nowNs();
         var loader = try ds_model.LayerLoader.load(&shell, li, &overlay);
         defer loader.deinit();
         expected_exports += loader.exportEntryCount();
@@ -741,7 +773,9 @@ pub fn runQadDsv41(
         if (!ql.exported) {
             try loader.commitPatch(&shell, &overlay, &exporter);
         }
-        if (stream_prefix and li + 1 < layer_count) {
+        const qad_s = hi4_calib_accel.elapsedMs(qad_t0) / 1000.0;
+        const prefix_t0 = hi4_calib_accel.nowNs();
+        if (stream_prefix and li + 1 < active_layers) {
             try shell.advancePrefixStreams(
                 allocator,
                 &loader.layer,
@@ -752,6 +786,23 @@ pub fn runQadDsv41(
                 li > 0,
             );
         }
+        const prefix_s = hi4_calib_accel.elapsedMs(prefix_t0) / 1000.0;
+        const layer_s = hi4_calib_accel.elapsedMs(layer_t0) / 1000.0;
+        std.debug.print(
+            "[qad-dsv41] layer {d}/{d}: input={d:.1}s targets={d:.1}s qad={d:.1}s prefix={d:.1}s total={d:.1}s base_val={e:.4} post_val={e:.4} accepted={}\n",
+            .{
+                li + 1,
+                active_layers,
+                input_s,
+                tgt_s,
+                qad_s,
+                prefix_s,
+                layer_s,
+                reports[li].base_val_mse,
+                reports[li].post_val_mse,
+                reports[li].accepted,
+            },
+        );
     }
 
     try exporter.verifyRowScaleCount(expected_exports);
@@ -792,7 +843,7 @@ pub fn runQadDsv41(
         "qad-dsv41: wrote {s} (layers={d}, windows={d}, tokens={d}, exported_row_scales={d}, exported_cb3={d})\n",
         .{
             opts.out_dir,
-            layer_count,
+            active_layers,
             corpus.split.window_count,
             token_count,
             exp.updated_row_scales,
@@ -800,7 +851,7 @@ pub fn runQadDsv41(
         },
     );
     return .{
-        .layer_count = layer_count,
+        .layer_count = active_layers,
         .token_count = token_count,
         .window_count = corpus.split.window_count,
         .train_windows = corpus.split.train_windows,
@@ -971,6 +1022,7 @@ test "qad-dsv41 parses --teacher and --max-windows options" {
         "--teacher",
         "/tmp/raw-teacher",
         "--max-windows=160",
+        "--max-layers=1",
         "ckpt",
         "corpus.txt",
         "out",
@@ -978,9 +1030,11 @@ test "qad-dsv41 parses --teacher and --max-windows options" {
     const opts = parsed.options.?;
     try std.testing.expectEqualStrings("/tmp/raw-teacher", opts.teacher_dir.?);
     try std.testing.expectEqual(@as(usize, 160), opts.max_windows.?);
+    try std.testing.expectEqual(@as(usize, 1), opts.max_layers.?);
     try std.testing.expectEqual(@as(usize, 180), DEFAULT_TEACHER_MAX_WINDOWS);
     try std.testing.expectError(error.InvalidTeacherDirectory, parseArgs(&.{ "--teacher=", "ckpt", "corpus", "out" }));
     try std.testing.expectError(error.InvalidMaxWindows, parseArgs(&.{ "--eval-seqs", "4", "--max-windows", "4", "ckpt", "corpus", "out" }));
+    try std.testing.expectError(error.InvalidMaxLayers, parseArgs(&.{ "--max-layers", "0", "ckpt", "corpus", "out" }));
 
     // Teacher scratch bounds: 180 windows @ ~140 MiB/window on M5U ~36 GiB free,
     // tight disk clamps safely below 32 GiB / free space, and impossible disk errors.
