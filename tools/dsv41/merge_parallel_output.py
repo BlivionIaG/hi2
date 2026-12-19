@@ -35,6 +35,65 @@ EXPECTED_FORMAT_VERSION = "6.2"
 EXPECTED_EXCLUDE = sbs.EXCLUDE_PATTERN
 MAX_SHARDS = 99999
 
+# Production BPW -> (codec_id, n_words_per_tile), matching zig/src/loader/hi2_v6_profiles.zig.
+_BPW_X100_TO_CODEC = {
+    200: (1, 16),
+    225: (33, 18),
+    250: (2, 20),
+    275: (5, 22),
+    300: (6, 24),
+    325: (17, 26),
+    350: (38, 28),
+    375: (18, 30),
+    400: (9, 32),
+    425: (10, 34),
+    450: (34, 36),
+    475: (35, 38),
+    500: (24, 40),
+    525: (26, 42),
+    600: (28, 48),
+    800: (23, 64),
+}
+
+
+def _parse_bpw_map(qcfg):
+    raw_map = qcfg.get("bpw_map")
+    if not isinstance(raw_map, str) or not raw_map.strip():
+        return None
+    mapping = {}
+    for line_no, raw_line in enumerate(raw_map.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            fail("bpw_map line %d missing '=': %r" % (line_no, raw_line))
+        name, val = line.split("=", 1)
+        name = name.strip()
+        try:
+            bpw_x100 = int(round(float(val.strip()) * 100.0))
+        except ValueError:
+            fail("bpw_map line %d invalid bpw %r" % (line_no, val))
+        if bpw_x100 not in _BPW_X100_TO_CODEC:
+            fail("bpw_map line %d unsupported bpw_x100=%d (%s)" % (line_no, bpw_x100, name))
+        mapping[name] = _BPW_X100_TO_CODEC[bpw_x100]
+    return mapping
+
+
+def _expected_tensor_codec(name, entry, bpw_map):
+    if entry["role"] == "eight":
+        return 23, 64
+    if bpw_map is not None and name in bpw_map:
+        return bpw_map[name]
+    tiles = (entry["rows"] // 16) * (entry["cols"] // 16)
+    return entry["codec_id"], entry["code_words"] // tiles
+
+
+def _expected_mixed_group_ok(qcfg, group, payload_total):
+    out_bytes = _as_int(qcfg.get("output_bytes_written"), "%s output_bytes_written" % (group["name"],))
+    if payload_total != out_bytes:
+        fail("%s output payload=%d, expected output_bytes_written=%d"
+             % (group["name"], payload_total, out_bytes))
+
 
 def fail(message):
     raise sbs.SplitError(message)
@@ -159,9 +218,12 @@ def _check_worker_qcfg(qcfg, group, label):
         fail("%s actual_encoded_bpw=%.9f outside 1.5..8.0" % (label, actual_bpw))
     if "output_bytes_written" not in qcfg:
         fail("%s config.json is missing output_bytes_written" % (label,))
-    if _as_int(qcfg.get("output_bytes_written"), "%s output_bytes_written" % (label,)) != group["estimated_output_bytes"]:
+    out_bytes = _as_int(qcfg.get("output_bytes_written"), "%s output_bytes_written" % (label,))
+    if not mixed and out_bytes != group["estimated_output_bytes"]:
         fail("%s output_bytes_written=%r, expected %d"
              % (label, qcfg.get("output_bytes_written"), group["estimated_output_bytes"]))
+    if mixed and out_bytes <= 0:
+        fail("%s output_bytes_written=%r must be positive" % (label, out_bytes))
     for field, expected in (
         ("skipped_bytes", group["skipped_bytes"]),
         ("skipped_tensors", group["skipped_tensors"]),
@@ -234,18 +296,21 @@ def _validate_worker_output(out_dir, group, source_inspect, classification):
             meta[name] = info
             payload_total += info["bytes"]
 
+    source_names = set()
+    for shard in group["shards"]:
+        source_names.update(source_inspect["by_shard"][shard])
+    bpw_map = _parse_bpw_map(qcfg)
     metadata = index.get("metadata")
     if isinstance(metadata, dict) and "total_size" in metadata:
         if metadata["total_size"] != payload_total:
             fail("%s index metadata.total_size=%r, payload=%d"
                  % (label, metadata["total_size"], payload_total))
-    if payload_total != group["estimated_output_bytes"]:
-        fail("%s output payload=%d, expected %d"
-             % (label, payload_total, group["estimated_output_bytes"]))
-
-    source_names = set()
-    for shard in group["shards"]:
-        source_names.update(source_inspect["by_shard"][shard])
+    if bpw_map is not None:
+        _expected_mixed_group_ok(qcfg, group, payload_total)
+    else:
+        if payload_total != group["estimated_output_bytes"]:
+            fail("%s output payload=%d, expected %d"
+                 % (label, payload_total, group["estimated_output_bytes"]))
     expected_names = _expected_output_names(classification, source_names)
     if seen != expected_names:
         missing = sorted(expected_names - seen)
@@ -343,9 +408,12 @@ def verify_output(output_arg, body_source_arg):
     if not mixed and abs(high_frac_value - classification["estimated_encoded_high_fraction"]) > 1e-5:
         fail("output encoded_high_fraction=%.9f, expected %.9f"
              % (high_frac_value, classification["estimated_encoded_high_fraction"]))
-    if "output_bytes_written" in qcfg and qcfg["output_bytes_written"] != classification["estimated_output_bytes"]:
+    bpw_map = _parse_bpw_map(qcfg)
+    if not mixed and "output_bytes_written" in qcfg and qcfg["output_bytes_written"] != classification["estimated_output_bytes"]:
         fail("output output_bytes_written=%r, expected %d"
              % (qcfg["output_bytes_written"], classification["estimated_output_bytes"]))
+    if mixed and "output_bytes_written" not in qcfg:
+        fail("output config.json is missing output_bytes_written")
     expected_skipped_shards, expected_skipped_tensors, expected_skipped_bytes = (
         sbs.expected_skipped_stats(
             source_inspect, classification, set(source_inspect["shards"])
@@ -418,9 +486,14 @@ def verify_output(output_arg, body_source_arg):
         if metadata["total_size"] != out_total:
             fail("output index metadata.total_size=%r, payload=%d"
                  % (metadata["total_size"], out_total))
-    if out_total != classification["estimated_output_bytes"]:
+    expected_out_bytes = (
+        _as_int(qcfg.get("output_bytes_written"), "output output_bytes_written")
+        if mixed
+        else classification["estimated_output_bytes"]
+    )
+    if out_total != expected_out_bytes:
         fail("output payload=%d bytes, expected %d"
-             % (out_total, classification["estimated_output_bytes"]))
+             % (out_total, expected_out_bytes))
 
     expected_names = set()
     file_cache = {}
@@ -443,11 +516,13 @@ def verify_output(output_arg, body_source_arg):
             fail("truncated tensor payload in %s" % (path,))
         return data
 
+    cid_to_nwords = {cid: nw for cid, nw in _BPW_X100_TO_CODEC.values()}
+    cid_to_nwords[23] = 64
+
     try:
         for name in sorted(classification["quantized"]):
             entry = classification["quantized"][name]
             base = name[:-len(".weight")]
-            cid = entry["codec_id"]
             codes_name = base + ".hi2v6_codes"
             tile_name = base + ".hi2v6_tile_code_id"
             scale_name = base + ".hi2v6_row_scale"
@@ -455,12 +530,6 @@ def verify_output(output_arg, body_source_arg):
             for out_name in (codes_name, tile_name, scale_name):
                 if out_name not in out_meta:
                     fail("output missing tensor for %s: %s" % (name, out_name))
-            info = out_meta[codes_name]
-            if (info["dtype"] != "I32"
-                    or info["shape"] != [entry["code_words"]]
-                    or info["bytes"] != entry["codes_bytes"]):
-                fail("bad hi2v6_codes for %s: dtype=%s shape=%s bytes=%d"
-                     % (name, info["dtype"], info["shape"], info["bytes"]))
             info = out_meta[tile_name]
             if (info["dtype"] != "U8"
                     or info["shape"] != [entry["rows"] // 16]
@@ -468,8 +537,26 @@ def verify_output(output_arg, body_source_arg):
                 fail("bad hi2v6_tile_code_id for %s: dtype=%s shape=%s bytes=%d"
                      % (name, info["dtype"], info["shape"], info["bytes"]))
             tile_data = read_tensor_bytes(info)
-            if any(byte != cid for byte in tile_data):
-                fail("tile_code_id mismatch for %s: expected all codec id %d" % (name, cid))
+            if not mixed or entry["role"] == "eight" or (bpw_map is not None and name in bpw_map):
+                cid, n_words = _expected_tensor_codec(name, entry, bpw_map)
+                if any(byte != cid for byte in tile_data):
+                    fail("tile_code_id mismatch for %s: expected all codec id %d" % (name, cid))
+                code_words = (entry["rows"] // 16) * (entry["cols"] // 16) * n_words
+            else:
+                # Unmapped tensor under a mixed --bpw-map falls back to low/high (5/6) strips.
+                code_words = 0
+                n_kt = entry["cols"] // 16
+                for byte in tile_data:
+                    if byte not in (5, 6):
+                        fail("tile_code_id mismatch for unmapped %s: unexpected codec id %d" % (name, byte))
+                    code_words += n_kt * cid_to_nwords[byte]
+            codes_bytes = code_words * 4
+            info = out_meta[codes_name]
+            if (info["dtype"] != "I32"
+                    or info["shape"] != [code_words]
+                    or info["bytes"] != codes_bytes):
+                fail("bad hi2v6_codes for %s: dtype=%s shape=%s bytes=%d"
+                     % (name, info["dtype"], info["shape"], info["bytes"]))
             info = out_meta[scale_name]
             if (info["dtype"] != "F32"
                     or info["shape"] != [entry["rows"]]
@@ -555,11 +642,13 @@ def _merged_quant_config(worker_infos, source_inspect, classification):
     if mixed:
         weighted = 0.0
         weighted_bytes = 0
+        total_output = 0
         for info in worker_infos:
             w = _as_int(info["qcfg"].get("weights"), "worker weights")
             b = _as_float(info["qcfg"].get("actual_encoded_bpw"), "worker actual_encoded_bpw")
             weighted += w * b
             weighted_bytes += w
+            total_output += info["payload_bytes"]
         if weighted_bytes <= 0:
             fail("mixed map workers report zero quantized weights")
         actual_bpw = weighted / weighted_bytes
@@ -610,6 +699,8 @@ def _merged_quant_config(worker_infos, source_inspect, classification):
             for code in info["qcfg"].get("requires", []):
                 if isinstance(code, str) and code not in union:
                     union.append(code)
+        if EXPECTED_HIGH_CODE not in union:
+            union.append(EXPECTED_HIGH_CODE)
         qcfg["requires"] = union
     else:
         qcfg["requires"] = [EXPECTED_LOW_CODE, EXPECTED_HIGH_CODE]
@@ -680,7 +771,7 @@ def merge(args):
     merged_cfg = copy.deepcopy(source_inspect["config"])
     merged_cfg["quantization_config"] = merged_qcfg
 
-    expected_payload = classification["estimated_output_bytes"]
+    expected_payload = merged_qcfg["output_bytes_written"]
     total_workers_payload = sum(info["payload_bytes"] for info in worker_infos)
     if total_workers_payload != expected_payload:
         fail("worker payload sum=%d, expected %d"
@@ -702,6 +793,7 @@ def merge(args):
         fail("output appeared before merge: %s" % (output_abs,))
 
     created = False
+    moved_shards = []
     try:
         os.mkdir(output_abs)
         created = True
@@ -712,6 +804,7 @@ def merge(args):
             if os.path.islink(src_path) or not os.path.isfile(src_path):
                 fail("worker shard is not a regular file: %s" % (src_path,))
             os.rename(src_path, dst_path)
+            moved_shards.append((dst_path, src_path))
 
         weight_map = {}
         total_payload = 0
@@ -750,7 +843,15 @@ def merge(args):
 
         summary = verify_output(output_abs, body_source)
     except Exception:
-        if created:
+        # Roll back moved worker shards before removing staging so a post-move
+        # metadata/verification failure never destroys encoded payloads.
+        for dst_path, src_path in reversed(moved_shards):
+            if os.path.exists(dst_path) and not os.path.exists(src_path):
+                try:
+                    os.rename(dst_path, src_path)
+                except OSError:
+                    pass
+        if created and not any(os.path.exists(dst) for dst, _ in moved_shards):
             shutil.rmtree(output_abs, ignore_errors=True)
         raise
 
