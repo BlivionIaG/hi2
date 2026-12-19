@@ -1794,18 +1794,381 @@ fn sparseMlaValidate(
     }
 }
 
-/// Sparse MLA forward over shared latent KV (`V = K = kv row`, one KV head).
-///
-/// Query `q` is `[tokens, n_heads, head_dim]`. `kv_swa` is `[tokens, head_dim]`
-/// and each token causally attends to the SWA rows in
-/// `[max(0, t+1-window), t]`. `topk_indices` is `[tokens, topk]` with signed
-/// indices into `kv_ext` (`-1` ignores the slot); entries outside `ext_rows`
-/// are ignored, and causal masking hides entries whose compressed group is not
-/// complete at the query token. `sink` (optional, `[n_heads]`) is a per-head
-/// logit of a virtual zero-value key: it increases the softmax denominator
-/// without contributing a value vector. The returned `out` is
-/// `[tokens, n_heads, head_dim]`.
-pub fn sparseMlaForward(
+const SPARSE_MLA_PAR_THRESHOLD: usize = 131072;
+const SPARSE_SIMD_LEN: usize = 8;
+const SparseVec = @Vector(SPARSE_SIMD_LEN, f32);
+
+inline fn simdDotF32(a: []const f32, b: []const f32) f32 {
+    var acc0: SparseVec = @splat(0.0);
+    var acc1: SparseVec = @splat(0.0);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN * 2 <= a.len) : (i += SPARSE_SIMD_LEN * 2) {
+        const va0: SparseVec = a[i..][0..SPARSE_SIMD_LEN].*;
+        const vb0: SparseVec = b[i..][0..SPARSE_SIMD_LEN].*;
+        const va1: SparseVec = a[i + SPARSE_SIMD_LEN ..][0..SPARSE_SIMD_LEN].*;
+        const vb1: SparseVec = b[i + SPARSE_SIMD_LEN ..][0..SPARSE_SIMD_LEN].*;
+        acc0 = @mulAdd(SparseVec, va0, vb0, acc0);
+        acc1 = @mulAdd(SparseVec, va1, vb1, acc1);
+    }
+    while (i + SPARSE_SIMD_LEN <= a.len) : (i += SPARSE_SIMD_LEN) {
+        const va: SparseVec = a[i..][0..SPARSE_SIMD_LEN].*;
+        const vb: SparseVec = b[i..][0..SPARSE_SIMD_LEN].*;
+        acc0 = @mulAdd(SparseVec, va, vb, acc0);
+    }
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
+    while (i < a.len) : (i += 1) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+inline fn simdDot4F32(
+    q0: []const f32,
+    q1: []const f32,
+    q2: []const f32,
+    q3: []const f32,
+    kv: []const f32,
+) [4]f32 {
+    var a0: SparseVec = @splat(0.0);
+    var a1: SparseVec = @splat(0.0);
+    var a2: SparseVec = @splat(0.0);
+    var a3: SparseVec = @splat(0.0);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= kv.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        a0 = @mulAdd(SparseVec, q0[i..][0..SPARSE_SIMD_LEN].*, vkv, a0);
+        a1 = @mulAdd(SparseVec, q1[i..][0..SPARSE_SIMD_LEN].*, vkv, a1);
+        a2 = @mulAdd(SparseVec, q2[i..][0..SPARSE_SIMD_LEN].*, vkv, a2);
+        a3 = @mulAdd(SparseVec, q3[i..][0..SPARSE_SIMD_LEN].*, vkv, a3);
+    }
+    var s0 = @reduce(.Add, a0);
+    var s1 = @reduce(.Add, a1);
+    var s2 = @reduce(.Add, a2);
+    var s3 = @reduce(.Add, a3);
+    while (i < kv.len) : (i += 1) {
+        const k = kv[i];
+        s0 += q0[i] * k;
+        s1 += q1[i] * k;
+        s2 += q2[i] * k;
+        s3 += q3[i] * k;
+    }
+    return .{ s0, s1, s2, s3 };
+}
+
+inline fn simdAxpyF32(acc: []f32, x: []const f32, w: f32) void {
+    const vw: SparseVec = @splat(w);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN * 2 <= acc.len) : (i += SPARSE_SIMD_LEN * 2) {
+        const x0: SparseVec = x[i..][0..SPARSE_SIMD_LEN].*;
+        const x1: SparseVec = x[i + SPARSE_SIMD_LEN ..][0..SPARSE_SIMD_LEN].*;
+        const y0: SparseVec = acc[i..][0..SPARSE_SIMD_LEN].*;
+        const y1: SparseVec = acc[i + SPARSE_SIMD_LEN ..][0..SPARSE_SIMD_LEN].*;
+        acc[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw, x0, y0);
+        acc[i + SPARSE_SIMD_LEN ..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw, x1, y1);
+    }
+    while (i + SPARSE_SIMD_LEN <= acc.len) : (i += SPARSE_SIMD_LEN) {
+        const x0: SparseVec = x[i..][0..SPARSE_SIMD_LEN].*;
+        const y0: SparseVec = acc[i..][0..SPARSE_SIMD_LEN].*;
+        acc[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw, x0, y0);
+    }
+    while (i < acc.len) : (i += 1) {
+        acc[i] += w * x[i];
+    }
+}
+
+inline fn simdAxpy4F32(
+    acc0: []f32,
+    acc1: []f32,
+    acc2: []f32,
+    acc3: []f32,
+    kv: []const f32,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+) void {
+    const vw0: SparseVec = @splat(w0);
+    const vw1: SparseVec = @splat(w1);
+    const vw2: SparseVec = @splat(w2);
+    const vw3: SparseVec = @splat(w3);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= kv.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        acc0[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw0, vkv, acc0[i..][0..SPARSE_SIMD_LEN].*);
+        acc1[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw1, vkv, acc1[i..][0..SPARSE_SIMD_LEN].*);
+        acc2[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw2, vkv, acc2[i..][0..SPARSE_SIMD_LEN].*);
+        acc3[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vw3, vkv, acc3[i..][0..SPARSE_SIMD_LEN].*);
+    }
+    while (i < kv.len) : (i += 1) {
+        const k = kv[i];
+        acc0[i] += w0 * k;
+        acc1[i] += w1 * k;
+        acc2[i] += w2 * k;
+        acc3[i] += w3 * k;
+    }
+}
+
+inline fn simdDotPairF32(q: []const f32, go: []const f32, kv: []const f32) struct { qk: f32, gk: f32 } {
+    var aq: SparseVec = @splat(0.0);
+    var ag: SparseVec = @splat(0.0);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= kv.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        aq = @mulAdd(SparseVec, q[i..][0..SPARSE_SIMD_LEN].*, vkv, aq);
+        ag = @mulAdd(SparseVec, go[i..][0..SPARSE_SIMD_LEN].*, vkv, ag);
+    }
+    var sq = @reduce(.Add, aq);
+    var sg = @reduce(.Add, ag);
+    while (i < kv.len) : (i += 1) {
+        const k = kv[i];
+        sq += q[i] * k;
+        sg += go[i] * k;
+    }
+    return .{ .qk = sq, .gk = sg };
+}
+
+inline fn simdAccumBwdRow(
+    dq: []f32,
+    kv_grad: []f32,
+    kv: []const f32,
+    go: []const f32,
+    q: []const f32,
+    p_f32: f32,
+    ds_scale: f32,
+) void {
+    const vp: SparseVec = @splat(p_f32);
+    const vds: SparseVec = @splat(ds_scale);
+    var i: usize = 0;
+    while (i + SPARSE_SIMD_LEN <= dq.len) : (i += SPARSE_SIMD_LEN) {
+        const vkv: SparseVec = kv[i..][0..SPARSE_SIMD_LEN].*;
+        const vgo: SparseVec = go[i..][0..SPARSE_SIMD_LEN].*;
+        const vq: SparseVec = q[i..][0..SPARSE_SIMD_LEN].*;
+        dq[i..][0..SPARSE_SIMD_LEN].* = @mulAdd(SparseVec, vds, vkv, dq[i..][0..SPARSE_SIMD_LEN].*);
+        var kg: SparseVec = kv_grad[i..][0..SPARSE_SIMD_LEN].*;
+        kg = @mulAdd(SparseVec, vp, vgo, kg);
+        kg = @mulAdd(SparseVec, vds, vq, kg);
+        kv_grad[i..][0..SPARSE_SIMD_LEN].* = kg;
+    }
+    while (i < dq.len) : (i += 1) {
+        dq[i] += ds_scale * kv[i];
+        kv_grad[i] += p_f32 * go[i] + ds_scale * q[i];
+    }
+}
+
+const SparseFwdWorker = struct {
+    q: []const f32,
+    kv_swa: []const f32,
+    kv_ext: []const f32,
+    topk_indices: []const i32,
+    sink: ?[]const f32,
+    opts: SparseMlaOptions,
+    scale_val: f64,
+    max_swa: usize,
+    out: []f32,
+    lse: []f64,
+    next_t: *std.atomic.Value(usize),
+    err: ?Allocator.Error = null,
+    allocator: Allocator,
+
+    fn run(self: *SparseFwdWorker) void {
+        self.runImpl() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runImpl(self: *SparseFwdWorker) Allocator.Error!void {
+        const T = self.opts.tokens;
+        const H = self.opts.n_heads;
+        const D = self.opts.head_dim;
+        const K = self.opts.topk;
+        const scale_val = self.scale_val;
+
+        const swa_w = try self.allocator.alloc(f32, 4 * self.max_swa);
+        defer self.allocator.free(swa_w);
+        const ext_w = try self.allocator.alloc(f32, 4 * K);
+        defer self.allocator.free(ext_w);
+        const valid_ext = try self.allocator.alloc(usize, K);
+        defer self.allocator.free(valid_ext);
+        const acc = try self.allocator.alloc(f32, 4 * D);
+        defer self.allocator.free(acc);
+        const sc_swa = try self.allocator.alloc(f64, 4 * self.max_swa);
+        defer self.allocator.free(sc_swa);
+        const sc_ext = try self.allocator.alloc(f64, 4 * K);
+        defer self.allocator.free(sc_ext);
+
+        const chunk_t: usize = 2;
+        while (true) {
+            const t_start = self.next_t.fetchAdd(chunk_t, .monotonic);
+            if (t_start >= T) break;
+            const t_end = @min(T, t_start + chunk_t);
+            for (t_start..t_end) |t| {
+                const lo = sparseSwaLo(t, self.opts.window);
+                const swa_count = t - lo + 1;
+                var n_ext: usize = 0;
+                for (0..K) |slot| {
+                    if (sparseExtIndex(self.topk_indices, t, K, slot, self.opts.ext_rows, self.opts.compress_ratio)) |idx| {
+                        valid_ext[n_ext] = idx;
+                        n_ext += 1;
+                    }
+                }
+
+                var h: usize = 0;
+                while (h + 4 <= H) : (h += 4) {
+                    const q0 = self.q[(t * H + h + 0) * D ..][0..D];
+                    const q1 = self.q[(t * H + h + 1) * D ..][0..D];
+                    const q2 = self.q[(t * H + h + 2) * D ..][0..D];
+                    const q3 = self.q[(t * H + h + 3) * D ..][0..D];
+
+                    var max_sc = [_]f64{ -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+                    for (0..swa_count) |ci| {
+                        const kv_row = self.kv_swa[(lo + ci) * D ..][0..D];
+                        const dots = simdDot4F32(q0, q1, q2, q3, kv_row);
+                        inline for (0..4) |j| {
+                            const sc = @as(f64, dots[j]) * scale_val;
+                            sc_swa[j * self.max_swa + ci] = sc;
+                            max_sc[j] = @max(max_sc[j], sc);
+                        }
+                    }
+                    for (0..n_ext) |ei| {
+                        const kv_row = self.kv_ext[valid_ext[ei] * D ..][0..D];
+                        const dots = simdDot4F32(q0, q1, q2, q3, kv_row);
+                        inline for (0..4) |j| {
+                            const sc = @as(f64, dots[j]) * scale_val;
+                            sc_ext[j * K + ei] = sc;
+                            max_sc[j] = @max(max_sc[j], sc);
+                        }
+                    }
+
+                    inline for (0..4) |j| {
+                        const sink_v: f64 = if (self.sink) |s| toF64(s[h + j]) else -std.math.inf(f64);
+                        const q_off = (t * H + h + j) * D;
+                        if (sink_v == std.math.inf(f64)) {
+                            @memset(self.out[q_off..][0..D], 0.0);
+                            self.lse[t * H + h + j] = std.math.inf(f64);
+                            @memset(swa_w[j * self.max_swa ..][0..swa_count], 0.0);
+                            @memset(ext_w[j * K ..][0..n_ext], 0.0);
+                        } else {
+                            const m = @max(max_sc[j], sink_v);
+                            var denom: f64 = 0.0;
+                            const s_base = j * self.max_swa;
+                            const sw_base = swa_w[s_base..][0..swa_count];
+                            for (0..swa_count) |ci| {
+                                const e = @exp(sc_swa[s_base + ci] - m);
+                                denom += e;
+                                sw_base[ci] = @floatCast(e);
+                            }
+                            const e_base = j * K;
+                            const ew_base = ext_w[e_base..][0..n_ext];
+                            for (0..n_ext) |ei| {
+                                const e = @exp(sc_ext[e_base + ei] - m);
+                                denom += e;
+                                ew_base[ei] = @floatCast(e);
+                            }
+                            if (self.sink != null and sink_v > -std.math.inf(f64)) {
+                                denom += @exp(sink_v - m);
+                            }
+                            self.lse[t * H + h + j] = m + @log(denom);
+                            const inv_d: f32 = @floatCast(1.0 / denom);
+                            for (sw_base) |*v| v.* *= inv_d;
+                            for (ew_base) |*v| v.* *= inv_d;
+                        }
+                    }
+
+                    @memset(acc, 0.0);
+                    const a0 = acc[0..D];
+                    const a1 = acc[D .. 2 * D];
+                    const a2 = acc[2 * D .. 3 * D];
+                    const a3 = acc[3 * D .. 4 * D];
+                    for (0..swa_count) |ci| {
+                        const kv_row = self.kv_swa[(lo + ci) * D ..][0..D];
+                        simdAxpy4F32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            kv_row,
+                            swa_w[0 * self.max_swa + ci],
+                            swa_w[1 * self.max_swa + ci],
+                            swa_w[2 * self.max_swa + ci],
+                            swa_w[3 * self.max_swa + ci],
+                        );
+                    }
+                    for (0..n_ext) |ei| {
+                        const kv_row = self.kv_ext[valid_ext[ei] * D ..][0..D];
+                        simdAxpy4F32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            kv_row,
+                            ext_w[0 * K + ei],
+                            ext_w[1 * K + ei],
+                            ext_w[2 * K + ei],
+                            ext_w[3 * K + ei],
+                        );
+                    }
+                    inline for (0..4) |j| {
+                        const sink_v: f64 = if (self.sink) |s| toF64(s[h + j]) else -std.math.inf(f64);
+                        if (sink_v != std.math.inf(f64)) {
+                            const q_off = (t * H + h + j) * D;
+                            @memcpy(self.out[q_off..][0..D], acc[j * D ..][0..D]);
+                        }
+                    }
+                }
+
+                while (h < H) : (h += 1) {
+                    const q_off = (t * H + h) * D;
+                    const q_row = self.q[q_off..][0..D];
+                    var max_score: f64 = -std.math.inf(f64);
+                    for (0..swa_count) |ci| {
+                        const sc = @as(f64, simdDotF32(q_row, self.kv_swa[(lo + ci) * D ..][0..D])) * scale_val;
+                        sc_swa[ci] = sc;
+                        max_score = @max(max_score, sc);
+                    }
+                    for (0..n_ext) |ei| {
+                        const sc = @as(f64, simdDotF32(q_row, self.kv_ext[valid_ext[ei] * D ..][0..D])) * scale_val;
+                        sc_ext[ei] = sc;
+                        max_score = @max(max_score, sc);
+                    }
+                    const sink_v: f64 = if (self.sink) |s| toF64(s[h]) else -std.math.inf(f64);
+                    if (sink_v == std.math.inf(f64)) {
+                        @memset(self.out[q_off..][0..D], 0.0);
+                        self.lse[t * H + h] = std.math.inf(f64);
+                        continue;
+                    }
+                    const m = @max(max_score, sink_v);
+                    var denom: f64 = 0.0;
+                    for (0..swa_count) |ci| {
+                        const e = @exp(sc_swa[ci] - m);
+                        denom += e;
+                        swa_w[ci] = @floatCast(e);
+                    }
+                    for (0..n_ext) |ei| {
+                        const e = @exp(sc_ext[ei] - m);
+                        denom += e;
+                        ext_w[ei] = @floatCast(e);
+                    }
+                    if (self.sink != null and sink_v > -std.math.inf(f64)) {
+                        denom += @exp(sink_v - m);
+                    }
+                    self.lse[t * H + h] = m + @log(denom);
+                    const inv_d: f32 = @floatCast(1.0 / denom);
+                    const a0 = acc[0..D];
+                    @memset(a0, 0.0);
+                    for (0..swa_count) |ci| {
+                        simdAxpyF32(a0, self.kv_swa[(lo + ci) * D ..][0..D], swa_w[ci] * inv_d);
+                    }
+                    for (0..n_ext) |ei| {
+                        simdAxpyF32(a0, self.kv_ext[valid_ext[ei] * D ..][0..D], ext_w[ei] * inv_d);
+                    }
+                    @memcpy(self.out[q_off..][0..D], a0);
+                }
+            }
+        }
+    }
+};
+
+fn sparseMlaForwardParallelSimd(
     allocator: Allocator,
     q: []const f32,
     kv_swa: []const f32,
@@ -1813,21 +2176,62 @@ pub fn sparseMlaForward(
     topk_indices: []const i32,
     sink: ?[]const f32,
     opts: SparseMlaOptions,
-) !SparseMlaForward {
-    try sparseMlaValidate(q, kv_swa, kv_ext, topk_indices, sink, opts);
+    scale_val: f64,
+    out: []f32,
+    lse: []f64,
+) !void {
+    const T = opts.tokens;
+    var max_swa: usize = if (opts.window == 0) T else @min(T, opts.window);
+    if (max_swa == 0) max_swa = 1;
+    const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+    const want_workers = @min(T, @max(@as(usize, 1), cpus));
+    var next_t = std.atomic.Value(usize).init(0);
+    var workers: [32]SparseFwdWorker = undefined;
+    var threads: [31]std.Thread = undefined;
+    for (0..want_workers) |wi| {
+        workers[wi] = .{
+            .q = q,
+            .kv_swa = kv_swa,
+            .kv_ext = kv_ext,
+            .topk_indices = topk_indices,
+            .sink = sink,
+            .opts = opts,
+            .scale_val = scale_val,
+            .max_swa = max_swa,
+            .out = out,
+            .lse = lse,
+            .next_t = &next_t,
+            .allocator = allocator,
+        };
+    }
+    var spawned: usize = 0;
+    for (1..want_workers) |wi| {
+        threads[spawned] = std.Thread.spawn(.{}, SparseFwdWorker.run, .{&workers[wi]}) catch break;
+        spawned += 1;
+    }
+    SparseFwdWorker.run(&workers[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (0..want_workers) |wi| {
+        if (workers[wi].err) |e| return e;
+    }
+}
+
+fn sparseMlaForwardScalar(
+    allocator: Allocator,
+    q: []const f32,
+    kv_swa: []const f32,
+    kv_ext: []const f32,
+    topk_indices: []const i32,
+    sink: ?[]const f32,
+    opts: SparseMlaOptions,
+    scale_val: f64,
+    out: []f32,
+    lse: []f64,
+) !void {
     const T = opts.tokens;
     const H = opts.n_heads;
     const D = opts.head_dim;
     const K = opts.topk;
-    const scale_val: f64 = if (opts.scale == 0.0)
-        1.0 / @sqrt(@as(f64, @floatFromInt(D)))
-    else
-        toF64(opts.scale);
-
-    const out = try allocator.alloc(f32, T * H * D);
-    errdefer allocator.free(out);
-    const lse = try allocator.alloc(f64, T * H);
-    errdefer allocator.free(lse);
 
     var max_swa: usize = if (opts.window == 0) T else @min(T, opts.window);
     if (max_swa == 0) max_swa = 1;
@@ -1901,6 +2305,51 @@ pub fn sparseMlaForward(
             for (0..D) |d| out[q_off + d] = toF32(acc[d]);
         }
     }
+}
+
+/// Sparse MLA forward over shared latent KV (`V = K = kv row`, one KV head).
+///
+/// Query `q` is `[tokens, n_heads, head_dim]`. `kv_swa` is `[tokens, head_dim]`
+/// and each token causally attends to the SWA rows in
+/// `[max(0, t+1-window), t]`. `topk_indices` is `[tokens, topk]` with signed
+/// indices into `kv_ext` (`-1` ignores the slot); entries outside `ext_rows`
+/// are ignored, and causal masking hides entries whose compressed group is not
+/// complete at the query token. `sink` (optional, `[n_heads]`) is a per-head
+/// logit of a virtual zero-value key: it increases the softmax denominator
+/// without contributing a value vector. The returned `out` is
+/// `[tokens, n_heads, head_dim]`.
+pub fn sparseMlaForward(
+    allocator: Allocator,
+    q: []const f32,
+    kv_swa: []const f32,
+    kv_ext: []const f32,
+    topk_indices: []const i32,
+    sink: ?[]const f32,
+    opts: SparseMlaOptions,
+) !SparseMlaForward {
+    try sparseMlaValidate(q, kv_swa, kv_ext, topk_indices, sink, opts);
+    const T = opts.tokens;
+    const H = opts.n_heads;
+    const D = opts.head_dim;
+    const K = opts.topk;
+    const scale_val: f64 = if (opts.scale == 0.0)
+        1.0 / @sqrt(@as(f64, @floatFromInt(D)))
+    else
+        toF64(opts.scale);
+
+    const out = try allocator.alloc(f32, T * H * D);
+    errdefer allocator.free(out);
+    const lse = try allocator.alloc(f64, T * H);
+    errdefer allocator.free(lse);
+
+    var max_swa: usize = if (opts.window == 0) T else @min(T, opts.window);
+    if (max_swa == 0) max_swa = 1;
+    const work = T *| H *| (max_swa +| K) *| D;
+    if (work >= SPARSE_MLA_PAR_THRESHOLD) {
+        try sparseMlaForwardParallelSimd(allocator, q, kv_swa, kv_ext, topk_indices, sink, opts, scale_val, out, lse);
+    } else {
+        try sparseMlaForwardScalar(allocator, q, kv_swa, kv_ext, topk_indices, sink, opts, scale_val, out, lse);
+    }
 
     const q_copy = try copyF32(allocator, q);
     errdefer allocator.free(q_copy);
@@ -1930,26 +2379,266 @@ pub fn sparseMlaForward(
     };
 }
 
-pub fn sparseMlaBackward(
+const SparseBwdWorker = struct {
+    cache: *const SparseMlaCache,
+    grad_out: []const f32,
+    grad_q: []f32,
+    kv_swa_buf: []f32,
+    kv_ext_buf: []f32,
+    sink_buf: []f32,
+    max_swa: usize,
+    next_t: *std.atomic.Value(usize),
+    err: ?Allocator.Error = null,
+    allocator: Allocator,
+
+    fn run(self: *SparseBwdWorker) void {
+        self.runImpl() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runImpl(self: *SparseBwdWorker) Allocator.Error!void {
+        const opts = self.cache.opts;
+        const T = opts.tokens;
+        const H = opts.n_heads;
+        const D = opts.head_dim;
+        const K = opts.topk;
+        const scale_val = self.cache.scale_val;
+
+        const p_swa = try self.allocator.alloc(f64, self.max_swa);
+        defer self.allocator.free(p_swa);
+        const dp_swa = try self.allocator.alloc(f64, self.max_swa);
+        defer self.allocator.free(dp_swa);
+        const p_ext = try self.allocator.alloc(f64, K);
+        defer self.allocator.free(p_ext);
+        const dp_ext = try self.allocator.alloc(f64, K);
+        defer self.allocator.free(dp_ext);
+        const valid_ext = try self.allocator.alloc(usize, K);
+        defer self.allocator.free(valid_ext);
+        const dq = try self.allocator.alloc(f32, D);
+        defer self.allocator.free(dq);
+
+        const chunk_t: usize = 2;
+        while (true) {
+            const t_start = self.next_t.fetchAdd(chunk_t, .monotonic);
+            if (t_start >= T) break;
+            const t_end = @min(T, t_start + chunk_t);
+            for (t_start..t_end) |t| {
+                const lo = sparseSwaLo(t, opts.window);
+                const swa_count = t - lo + 1;
+                var n_ext: usize = 0;
+                for (0..K) |slot| {
+                    if (sparseExtIndex(self.cache.topk_indices, t, K, slot, opts.ext_rows, opts.compress_ratio)) |idx| {
+                        valid_ext[n_ext] = idx;
+                        n_ext += 1;
+                    }
+                }
+                for (0..H) |h| {
+                    const lse = self.cache.lse[t * H + h];
+                    const q_off = (t * H + h) * D;
+                    if (!std.math.isFinite(lse)) {
+                        @memset(self.grad_q[q_off..][0..D], 0.0);
+                        continue;
+                    }
+                    const q_row = self.cache.q[q_off..][0..D];
+                    const go = self.grad_out[q_off..][0..D];
+                    var d_total: f64 = 0.0;
+                    for (0..swa_count) |ci| {
+                        const k = lo + ci;
+                        const kv_row = self.cache.kv_swa[k * D ..][0..D];
+                        const dots = simdDotPairF32(q_row, go, kv_row);
+                        const p = @exp(@as(f64, dots.qk) * scale_val - lse);
+                        const dp: f64 = dots.gk;
+                        p_swa[ci] = p;
+                        dp_swa[ci] = dp;
+                        d_total += p * dp;
+                    }
+                    for (0..n_ext) |ei| {
+                        const idx = valid_ext[ei];
+                        const kv_row = self.cache.kv_ext[idx * D ..][0..D];
+                        const dots = simdDotPairF32(q_row, go, kv_row);
+                        const p = @exp(@as(f64, dots.qk) * scale_val - lse);
+                        const dp: f64 = dots.gk;
+                        p_ext[ei] = p;
+                        dp_ext[ei] = dp;
+                        d_total += p * dp;
+                    }
+
+                    @memset(dq, 0.0);
+                    for (0..swa_count) |ci| {
+                        const k = lo + ci;
+                        const k_off = k * D;
+                        const p = p_swa[ci];
+                        const ds_sc: f32 = @floatCast(p * (dp_swa[ci] - d_total) * scale_val);
+                        const p_f32: f32 = @floatCast(p);
+                        simdAccumBwdRow(dq, self.kv_swa_buf[k_off..][0..D], self.cache.kv_swa[k_off..][0..D], go, q_row, p_f32, ds_sc);
+                    }
+                    for (0..n_ext) |ei| {
+                        const e_off = valid_ext[ei] * D;
+                        const p = p_ext[ei];
+                        const ds_sc: f32 = @floatCast(p * (dp_ext[ei] - d_total) * scale_val);
+                        const p_f32: f32 = @floatCast(p);
+                        simdAccumBwdRow(dq, self.kv_ext_buf[e_off..][0..D], self.cache.kv_ext[e_off..][0..D], go, q_row, p_f32, ds_sc);
+                    }
+                    @memcpy(self.grad_q[q_off..][0..D], dq);
+
+                    if (self.cache.sink) |s| {
+                        const sv = toF64(s[h]);
+                        if (sv > -std.math.inf(f64) and sv < std.math.inf(f64)) {
+                            const p_sink = @exp(sv - lse);
+                            self.sink_buf[h] += @floatCast(-p_sink * d_total);
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+fn sparseMlaBackwardParallelSimd(
     allocator: Allocator,
     cache: *const SparseMlaCache,
     grad_out: []const f32,
-) !SparseMlaGrads {
+    grad_q: []f32,
+    grad_kv_swa: []f32,
+    grad_kv_ext: []f32,
+    grad_sink: ?[]f32,
+) !void {
+    const opts = cache.opts;
+    const T = opts.tokens;
+    const H = opts.n_heads;
+    const D = opts.head_dim;
+    var max_swa: usize = if (opts.window == 0) T else @min(T, opts.window);
+    if (max_swa == 0) max_swa = 1;
+
+    @memset(grad_kv_swa, 0.0);
+    @memset(grad_kv_ext, 0.0);
+    if (grad_sink) |gs| @memset(gs, 0.0);
+
+    const per_worker_elems = T * D + opts.ext_rows * D + H;
+    const per_worker_bytes = @max(@as(usize, 1), per_worker_elems * @sizeOf(f32));
+    const max_by_mem = @max(@as(usize, 1), (512 * 1024 * 1024) / per_worker_bytes);
+    const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+    const want_workers = @min(T, @min(cpus, max_by_mem));
+
+    var next_t = std.atomic.Value(usize).init(0);
+    if (want_workers <= 1) {
+        var sink_dummy: [64]f32 = undefined;
+        const sink_slice: []f32 = if (grad_sink) |gs| gs else sink_dummy[0..@min(H, sink_dummy.len)];
+        const extra_sink = if (grad_sink == null and H > sink_dummy.len)
+            try allocator.alloc(f32, H)
+        else
+            null;
+        defer if (extra_sink) |es| allocator.free(es);
+        var w = SparseBwdWorker{
+            .cache = cache,
+            .grad_out = grad_out,
+            .grad_q = grad_q,
+            .kv_swa_buf = grad_kv_swa,
+            .kv_ext_buf = grad_kv_ext,
+            .sink_buf = if (extra_sink) |es| es else sink_slice,
+            .max_swa = max_swa,
+            .next_t = &next_t,
+            .allocator = allocator,
+        };
+        w.run();
+        if (w.err) |e| return e;
+        return;
+    }
+
+    var extra_swa: [31][]f32 = undefined;
+    var extra_ext: [31][]f32 = undefined;
+    var extra_sink: [31][]f32 = undefined;
+    var alloc_count: usize = 0;
+    errdefer {
+        for (0..alloc_count) |i| {
+            allocator.free(extra_swa[i]);
+            allocator.free(extra_ext[i]);
+            allocator.free(extra_sink[i]);
+        }
+    }
+    while (alloc_count + 1 < want_workers) : (alloc_count += 1) {
+        extra_swa[alloc_count] = try allocator.alloc(f32, T * D);
+        errdefer allocator.free(extra_swa[alloc_count]);
+        extra_ext[alloc_count] = try allocator.alloc(f32, opts.ext_rows * D);
+        errdefer allocator.free(extra_ext[alloc_count]);
+        extra_sink[alloc_count] = try allocator.alloc(f32, H);
+        @memset(extra_swa[alloc_count], 0.0);
+        @memset(extra_ext[alloc_count], 0.0);
+        @memset(extra_sink[alloc_count], 0.0);
+    }
+
+    var w0_sink_fallback: ?[]f32 = null;
+    defer if (w0_sink_fallback) |s| allocator.free(s);
+    const w0_sink = if (grad_sink) |gs| gs else blk: {
+        const s = try allocator.alloc(f32, H);
+        @memset(s, 0.0);
+        w0_sink_fallback = s;
+        break :blk s;
+    };
+
+    var workers: [32]SparseBwdWorker = undefined;
+    workers[0] = .{
+        .cache = cache,
+        .grad_out = grad_out,
+        .grad_q = grad_q,
+        .kv_swa_buf = grad_kv_swa,
+        .kv_ext_buf = grad_kv_ext,
+        .sink_buf = w0_sink,
+        .max_swa = max_swa,
+        .next_t = &next_t,
+        .allocator = allocator,
+    };
+    var threads: [31]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..want_workers) |wi| {
+        workers[wi] = .{
+            .cache = cache,
+            .grad_out = grad_out,
+            .grad_q = grad_q,
+            .kv_swa_buf = extra_swa[wi - 1],
+            .kv_ext_buf = extra_ext[wi - 1],
+            .sink_buf = extra_sink[wi - 1],
+            .max_swa = max_swa,
+            .next_t = &next_t,
+            .allocator = allocator,
+        };
+        threads[spawned] = std.Thread.spawn(.{}, SparseBwdWorker.run, .{&workers[wi]}) catch break;
+        spawned += 1;
+    }
+    SparseBwdWorker.run(&workers[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (0..spawned + 1) |wi| {
+        if (workers[wi].err) |e| return e;
+    }
+    for (0..spawned) |si| {
+        simdAxpyF32(grad_kv_swa, extra_swa[si], 1.0);
+        simdAxpyF32(grad_kv_ext, extra_ext[si], 1.0);
+        if (grad_sink) |gs| {
+            for (0..H) |h| gs[h] += extra_sink[si][h];
+        }
+    }
+    for (0..alloc_count) |i| {
+        allocator.free(extra_swa[i]);
+        allocator.free(extra_ext[i]);
+        allocator.free(extra_sink[i]);
+    }
+}
+
+fn sparseMlaBackwardScalar(
+    allocator: Allocator,
+    cache: *const SparseMlaCache,
+    grad_out: []const f32,
+    grad_q: []f32,
+    grad_kv_swa: []f32,
+    grad_kv_ext: []f32,
+    grad_sink: ?[]f32,
+) !void {
     const opts = cache.opts;
     const T = opts.tokens;
     const H = opts.n_heads;
     const D = opts.head_dim;
     const K = opts.topk;
-    if (grad_out.len != T * H * D) return error.InvalidShape;
-
-    const grad_q = try allocator.alloc(f32, T * H * D);
-    errdefer allocator.free(grad_q);
-    const grad_kv_swa = try allocator.alloc(f32, T * D);
-    errdefer allocator.free(grad_kv_swa);
-    const grad_kv_ext = try allocator.alloc(f32, opts.ext_rows * D);
-    errdefer allocator.free(grad_kv_ext);
-    const grad_sink = if (cache.sink != null) try allocator.alloc(f32, H) else null;
-    errdefer freeOptF32(allocator, grad_sink);
 
     const kv_swa_acc = try allocator.alloc(f64, T * D);
     defer allocator.free(kv_swa_acc);
@@ -2066,6 +2755,37 @@ pub fn sparseMlaBackward(
     for (0..opts.ext_rows * D) |i| grad_kv_ext[i] = toF32(kv_ext_acc[i]);
     if (grad_sink) |gs| {
         for (0..H) |h| gs[h] = toF32(sink_acc[h]);
+    }
+}
+
+pub fn sparseMlaBackward(
+    allocator: Allocator,
+    cache: *const SparseMlaCache,
+    grad_out: []const f32,
+) !SparseMlaGrads {
+    const opts = cache.opts;
+    const T = opts.tokens;
+    const H = opts.n_heads;
+    const D = opts.head_dim;
+    const K = opts.topk;
+    if (grad_out.len != T * H * D) return error.InvalidShape;
+
+    const grad_q = try allocator.alloc(f32, T * H * D);
+    errdefer allocator.free(grad_q);
+    const grad_kv_swa = try allocator.alloc(f32, T * D);
+    errdefer allocator.free(grad_kv_swa);
+    const grad_kv_ext = try allocator.alloc(f32, opts.ext_rows * D);
+    errdefer allocator.free(grad_kv_ext);
+    const grad_sink = if (cache.sink != null) try allocator.alloc(f32, H) else null;
+    errdefer freeOptF32(allocator, grad_sink);
+
+    var max_swa: usize = if (opts.window == 0) T else @min(T, opts.window);
+    if (max_swa == 0) max_swa = 1;
+    const work = T *| H *| (max_swa +| K) *| D;
+    if (work >= SPARSE_MLA_PAR_THRESHOLD) {
+        try sparseMlaBackwardParallelSimd(allocator, cache, grad_out, grad_q, grad_kv_swa, grad_kv_ext, grad_sink);
+    } else {
+        try sparseMlaBackwardScalar(allocator, cache, grad_out, grad_q, grad_kv_swa, grad_kv_ext, grad_sink);
     }
 
     return .{
@@ -3990,6 +4710,101 @@ test "dsv41 sparse mla masks topk causal sink backward" {
         try expectFiniteSlice(bw_big.grad_kv_ext);
         try expectFiniteSlice(bw_big.grad_sink.?);
     }
+}
+
+test "dsv41 sparse mla parallel SIMD matches scalar reference" {
+    var rng = TestRng{};
+    const T: usize = 36;
+    const H: usize = 10; // exercises both 4-head SIMD blocks and scalar head remainder
+    const D: usize = 70; // exercises both SIMD vector chunks and scalar tail
+    const K: usize = 4;
+    const ext_rows: usize = 16;
+    const opts = SparseMlaOptions{
+        .tokens = T,
+        .n_heads = H,
+        .head_dim = D,
+        .window = 12,
+        .topk = K,
+        .ext_rows = ext_rows,
+        .compress_ratio = 2,
+        .scale = 0.0,
+    };
+    const scale_val = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
+
+    const q = try testing.allocator.alloc(f32, T * H * D);
+    defer testing.allocator.free(q);
+    const kv_swa = try testing.allocator.alloc(f32, T * D);
+    defer testing.allocator.free(kv_swa);
+    const kv_ext = try testing.allocator.alloc(f32, ext_rows * D);
+    defer testing.allocator.free(kv_ext);
+    const topk = try testing.allocator.alloc(i32, T * K);
+    defer testing.allocator.free(topk);
+    const sink = try testing.allocator.alloc(f32, H);
+    defer testing.allocator.free(sink);
+    const grad_out = try testing.allocator.alloc(f32, T * H * D);
+    defer testing.allocator.free(grad_out);
+
+    rng.fill(q, -0.5, 0.5);
+    rng.fill(kv_swa, -0.5, 0.5);
+    rng.fill(kv_ext, -0.5, 0.5);
+    rng.fill(sink, -0.4, 0.4);
+    sink[3] = std.math.inf(f32);
+    sink[9] = -std.math.inf(f32);
+    rng.fill(grad_out, -0.5, 0.5);
+    for (0..T) |t| {
+        for (0..K) |s| {
+            topk[t * K + s] = if ((t + s) % 3 == 0) -1 else @intCast((t * 3 + s) % (ext_rows + 2));
+        }
+    }
+
+    const out_ref = try testing.allocator.alloc(f32, T * H * D);
+    defer testing.allocator.free(out_ref);
+    const lse_ref = try testing.allocator.alloc(f64, T * H);
+    defer testing.allocator.free(lse_ref);
+    try sparseMlaForwardScalar(testing.allocator, q, kv_swa, kv_ext, topk, sink, opts, scale_val, out_ref, lse_ref);
+
+    var fwd_par = try sparseMlaForward(testing.allocator, q, kv_swa, kv_ext, topk, sink, opts);
+    defer fwd_par.deinit();
+
+    for (out_ref, fwd_par.out) |r, p| {
+        try testing.expectApproxEqAbs(r, p, 1e-4);
+    }
+    for (lse_ref, fwd_par.cache.lse) |r, p| {
+        if (std.math.isInf(r)) {
+            try testing.expect(std.math.isInf(p) and (r > 0) == (p > 0));
+        } else {
+            try testing.expectApproxEqAbs(r, p, 1e-4);
+        }
+    }
+
+    const gq_ref = try testing.allocator.alloc(f32, T * H * D);
+    defer testing.allocator.free(gq_ref);
+    const gswa_ref = try testing.allocator.alloc(f32, T * D);
+    defer testing.allocator.free(gswa_ref);
+    const gext_ref = try testing.allocator.alloc(f32, ext_rows * D);
+    defer testing.allocator.free(gext_ref);
+    const gsink_ref = try testing.allocator.alloc(f32, H);
+    defer testing.allocator.free(gsink_ref);
+    const ref_cache = SparseMlaCache{
+        .allocator = testing.allocator,
+        .opts = opts,
+        .scale_val = scale_val,
+        .q = q,
+        .kv_swa = kv_swa,
+        .kv_ext = kv_ext,
+        .topk_indices = topk,
+        .sink = sink,
+        .lse = lse_ref,
+    };
+    try sparseMlaBackwardScalar(testing.allocator, &ref_cache, grad_out, gq_ref, gswa_ref, gext_ref, gsink_ref);
+
+    var bw_par = try sparseMlaBackward(testing.allocator, &fwd_par.cache, grad_out);
+    defer bw_par.deinit();
+
+    for (gq_ref, bw_par.grad_q) |r, p| try testing.expectApproxEqAbs(r, p, 1e-4);
+    for (gswa_ref, bw_par.grad_kv_swa) |r, p| try testing.expectApproxEqAbs(r, p, 1e-4);
+    for (gext_ref, bw_par.grad_kv_ext) |r, p| try testing.expectApproxEqAbs(r, p, 1e-4);
+    for (gsink_ref, bw_par.grad_sink.?) |r, p| try testing.expectApproxEqAbs(r, p, 1e-4);
 }
 
 // ---------------------------------------------------------------------------
