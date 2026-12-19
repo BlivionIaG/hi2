@@ -50,6 +50,7 @@ const tensor_map = @import("qad_dsv41_tensor_map.zig");
 const ds_layer = @import("qad_dsv41_layer.zig");
 const ds_ops = @import("qad_dsv41_ops.zig");
 const layerwise = @import("qad_layerwise.zig");
+const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 const TILE_H: usize = hi2_v6.TILE_H_V6;
 const TILE_W: usize = hi2_v6.TILE_W_V6;
@@ -6154,11 +6155,17 @@ pub const TeacherSource = struct {
         const I = shape.expert_inter;
         const EH = shape.expert_h;
         const logical_inter = layer_cfg.moe_intermediate_size;
-        const expert_w_gu = try layer_alloc.alloc(f32, E * 2 * I * EH);
-        errdefer layer_alloc.free(expert_w_gu);
+        const gu_elems = E * 2 * I * EH;
+        const dn_elems = E * EH * I;
+        const gu_aligned = std.mem.alignForward(usize, gu_elems, 4096);
+        const dn_aligned = std.mem.alignForward(usize, dn_elems, 4096);
+        const expert_w_gu_alloc = try layer_alloc.alignedAlloc(f32, .fromByteUnits(16384), gu_aligned);
+        errdefer layer_alloc.free(expert_w_gu_alloc);
+        const expert_w_gu = expert_w_gu_alloc[0..gu_elems];
         @memset(expert_w_gu, 0.0);
-        const expert_w_dn = try layer_alloc.alloc(f32, E * EH * I);
-        errdefer layer_alloc.free(expert_w_dn);
+        const expert_w_dn_alloc = try layer_alloc.alignedAlloc(f32, .fromByteUnits(16384), dn_aligned);
+        errdefer layer_alloc.free(expert_w_dn_alloc);
+        const expert_w_dn = expert_w_dn_alloc[0..dn_elems];
         @memset(expert_w_dn, 0.0);
 
         for (0..E) |e| {
@@ -6261,6 +6268,11 @@ pub const TeacherSource = struct {
             production = .{ .sparse = sp };
         }
 
+        var metal_w_gu = hi4_calib_accel.MetalWeightBuf.wrapAligned(expert_w_gu_alloc);
+        errdefer metal_w_gu.deinit();
+        var metal_w_dn = hi4_calib_accel.MetalWeightBuf.wrapAligned(expert_w_dn_alloc);
+        errdefer metal_w_dn.deinit();
+
         return ds_layer.TeacherLayer{
             .allocator = layer_alloc,
             .cfg = layer_cfg,
@@ -6282,6 +6294,10 @@ pub const TeacherSource = struct {
             .shared_down = shared_down,
             .expert_w_gu = expert_w_gu,
             .expert_w_dn = expert_w_dn,
+            .expert_w_gu_alloc = expert_w_gu_alloc,
+            .expert_w_dn_alloc = expert_w_dn_alloc,
+            .metal_w_gu = metal_w_gu,
+            .metal_w_dn = metal_w_dn,
             .expert_eff_gu = &.{},
             .expert_eff_dn = &.{},
             .expert_num_experts = E,

@@ -49,6 +49,7 @@ const qad = @import("qad_v6.zig");
 const hi2_v6 = @import("hi2_v6");
 const ops = @import("qad_dsv41_ops.zig");
 const sparse_mla = @import("qad_dsv41_sparse_mla.zig");
+const hi4_calib_accel = @import("hi4_calib_accel.zig");
 
 /// Codec used for dense plain8 projections.
 const CID_PLAIN8: u8 = hi2_v6.PLAIN8_CODE_ID; // 23
@@ -3351,6 +3352,10 @@ pub const TeacherLayer = struct {
     // time. w_gu layout: [E, 2*I, H], w_dn layout: [E, H, I].
     expert_w_gu: []f32,
     expert_w_dn: []f32,
+    expert_w_gu_alloc: []align(16384) f32 = &.{},
+    expert_w_dn_alloc: []align(16384) f32 = &.{},
+    metal_w_gu: hi4_calib_accel.MetalWeightBuf = .{},
+    metal_w_dn: hi4_calib_accel.MetalWeightBuf = .{},
     expert_eff_gu: []f32,
     expert_eff_dn: []f32,
     expert_num_experts: usize,
@@ -3414,10 +3419,20 @@ pub const TeacherLayer = struct {
         }
 
         const b = &layer.batched;
-        const expert_w_gu = try allocator.dupe(f32, b.w_gu);
-        errdefer allocator.free(expert_w_gu);
-        const expert_w_dn = try allocator.dupe(f32, b.w_dn);
-        errdefer allocator.free(expert_w_dn);
+        const gu_aligned = std.mem.alignForward(usize, b.w_gu.len, 4096);
+        const dn_aligned = std.mem.alignForward(usize, b.w_dn.len, 4096);
+        const expert_w_gu_alloc = try allocator.alignedAlloc(f32, .fromByteUnits(16384), gu_aligned);
+        errdefer allocator.free(expert_w_gu_alloc);
+        const expert_w_gu = expert_w_gu_alloc[0..b.w_gu.len];
+        @memcpy(expert_w_gu, b.w_gu);
+        const expert_w_dn_alloc = try allocator.alignedAlloc(f32, .fromByteUnits(16384), dn_aligned);
+        errdefer allocator.free(expert_w_dn_alloc);
+        const expert_w_dn = expert_w_dn_alloc[0..b.w_dn.len];
+        @memcpy(expert_w_dn, b.w_dn);
+        var metal_w_gu = hi4_calib_accel.MetalWeightBuf.wrapAligned(expert_w_gu_alloc);
+        errdefer metal_w_gu.deinit();
+        var metal_w_dn = hi4_calib_accel.MetalWeightBuf.wrapAligned(expert_w_dn_alloc);
+        errdefer metal_w_dn.deinit();
         const expert_eff_gu = try allocator.alloc(f32, b.rs_gu.len);
         errdefer allocator.free(expert_eff_gu);
         for (b.rs_gu, 0..) |rs, i| {
@@ -3457,6 +3472,10 @@ pub const TeacherLayer = struct {
             .shared_down = shared_down,
             .expert_w_gu = expert_w_gu,
             .expert_w_dn = expert_w_dn,
+            .expert_w_gu_alloc = expert_w_gu_alloc,
+            .expert_w_dn_alloc = expert_w_dn_alloc,
+            .metal_w_gu = metal_w_gu,
+            .metal_w_dn = metal_w_dn,
             .expert_eff_gu = expert_eff_gu,
             .expert_eff_dn = expert_eff_dn,
             .expert_num_experts = b.num_experts,
@@ -3493,8 +3512,18 @@ pub const TeacherLayer = struct {
         self.shared_gate.deinit();
         self.shared_up.deinit();
         self.shared_down.deinit();
-        self.allocator.free(self.expert_w_gu);
-        self.allocator.free(self.expert_w_dn);
+        self.metal_w_gu.deinit();
+        self.metal_w_dn.deinit();
+        if (self.expert_w_gu_alloc.len != 0) {
+            self.allocator.free(self.expert_w_gu_alloc);
+        } else {
+            self.allocator.free(self.expert_w_gu);
+        }
+        if (self.expert_w_dn_alloc.len != 0) {
+            self.allocator.free(self.expert_w_dn_alloc);
+        } else {
+            self.allocator.free(self.expert_w_dn);
+        }
         if (self.expert_eff_gu.len > 0) self.allocator.free(self.expert_eff_gu);
         if (self.expert_eff_dn.len > 0) self.allocator.free(self.expert_eff_dn);
         if (self.production) |*p| p.deinit(self.allocator);
@@ -4329,35 +4358,214 @@ pub const TeacherLayer = struct {
         const slot_out = try allocator.alloc(f32, total_slots * H);
         defer allocator.free(slot_out);
 
-        var next_e = std.atomic.Value(usize).init(0);
-        const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
-        const want_workers = if (total_slots > 64 and active_experts > 1 and cpus > 1)
-            @min(cpus, active_experts)
-        else
-            1;
-        var worker_ctxs: [32]ExpertWorkerCtx = undefined;
-        var threads: [31]std.Thread = undefined;
-        for (0..want_workers) |wi| {
-            worker_ctxs[wi] = .{
-                .teacher = self,
-                .x_src = x_src,
-                .counts = counts,
-                .offsets = offsets,
-                .assigned = assigned,
-                .slot_out = slot_out,
-                .max_count = max_count,
-                .next_e = &next_e,
-            };
+        var used_metal = false;
+        if ((total_slots *| EH *| I) >= 1_048_576 and
+            hi4_calib_accel.metalBatchedAvailable(@max(2 * I, H), @max(EH, I)))
+        {
+            var segs_gu_list = std.ArrayList(hi4_calib_accel.BatchedGemmSeg).empty;
+            defer segs_gu_list.deinit(allocator);
+            var segs_dn_list = std.ArrayList(hi4_calib_accel.BatchedGemmSeg).empty;
+            defer segs_dn_list.deinit(allocator);
+            var active_e_list = std.ArrayList(usize).empty;
+            defer active_e_list.deinit(allocator);
+            for (0..E) |e| {
+                const c = counts[e];
+                if (c == 0) continue;
+                const off = offsets[e];
+                try active_e_list.append(allocator, e);
+                try segs_gu_list.append(allocator, .{
+                    .a_elem_off = @intCast(off * EH),
+                    .w_elem_off = @as(u64, e) * @as(u64, 2 * I * EH),
+                    .c_elem_off = @intCast(off * 2 * I),
+                    .m = c,
+                });
+                try segs_dn_list.append(allocator, .{
+                    .a_elem_off = @intCast(off * I),
+                    .w_elem_off = @as(u64, e) * @as(u64, EH * I),
+                    .c_elem_off = @intCast(off * H),
+                    .m = c,
+                });
+            }
+
+            const x_all = try allocator.alloc(f32, total_slots * EH);
+            defer allocator.free(x_all);
+            for (assigned, 0..) |it, pos| {
+                @memcpy(x_all[pos * EH ..][0..EH], x_src[@as(usize, it.tok) * EH ..][0..EH]);
+            }
+            const gu_all = try allocator.alloc(f32, total_slots * 2 * I);
+            defer allocator.free(gu_all);
+
+            used_metal = try hi4_calib_accel.batchedGemmF32Auto(
+                x_all,
+                self.expert_w_gu,
+                &self.metal_w_gu,
+                gu_all,
+                2 * I,
+                EH,
+                .{ .transpose_right = true },
+                segs_gu_list.items,
+            );
+            if (used_metal) {
+                const h_all = try allocator.alloc(f32, total_slots * I);
+                defer allocator.free(h_all);
+                const SwiGluCtx = struct {
+                    teacher: *const TeacherLayer,
+                    active_e: []const usize,
+                    offsets: []const usize,
+                    gu_all: []const f32,
+                    h_all: []f32,
+                    fn run(ctx: @This(), s0: usize, s1: usize) void {
+                        const tl = ctx.teacher;
+                        const dim_i = tl.expert_inter;
+                        const limit = tl.cfg.swiglu_limit;
+                        for (ctx.active_e[s0..s1]) |e| {
+                            const start = ctx.offsets[e];
+                            const end = ctx.offsets[e + 1];
+                            if (tl.is_raw) {
+                                for (start..end) |pos| {
+                                    const gp = ctx.gu_all[pos * 2 * dim_i ..][0..dim_i];
+                                    const up = ctx.gu_all[pos * 2 * dim_i + dim_i ..][0..dim_i];
+                                    const hr = ctx.h_all[pos * dim_i ..][0..dim_i];
+                                    for (0..dim_i) |r| hr[r] = clampedSwiGluFwd(gp[r], up[r], limit);
+                                }
+                            } else {
+                                const eff_g = tl.expert_eff_gu[e * 2 * dim_i ..][0..dim_i];
+                                const eff_u = tl.expert_eff_gu[e * 2 * dim_i + dim_i ..][0..dim_i];
+                                for (start..end) |pos| {
+                                    const gp = ctx.gu_all[pos * 2 * dim_i ..][0..dim_i];
+                                    const up = ctx.gu_all[pos * 2 * dim_i + dim_i ..][0..dim_i];
+                                    const hr = ctx.h_all[pos * dim_i ..][0..dim_i];
+                                    for (0..dim_i) |r| {
+                                        hr[r] = clampedSwiGluFwd(gp[r] * eff_g[r], up[r] * eff_u[r], limit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                qad.runParallelRows(
+                    active_e_list.items.len,
+                    total_slots * 2 * I,
+                    SwiGluCtx{
+                        .teacher = self,
+                        .active_e = active_e_list.items,
+                        .offsets = offsets,
+                        .gu_all = gu_all,
+                        .h_all = h_all,
+                    },
+                    SwiGluCtx.run,
+                );
+                if (!self.is_raw) {
+                    try qad.rotActivationInPlace(h_all, total_slots, I, self.dn_col_seed, self.dn_col_off, @intCast(self.dn_rot_in));
+                }
+
+                const dn_all = try allocator.alloc(f32, total_slots * H);
+                defer allocator.free(dn_all);
+                const ok_dn = try hi4_calib_accel.batchedGemmF32Auto(
+                    h_all,
+                    self.expert_w_dn,
+                    &self.metal_w_dn,
+                    dn_all,
+                    H,
+                    I,
+                    .{ .transpose_right = true },
+                    segs_dn_list.items,
+                );
+                if (!ok_dn) return error.GpuGemmFailed;
+
+                const ScatterCtx = struct {
+                    teacher: *const TeacherLayer,
+                    active_e: []const usize,
+                    offsets: []const usize,
+                    assigned: []const AssignedSlot,
+                    dn_all: []const f32,
+                    slot_out: []f32,
+                    fn run(ctx: @This(), s0: usize, s1: usize) void {
+                        const tl = ctx.teacher;
+                        const dim_h = tl.shape.hidden;
+                        const dim_eh = tl.expert_h;
+                        const k_val = tl.shape.top_k;
+                        for (ctx.active_e[s0..s1]) |e| {
+                            const start = ctx.offsets[e];
+                            const end = ctx.offsets[e + 1];
+                            if (tl.is_raw) {
+                                for (start..end) |pos| {
+                                    const it = ctx.assigned[pos];
+                                    const dst = ctx.slot_out[(@as(usize, it.tok) * k_val + it.slot) * dim_h ..][0..dim_h];
+                                    const src = ctx.dn_all[pos * dim_h ..][0..dim_h];
+                                    const wv: @Vector(8, f32) = @splat(it.weight);
+                                    var r: usize = 0;
+                                    while (r + 8 <= dim_h) : (r += 8) {
+                                        dst[r..][0..8].* = @as(@Vector(8, f32), src[r..][0..8].*) * wv;
+                                    }
+                                    while (r < dim_h) : (r += 1) dst[r] = src[r] * it.weight;
+                                }
+                            } else {
+                                const eff_d = tl.expert_eff_dn[e * dim_eh ..][0..dim_h];
+                                for (start..end) |pos| {
+                                    const it = ctx.assigned[pos];
+                                    const dst = ctx.slot_out[(@as(usize, it.tok) * k_val + it.slot) * dim_h ..][0..dim_h];
+                                    const src = ctx.dn_all[pos * dim_h ..][0..dim_h];
+                                    const wv: @Vector(8, f32) = @splat(it.weight);
+                                    var r: usize = 0;
+                                    while (r + 8 <= dim_h) : (r += 8) {
+                                        const sv: @Vector(8, f32) = src[r..][0..8].*;
+                                        const ev: @Vector(8, f32) = eff_d[r..][0..8].*;
+                                        dst[r..][0..8].* = sv * ev * wv;
+                                    }
+                                    while (r < dim_h) : (r += 1) dst[r] = src[r] * eff_d[r] * it.weight;
+                                }
+                            }
+                        }
+                    }
+                };
+                qad.runParallelRows(
+                    active_e_list.items.len,
+                    total_slots * H,
+                    ScatterCtx{
+                        .teacher = self,
+                        .active_e = active_e_list.items,
+                        .offsets = offsets,
+                        .assigned = assigned,
+                        .dn_all = dn_all,
+                        .slot_out = slot_out,
+                    },
+                    ScatterCtx.run,
+                );
+            }
         }
-        var spawned: usize = 0;
-        for (1..want_workers) |wi| {
-            threads[spawned] = std.Thread.spawn(.{}, ExpertWorkerCtx.run, .{&worker_ctxs[wi]}) catch break;
-            spawned += 1;
-        }
-        ExpertWorkerCtx.run(&worker_ctxs[0]);
-        for (threads[0..spawned]) |th| th.join();
-        for (0..want_workers) |wi| {
-            if (worker_ctxs[wi].err) |e| return e;
+
+        if (!used_metal) {
+            var next_e = std.atomic.Value(usize).init(0);
+            const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+            const want_workers = if (total_slots > 64 and active_experts > 1 and cpus > 1)
+                @min(cpus, active_experts)
+            else
+                1;
+            var worker_ctxs: [32]ExpertWorkerCtx = undefined;
+            var threads: [31]std.Thread = undefined;
+            for (0..want_workers) |wi| {
+                worker_ctxs[wi] = .{
+                    .teacher = self,
+                    .x_src = x_src,
+                    .counts = counts,
+                    .offsets = offsets,
+                    .assigned = assigned,
+                    .slot_out = slot_out,
+                    .max_count = max_count,
+                    .next_e = &next_e,
+                };
+            }
+            var spawned: usize = 0;
+            for (1..want_workers) |wi| {
+                threads[spawned] = std.Thread.spawn(.{}, ExpertWorkerCtx.run, .{&worker_ctxs[wi]}) catch break;
+                spawned += 1;
+            }
+            ExpertWorkerCtx.run(&worker_ctxs[0]);
+            for (threads[0..spawned]) |th| th.join();
+            for (0..want_workers) |wi| {
+                if (worker_ctxs[wi].err) |e| return e;
+            }
         }
 
         for (0..tokens) |t| {
