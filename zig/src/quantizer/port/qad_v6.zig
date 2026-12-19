@@ -4245,16 +4245,30 @@ pub const BatchedExpertsV6 = struct {
         if (!ok_dn) return error.GpuGemmFailed;
 
         if (!want_grad) {
-            for (0..total) |p| {
-                const dh = dh_all[p];
-                const row = y_raw_all[p * H ..][0..H];
-                const dhv: @Vector(8, f32) = @splat(dh);
-                var r: usize = 0;
-                while (r + 8 <= H) : (r += 8) {
-                    row[r..][0..8].* = @as(@Vector(8, f32), row[r..][0..8].*) * dhv;
+            const ScaleDhCtx = struct {
+                y_raw_all: []f32,
+                dh_all: []const f32,
+                h_dim: usize,
+                fn run(ctx: @This(), p0: usize, p1: usize) void {
+                    const dim_h = ctx.h_dim;
+                    for (p0..p1) |p| {
+                        const dh = ctx.dh_all[p];
+                        const row = ctx.y_raw_all[p * dim_h ..][0..dim_h];
+                        const dhv: @Vector(8, f32) = @splat(dh);
+                        var r: usize = 0;
+                        while (r + 8 <= dim_h) : (r += 8) {
+                            row[r..][0..8].* = @as(@Vector(8, f32), row[r..][0..8].*) * dhv;
+                        }
+                        while (r < dim_h) : (r += 1) row[r] *= dh;
+                    }
                 }
-                while (r < H) : (r += 1) row[r] *= dh;
-            }
+            };
+            runParallelRows(
+                total,
+                total * H,
+                ScaleDhCtx{ .y_raw_all = y_raw_all, .dh_all = dh_all, .h_dim = H },
+                ScaleDhCtx.run,
+            );
         }
 
         const y_out_all = try allocator.alloc(f32, total * H);
@@ -4320,19 +4334,43 @@ pub const BatchedExpertsV6 = struct {
             @memcpy(cache_y_out.?[0 .. total * H], y_out_all);
         }
 
-        for (0..total) |p| {
-            const t: usize = routing.src_tok[p];
-            const slot: usize = routing.src_pos[p];
-            const w = topk_weights[t * k + slot];
-            const dst = slot_out[p * H ..][0..H];
-            const src = y_out_all[p * H ..][0..H];
-            const wv: @Vector(8, f32) = @splat(w);
-            var r: usize = 0;
-            while (r + 8 <= H) : (r += 8) {
-                dst[r..][0..8].* = @as(@Vector(8, f32), src[r..][0..8].*) * wv;
+        const SlotScaleCtx = struct {
+            routing: *const Routing,
+            topk_weights: []const f32,
+            y_out_all: []const f32,
+            slot_out: []f32,
+            k: usize,
+            h_dim: usize,
+            fn run(ctx: @This(), p0: usize, p1: usize) void {
+                const dim_h = ctx.h_dim;
+                for (p0..p1) |p| {
+                    const t: usize = ctx.routing.src_tok[p];
+                    const slot: usize = ctx.routing.src_pos[p];
+                    const w = ctx.topk_weights[t * ctx.k + slot];
+                    const dst = ctx.slot_out[p * dim_h ..][0..dim_h];
+                    const src = ctx.y_out_all[p * dim_h ..][0..dim_h];
+                    const wv: @Vector(8, f32) = @splat(w);
+                    var r: usize = 0;
+                    while (r + 8 <= dim_h) : (r += 8) {
+                        dst[r..][0..8].* = @as(@Vector(8, f32), src[r..][0..8].*) * wv;
+                    }
+                    while (r < dim_h) : (r += 1) dst[r] = src[r] * w;
+                }
             }
-            while (r < H) : (r += 1) dst[r] = src[r] * w;
-        }
+        };
+        runParallelRows(
+            total,
+            total * H,
+            SlotScaleCtx{
+                .routing = routing,
+                .topk_weights = topk_weights,
+                .y_out_all = y_out_all,
+                .slot_out = slot_out,
+                .k = k,
+                .h_dim = H,
+            },
+            SlotScaleCtx.run,
+        );
         return true;
     }
 

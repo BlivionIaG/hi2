@@ -1990,12 +1990,164 @@ pub const Layer = struct {
         x: []const f32,
         tokens: usize,
     ) ![]f32 {
-        const H = self.shape.hidden;
-        if (tokens == 0 or x.len != tokens * H) return error.InvalidShape;
-        var fwd = try self.forwardAttentionGrad(allocator, x, tokens);
-        const out = fwd.out;
-        fwd.cache.deinit();
-        return out;
+        if (tokens == 0) return error.InvalidShape;
+        const cfg = self.cfg;
+        const sh = self.shape;
+        const H = sh.hidden;
+        if (x.len != tokens * H) return error.InvalidShape;
+
+        const norm_x = try allocator.alloc(f32, tokens * H);
+        defer allocator.free(norm_x);
+        rmsNormRows(norm_x, x, self.input_norm, tokens, H, cfg.rms_norm_eps, null);
+        const norm_padded = try padRows(allocator, norm_x, tokens, H, self.q_a.cols);
+        defer allocator.free(norm_padded);
+
+        const q_a_out = try self.q_a.forwardNoGrad(allocator, norm_padded, tokens);
+        defer allocator.free(q_a_out);
+        const q_norm_out = try allocator.alloc(f32, tokens * sh.q_lora);
+        defer allocator.free(q_norm_out);
+        rmsNormRows(q_norm_out, q_a_out, self.q_norm, tokens, sh.q_lora, cfg.rms_norm_eps, null);
+        const q_b_padded = try padRows(allocator, q_norm_out, tokens, sh.q_lora, self.q_b.cols);
+        defer allocator.free(q_b_padded);
+        const q_b_out = try self.q_b.forwardNoGrad(allocator, q_b_padded, tokens);
+        defer allocator.free(q_b_out);
+
+        const kv_a_out = try self.kv_a.forwardNoGrad(allocator, norm_padded, tokens);
+        defer allocator.free(kv_a_out);
+
+        const attn_values: []f32 = if (cfg.usesSparseMla())
+            try forwardSparseMlaAttentionNoGrad(
+                allocator,
+                cfg,
+                sh,
+                self.production,
+                self.kv_norm,
+                norm_x,
+                q_norm_out,
+                q_b_out,
+                kv_a_out,
+                tokens,
+            )
+        else blk: {
+            const latent = try allocator.alloc(f32, tokens * sh.kv_lora);
+            defer allocator.free(latent);
+            const k_rope_in = try allocator.alloc(f32, tokens * sh.qk_rope);
+            defer allocator.free(k_rope_in);
+            for (0..tokens) |t| {
+                const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+                @memcpy(latent[t * sh.kv_lora ..][0..sh.kv_lora], row[0..sh.kv_lora]);
+                @memcpy(k_rope_in[t * sh.qk_rope ..][0..sh.qk_rope], row[sh.kv_lora..][0..sh.qk_rope]);
+            }
+            const kv_norm_out = try allocator.alloc(f32, tokens * sh.kv_lora);
+            defer allocator.free(kv_norm_out);
+            rmsNormRows(kv_norm_out, latent, self.kv_norm, tokens, sh.kv_lora, cfg.rms_norm_eps, null);
+
+            const kv_b_padded = try padRows(allocator, kv_norm_out, tokens, sh.kv_lora, self.kv_b.cols);
+            defer allocator.free(kv_b_padded);
+            const kv_b_out = try self.kv_b.forwardNoGrad(allocator, kv_b_padded, tokens);
+            defer allocator.free(kv_b_out);
+
+            const scaling = try cfg.ropeScaling();
+            var rope_table = try buildRopeTable(
+                allocator,
+                tokens,
+                sh.qk_rope,
+                scaling,
+                cfg.position_offset,
+            );
+            defer rope_table.deinit();
+            const q_rope_in = try allocator.alloc(f32, tokens * sh.num_heads * sh.qk_rope);
+            defer allocator.free(q_rope_in);
+            for (0..tokens) |t| {
+                for (0..sh.num_heads) |h| {
+                    const src = q_b_out[t * sh.q_proj_rows + h * sh.qk_dim + sh.qk_nope ..][0..sh.qk_rope];
+                    const dst = q_rope_in[(t * sh.num_heads + h) * sh.qk_rope ..][0..sh.qk_rope];
+                    @memcpy(dst, src);
+                }
+            }
+            const q_rope_rot = try allocator.alloc(f32, q_rope_in.len);
+            defer allocator.free(q_rope_rot);
+            ropeForward(&rope_table, q_rope_in, sh.num_heads, q_rope_rot);
+            const k_rope_rot = try allocator.alloc(f32, k_rope_in.len);
+            defer allocator.free(k_rope_rot);
+            ropeForward(&rope_table, k_rope_in, 1, k_rope_rot);
+
+            const q_attn = try allocator.alloc(f32, tokens * sh.num_heads * sh.qk_dim);
+            defer allocator.free(q_attn);
+            const k_attn = try allocator.alloc(f32, q_attn.len);
+            defer allocator.free(k_attn);
+            const v_attn = try allocator.alloc(f32, tokens * sh.num_heads * sh.v_dim);
+            defer allocator.free(v_attn);
+            for (0..tokens) |t| {
+                for (0..sh.num_heads) |h| {
+                    const qb = q_b_out[t * sh.q_proj_rows + h * sh.qk_dim ..][0..sh.qk_dim];
+                    const qd = q_attn[(t * sh.num_heads + h) * sh.qk_dim ..][0..sh.qk_dim];
+                    @memcpy(qd[0..sh.qk_nope], qb[0..sh.qk_nope]);
+                    const qr = q_rope_rot[(t * sh.num_heads + h) * sh.qk_rope ..][0..sh.qk_rope];
+                    @memcpy(qd[sh.qk_nope..][0..sh.qk_rope], qr);
+
+                    const kvb = kv_b_out[t * sh.kv_b_rows + h * (sh.qk_nope + sh.v_dim) ..][0 .. sh.qk_nope + sh.v_dim];
+                    const kd = k_attn[(t * sh.num_heads + h) * sh.qk_dim ..][0..sh.qk_dim];
+                    @memcpy(kd[0..sh.qk_nope], kvb[0..sh.qk_nope]);
+                    @memcpy(kd[sh.qk_nope..][0..sh.qk_rope], k_rope_rot[t * sh.qk_rope ..][0..sh.qk_rope]);
+                    const vd = v_attn[(t * sh.num_heads + h) * sh.v_dim ..][0..sh.v_dim];
+                    @memcpy(vd, kvb[sh.qk_nope..][0..sh.v_dim]);
+                }
+            }
+            var sdpa_cache: SdpaCache = undefined;
+            const sdpa_out = try sdpaForward(
+                allocator,
+                q_attn,
+                k_attn,
+                v_attn,
+                tokens,
+                sh.num_heads,
+                sh.qk_dim,
+                sh.v_dim,
+                cfg.sliding_window,
+                sdpaScaleFor(sh.qk_dim),
+                &sdpa_cache,
+            );
+            sdpa_cache.deinit();
+            break :blk sdpa_out;
+        };
+        defer allocator.free(attn_values);
+        return try self.forwardOutputProjectionNoGrad(allocator, attn_values, tokens);
+    }
+
+    fn forwardOutputProjectionNoGrad(
+        self: *const Layer,
+        allocator: Allocator,
+        attn_values: []const f32,
+        tokens: usize,
+    ) ![]f32 {
+        const sh = self.shape;
+        if (attn_values.len != tokens * sh.num_heads * sh.v_dim) return error.InvalidShape;
+        if (self.o_b.rows != sh.hidden) return error.InvalidShape;
+
+        const o_lora_concat = try allocator.alloc(f32, tokens * sh.o_lora);
+        defer allocator.free(o_lora_concat);
+        @memset(o_lora_concat, 0.0);
+        const group_padded = try allocator.alloc(f32, tokens * sh.pad_group_in);
+        defer allocator.free(group_padded);
+        for (0..sh.o_groups) |g| {
+            @memset(group_padded, 0.0);
+            for (0..tokens) |t| {
+                const src = attn_values[t * sh.num_heads * sh.v_dim + g * sh.group_in ..][0..sh.group_in];
+                const dst = group_padded[t * sh.pad_group_in ..][0..sh.pad_group_in];
+                @memcpy(dst[0..sh.group_in], src);
+            }
+            const group_out = try self.o_a[g].forwardNoGrad(allocator, group_padded, tokens);
+            defer allocator.free(group_out);
+            for (0..tokens) |t| {
+                const src = group_out[t * sh.group_rank ..][0..sh.group_rank];
+                const dst = o_lora_concat[t * sh.o_lora + g * sh.group_rank ..][0..sh.group_rank];
+                @memcpy(dst, src);
+            }
+        }
+        const o_b_padded = try padRows(allocator, o_lora_concat, tokens, sh.o_lora, self.o_b.cols);
+        defer allocator.free(o_b_padded);
+        return try self.o_b.forwardNoGrad(allocator, o_b_padded, tokens);
     }
 
     pub fn forwardFfnNoGrad(
@@ -2004,11 +2156,76 @@ pub const Layer = struct {
         x: []const f32,
         tokens: usize,
     ) ![]f32 {
-        const H = self.shape.hidden;
-        if (tokens == 0 or x.len != tokens * H) return error.InvalidShape;
-        var fwd = try self.forwardFfnGrad(allocator, x, tokens);
-        const out = fwd.out;
-        fwd.cache.deinit();
+        if (tokens == 0) return error.InvalidShape;
+        const cfg = self.cfg;
+        const sh = self.shape;
+        const H = sh.hidden;
+        if (x.len != tokens * H) return error.InvalidShape;
+
+        const moe_norm_out = try allocator.alloc(f32, tokens * H);
+        defer allocator.free(moe_norm_out);
+        rmsNormRows(moe_norm_out, x, self.post_norm, tokens, H, cfg.rms_norm_eps, null);
+        const moe_padded = try padRows(allocator, moe_norm_out, tokens, H, sh.pad_hidden);
+        defer allocator.free(moe_padded);
+
+        const shared_gate_out = try self.shared_gate.forwardNoGrad(allocator, moe_padded, tokens);
+        defer allocator.free(shared_gate_out);
+        const shared_up_out = try self.shared_up.forwardNoGrad(allocator, moe_padded, tokens);
+        defer allocator.free(shared_up_out);
+        const shared_h_act = try allocator.alloc(f32, tokens * sh.shared_inter);
+        defer allocator.free(shared_h_act);
+        for (0..tokens * sh.shared_inter) |i| {
+            shared_h_act[i] = clampedSwiGluFwd(
+                shared_gate_out[i],
+                shared_up_out[i],
+                cfg.swiglu_limit,
+            );
+        }
+        const shared_down_padded = try padRows(
+            allocator,
+            shared_h_act,
+            tokens,
+            sh.shared_inter,
+            self.shared_down.cols,
+        );
+        defer allocator.free(shared_down_padded);
+        const shared_out = try self.shared_down.forwardNoGrad(allocator, shared_down_padded, tokens);
+        defer allocator.free(shared_out);
+
+        const router = try computeRouter(
+            allocator,
+            cfg,
+            sh,
+            self.router_weight,
+            self.router_bias,
+            moe_norm_out,
+            tokens,
+        );
+        defer {
+            allocator.free(router.index);
+            allocator.free(router.weights);
+        }
+        const routed_out = try self.batched.forwardNoGrad(
+            allocator,
+            moe_padded,
+            tokens,
+            router.index,
+            router.weights,
+            sh.top_k,
+        );
+        defer allocator.free(routed_out);
+
+        const out = try allocator.alloc(f32, tokens * H);
+        if (shared_out.len != tokens * H) {
+            allocator.free(out);
+            return error.InvalidShape;
+        }
+        for (0..tokens) |t| {
+            for (0..H) |c| {
+                out[t * H + c] = shared_out[t * H + c] +
+                    routed_out[t * self.batched.h_dim + c];
+            }
+        }
         return out;
     }
 
@@ -3329,6 +3546,187 @@ pub const DenseLinear = struct {
     }
 };
 
+fn forwardSparseMlaAttentionNoGrad(
+    allocator: Allocator,
+    cfg: Config,
+    sh: Shape,
+    production: ?ProductionParams,
+    kv_norm: []const f32,
+    norm_x: []const f32,
+    q_norm_out: []const f32,
+    q_b_out: []const f32,
+    kv_a_out: []const f32,
+    tokens: usize,
+) ![]f32 {
+    const H = sh.hidden;
+    const D = sh.qk_dim;
+    if (sh.num_kv_heads != 1 or sh.kv_lora != D or sh.kv_a_rows < D or sh.v_dim != D or
+        sh.qk_nope + sh.qk_rope != D or sh.q_proj_rows != sh.num_heads * D)
+    {
+        return error.UnsupportedSparseMlaShape;
+    }
+    const sp = try validateSparseParams(cfg, production);
+    const kv_in = try allocator.alloc(f32, tokens * D);
+    defer allocator.free(kv_in);
+    for (0..tokens) |t| {
+        const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
+        @memcpy(kv_in[t * D ..][0..D], row[0..D]);
+    }
+    const kv_norm_out = try allocator.alloc(f32, tokens * D);
+    defer allocator.free(kv_norm_out);
+    rmsNormRows(kv_norm_out, kv_in, kv_norm, tokens, D, cfg.rms_norm_eps, null);
+    const q_raw = try allocator.dupe(f32, q_b_out);
+    defer allocator.free(q_raw);
+    const positions = try sparse_mla.buildPositions(allocator, tokens, cfg.position_offset, 1);
+    defer allocator.free(positions);
+    const scaling = try cfg.ropeScaling();
+    var q_rf = try ops.ropeForward(allocator, q_raw, .{
+        .n_heads = sh.num_heads,
+        .head_dim = D,
+        .rope_dim = sh.qk_rope,
+        .positions = positions,
+        .scaling = scaling,
+    });
+    defer q_rf.deinit();
+    var kv_rf = try ops.ropeForward(allocator, kv_norm_out, .{
+        .n_heads = 1,
+        .head_dim = D,
+        .rope_dim = sh.qk_rope,
+        .positions = positions,
+        .scaling = scaling,
+    });
+    defer kv_rf.deinit();
+
+    var comp_fwd: ?ops.CompressorForward = null;
+    defer if (comp_fwd) |*v| v.deinit();
+    var comp_rf: ?ops.RopeForward = null;
+    defer if (comp_rf) |*v| v.deinit();
+    var kv_ext_slice: []const f32 = &.{};
+    var ext_rows: usize = 0;
+    var ratio: usize = 0;
+    var topk: usize = 0;
+    var topk_indices: ?[]i32 = null;
+    defer if (topk_indices) |s| allocator.free(s);
+    if (cfg.compress_ratio > 0) {
+        ratio = @intCast(cfg.compress_ratio);
+        const G = tokens / ratio;
+        ext_rows = G;
+        if (G > 0) {
+            const comp = sp.compressor orelse return error.MissingProductionParams;
+            const visible = G * ratio;
+            const kv_proj = try sparse_mla.denseLinearForward(
+                allocator,
+                norm_x[0 .. visible * H],
+                comp.wkv,
+                visible,
+                D,
+                H,
+            );
+            defer allocator.free(kv_proj);
+            var gate_proj_opt: ?[]f32 = null;
+            defer if (gate_proj_opt) |s| allocator.free(s);
+            if (ratio > 1) {
+                gate_proj_opt = try sparse_mla.denseLinearForward(
+                    allocator,
+                    norm_x[0 .. visible * H],
+                    comp.wgate,
+                    visible,
+                    D,
+                    H,
+                );
+            }
+            const gate_arg: ?[]const f32 = if (gate_proj_opt) |s| s else null;
+            comp_fwd = try ops.compressorForward(allocator, kv_proj, gate_arg, comp.norm, .{
+                .groups = G,
+                .ratio = ratio,
+                .head_dim = D,
+                .rms_eps = cfg.rms_norm_eps,
+            });
+            const comp_positions = try sparse_mla.buildPositions(allocator, G, cfg.position_offset, ratio);
+            defer allocator.free(comp_positions);
+            comp_rf = try ops.ropeForward(allocator, comp_fwd.?.out, .{
+                .n_heads = 1,
+                .head_dim = D,
+                .rope_dim = sh.qk_rope,
+                .positions = comp_positions,
+                .scaling = scaling,
+            });
+            kv_ext_slice = comp_rf.?.out;
+            if (cfg.indexer_topk > 0) {
+                const ix = sp.indexer orelse return error.MissingProductionParams;
+                topk = cfg.indexer_topk;
+                const scaled_wp = try scaledIndexerWeightsProj(
+                    allocator,
+                    ix.weights_proj,
+                    cfg.indexer_num_heads,
+                    cfg.indexer_head_dim,
+                );
+                defer allocator.free(scaled_wp);
+                topk_indices = try sparse_mla.indexerSelect(
+                    allocator,
+                    q_norm_out,
+                    norm_x,
+                    comp_fwd.?.out,
+                    ix.wq,
+                    ix.wk,
+                    scaled_wp,
+                    ix.k_norm,
+                    .{
+                        .tokens = tokens,
+                        .num_heads = cfg.indexer_num_heads,
+                        .head_dim = cfg.indexer_head_dim,
+                        .rope_dim = cfg.indexer_rope_dim,
+                        .topk = topk,
+                        .compressed_rows = G,
+                        .compress_ratio = ratio,
+                        .hidden_size = H,
+                        .compressed_dim = D,
+                        .query_dim = sh.q_lora,
+                        .rms_eps = cfg.rms_norm_eps,
+                        .position_offset = cfg.position_offset,
+                        .scaling = scaling,
+                    },
+                );
+            }
+        } else if (cfg.indexer_topk > 0) {
+            topk = cfg.indexer_topk;
+            const idx_buf = try allocator.alloc(i32, tokens * topk);
+            @memset(idx_buf, -1);
+            topk_indices = idx_buf;
+        }
+    }
+    const topk_slice: []const i32 = if (topk_indices) |s| s else &.{};
+    var smf = try ops.sparseMlaForward(
+        allocator,
+        q_rf.out,
+        kv_rf.out,
+        kv_ext_slice,
+        topk_slice,
+        sp.sink,
+        .{
+            .tokens = tokens,
+            .n_heads = sh.num_heads,
+            .head_dim = D,
+            .window = cfg.sliding_window,
+            .topk = topk,
+            .ext_rows = ext_rows,
+            .compress_ratio = ratio,
+            .scale = sdpaScaleFor(D),
+        },
+    );
+    defer smf.deinit();
+    var inv_out = try ops.inverseRopeForward(allocator, smf.out, .{
+        .n_heads = sh.num_heads,
+        .head_dim = D,
+        .rope_dim = sh.qk_rope,
+        .positions = positions,
+        .scaling = scaling,
+    });
+    const out = inv_out.out;
+    inv_out.cache.deinit();
+    return out;
+}
+
 pub const TeacherLayer = struct {
     allocator: Allocator,
     cfg: Config,
@@ -3711,171 +4109,20 @@ pub const TeacherLayer = struct {
         try self.kv_a.forward(allocator, norm_padded, tokens, kv_a_out);
 
         if (cfg.usesSparseMla()) {
-            const D = sh.qk_dim;
-            if (sh.num_kv_heads != 1 or sh.kv_lora != D or sh.v_dim != D or
-                sh.qk_nope + sh.qk_rope != D or sh.q_proj_rows != sh.num_heads * D)
-            {
-                return error.UnsupportedSparseMlaShape;
-            }
-            const sp = try validateSparseParams(cfg, self.production);
-            const kv_in = try allocator.alloc(f32, tokens * D);
-            defer allocator.free(kv_in);
-            for (0..tokens) |t| {
-                const row = kv_a_out[t * sh.kv_a_rows ..][0..sh.kv_a_rows];
-                @memcpy(kv_in[t * D ..][0..D], row[0..D]);
-            }
-            const kv_norm_out = try allocator.alloc(f32, tokens * D);
-            defer allocator.free(kv_norm_out);
-            rmsNormRows(kv_norm_out, kv_in, self.kv_norm, tokens, D, cfg.rms_norm_eps, null);
-            const q_raw = try allocator.dupe(f32, q_b_out);
-            defer allocator.free(q_raw);
-            const positions = try sparse_mla.buildPositions(allocator, tokens, cfg.position_offset, 1);
-            defer allocator.free(positions);
-            const scaling = try cfg.ropeScaling();
-            var q_rf = try ops.ropeForward(allocator, q_raw, .{
-                .n_heads = sh.num_heads,
-                .head_dim = D,
-                .rope_dim = sh.qk_rope,
-                .positions = positions,
-                .scaling = scaling,
-            });
-            defer q_rf.deinit();
-            var kv_rf = try ops.ropeForward(allocator, kv_norm_out, .{
-                .n_heads = 1,
-                .head_dim = D,
-                .rope_dim = sh.qk_rope,
-                .positions = positions,
-                .scaling = scaling,
-            });
-            defer kv_rf.deinit();
-
-            var comp_fwd: ?ops.CompressorForward = null;
-            defer if (comp_fwd) |*v| v.deinit();
-            var comp_rf: ?ops.RopeForward = null;
-            defer if (comp_rf) |*v| v.deinit();
-            var kv_ext_slice: []const f32 = &.{};
-            var ext_rows: usize = 0;
-            var ratio: usize = 0;
-            var topk: usize = 0;
-            var topk_indices: ?[]i32 = null;
-            defer if (topk_indices) |s| allocator.free(s);
-            if (cfg.compress_ratio > 0) {
-                ratio = @intCast(cfg.compress_ratio);
-                const G = tokens / ratio;
-                ext_rows = G;
-                if (G > 0) {
-                    const comp = sp.compressor orelse return error.MissingProductionParams;
-                    const visible = G * ratio;
-                    const kv_proj = try sparse_mla.denseLinearForward(
-                        allocator,
-                        norm_x[0 .. visible * H],
-                        comp.wkv,
-                        visible,
-                        D,
-                        H,
-                    );
-                    defer allocator.free(kv_proj);
-                    var gate_proj_opt: ?[]f32 = null;
-                    defer if (gate_proj_opt) |s| allocator.free(s);
-                    if (ratio > 1) {
-                        gate_proj_opt = try sparse_mla.denseLinearForward(
-                            allocator,
-                            norm_x[0 .. visible * H],
-                            comp.wgate,
-                            visible,
-                            D,
-                            H,
-                        );
-                    }
-                    const gate_arg: ?[]const f32 = if (gate_proj_opt) |s| s else null;
-                    comp_fwd = try ops.compressorForward(allocator, kv_proj, gate_arg, comp.norm, .{
-                        .groups = G,
-                        .ratio = ratio,
-                        .head_dim = D,
-                        .rms_eps = cfg.rms_norm_eps,
-                    });
-                    const comp_positions = try sparse_mla.buildPositions(allocator, G, cfg.position_offset, ratio);
-                    defer allocator.free(comp_positions);
-                    comp_rf = try ops.ropeForward(allocator, comp_fwd.?.out, .{
-                        .n_heads = 1,
-                        .head_dim = D,
-                        .rope_dim = sh.qk_rope,
-                        .positions = comp_positions,
-                        .scaling = scaling,
-                    });
-                    kv_ext_slice = comp_rf.?.out;
-                    if (cfg.indexer_topk > 0) {
-                        const ix = sp.indexer orelse return error.MissingProductionParams;
-                        topk = cfg.indexer_topk;
-                        const scaled_wp = try scaledIndexerWeightsProj(
-                            allocator,
-                            ix.weights_proj,
-                            cfg.indexer_num_heads,
-                            cfg.indexer_head_dim,
-                        );
-                        defer allocator.free(scaled_wp);
-                        topk_indices = try sparse_mla.indexerSelect(
-                            allocator,
-                            q_norm_out,
-                            norm_x,
-                            comp_fwd.?.out,
-                            ix.wq,
-                            ix.wk,
-                            scaled_wp,
-                            ix.k_norm,
-                            .{
-                                .tokens = tokens,
-                                .num_heads = cfg.indexer_num_heads,
-                                .head_dim = cfg.indexer_head_dim,
-                                .rope_dim = cfg.indexer_rope_dim,
-                                .topk = topk,
-                                .compressed_rows = G,
-                                .compress_ratio = ratio,
-                                .hidden_size = H,
-                                .compressed_dim = D,
-                                .query_dim = sh.q_lora,
-                                .rms_eps = cfg.rms_norm_eps,
-                                .position_offset = cfg.position_offset,
-                                .scaling = scaling,
-                            },
-                        );
-                    }
-                } else if (cfg.indexer_topk > 0) {
-                    topk = cfg.indexer_topk;
-                    const idx_buf = try allocator.alloc(i32, tokens * topk);
-                    @memset(idx_buf, -1);
-                    topk_indices = idx_buf;
-                }
-            }
-            const topk_slice: []const i32 = if (topk_indices) |s| s else &.{};
-            var smf = try ops.sparseMlaForward(
+            const attn_values = try forwardSparseMlaAttentionNoGrad(
                 allocator,
-                q_rf.out,
-                kv_rf.out,
-                kv_ext_slice,
-                topk_slice,
-                sp.sink,
-                .{
-                    .tokens = tokens,
-                    .n_heads = sh.num_heads,
-                    .head_dim = D,
-                    .window = cfg.sliding_window,
-                    .topk = topk,
-                    .ext_rows = ext_rows,
-                    .compress_ratio = ratio,
-                    .scale = sdpaScaleFor(D),
-                },
+                cfg,
+                sh,
+                self.production,
+                self.kv_norm,
+                norm_x,
+                q_norm_out,
+                q_b_out,
+                kv_a_out,
+                tokens,
             );
-            defer smf.deinit();
-            var inv_out = try ops.inverseRopeForward(allocator, smf.out, .{
-                .n_heads = sh.num_heads,
-                .head_dim = D,
-                .rope_dim = sh.qk_rope,
-                .positions = positions,
-                .scaling = scaling,
-            });
-            defer inv_out.deinit();
-            return try self.forwardOutputProjection(allocator, inv_out.out, tokens);
+            defer allocator.free(attn_values);
+            return try self.forwardOutputProjection(allocator, attn_values, tokens);
         }
 
         const latent = try allocator.alloc(f32, tokens * sh.kv_lora);
@@ -4649,6 +4896,23 @@ test "dsv41 qad layer synthetic config teacher equivalent and perturbed loss" {
     const out_same = try layer.forwardNoGrad(allocator, x, tokens);
     defer allocator.free(out_same);
     try testing.expect(qad.isFiniteSlice(out_same));
+    {
+        var attn_grad = try layer.forwardAttentionGrad(allocator, x, tokens);
+        defer attn_grad.deinit();
+        const attn_nograd = try layer.forwardAttentionNoGrad(allocator, x, tokens);
+        defer allocator.free(attn_nograd);
+        var max_diff: f32 = 0.0;
+        for (attn_nograd, attn_grad.out) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        try testing.expect(max_diff < 1e-5);
+
+        var ffn_grad = try layer.forwardFfnGrad(allocator, x, tokens);
+        defer ffn_grad.deinit();
+        const ffn_nograd = try layer.forwardFfnNoGrad(allocator, x, tokens);
+        defer allocator.free(ffn_nograd);
+        var ffn_diff: f32 = 0.0;
+        for (ffn_nograd, ffn_grad.out) |a, b| ffn_diff = @max(ffn_diff, @abs(a - b));
+        try testing.expect(ffn_diff < 1e-5);
+    }
     const loss_same = try qad.mseLoss(out_same, target);
     try testing.expect(std.math.isFinite(loss_same));
     try testing.expect(loss_same < 5e-4);
@@ -4797,10 +5061,24 @@ test "dsv41 qad layer production sparse mHC attention routed shared backward qad
     defer allocator.free(attn_delta);
     try testing.expectEqual(tokens * cfg.hidden_size, attn_delta.len);
     try testing.expect(qad.isFiniteSlice(attn_delta));
+    {
+        var attn_grad = try layer.forwardAttentionGrad(allocator, x, tokens);
+        defer attn_grad.deinit();
+        var max_diff: f32 = 0.0;
+        for (attn_delta, attn_grad.out) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        try testing.expect(max_diff < 1e-5);
+    }
     const ffn_delta = try layer.forwardFfnNoGrad(allocator, x, tokens);
     defer allocator.free(ffn_delta);
     try testing.expectEqual(tokens * cfg.hidden_size, ffn_delta.len);
     try testing.expect(qad.isFiniteSlice(ffn_delta));
+    {
+        var ffn_grad = try layer.forwardFfnGrad(allocator, x, tokens);
+        defer ffn_grad.deinit();
+        var max_diff: f32 = 0.0;
+        for (ffn_delta, ffn_grad.out) |a, b| max_diff = @max(max_diff, @abs(a - b));
+        try testing.expect(max_diff < 1e-5);
+    }
 
     const target = try teacher.forward(allocator, x, tokens);
     defer allocator.free(target);

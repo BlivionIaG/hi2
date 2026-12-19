@@ -5601,14 +5601,25 @@ pub const ModelShell = struct {
         {
             return error.InvalidShape;
         }
+        var prefix_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer prefix_arena_state.deinit();
         const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
         defer allocator.free(res_win);
         const pp_win = try allocator.alloc(f32, seq_len * hc);
         defer allocator.free(pp_win);
         for (0..res_store.num_sequences) |wi| {
+            _ = prefix_arena_state.reset(.retain_capacity);
             try res_store.readSeqInto(wi, res_win);
             try pp_store.readSeqInto(wi, pp_win);
-            try self.applyLayerToWindow(layer, mhc, allocator, res_win, pp_win, seq_len, use_prev_pre);
+            try self.applyLayerToWindow(
+                layer,
+                mhc,
+                prefix_arena_state.allocator(),
+                res_win,
+                pp_win,
+                seq_len,
+                use_prev_pre,
+            );
             try res_store.writeSeq(wi, res_win);
             try pp_store.writeSeq(wi, pp_win);
         }
