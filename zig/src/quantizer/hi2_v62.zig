@@ -238,6 +238,24 @@ fn scalarPlainCodecSupported(spec: v6.V6CodeSpec) bool {
     return spec.fam == v6.FAM_PLAIN8 and spec.n_words == 64;
 }
 
+var g_plain8_amax_scale = std.atomic.Value(bool).init(false);
+
+pub fn setPlain8AmaxScale(enabled: bool) void {
+    g_plain8_amax_scale.store(enabled, .release);
+}
+
+pub fn plain8AmaxScaleEnabled() bool {
+    return g_plain8_amax_scale.load(.acquire);
+}
+
+fn deriveRowScaleForCid(row: []const f32, cid: u8) f32 {
+    if (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled()) {
+        const sc = kir_compute.rowScaleFromAmax(kir_compute.rowAmax(row));
+        return if (sc > 0.0) sc else 1.0;
+    }
+    return kir_compute.deriveRowScale(row, @floatCast(sigmaCFor(cid)));
+}
+
 fn sigmaCFor(cid: u8) f64 {
     return switch (cid) {
         0 => 5.196,
@@ -510,8 +528,9 @@ pub fn encodeMatrixBlkWith(
         null;
     defer if (batch_q) |buf| allocator.free(buf);
 
+    const use_custom_plain8 = (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled());
     if (batch) |encoder| {
-        if (encoder.preprocess_fn != null) {
+        if (encoder.preprocess_fn != null and !use_custom_plain8) {
             try encoder.preprocess(
                 data,
                 rows,
@@ -544,7 +563,7 @@ pub fn encodeMatrixBlkWith(
             const dst = group[rr * cols ..][0..cols];
             @memcpy(dst, src);
             try rot1d(dst, 0);
-            const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
+            const sc = deriveRowScaleForCid(dst, cid);
             scales[rt * 16 + rr] = sc;
             if (blk_scales) |bs| {
                 var ss: f64 = 0;
@@ -901,7 +920,7 @@ pub fn encodeMatrixBlkWithPlan(
         if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
         if (ctx.batchFor(cid)) |encoder| {
             if (!batchCodecSupported(cid, spec)) return error.UnsupportedCodec;
-            if (encoder.preprocess_fn == null) all_preprocess = false;
+            if (encoder.preprocess_fn == null or (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled())) all_preprocess = false;
         } else {
             all_preprocess = false;
         }
@@ -1058,7 +1077,7 @@ pub fn encodeMatrixBlkWithPlan(
             const spec = try v6.codeSpec(cid);
             const nw: usize = spec.n_words;
             const encoder = ctx.batchFor(cid);
-            if (encoder != null and encoder.?.preprocess_fn != null) {
+            if (encoder != null and encoder.?.preprocess_fn != null and !(cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled())) {
                 const target_dest: []f32 = if (cid == ctx.low_cid)
                     low_targets.?[(low_cursor_tiles * 256)..][0 .. n_kt * 256]
                 else
@@ -1085,7 +1104,7 @@ pub fn encodeMatrixBlkWithPlan(
                     const dst = g[rr * cols ..][0..cols];
                     @memcpy(dst, src);
                     try rot1d(dst, 0);
-                    const sc = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
+                    const sc = deriveRowScaleForCid(dst, cid);
                     scales[rt * 16 + rr] = sc;
                     if (blk_scales) |bs| {
                         var ss: f64 = 0;
@@ -1299,7 +1318,7 @@ pub fn encodeMatrixGptqWith(
         const dst = wrot[r * cols ..][0..cols];
         @memcpy(dst, data[r * cols ..][0..cols]);
         try rot1d(dst, 0);
-        scales[r] = kir_compute.deriveRowScale(dst, @floatCast(sigmaCFor(cid)));
+        scales[r] = deriveRowScaleForCid(dst, cid);
     }
 
     if (batch) |encoder| {

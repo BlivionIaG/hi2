@@ -1304,31 +1304,23 @@ fn isWhitespace(cp: u21) bool {
     return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or cp == 0xA0;
 }
 
+const tekken_unicode = @import("tekken_unicode.zig");
+
 fn isTekkenUpper(cp: u21) bool {
     if (cp >= 'A' and cp <= 'Z') return true;
-    if (cp >= 0x00C0 and cp <= 0x00DE and cp != 0x00D7) return true;
-    if (cp >= 0x0100 and cp <= 0x017E and (cp % 2 == 0)) return true; // Latin Ext-A uppercase (approximate alternating)
-    if (cp >= 0x0391 and cp <= 0x03AB) return true; // Greek uppercase
-    if (cp >= 0x0400 and cp <= 0x042F) return true; // Cyrillic uppercase
-    return false;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.UPPER_OR_TITLE_RANGES, cp);
 }
 
 fn isTekkenLower(cp: u21) bool {
     if (cp >= 'a' and cp <= 'z') return true;
-    if (cp >= 0x00DF and cp <= 0x00FF and cp != 0x00F7) return true;
-    if (cp >= 0x0100 and cp <= 0x017E and (cp % 2 == 1)) return true;
-    if (cp >= 0x03B1 and cp <= 0x03CB) return true; // Greek lowercase
-    if (cp >= 0x0430 and cp <= 0x045F) return true; // Cyrillic lowercase
-    return false;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.LOWER_RANGES, cp);
 }
 
 fn isTekkenOtherLetterOrMark(cp: u21) bool {
-    if (cp >= 0x0300 and cp <= 0x036F) return true; // Combining marks \p{M}
-    if (cp >= 0x0590 and cp <= 0x1FFF) return !isTekkenUpper(cp) and !isTekkenLower(cp);
-    if (cp >= 0x2C00 and cp <= 0xD7AF) return true; // CJK, Hangul, Kana, etc.
-    if (cp >= 0xF900 and cp <= 0xFAFF) return true;
-    if (cp >= 0x20000 and cp <= 0x2FFFF) return true;
-    return false;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.OTHER_LETTER_OR_MARK_RANGES, cp);
 }
 
 fn isTekkenLetterOrMark(cp: u21) bool {
@@ -1337,10 +1329,8 @@ fn isTekkenLetterOrMark(cp: u21) bool {
 
 fn isTekkenNumber(cp: u21) bool {
     if (cp >= '0' and cp <= '9') return true;
-    if (cp >= 0x0660 and cp <= 0x0669) return true;
-    if (cp >= 0x06F0 and cp <= 0x06F9) return true;
-    if (cp >= 0xFF10 and cp <= 0xFF19) return true;
-    return false;
+    if (cp < 0x80) return false;
+    return tekken_unicode.inRanges(&tekken_unicode.NUMBER_RANGES, cp);
 }
 
 fn isTekkenWhitespace(cp: u21) bool {
@@ -1666,4 +1656,14 @@ test "BpeTokenizer loads Tekken v15 JSON, merges by lowest rank, handles special
     defer allocator.free(auto_ids);
     // "aa" (1262) merges before "aaa" (1263), then "aaaa" (1261) + "aaa" (1263)
     try std.testing.expectEqualSlices(u32, &.{ 1261, 1263 }, auto_ids);
+}
+
+test "tekken pretokenizer splits Arabic punctuation using exact Unicode categories" {
+    // Arabic word + U+060C (Arabic comma, Po) + Arabic word must split at U+060C
+    // instead of merging across punctuation.
+    try std.testing.expect(!isTekkenLetterOrMark(0x060C));
+    try std.testing.expect(isTekkenLetterOrMark(0x0627)); // ARABIC LETTER ALEF
+    const w1 = "مرحبا";
+    const text = w1 ++ "\u{060C}بك";
+    try std.testing.expectEqual(w1.len, matchTekkenLetterRun(text, 0));
 }
