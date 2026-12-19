@@ -773,6 +773,100 @@ pub fn gemmF32ResidentB(
     return true;
 }
 
+pub const MoeExpertGpuDesc = if (builtin.os.tag == .linux)
+    @import("hi4_calib_kfd.zig").MoeExpertGpuDesc
+else
+    struct {
+        w1_va: u64 = 0,
+        w2_va: u64 = 0,
+        row_start: u32 = 0,
+        row_count: u32 = 0,
+        w1_col_seed: u32 = 0,
+        w1_col_off: u32 = 0,
+        w2_col_seed: u32 = 0,
+        w2_col_off: u32 = 0,
+        w1_rfs_a: f32 = 0,
+        w2_rfs_a: f32 = 0,
+    };
+
+pub const MoeBatchToken = if (builtin.os.tag == .linux)
+    @import("hi4_calib_kfd.zig").MoeBatchToken
+else
+    struct {
+        slot_idx: usize = 0,
+        generation: u64 = 0,
+        total_rows: usize = 0,
+        num_experts: usize = 0,
+        lat_d: usize = 0,
+        hid_d: usize = 0,
+    };
+
+pub fn gpuWeightVa(handle: GpuWeightHandle) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+    return handle.buf.va;
+}
+
+pub fn gpuWeightSlotIdx(handle: GpuWeightHandle) ?usize {
+    if (comptime builtin.os.tag != .linux) return null;
+    return handle.slot_idx;
+}
+
+pub fn moeGpuAvailable() bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    const bm = backendMode();
+    if (bm == .cpu or bm == .metal) return false;
+    if (qadNaxMode() == .cpu) return false;
+    const kfd = @import("hi4_calib_kfd.zig");
+    return kfd.hasQadMoeKernels();
+}
+
+pub fn moeGpuForwardBatch(
+    slot_idx: usize,
+    x1_in: []const f32,
+    eff1_table: []const f32,
+    eff2_table: []const f32,
+    row_expert: []const u32,
+    row_offsets: []const u32,
+    experts: []const MoeExpertGpuDesc,
+    total_rows: usize,
+    lat_d: usize,
+    hid_d: usize,
+    clamp_scale: f32,
+    want_grad: bool,
+    y2_out: []f32,
+) !MoeBatchToken {
+    if (comptime builtin.os.tag != .linux) return error.GpuUnavailable;
+    if (!moeGpuAvailable()) return error.GpuUnavailable;
+    const kfd = @import("hi4_calib_kfd.zig");
+    return try kfd.moeGpuForwardBatch(
+        slot_idx,
+        x1_in,
+        eff1_table,
+        eff2_table,
+        row_expert,
+        row_offsets,
+        experts,
+        total_rows,
+        lat_d,
+        hid_d,
+        clamp_scale,
+        want_grad,
+        y2_out,
+    );
+}
+
+pub fn moeGpuBackwardBatch(
+    token: MoeBatchToken,
+    experts: []const MoeExpertGpuDesc,
+    grad_y2: []const f32,
+    grad_eff1_out: []f32,
+    grad_eff2_out: []f32,
+) !void {
+    if (comptime builtin.os.tag != .linux) return error.GpuUnavailable;
+    const kfd = @import("hi4_calib_kfd.zig");
+    try kfd.moeGpuBackwardBatch(token, experts, grad_y2, grad_eff1_out, grad_eff2_out);
+}
+
 fn gpuRotateHessian(
     backend: GpuBackend,
     in: []const f64,

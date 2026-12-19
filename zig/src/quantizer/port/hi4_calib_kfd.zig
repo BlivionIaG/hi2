@@ -41,6 +41,7 @@ const Signal = errorPayload(fnReturn(HalDevice.allocSignal));
 const TopologyInfo = errorPayload(fnReturn(HalDevice.initDevices));
 const MemKind = fnParam(HalDevice.allocMem, 3);
 const QueuePriority = fnParam(HalDevice.createQueue, 2);
+const DispatchOpts = fnParam(HalDevice.submitKernelEx, 8);
 
 pub const AcquireMode = enum { auto, required };
 
@@ -51,6 +52,11 @@ const KERNEL_ROTATE_WEIGHTS: [:0]const u8 = "kir_hip_hi4_rotate_weights";
 const KERNEL_GEMM_F32: [:0]const u8 = "kir_hip_hi4_gemm_f32";
 const KERNEL_GROUP_SEARCH: [:0]const u8 = "kir_hip_hi4_group_search";
 const KERNEL_GPTQ_UPDATE: [:0]const u8 = "kir_hip_hi4_gptq_update";
+const KERNEL_QAD_FWHT128_RFS: [:0]const u8 = "kir_hip_qad_fwht128_rfs_f32";
+const KERNEL_QAD_SCALE_ACT: [:0]const u8 = "kir_hip_qad_scale_act_f32";
+const KERNEL_QAD_ACCUM_SCALE: [:0]const u8 = "kir_hip_qad_accum_scale_grad_raw_f32";
+const KERNEL_QAD_RFS_UNROT_BWD: [:0]const u8 = "kir_hip_qad_rfs_unrot128_bwd_f32";
+const KERNEL_QAD_CLAMPED_RELU2_BWD: [:0]const u8 = "kir_hip_qad_clamped_relu2_bwd_f32";
 
 const DISPATCH_TIMEOUT_NS: u64 = 30_000_000_000;
 
@@ -124,6 +130,60 @@ const GptqUpdateArgs = extern struct {
     pad: u32 = 0,
 };
 
+const QadFwhtRfsArgs = extern struct {
+    src_va: u64,
+    out_q_va: u64,
+    out_aux_va: u64,
+    rows: u32,
+    cols: u32,
+    seed: u32,
+    col_off: u32,
+    rfs_a: f32,
+    want_grad: u32,
+};
+
+const QadScaleActArgs = extern struct {
+    y_pre_va: u64,
+    dx_va: u64,
+    eff_table_va: u64,
+    row_expert_va: u64,
+    out_pre_va: u64,
+    out_act_va: u64,
+    rows: u32,
+    cols: u32,
+    clamp_scale: f32,
+    flags: u32,
+};
+
+const QadAccumScaleArgs = extern struct {
+    grad_out_va: u64,
+    y_pre_va: u64,
+    eff_table_va: u64,
+    row_offsets_va: u64,
+    grad_eff_va: u64,
+    grad_raw_va: u64,
+    cols: u32,
+    num_experts: u32,
+};
+
+const QadRfsUnrotBwdArgs = extern struct {
+    grad_rot_va: u64,
+    g_saved_va: u64,
+    out_va: u64,
+    rows: u32,
+    cols: u32,
+    seed: u32,
+    col_off: u32,
+};
+
+const QadActBwdArgs = extern struct {
+    x_va: u64,
+    grad_act_va: u64,
+    grad_x_va: u64,
+    total_elems: u32,
+    clamp_scale: f32,
+};
+
 comptime {
     if (@sizeOf(RotateHessianArgs) != 32) @compileError("RotateHessianArgs size");
     if (@sizeOf(TransposeF64Args) != 24) @compileError("TransposeF64Args size");
@@ -131,6 +191,11 @@ comptime {
     if (@sizeOf(GemmF32Args) != 40) @compileError("GemmF32Args size");
     if (@sizeOf(GroupSearchArgs) != 96) @compileError("GroupSearchArgs size");
     if (@sizeOf(GptqUpdateArgs) != 56) @compileError("GptqUpdateArgs size");
+    if (@sizeOf(QadFwhtRfsArgs) != 48) @compileError("QadFwhtRfsArgs size");
+    if (@sizeOf(QadScaleActArgs) != 64) @compileError("QadScaleActArgs size");
+    if (@sizeOf(QadAccumScaleArgs) != 56) @compileError("QadAccumScaleArgs size");
+    if (@sizeOf(QadRfsUnrotBwdArgs) != 40) @compileError("QadRfsUnrotBwdArgs size");
+    if (@sizeOf(QadActBwdArgs) != 32) @compileError("QadActBwdArgs size");
 }
 
 const KernelSet = struct {
@@ -142,6 +207,91 @@ const KernelSet = struct {
     gptq_update: KernelDesc,
 };
 
+const QadMoeKernels = struct {
+    fwht128_rfs: KernelDesc,
+    scale_act: KernelDesc,
+    accum_scale: KernelDesc,
+    rfs_unrot_bwd: KernelDesc,
+    clamped_relu2_bwd: KernelDesc,
+};
+
+const MoeWorkspace = struct {
+    x1_in: ?GpuBuf = null,
+    y2_out: ?GpuBuf = null,
+    eff1: ?GpuBuf = null,
+    eff2: ?GpuBuf = null,
+    row_expert: ?GpuBuf = null,
+    row_offsets: ?GpuBuf = null,
+    grad_eff1: ?GpuBuf = null,
+    grad_eff2: ?GpuBuf = null,
+    x1_q: ?GpuBuf = null,
+    aux1: ?GpuBuf = null,
+    w1_y_pre: ?GpuBuf = null,
+    w1_out_pre: ?GpuBuf = null,
+    x2_in: ?GpuBuf = null,
+    x2_q: ?GpuBuf = null,
+    aux2: ?GpuBuf = null,
+    w2_y_pre: ?GpuBuf = null,
+    grad_raw2: ?GpuBuf = null,
+    valid_for_bwd: bool = false,
+    generation: u64 = 0,
+    total_rows: usize = 0,
+    num_experts: usize = 0,
+    lat_d: usize = 0,
+    hid_d: usize = 0,
+    clamp_scale: f32 = 1.0,
+
+    fn freeAll(self: *MoeWorkspace, device: HalDevice) void {
+        inline for (.{
+            &self.x1_in,
+            &self.y2_out,
+            &self.eff1,
+            &self.eff2,
+            &self.row_expert,
+            &self.row_offsets,
+            &self.grad_eff1,
+            &self.grad_eff2,
+            &self.x1_q,
+            &self.aux1,
+            &self.w1_y_pre,
+            &self.w1_out_pre,
+            &self.x2_in,
+            &self.x2_q,
+            &self.aux2,
+            &self.w2_y_pre,
+            &self.grad_raw2,
+        }) |slot_buf| {
+            if (slot_buf.*) |b| {
+                device.freeMem(b);
+                slot_buf.* = null;
+            }
+        }
+        self.valid_for_bwd = false;
+    }
+};
+
+pub const MoeExpertGpuDesc = struct {
+    w1_va: u64,
+    w2_va: u64,
+    row_start: u32,
+    row_count: u32,
+    w1_col_seed: u32,
+    w1_col_off: u32,
+    w2_col_seed: u32,
+    w2_col_off: u32,
+    w1_rfs_a: f32,
+    w2_rfs_a: f32,
+};
+
+pub const MoeBatchToken = struct {
+    slot_idx: usize,
+    generation: u64,
+    total_rows: usize,
+    num_experts: usize,
+    lat_d: usize,
+    hid_d: usize,
+};
+
 const MAX_POOL_GPUS: usize = 8;
 const GFX1030_TARGET: u32 = 100300;
 
@@ -150,9 +300,11 @@ const GpuSlot = struct {
     queue: QueueHandle = undefined,
     signal: Signal = undefined,
     kernels: KernelSet = undefined,
+    qad_moe_kernels: ?QadMoeKernels = null,
     buf_a: ?GpuBuf = null,
     buf_b: ?GpuBuf = null,
     buf_c: ?GpuBuf = null,
+    moe_ws: MoeWorkspace = .{},
     lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     active: bool = false,
 
@@ -202,6 +354,16 @@ fn checkKernel(desc: KernelDesc) !KernelDesc {
     if (desc.wavefront_size != 32) return error.UnsupportedWavefront;
     if (desc.private_segment_size != 0) return error.ScratchNotZero;
     return desc;
+}
+
+fn loadOptionalQadMoeKernels(device: HalDevice, module: ModuleHandle) ?QadMoeKernels {
+    return .{
+        .fwht128_rfs = checkKernel(device.getKernel(module, KERNEL_QAD_FWHT128_RFS) catch return null) catch return null,
+        .scale_act = checkKernel(device.getKernel(module, KERNEL_QAD_SCALE_ACT) catch return null) catch return null,
+        .accum_scale = checkKernel(device.getKernel(module, KERNEL_QAD_ACCUM_SCALE) catch return null) catch return null,
+        .rfs_unrot_bwd = checkKernel(device.getKernel(module, KERNEL_QAD_RFS_UNROT_BWD) catch return null) catch return null,
+        .clamped_relu2_bwd = checkKernel(device.getKernel(module, KERNEL_QAD_CLAMPED_RELU2_BWD) catch return null) catch return null,
+    };
 }
 
 fn loadModule(
@@ -364,6 +526,7 @@ fn initPool() !*KfdPool {
             if (slot.buf_a) |b| pool.device.freeMem(b);
             if (slot.buf_b) |b| pool.device.freeMem(b);
             if (slot.buf_c) |b| pool.device.freeMem(b);
+            slot.moe_ws.freeAll(pool.device);
             pool.device.freeSignal(slot.gpu_idx, slot.signal);
             pool.device.destroyQueue(slot.queue);
             slot.active = false;
@@ -386,12 +549,14 @@ fn initPool() !*KfdPool {
             .group_search = try checkKernel(try device.getKernel(module, KERNEL_GROUP_SEARCH)),
             .gptq_update = try checkKernel(try device.getKernel(module, KERNEL_GPTQ_UPDATE)),
         };
+        const qad_moe_kernels = loadOptionalQadMoeKernels(device, module);
 
         pool.slots[si] = .{
             .gpu_idx = dev_idx,
             .queue = queue,
             .signal = signal,
             .kernels = kernels,
+            .qad_moe_kernels = qad_moe_kernels,
             .active = true,
         };
     }
@@ -419,6 +584,39 @@ fn poolFromHandle(handle: *anyopaque) *KfdPool {
 pub fn activeGpuCount() usize {
     const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return 0;
     return pool.num_gpus;
+}
+
+pub fn hasQadMoeKernels() bool {
+    const raw = (acquire(.auto) catch return false) orelse return false;
+    const pool = poolFromHandle(raw);
+    if (pool.num_gpus == 0) return false;
+    for (0..pool.num_gpus) |si| {
+        const slot = &pool.slots[si];
+        if (!slot.active or slot.qad_moe_kernels == null) return false;
+    }
+    return true;
+}
+
+fn dispatchAsync(
+    pool: *KfdPool,
+    slot: *GpuSlot,
+    kernel: KernelDesc,
+    grid: [3]u32,
+    block: [3]u32,
+    args: anytype,
+    signal: ?*Signal,
+    opts: DispatchOpts,
+) !void {
+    try pool.device.submitKernelEx(
+        slot.queue,
+        kernel,
+        grid,
+        block,
+        0,
+        std.mem.asBytes(&args),
+        signal,
+        opts,
+    );
 }
 
 fn acquireSlot(pool: *KfdPool) *GpuSlot {
@@ -891,6 +1089,543 @@ pub fn gptqUpdate(
     );
 }
 
+pub fn moeGpuForwardBatch(
+    slot_idx: usize,
+    x1_in: []const f32,
+    eff1_table: []const f32,
+    eff2_table: []const f32,
+    row_expert: []const u32,
+    row_offsets: []const u32,
+    experts: []const MoeExpertGpuDesc,
+    total_rows: usize,
+    lat_d: usize,
+    hid_d: usize,
+    clamp_scale: f32,
+    want_grad: bool,
+    y2_out: []f32,
+) !MoeBatchToken {
+    if (lat_d == 0 or hid_d == 0 or lat_d % 128 != 0 or hid_d % 128 != 0) return error.InvalidShape;
+    if (experts.len == 0 or row_offsets.len != experts.len + 1) return error.InvalidShape;
+    if (row_expert.len != total_rows or x1_in.len != total_rows * lat_d or y2_out.len != total_rows * lat_d) {
+        return error.InvalidShape;
+    }
+    if (eff1_table.len != experts.len * hid_d or eff2_table.len != experts.len * lat_d) {
+        return error.InvalidShape;
+    }
+
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return error.GpuUnavailable;
+    if (slot_idx >= pool.num_gpus) return error.InvalidGpu;
+    const slot = &pool.slots[slot_idx];
+    if (!slot.active) return error.InvalidGpu;
+    const qk = slot.qad_moe_kernels orelse return error.Unsupported;
+
+    slot.acquireLock();
+    defer slot.releaseLock();
+    const ws = &slot.moe_ws;
+    ws.valid_for_bwd = false;
+
+    if (total_rows == 0) {
+        ws.generation +%= 1;
+        ws.total_rows = 0;
+        ws.num_experts = experts.len;
+        ws.lat_d = lat_d;
+        ws.hid_d = hid_d;
+        ws.clamp_scale = clamp_scale;
+        ws.valid_for_bwd = want_grad;
+        return .{
+            .slot_idx = slot_idx,
+            .generation = ws.generation,
+            .total_rows = 0,
+            .num_experts = experts.len,
+            .lat_d = lat_d,
+            .hid_d = hid_d,
+        };
+    }
+
+    const rows_lat_bytes = std.math.mul(usize, total_rows * lat_d, @sizeOf(f32)) catch return error.InvalidShape;
+    const rows_hid_bytes = std.math.mul(usize, total_rows * hid_d, @sizeOf(f32)) catch return error.InvalidShape;
+    const aux1_bytes = if (want_grad) rows_lat_bytes else total_rows * @sizeOf(f32);
+    const aux2_bytes = if (want_grad) rows_hid_bytes else total_rows * @sizeOf(f32);
+
+    const b_x1_in = try ensureBuf(pool, slot, &ws.x1_in, rows_lat_bytes, .host_vram_bar);
+    const b_y2_out = try ensureBuf(pool, slot, &ws.y2_out, rows_lat_bytes, .host_pinned);
+    const b_eff1 = try ensureBuf(pool, slot, &ws.eff1, eff1_table.len * @sizeOf(f32), .host_vram_bar);
+    const b_eff2 = try ensureBuf(pool, slot, &ws.eff2, eff2_table.len * @sizeOf(f32), .host_vram_bar);
+    const b_row_expert = try ensureBuf(pool, slot, &ws.row_expert, row_expert.len * @sizeOf(u32), .host_vram_bar);
+    const b_row_offsets = try ensureBuf(pool, slot, &ws.row_offsets, row_offsets.len * @sizeOf(u32), .host_vram_bar);
+
+    const b_x1_q = try ensureBuf(pool, slot, &ws.x1_q, rows_lat_bytes, .vram);
+    const b_aux1 = try ensureBuf(pool, slot, &ws.aux1, aux1_bytes, .vram);
+    const b_w1_y_pre = try ensureBuf(pool, slot, &ws.w1_y_pre, rows_hid_bytes, .vram);
+    const b_w1_out_pre = if (want_grad)
+        try ensureBuf(pool, slot, &ws.w1_out_pre, rows_hid_bytes, .vram)
+    else
+        null;
+    const b_x2_in = try ensureBuf(pool, slot, &ws.x2_in, rows_hid_bytes, .vram);
+    const b_x2_q = try ensureBuf(pool, slot, &ws.x2_q, rows_hid_bytes, .vram);
+    const b_aux2 = try ensureBuf(pool, slot, &ws.aux2, aux2_bytes, .vram);
+    const b_w2_y_pre = try ensureBuf(pool, slot, &ws.w2_y_pre, rows_lat_bytes, .vram);
+
+    try pool.device.copyH2D(b_x1_in, 0, std.mem.sliceAsBytes(x1_in));
+    try pool.device.copyH2D(b_eff1, 0, std.mem.sliceAsBytes(eff1_table));
+    try pool.device.copyH2D(b_eff2, 0, std.mem.sliceAsBytes(eff2_table));
+    try pool.device.copyH2D(b_row_expert, 0, std.mem.sliceAsBytes(row_expert));
+    try pool.device.copyH2D(b_row_offsets, 0, std.mem.sliceAsBytes(row_offsets));
+
+    // Stage 1: w1 FWHT-128 + RFS/quant (uniform single launch when all experts match)
+    const uniform_w1 = blk: {
+        const s0 = experts[0].w1_col_seed;
+        const o0 = experts[0].w1_col_off;
+        const a0 = experts[0].w1_rfs_a;
+        for (experts[1..]) |e| {
+            if (e.w1_col_seed != s0 or e.w1_col_off != o0 or e.w1_rfs_a != a0) break :blk false;
+        }
+        break :blk true;
+    };
+    const want_grad_u32: u32 = if (want_grad) 1 else 0;
+    const aux1_stride: usize = if (want_grad) lat_d else 1;
+    if (uniform_w1) {
+        try dispatchAsync(
+            pool,
+            slot,
+            qk.fwht128_rfs,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ 128, 1, 1 },
+            QadFwhtRfsArgs{
+                .src_va = b_x1_in.va,
+                .out_q_va = b_x1_q.va,
+                .out_aux_va = b_aux1.va,
+                .rows = @intCast(total_rows),
+                .cols = @intCast(lat_d),
+                .seed = experts[0].w1_col_seed,
+                .col_off = experts[0].w1_col_off,
+                .rfs_a = experts[0].w1_rfs_a,
+                .want_grad = want_grad_u32,
+            },
+            null,
+            .{ .barrier = true },
+        );
+    } else {
+        var first_w1_fwht = true;
+        for (experts) |e| {
+            if (e.row_count == 0) continue;
+            const r0: u64 = e.row_start;
+            try dispatchAsync(
+                pool,
+                slot,
+                qk.fwht128_rfs,
+                .{ e.row_count, 1, 1 },
+                .{ 128, 1, 1 },
+                QadFwhtRfsArgs{
+                    .src_va = b_x1_in.va + r0 * lat_d * @sizeOf(f32),
+                    .out_q_va = b_x1_q.va + r0 * lat_d * @sizeOf(f32),
+                    .out_aux_va = b_aux1.va + r0 * aux1_stride * @sizeOf(f32),
+                    .rows = e.row_count,
+                    .cols = @intCast(lat_d),
+                    .seed = e.w1_col_seed,
+                    .col_off = e.w1_col_off,
+                    .rfs_a = e.w1_rfs_a,
+                    .want_grad = want_grad_u32,
+                },
+                null,
+                .{ .barrier = first_w1_fwht },
+            );
+            first_w1_fwht = false;
+        }
+    }
+
+    // Stage 2: w1 GEMMs across CUs (barrier only on first non-empty expert)
+    var first_w1_gemm = true;
+    const grid_x_w1: u32 = @intCast((hid_d + 63) / 64);
+    for (experts) |e| {
+        if (e.row_count == 0) continue;
+        const r0: u64 = e.row_start;
+        const grid_y_w1: u32 = (e.row_count + 63) / 64;
+        try dispatchAsync(
+            pool,
+            slot,
+            slot.kernels.gemm_f32,
+            .{ grid_x_w1, grid_y_w1, 1 },
+            .{ 256, 1, 1 },
+            GemmF32Args{
+                .a_va = b_x1_q.va + r0 * lat_d * @sizeOf(f32),
+                .b_va = e.w1_va,
+                .c_va = b_w1_y_pre.va + r0 * hid_d * @sizeOf(f32),
+                .m = e.row_count,
+                .n = @intCast(hid_d),
+                .k = @intCast(lat_d),
+                .flags = 4, // transpose_right = true
+            },
+            null,
+            .{ .barrier = first_w1_gemm },
+        );
+        first_w1_gemm = false;
+    }
+
+    // Stage 3: w1 scale_mult + clamped_relu2
+    try dispatchAsync(
+        pool,
+        slot,
+        qk.scale_act,
+        .{ @intCast((total_rows * hid_d + 255) / 256), 1, 1 },
+        .{ 256, 1, 1 },
+        QadScaleActArgs{
+            .y_pre_va = b_w1_y_pre.va,
+            .dx_va = if (want_grad) 0 else b_aux1.va,
+            .eff_table_va = b_eff1.va,
+            .row_expert_va = b_row_expert.va,
+            .out_pre_va = if (b_w1_out_pre) |b| b.va else 0,
+            .out_act_va = b_x2_in.va,
+            .rows = @intCast(total_rows),
+            .cols = @intCast(hid_d),
+            .clamp_scale = clamp_scale,
+            .flags = if (want_grad) @as(u32, 2 | 4) else @as(u32, 1 | 2),
+        },
+        null,
+        .{ .barrier = true },
+    );
+
+    // Stage 4: w2 FWHT-128 + RFS/quant
+    const uniform_w2 = blk: {
+        const s0 = experts[0].w2_col_seed;
+        const o0 = experts[0].w2_col_off;
+        const a0 = experts[0].w2_rfs_a;
+        for (experts[1..]) |e| {
+            if (e.w2_col_seed != s0 or e.w2_col_off != o0 or e.w2_rfs_a != a0) break :blk false;
+        }
+        break :blk true;
+    };
+    const aux2_stride: usize = if (want_grad) hid_d else 1;
+    if (uniform_w2) {
+        try dispatchAsync(
+            pool,
+            slot,
+            qk.fwht128_rfs,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ 128, 1, 1 },
+            QadFwhtRfsArgs{
+                .src_va = b_x2_in.va,
+                .out_q_va = b_x2_q.va,
+                .out_aux_va = b_aux2.va,
+                .rows = @intCast(total_rows),
+                .cols = @intCast(hid_d),
+                .seed = experts[0].w2_col_seed,
+                .col_off = experts[0].w2_col_off,
+                .rfs_a = experts[0].w2_rfs_a,
+                .want_grad = want_grad_u32,
+            },
+            null,
+            .{ .barrier = true },
+        );
+    } else {
+        var first_w2_fwht = true;
+        for (experts) |e| {
+            if (e.row_count == 0) continue;
+            const r0: u64 = e.row_start;
+            try dispatchAsync(
+                pool,
+                slot,
+                qk.fwht128_rfs,
+                .{ e.row_count, 1, 1 },
+                .{ 128, 1, 1 },
+                QadFwhtRfsArgs{
+                    .src_va = b_x2_in.va + r0 * hid_d * @sizeOf(f32),
+                    .out_q_va = b_x2_q.va + r0 * hid_d * @sizeOf(f32),
+                    .out_aux_va = b_aux2.va + r0 * aux2_stride * @sizeOf(f32),
+                    .rows = e.row_count,
+                    .cols = @intCast(hid_d),
+                    .seed = e.w2_col_seed,
+                    .col_off = e.w2_col_off,
+                    .rfs_a = e.w2_rfs_a,
+                    .want_grad = want_grad_u32,
+                },
+                null,
+                .{ .barrier = first_w2_fwht },
+            );
+            first_w2_fwht = false;
+        }
+    }
+
+    // Stage 5: w2 GEMMs across CUs
+    var first_w2_gemm = true;
+    const grid_x_w2: u32 = @intCast((lat_d + 63) / 64);
+    for (experts) |e| {
+        if (e.row_count == 0) continue;
+        const r0: u64 = e.row_start;
+        const grid_y_w2: u32 = (e.row_count + 63) / 64;
+        try dispatchAsync(
+            pool,
+            slot,
+            slot.kernels.gemm_f32,
+            .{ grid_x_w2, grid_y_w2, 1 },
+            .{ 256, 1, 1 },
+            GemmF32Args{
+                .a_va = b_x2_q.va + r0 * hid_d * @sizeOf(f32),
+                .b_va = e.w2_va,
+                .c_va = b_w2_y_pre.va + r0 * lat_d * @sizeOf(f32),
+                .m = e.row_count,
+                .n = @intCast(lat_d),
+                .k = @intCast(hid_d),
+                .flags = 4, // transpose_right = true
+            },
+            null,
+            .{ .barrier = first_w2_gemm },
+        );
+        first_w2_gemm = false;
+    }
+
+    // Stage 6: w2 scale -> y2_out, single final signal + doorbell flush
+    try dispatchAsync(
+        pool,
+        slot,
+        qk.scale_act,
+        .{ @intCast((total_rows * lat_d + 255) / 256), 1, 1 },
+        .{ 256, 1, 1 },
+        QadScaleActArgs{
+            .y_pre_va = b_w2_y_pre.va,
+            .dx_va = if (want_grad) 0 else b_aux2.va,
+            .eff_table_va = b_eff2.va,
+            .row_expert_va = b_row_expert.va,
+            .out_pre_va = b_y2_out.va,
+            .out_act_va = 0,
+            .rows = @intCast(total_rows),
+            .cols = @intCast(lat_d),
+            .clamp_scale = clamp_scale,
+            .flags = if (want_grad) @as(u32, 4) else @as(u32, 1 | 4),
+        },
+        &slot.signal,
+        .{ .barrier = true, .flush_doorbell = true },
+    );
+    try pool.device.waitSignal(slot.queue, &slot.signal, DISPATCH_TIMEOUT_NS);
+    try pool.device.copyD2H(std.mem.sliceAsBytes(y2_out), b_y2_out, 0);
+
+    ws.generation +%= 1;
+    ws.total_rows = total_rows;
+    ws.num_experts = experts.len;
+    ws.lat_d = lat_d;
+    ws.hid_d = hid_d;
+    ws.clamp_scale = clamp_scale;
+    ws.valid_for_bwd = want_grad;
+    return .{
+        .slot_idx = slot_idx,
+        .generation = ws.generation,
+        .total_rows = total_rows,
+        .num_experts = experts.len,
+        .lat_d = lat_d,
+        .hid_d = hid_d,
+    };
+}
+
+pub fn moeGpuBackwardBatch(
+    token: MoeBatchToken,
+    experts: []const MoeExpertGpuDesc,
+    grad_y2: []const f32,
+    grad_eff1_out: []f32,
+    grad_eff2_out: []f32,
+) !void {
+    const total_rows = token.total_rows;
+    const lat_d = token.lat_d;
+    const hid_d = token.hid_d;
+    if (experts.len != token.num_experts) return error.InvalidShape;
+    if (grad_y2.len != total_rows * lat_d or
+        grad_eff1_out.len != experts.len * hid_d or
+        grad_eff2_out.len != experts.len * lat_d)
+    {
+        return error.InvalidShape;
+    }
+
+    const pool = @atomicLoad(?*KfdPool, &g_pool, .acquire) orelse return error.GpuUnavailable;
+    if (token.slot_idx >= pool.num_gpus) return error.InvalidGpu;
+    const slot = &pool.slots[token.slot_idx];
+    if (!slot.active) return error.InvalidGpu;
+    const qk = slot.qad_moe_kernels orelse return error.Unsupported;
+
+    slot.acquireLock();
+    defer slot.releaseLock();
+    const ws = &slot.moe_ws;
+    if (!ws.valid_for_bwd or
+        ws.generation != token.generation or
+        ws.total_rows != total_rows or
+        ws.num_experts != experts.len or
+        ws.lat_d != lat_d or
+        ws.hid_d != hid_d)
+    {
+        return error.InvalidState;
+    }
+    ws.valid_for_bwd = false;
+
+    if (total_rows == 0) {
+        @memset(grad_eff1_out, 0.0);
+        @memset(grad_eff2_out, 0.0);
+        return;
+    }
+
+    const total_hid_u32 = std.math.cast(u32, total_rows * hid_d) orelse return error.InvalidShape;
+    const rows_lat_bytes = total_rows * lat_d * @sizeOf(f32);
+    const b_y2 = ws.y2_out orelse return error.InvalidState;
+    const b_w2_y_pre = ws.w2_y_pre orelse return error.InvalidState;
+    const b_eff2 = ws.eff2 orelse return error.InvalidState;
+    const b_eff1 = ws.eff1 orelse return error.InvalidState;
+    const b_row_offsets = ws.row_offsets orelse return error.InvalidState;
+    const b_aux2 = ws.aux2 orelse return error.InvalidState;
+    const b_w1_out_pre = ws.w1_out_pre orelse return error.InvalidState;
+    const b_w1_y_pre = ws.w1_y_pre orelse return error.InvalidState;
+    const b_x2_q = ws.x2_q orelse return error.InvalidState;
+    const b_x2_in = ws.x2_in orelse return error.InvalidState;
+
+    const b_grad_raw2 = try ensureBuf(pool, slot, &ws.grad_raw2, rows_lat_bytes, .vram);
+    const b_grad_eff1 = try ensureBuf(pool, slot, &ws.grad_eff1, experts.len * hid_d * @sizeOf(f32), .host_pinned);
+    const b_grad_eff2 = try ensureBuf(pool, slot, &ws.grad_eff2, experts.len * lat_d * @sizeOf(f32), .host_pinned);
+
+    try pool.device.copyH2D(b_y2, 0, std.mem.sliceAsBytes(grad_y2));
+
+    // Stage 1: w2 accum_scale + grad_raw2
+    try dispatchAsync(
+        pool,
+        slot,
+        qk.accum_scale,
+        .{ @intCast((lat_d + 255) / 256), @intCast(experts.len), 1 },
+        .{ 256, 1, 1 },
+        QadAccumScaleArgs{
+            .grad_out_va = b_y2.va,
+            .y_pre_va = b_w2_y_pre.va,
+            .eff_table_va = b_eff2.va,
+            .row_offsets_va = b_row_offsets.va,
+            .grad_eff_va = b_grad_eff2.va,
+            .grad_raw_va = b_grad_raw2.va,
+            .cols = @intCast(lat_d),
+            .num_experts = @intCast(experts.len),
+        },
+        null,
+        .{ .barrier = true },
+    );
+
+    // Stage 2: w2 dX GEMMs (reuse x2_q buffer as grad_rot2)
+    var first_w2_dx = true;
+    const grid_x_dx: u32 = @intCast((hid_d + 63) / 64);
+    for (experts) |e| {
+        if (e.row_count == 0) continue;
+        const r0: u64 = e.row_start;
+        const grid_y_dx: u32 = (e.row_count + 63) / 64;
+        try dispatchAsync(
+            pool,
+            slot,
+            slot.kernels.gemm_f32,
+            .{ grid_x_dx, grid_y_dx, 1 },
+            .{ 256, 1, 1 },
+            GemmF32Args{
+                .a_va = b_grad_raw2.va + r0 * lat_d * @sizeOf(f32),
+                .b_va = e.w2_va,
+                .c_va = b_x2_q.va + r0 * hid_d * @sizeOf(f32),
+                .m = e.row_count,
+                .n = @intCast(hid_d),
+                .k = @intCast(lat_d),
+                .flags = 0, // grad_raw2 * W2 (no transpose)
+            },
+            null,
+            .{ .barrier = first_w2_dx },
+        );
+        first_w2_dx = false;
+    }
+
+    // Stage 3: w2 RFS unrot128 bwd -> reuse x2_in as grad_act1
+    const uniform_w2 = blk: {
+        const s0 = experts[0].w2_col_seed;
+        const o0 = experts[0].w2_col_off;
+        for (experts[1..]) |e| {
+            if (e.w2_col_seed != s0 or e.w2_col_off != o0) break :blk false;
+        }
+        break :blk true;
+    };
+    if (uniform_w2) {
+        try dispatchAsync(
+            pool,
+            slot,
+            qk.rfs_unrot_bwd,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ 128, 1, 1 },
+            QadRfsUnrotBwdArgs{
+                .grad_rot_va = b_x2_q.va,
+                .g_saved_va = b_aux2.va,
+                .out_va = b_x2_in.va,
+                .rows = @intCast(total_rows),
+                .cols = @intCast(hid_d),
+                .seed = experts[0].w2_col_seed,
+                .col_off = experts[0].w2_col_off,
+            },
+            null,
+            .{ .barrier = true },
+        );
+    } else {
+        var first_unrot = true;
+        for (experts) |e| {
+            if (e.row_count == 0) continue;
+            const r0: u64 = e.row_start;
+            try dispatchAsync(
+                pool,
+                slot,
+                qk.rfs_unrot_bwd,
+                .{ e.row_count, 1, 1 },
+                .{ 128, 1, 1 },
+                QadRfsUnrotBwdArgs{
+                    .grad_rot_va = b_x2_q.va + r0 * hid_d * @sizeOf(f32),
+                    .g_saved_va = b_aux2.va + r0 * hid_d * @sizeOf(f32),
+                    .out_va = b_x2_in.va + r0 * hid_d * @sizeOf(f32),
+                    .rows = e.row_count,
+                    .cols = @intCast(hid_d),
+                    .seed = e.w2_col_seed,
+                    .col_off = e.w2_col_off,
+                },
+                null,
+                .{ .barrier = first_unrot },
+            );
+            first_unrot = false;
+        }
+    }
+
+    // Stage 4: clamped_relu2_bwd -> reuse x2_q as grad_pre1
+    try dispatchAsync(
+        pool,
+        slot,
+        qk.clamped_relu2_bwd,
+        .{ (total_hid_u32 + 255) / 256, 1, 1 },
+        .{ 256, 1, 1 },
+        QadActBwdArgs{
+            .x_va = b_w1_out_pre.va,
+            .grad_act_va = b_x2_in.va,
+            .grad_x_va = b_x2_q.va,
+            .total_elems = total_hid_u32,
+            .clamp_scale = ws.clamp_scale,
+        },
+        null,
+        .{ .barrier = true },
+    );
+
+    // Stage 5: w1 accum_scale (grad_raw_va = 0), single final signal + doorbell flush
+    try dispatchAsync(
+        pool,
+        slot,
+        qk.accum_scale,
+        .{ @intCast((hid_d + 255) / 256), @intCast(experts.len), 1 },
+        .{ 256, 1, 1 },
+        QadAccumScaleArgs{
+            .grad_out_va = b_x2_q.va,
+            .y_pre_va = b_w1_y_pre.va,
+            .eff_table_va = b_eff1.va,
+            .row_offsets_va = b_row_offsets.va,
+            .grad_eff_va = b_grad_eff1.va,
+            .grad_raw_va = 0,
+            .cols = @intCast(hid_d),
+            .num_experts = @intCast(experts.len),
+        },
+        &slot.signal,
+        .{ .barrier = true, .flush_doorbell = true },
+    );
+    try pool.device.waitSignal(slot.queue, &slot.signal, DISPATCH_TIMEOUT_NS);
+    try pool.device.copyD2H(std.mem.sliceAsBytes(grad_eff1_out), b_grad_eff1, 0);
+    try pool.device.copyD2H(std.mem.sliceAsBytes(grad_eff2_out), b_grad_eff2, 0);
+}
+
 pub fn deinit() void {
     lockInit();
     defer unlockInit();
@@ -901,6 +1636,7 @@ pub fn deinit() void {
             if (slot.buf_a) |b| pool.device.freeMem(b);
             if (slot.buf_b) |b| pool.device.freeMem(b);
             if (slot.buf_c) |b| pool.device.freeMem(b);
+            slot.moe_ws.freeAll(pool.device);
             pool.device.freeSignal(slot.gpu_idx, slot.signal);
             pool.device.destroyQueue(slot.queue);
             slot.active = false;
@@ -915,10 +1651,13 @@ test "kfd backend compiles and exposes calibration surface" {
     if (builtin.os.tag != .linux) return;
     _ = &acquire;
     _ = &activeGpuCount;
+    _ = &hasQadMoeKernels;
     _ = &gemmF32;
     _ = &uploadWeight;
     _ = &freeWeight;
     _ = &gemmF32ResidentB;
+    _ = &moeGpuForwardBatch;
+    _ = &moeGpuBackwardBatch;
     _ = &rotateHessianF64;
     _ = &rotateWeightsF32;
     _ = &gptqCreate;

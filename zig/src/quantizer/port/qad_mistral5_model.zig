@@ -1354,19 +1354,21 @@ pub const ModelShell = struct {
         try populateInitialStreamsWithEmbed(allocator, self.embed_weight, &self.cfg, token_ids, seq_len, store);
     }
 
-    pub fn propagateBlock(
-        self: *const ModelShell,
+    fn propagateStoreBatched(
         allocator: Allocator,
-        loader: *const LayerLoader,
+        wide_dim: usize,
         src_store: *CalibStore,
         dst_store: *CalibStore,
+        fwd_ctx: anytype,
+        comptime forwardBatchFn: fn (@TypeOf(fwd_ctx), Allocator, []const f32, usize, usize) anyerror![]f32,
     ) !void {
         const seq_len = src_store.seq_len;
-        const W = self.wideDim();
-        if (dst_store.num_sequences != src_store.num_sequences or dst_store.seq_len != seq_len or dst_store.width != W) {
+        if (src_store.width != wide_dim or dst_store.width != wide_dim or
+            dst_store.num_sequences != src_store.num_sequences or dst_store.seq_len != seq_len)
+        {
             return error.InvalidShape;
         }
-        const seq_elems = seq_len * W;
+        const seq_elems = seq_len * wide_dim;
         const batch_size: usize = 8;
         const n_batches = (src_store.num_sequences + batch_size - 1) / batch_size;
         const cpu_n = std.Thread.getCpuCount() catch 4;
@@ -1377,7 +1379,7 @@ pub const ModelShell = struct {
 
         const State = struct {
             allocator: Allocator,
-            loader: *const LayerLoader,
+            fwd_ctx: @TypeOf(fwd_ctx),
             src_store: *CalibStore,
             dst_store: *CalibStore,
             seq_len: usize,
@@ -1432,7 +1434,7 @@ pub const ModelShell = struct {
                     }
 
                     _ = worker_arena.reset(.retain_capacity);
-                    const out_buf = st.loader.layer.forwardNoGradBatch(worker_alloc, batch_buf[0 .. n * st.seq_elems], n, st.seq_len) catch |err| {
+                    const out_buf = forwardBatchFn(st.fwd_ctx, worker_alloc, batch_buf[0 .. n * st.seq_elems], n, st.seq_len) catch |err| {
                         st.recordErr(err);
                         return;
                     };
@@ -1453,7 +1455,7 @@ pub const ModelShell = struct {
 
         var state = State{
             .allocator = allocator,
-            .loader = loader,
+            .fwd_ctx = fwd_ctx,
             .src_store = src_store,
             .dst_store = dst_store,
             .seq_len = seq_len,
@@ -1473,6 +1475,21 @@ pub const ModelShell = struct {
             for (threads[0..spawned]) |th| th.join();
         }
         if (state.first_err) |err| return err;
+    }
+
+    pub fn propagateBlock(
+        self: *const ModelShell,
+        allocator: Allocator,
+        loader: *const LayerLoader,
+        src_store: *CalibStore,
+        dst_store: *CalibStore,
+    ) !void {
+        const Call = struct {
+            fn fwd(l: *const LayerLoader, a: Allocator, buf: []const f32, n: usize, sl: usize) anyerror![]f32 {
+                return l.layer.forwardNoGradBatch(a, buf, n, sl);
+            }
+        };
+        try propagateStoreBatched(allocator, self.wideDim(), src_store, dst_store, loader, Call.fwd);
     }
 
     pub fn forwardLogits(
@@ -1543,12 +1560,23 @@ pub const ModelShell = struct {
             }
         }
 
+        const frozen_cache: ?FrozenPrefixCache = if (options.target_store) |ts| blk: {
+            if (loader.layer.canUseFrozenPrefixMoe()) {
+                break :blk try FrozenPrefixCache.init(allocator, &loader.layer, curr_store, next_store, ts);
+            }
+            break :blk null;
+        } else null;
+        errdefer if (frozen_cache) |fc| {
+            var mut_fc = fc;
+            mut_fc.deinit();
+        };
+
         const teacher: ?m5_layer.TeacherLayer = if (options.target_store == null) blk: {
             const teacher_alloc = std.heap.page_allocator;
             break :blk try loader.layer.makeTeacher(teacher_alloc);
         } else null;
-        errdefer if (teacher) |*t| {
-            var mut_t = t.*;
+        errdefer if (teacher) |t| {
+            var mut_t = t;
             mut_t.deinit();
         };
 
@@ -1580,6 +1608,7 @@ pub const ModelShell = struct {
             .curr_store = curr_store,
             .next_store = next_store,
             .target_store = options.target_store,
+            .frozen_cache = frozen_cache,
             .overlay = options.overlay,
             .exporter = options.exporter,
             .teacher = teacher,
@@ -1590,6 +1619,375 @@ pub const ModelShell = struct {
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
+    }
+};
+
+pub const FrozenPrefixCache = struct {
+    allocator: Allocator,
+    num_sequences: usize,
+    seq_len: usize,
+    latent_dim: usize,
+    top_k: usize,
+    num_residuals: usize,
+    dim: usize,
+    w2_sum: f64,
+    w_fac: []f32,
+    down_out: []f32,
+    route_ids: []u32,
+    route_weights: []f32,
+    y_star: []f32,
+    c_const: []f64,
+
+    pub fn init(
+        passed_alloc: Allocator,
+        layer: *const m5_layer.Layer,
+        curr_store: *CalibStore,
+        next_store: ?*CalibStore,
+        target_store: *CalibStore,
+    ) !FrozenPrefixCache {
+        const c = layer.cfg;
+        const n_seqs = curr_store.num_sequences;
+        const seq_len = curr_store.seq_len;
+        const total_tokens = n_seqs * seq_len;
+        const alloc = if (total_tokens * c.dim > 1_000_000) std.heap.page_allocator else passed_alloc;
+
+        const w_fac = try alloc.alloc(f32, c.num_residuals);
+        errdefer alloc.free(w_fac);
+        const w2_sum = layer.ffnWriteWeights(w_fac);
+
+        const down_out = try alloc.alloc(f32, total_tokens * c.expert_latent_dim);
+        errdefer alloc.free(down_out);
+        const route_ids = try alloc.alloc(u32, total_tokens * c.top_k);
+        errdefer alloc.free(route_ids);
+        const route_weights = try alloc.alloc(f32, total_tokens * c.top_k);
+        errdefer alloc.free(route_weights);
+        const y_star = try alloc.alloc(f32, total_tokens * c.dim);
+        errdefer alloc.free(y_star);
+        const c_const = try alloc.alloc(f64, n_seqs);
+        errdefer alloc.free(c_const);
+
+        const seq_elems = seq_len * c.wideDim();
+        const batch_size: usize = 8;
+        const n_batches = (n_seqs + batch_size - 1) / batch_size;
+        const cpu_n = std.Thread.getCpuCount() catch 4;
+        const n_workers = if (n_seqs <= batch_size) 1 else @min(@min(@as(usize, 8), n_batches), cpu_n);
+
+        const Worker = struct {
+            allocator: Allocator,
+            layer: *const m5_layer.Layer,
+            curr_store: *CalibStore,
+            next_store: ?*CalibStore,
+            target_store: *CalibStore,
+            w_fac: []const f32,
+            w2_sum: f64,
+            down_out: []f32,
+            route_ids: []u32,
+            route_weights: []f32,
+            y_star: []f32,
+            c_const: []f64,
+            n_seqs: usize,
+            seq_len: usize,
+            seq_elems: usize,
+            batch_size: usize,
+            next_start: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            io_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            err_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            first_err: ?anyerror = null,
+
+            fn lockFlag(flag: *std.atomic.Value(u8)) void {
+                while (flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+
+            fn unlockFlag(flag: *std.atomic.Value(u8)) void {
+                flag.store(0, .release);
+            }
+
+            fn recordErr(st: *@This(), err: anyerror) void {
+                lockFlag(&st.err_lock);
+                defer unlockFlag(&st.err_lock);
+                if (st.first_err == null) st.first_err = err;
+            }
+
+            fn run(st: *@This()) void {
+                const lc = st.layer.cfg;
+                const T = st.seq_len;
+                const x_buf = st.allocator.alloc(f32, st.batch_size * st.seq_elems) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                defer st.allocator.free(x_buf);
+                const tgt_buf = st.allocator.alloc(f32, st.batch_size * st.seq_elems) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                defer st.allocator.free(tgt_buf);
+                const base_buf = st.allocator.alloc(f32, st.batch_size * st.seq_elems) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                defer st.allocator.free(base_buf);
+
+                var worker_arena = ThreadSafeArena.init(st.allocator);
+                defer worker_arena.deinit();
+                const worker_alloc = worker_arena.allocator();
+
+                while (true) {
+                    const start = st.next_start.fetchAdd(st.batch_size, .monotonic);
+                    if (start >= st.n_seqs) break;
+                    const n = @min(st.batch_size, st.n_seqs - start);
+
+                    {
+                        lockFlag(&st.io_lock);
+                        defer unlockFlag(&st.io_lock);
+                        for (0..n) |bi| {
+                            st.curr_store.readSeqInto(start + bi, x_buf[bi * st.seq_elems ..][0..st.seq_elems]) catch |err| {
+                                st.recordErr(err);
+                                return;
+                            };
+                            st.target_store.readSeqInto(start + bi, tgt_buf[bi * st.seq_elems ..][0..st.seq_elems]) catch |err| {
+                                st.recordErr(err);
+                                return;
+                            };
+                        }
+                    }
+
+                    const tok0 = start * T;
+                    const n_tok = n * T;
+                    _ = worker_arena.reset(.retain_capacity);
+                    st.layer.forwardFrozenPrefixBatch(
+                        worker_alloc,
+                        x_buf[0 .. n * st.seq_elems],
+                        n,
+                        T,
+                        st.down_out[tok0 * lc.expert_latent_dim ..][0 .. n_tok * lc.expert_latent_dim],
+                        st.route_ids[tok0 * lc.top_k ..][0 .. n_tok * lc.top_k],
+                        st.route_weights[tok0 * lc.top_k ..][0 .. n_tok * lc.top_k],
+                        base_buf[0 .. n * st.seq_elems],
+                    ) catch |err| {
+                        st.recordErr(err);
+                        return;
+                    };
+
+                    for (0..n) |bi| {
+                        const s_idx = start + bi;
+                        const ys_seq = st.y_star[s_idx * T * lc.dim ..][0 .. T * lc.dim];
+                        st.c_const[s_idx] = m5_layer.Layer.computeCollapsedTargets(
+                            base_buf[bi * st.seq_elems ..][0..st.seq_elems],
+                            tgt_buf[bi * st.seq_elems ..][0..st.seq_elems],
+                            st.w_fac,
+                            st.w2_sum,
+                            ys_seq,
+                            T,
+                            lc.num_residuals,
+                            lc.dim,
+                        );
+                    }
+
+                    if (st.next_store) |ns| {
+                        lockFlag(&st.io_lock);
+                        defer unlockFlag(&st.io_lock);
+                        for (0..n) |bi| {
+                            ns.writeSeq(start + bi, base_buf[bi * st.seq_elems ..][0..st.seq_elems]) catch |err| {
+                                st.recordErr(err);
+                                return;
+                            };
+                        }
+                    }
+                }
+            }
+        };
+
+        var st = Worker{
+            .allocator = passed_alloc,
+            .layer = layer,
+            .curr_store = curr_store,
+            .next_store = next_store,
+            .target_store = target_store,
+            .w_fac = w_fac,
+            .w2_sum = w2_sum,
+            .down_out = down_out,
+            .route_ids = route_ids,
+            .route_weights = route_weights,
+            .y_star = y_star,
+            .c_const = c_const,
+            .n_seqs = n_seqs,
+            .seq_len = seq_len,
+            .seq_elems = seq_elems,
+            .batch_size = batch_size,
+        };
+        if (n_workers <= 1) {
+            st.run();
+        } else {
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..n_workers) |_| {
+                threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+                spawned += 1;
+            }
+            if (spawned == 0) st.run();
+            for (threads[0..spawned]) |th| th.join();
+        }
+        if (st.first_err) |err| return err;
+
+        return .{
+            .allocator = alloc,
+            .num_sequences = n_seqs,
+            .seq_len = seq_len,
+            .latent_dim = c.expert_latent_dim,
+            .top_k = c.top_k,
+            .num_residuals = c.num_residuals,
+            .dim = c.dim,
+            .w2_sum = w2_sum,
+            .w_fac = w_fac,
+            .down_out = down_out,
+            .route_ids = route_ids,
+            .route_weights = route_weights,
+            .y_star = y_star,
+            .c_const = c_const,
+        };
+    }
+
+    pub fn deinit(self: *FrozenPrefixCache) void {
+        self.allocator.free(self.c_const);
+        self.allocator.free(self.y_star);
+        self.allocator.free(self.route_weights);
+        self.allocator.free(self.route_ids);
+        self.allocator.free(self.down_out);
+        self.allocator.free(self.w_fac);
+        self.* = undefined;
+    }
+
+    pub fn propagateToNextStore(
+        self: *const FrozenPrefixCache,
+        passed_alloc: Allocator,
+        layer: *const m5_layer.Layer,
+        next_store: *CalibStore,
+    ) !void {
+        const T = self.seq_len;
+        const seq_elems = T * self.num_residuals * self.dim;
+        const batch_size: usize = 8;
+        const n_batches = (self.num_sequences + batch_size - 1) / batch_size;
+        const cpu_n = std.Thread.getCpuCount() catch 4;
+        const n_workers = if (self.num_sequences <= batch_size) 1 else @min(@min(@as(usize, 8), n_batches), cpu_n);
+
+        const Worker = struct {
+            allocator: Allocator,
+            fc: *const FrozenPrefixCache,
+            layer: *const m5_layer.Layer,
+            next_store: *CalibStore,
+            seq_elems: usize,
+            batch_size: usize,
+            next_start: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            io_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            err_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+            first_err: ?anyerror = null,
+
+            fn lockFlag(flag: *std.atomic.Value(u8)) void {
+                while (flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+
+            fn unlockFlag(flag: *std.atomic.Value(u8)) void {
+                flag.store(0, .release);
+            }
+
+            fn recordErr(st: *@This(), err: anyerror) void {
+                lockFlag(&st.err_lock);
+                defer unlockFlag(&st.err_lock);
+                if (st.first_err == null) st.first_err = err;
+            }
+
+            fn run(st: *@This()) void {
+                const fc = st.fc;
+                const T_l = fc.seq_len;
+                const base_buf = st.allocator.alloc(f32, st.batch_size * st.seq_elems) catch |err| {
+                    st.recordErr(err);
+                    return;
+                };
+                defer st.allocator.free(base_buf);
+
+                var arena = ThreadSafeArena.init(st.allocator);
+                defer arena.deinit();
+                const wa = arena.allocator();
+
+                while (true) {
+                    const start = st.next_start.fetchAdd(st.batch_size, .monotonic);
+                    if (start >= fc.num_sequences) break;
+                    const n = @min(st.batch_size, fc.num_sequences - start);
+
+                    {
+                        lockFlag(&st.io_lock);
+                        defer unlockFlag(&st.io_lock);
+                        for (0..n) |bi| {
+                            st.next_store.readSeqInto(start + bi, base_buf[bi * st.seq_elems ..][0..st.seq_elems]) catch |err| {
+                                st.recordErr(err);
+                                return;
+                            };
+                        }
+                    }
+
+                    const tok0 = start * T_l;
+                    const n_tok = n * T_l;
+                    _ = arena.reset(.retain_capacity);
+                    const rf = st.layer.forwardRoutedOnlyBatch(
+                        wa,
+                        fc.down_out[tok0 * fc.latent_dim ..][0 .. n_tok * fc.latent_dim],
+                        fc.route_ids[tok0 * fc.top_k ..][0 .. n_tok * fc.top_k],
+                        fc.route_weights[tok0 * fc.top_k ..][0 .. n_tok * fc.top_k],
+                        n_tok,
+                        false,
+                    ) catch |err| {
+                        st.recordErr(err);
+                        return;
+                    };
+
+                    m5_layer.Layer.applyRoutedAddToBaseStreams(
+                        base_buf[0 .. n * st.seq_elems],
+                        rf.out,
+                        fc.w_fac,
+                        n_tok,
+                        fc.num_residuals,
+                        fc.dim,
+                    );
+
+                    {
+                        lockFlag(&st.io_lock);
+                        defer unlockFlag(&st.io_lock);
+                        for (0..n) |bi| {
+                            st.next_store.writeSeq(start + bi, base_buf[bi * st.seq_elems ..][0..st.seq_elems]) catch |err| {
+                                st.recordErr(err);
+                                return;
+                            };
+                        }
+                    }
+                }
+            }
+        };
+
+        var st = Worker{
+            .allocator = passed_alloc,
+            .fc = self,
+            .layer = layer,
+            .next_store = next_store,
+            .seq_elems = seq_elems,
+            .batch_size = batch_size,
+        };
+        if (n_workers <= 1) {
+            st.run();
+        } else {
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..n_workers) |_| {
+                threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
+                spawned += 1;
+            }
+            if (spawned == 0) st.run();
+            for (threads[0..spawned]) |th| th.join();
+        }
+        if (st.first_err) |err| return err;
     }
 };
 
@@ -1791,34 +2189,12 @@ pub const TeacherSource = struct {
         src_store: *CalibStore,
         dst_store: *CalibStore,
     ) !void {
-        const seq_len = src_store.seq_len;
-        const W = teacher.cfg.wideDim();
-        if (src_store.width != W or dst_store.width != W or
-            dst_store.seq_len != seq_len or dst_store.num_sequences != src_store.num_sequences)
-        {
-            return error.InvalidShape;
-        }
-        const seq_elems = seq_len * W;
-        const batch_size: usize = 8;
-        const batch_buf = try allocator.alloc(f32, @min(batch_size, src_store.num_sequences) * seq_elems);
-        defer allocator.free(batch_buf);
-
-        var arena = ThreadSafeArena.init(allocator);
-        defer arena.deinit();
-        const arena_alloc = arena.allocator();
-
-        var start: usize = 0;
-        while (start < src_store.num_sequences) : (start += batch_size) {
-            const n = @min(batch_size, src_store.num_sequences - start);
-            for (0..n) |bi| {
-                try src_store.readSeqInto(start + bi, batch_buf[bi * seq_elems ..][0..seq_elems]);
+        const Call = struct {
+            fn fwd(t: *const m5_layer.TeacherLayer, a: Allocator, buf: []const f32, n: usize, sl: usize) anyerror![]f32 {
+                return t.forwardBatch(a, buf, n, sl);
             }
-            _ = arena.reset(.retain_capacity);
-            const out_buf = try teacher.forwardBatch(arena_alloc, batch_buf[0 .. n * seq_elems], n, seq_len);
-            for (0..n) |bi| {
-                try dst_store.writeSeq(start + bi, out_buf[bi * seq_elems ..][0..seq_elems]);
-            }
-        }
+        };
+        try ModelShell.propagateStoreBatched(allocator, teacher.cfg.wideDim(), src_store, dst_store, teacher, Call.fwd);
     }
 };
 
@@ -2012,6 +2388,7 @@ pub const QadLayer = struct {
     curr_store: *CalibStore,
     next_store: ?*CalibStore,
     target_store: ?*CalibStore = null,
+    frozen_cache: ?FrozenPrefixCache = null,
     overlay: ?*QadOverlay,
     exporter: ?*CheckpointExporter,
     teacher: ?m5_layer.TeacherLayer = null,
@@ -2033,6 +2410,7 @@ pub const QadLayer = struct {
         self.allocator.free(self.params);
         self.grads.deinit();
         self.allocator.destroy(self.grads);
+        if (self.frozen_cache) |*fc| fc.deinit();
         if (self.teacher) |*t| t.deinit();
         self.* = undefined;
     }
@@ -2045,6 +2423,41 @@ pub const QadLayer = struct {
         _ = self.step_arena.reset(.retain_capacity);
         const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
+        const batch_scale = loss_scale * @as(f32, @floatFromInt(seqs.len));
+
+        if (self.frozen_cache) |*fc| {
+            const lat_tok = T * fc.latent_dim;
+            const rk_tok = T * fc.top_k;
+            const dim_tok = T * fc.dim;
+            const batch_down = try step_alloc.alloc(f32, seqs.len * lat_tok);
+            const batch_rids = try step_alloc.alloc(u32, seqs.len * rk_tok);
+            const batch_rwts = try step_alloc.alloc(f32, seqs.len * rk_tok);
+            const batch_ystar = try step_alloc.alloc(f32, seqs.len * dim_tok);
+            var c_sum: f64 = 0.0;
+            for (seqs, 0..) |seq_idx, bi| {
+                @memcpy(batch_down[bi * lat_tok ..][0..lat_tok], fc.down_out[seq_idx * lat_tok ..][0..lat_tok]);
+                @memcpy(batch_rids[bi * rk_tok ..][0..rk_tok], fc.route_ids[seq_idx * rk_tok ..][0..rk_tok]);
+                @memcpy(batch_rwts[bi * rk_tok ..][0..rk_tok], fc.route_weights[seq_idx * rk_tok ..][0..rk_tok]);
+                @memcpy(batch_ystar[bi * dim_tok ..][0..dim_tok], fc.y_star[seq_idx * dim_tok ..][0..dim_tok]);
+                c_sum += fc.c_const[seq_idx];
+            }
+            const c_mean = c_sum / @as(f64, @floatFromInt(seqs.len));
+            const mse = try self.loader.layer.lossAndBackwardRoutedBatch(
+                step_alloc,
+                batch_down,
+                batch_rids,
+                batch_rwts,
+                batch_ystar,
+                c_mean,
+                fc.w2_sum,
+                seqs.len,
+                T,
+                batch_scale,
+                self.grads,
+            );
+            return mse * batch_scale;
+        }
+
         const seq_elems = self.x_buf.len;
         const batch_buf = try step_alloc.alloc(f32, seqs.len * seq_elems);
         for (seqs, 0..) |seq_idx, bi| {
@@ -2057,7 +2470,6 @@ pub const QadLayer = struct {
             }
             break :blk tgt_buf;
         } else try self.teacher.?.forwardBatch(step_alloc, batch_buf, seqs.len, T);
-        const batch_scale = loss_scale * @as(f32, @floatFromInt(seqs.len));
         const mse = try self.loader.layer.lossAndBackwardBatch(
             step_alloc,
             batch_buf,
@@ -2077,6 +2489,21 @@ pub const QadLayer = struct {
         _ = self.step_arena.reset(.retain_capacity);
         const step_alloc = self.step_arena.allocator();
         const T = self.curr_store.seq_len;
+        if (self.frozen_cache) |*fc| {
+            const lat_tok = T * fc.latent_dim;
+            const rk_tok = T * fc.top_k;
+            const dim_tok = T * fc.dim;
+            return self.loader.layer.evalMseRoutedSeq(
+                step_alloc,
+                fc.down_out[seq_idx * lat_tok ..][0..lat_tok],
+                fc.route_ids[seq_idx * rk_tok ..][0..rk_tok],
+                fc.route_weights[seq_idx * rk_tok ..][0..rk_tok],
+                fc.y_star[seq_idx * dim_tok ..][0..dim_tok],
+                fc.c_const[seq_idx],
+                fc.w2_sum,
+                T,
+            );
+        }
         try self.curr_store.readSeqInto(seq_idx, self.x_buf);
         const tgt: []const f32 = if (self.target_store) |ts| blk: {
             const tgt_buf = try step_alloc.alloc(f32, self.x_buf.len);
@@ -2107,7 +2534,11 @@ pub const QadLayer = struct {
         if (self.next_store) |ns| {
             const t0 = std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds;
             defer self.prop_ns += std.Io.Timestamp.now(self.shell.io, .awake).nanoseconds - t0;
-            try self.shell.propagateBlock(self.allocator, self.loader, self.curr_store, ns);
+            if (self.frozen_cache) |*fc| {
+                try fc.propagateToNextStore(self.allocator, &self.loader.layer, ns);
+            } else {
+                try self.shell.propagateBlock(self.allocator, self.loader, self.curr_store, ns);
+            }
         }
     }
 
