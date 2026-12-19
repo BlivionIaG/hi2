@@ -33,6 +33,7 @@ PYTHON="${PYTHON:-python3}"
 SHARD_BYTES="8589934592" # 8 GiB tensor payload budget per output shard
 BPW_MAP=""
 WORKERS=4
+MAX_CONCURRENT=0
 TARGET_BPW="${TARGET_BPW:-2.75}"
 METAL_WORKERS="${METAL_WORKERS:-4}"
 MODE="symlink"
@@ -199,6 +200,15 @@ while [ "$#" -gt 0 ]; do
       SKIP_DISK_CHECK=1
       shift
       ;;
+    --max-concurrent)
+      [ "$#" -ge 2 ] || die "missing value for $1"
+      MAX_CONCURRENT="$2"
+      shift 2
+      ;;
+    --max-concurrent=*)
+      MAX_CONCURRENT="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -240,6 +250,9 @@ esac
 if [ "$WORKERS" -le 0 ]; then
   die "--workers must be positive"
 fi
+case "$MAX_CONCURRENT" in
+  ''|*[!0-9]*) die "--max-concurrent must be a non-negative integer (got: $MAX_CONCURRENT)" ;;
+esac
 
 [ -f "$SCRIPT_DIR/prepare_body_source.py" ] || die "missing helper: $SCRIPT_DIR/prepare_body_source.py"
 [ -f "$SCRIPT_DIR/split_body_source.py" ] || die "missing helper: $SCRIPT_DIR/split_body_source.py"
@@ -405,10 +418,19 @@ WORK_ACTIVE=1
 # Split the body-only source index into shard groups with per-group symlink views.
 SPLIT_DIR="$WORK/split"
 MANIFEST="$SPLIT_DIR/manifest.json"
-echo "split: building $WORKERS shard-balanced source groups"
-PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$SCRIPT_DIR/split_body_source.py" \
-  --source "$BODY_SOURCE" --dest "$SPLIT_DIR" --groups "$WORKERS" \
-  || die "body source split failed"
+if [ "$RESUME_WORK" -eq 1 ] && [ -f "$MANIFEST" ]; then
+  echo "resume: reusing existing split manifest under $SPLIT_DIR"
+else
+  echo "split: building $WORKERS shard-balanced source groups"
+  force_split=()
+  if [ -e "$SPLIT_DIR" ]; then
+    force_split=(--force)
+  fi
+  PYTHONDONTWRITEBYTECODE=1 "$PYTHON" "$SCRIPT_DIR/split_body_source.py" \
+    --source "$BODY_SOURCE" --dest "$SPLIT_DIR" --groups "$WORKERS" \
+    "${force_split[@]+"${force_split[@]}"}" \
+    || die "body source split failed"
+fi
 [ -f "$MANIFEST" ] || die "split manifest missing: $MANIFEST"
 
 # Disk and per-worker memory preflight derived from the validated split manifest.
@@ -492,6 +514,7 @@ export HI2_METAL_PREPROCESS_MSL="$MSL_PREPROCESS"
 
 mkdir -p "$WORK/encode" "$WORK/logs"
 PIDS=()
+ACTIVE_PIDS=()
 i=0
 while [ "$i" -lt "$WORKERS" ]; do
   tag="$(printf '%03d' "$i")"
@@ -505,6 +528,20 @@ while [ "$i" -lt "$WORKERS" ]; do
     PIDS[$i]=""
     i=$((i + 1))
     continue
+  fi
+  if [ "$MAX_CONCURRENT" -gt 0 ]; then
+    while [ "${#ACTIVE_PIDS[@]}" -ge "$MAX_CONCURRENT" ]; do
+      NEXT_ACTIVE=()
+      for apid in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+        if kill -0 "$apid" 2>/dev/null; then
+          NEXT_ACTIVE+=("$apid")
+        fi
+      done
+      ACTIVE_PIDS=("${NEXT_ACTIVE[@]+"${NEXT_ACTIVE[@]}"}")
+      if [ "${#ACTIVE_PIDS[@]}" -ge "$MAX_CONCURRENT" ]; then
+        sleep 2
+      fi
+    done
   fi
   echo "encode: launching worker group-$tag (log: $log)"
   if [ "$i" -lt "$METAL_WORKERS" ]; then
@@ -522,6 +559,7 @@ while [ "$i" -lt "$WORKERS" ]; do
       ${BPW_MAP:+--bpw-map "$BPW_MAP"}
   ) >"$log" 2>&1 &
   PIDS[$i]=$!
+  ACTIVE_PIDS+=("${PIDS[$i]}")
   i=$((i + 1))
 done
 

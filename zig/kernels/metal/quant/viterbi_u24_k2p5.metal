@@ -39,6 +39,18 @@ static inline float eval_step(uint win, uint k0, device const float* y,
     return err;
 }
 
+// Table form of eval_cost_a: s_d[v * 32 + c + 15] = (float)c - yv[v] for step t.
+static inline float eval_lut_k2p5(uint a, threadgroup const float* s_d) {
+    const uint hi = (a >> 4u) & 0x0F0F0F0Fu;
+    const uint lo = a & 0x0F0F0F0Fu;
+    const uint u = (hi + 0x0F0F0F0Fu) - lo;
+    const float d0 = s_d[u & 0x1Fu];
+    const float d1 = s_d[32u + ((u >> 8u) & 0x1Fu)];
+    const float d2 = s_d[64u + ((u >> 16u) & 0x1Fu)];
+    const float d3 = s_d[96u + (u >> 24u)];
+    return ((d0 * d0 + d1 * d1) + d2 * d2) + d3 * d3;
+}
+
 // Cost of one 4-weight step from the pre-multiplied state word `a`.
 static inline float eval_cost_a(uint a, float4 yv) {
     uint hi = (a >> 4u) & 0x0F0F0F0Fu;
@@ -326,7 +338,7 @@ kernel void kir_metal_viterbi_u24_k2p5(
     uint tid [[thread_position_in_threadgroup]],
     uint gid [[threadgroup_position_in_grid]])
 {
-    threadgroup float s_e0[256];
+    threadgroup float s_d[128];
     threadgroup uint s_c[CAND];
     threadgroup uint s_sm[CAND];
 #if KIR_KS <= 9
@@ -352,18 +364,6 @@ kernel void kir_metal_viterbi_u24_k2p5(
 
     const uint tile = gid;
     device const float* ysrc = src + tile * 256u;
-    // Lane-0 cost for every branch low byte. The low byte of win * k0 is
-    // independent of the previous state and equals (branch_low8 * k0) & 0xFF;
-    // branch_low8 is tid at t==0 and (b & 255) during the t>0 loops because
-    // HALF_N is a multiple of 256. Prefill for t=0 and refresh for the next
-    // step at the end of every step.
-    {
-        const uint k00 = K0[0];
-        const uint b8 = (tid * k00) & 0xFFu;
-        const int cv = (int)(b8 >> 4u) - (int)(b8 & 0xFu);
-        const float d0 = (float)cv - ysrc[0];
-        s_e0[tid] = d0 * d0;
-    }
     if (tid == 0u) {
         s_s0 = 0u;
 #if KIR_KS <= 10
@@ -402,6 +402,11 @@ kernel void kir_metal_viterbi_u24_k2p5(
             uint64_t cur_key = 0u;
             uint base = 0u;
             if (t > 0u) {
+                if (tid < 124u) {
+                    const uint v = tid / 31u;
+                    const int c = (int)(tid % 31u) - 15;
+                    s_d[v * 32u + (uint)(c + 15)] = (float)c - ysrc[t * 4u + v];
+                }
                 cur_key = key_make(sm_state(s_sm[tid >> 1u]), as_type<float>(s_c[tid >> 1u]));
                 base = s_c[0];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -439,43 +444,25 @@ kernel void kir_metal_viterbi_u24_k2p5(
                 const uint ps = key_state(cur_key);
                 const float pc = key_cost(cur_key);
                 const bool active = (pc < 1e29f);
-                const float4 yv = float4(ysrc[t * 4u], ysrc[t * 4u + 1u],
-                                         ysrc[t * 4u + 2u], ysrc[t * 4u + 3u]);
                 const uint b_start = hsel * HALF_N;
                 uint nst = ((ps << KS) & STATE_MASK) | b_start;
                 uint a = (((ps << KS) | b_start) & 0xFFFFFFu) * k0;
                 if (req_mask == 0u) {
                     if (active) {
-                        for (uint b = 0u; b < HALF_N; b++, a += k0, nst++) {
-                            if (pc + s_e0[b & 255u] >= c1) continue;
-                            const float tot = pc + eval_cost_a(a, yv);
-                            if (tot < c0) {
-                                c1 = c0; st1 = st0; c0 = tot; st0 = nst;
-                            } else if (tot < c1) {
-                                c1 = tot; st1 = nst;
-                            }
-                        }
-                    } else if (false) {
-                        for (uint b = 0u; b < HALF_N; b++) {
-                            const float tot = pc + eval_cost_a(a, yv);
-                            if (tot < c0) {
-                                c1 = c0;
-                                st1 = st0;
-                                c0 = tot;
-                                st0 = nst;
-                            } else if (tot < c1) {
-                                c1 = tot;
-                                st1 = nst;
-                            }
-                            a += k0;
-                            nst++;
+                        for (uint b = 0u; b < HALF_N; b += 2u, a += 2u * k0, nst += 2u) {
+                            const float t_a = pc + eval_lut_k2p5(a, s_d);
+                            const float t_b = pc + eval_lut_k2p5(a + k0, s_d);
+                            if (t_a < c0) { c1 = c0; st1 = st0; c0 = t_a; st0 = nst; }
+                            else if (t_a < c1) { c1 = t_a; st1 = nst; }
+                            if (t_b < c0) { c1 = c0; st1 = st0; c0 = t_b; st0 = nst + 1u; }
+                            else if (t_b < c1) { c1 = t_b; st1 = nst + 1u; }
                         }
                     }
                 } else if (active) {
                     uint branch = b_start;
                     for (uint b = 0u; b < HALF_N; b++) {
                         if ((branch & req_mask) == req_val) {
-                            const float tot = pc + eval_cost_a(a, yv);
+                            const float tot = pc + eval_lut_k2p5(a, s_d);
                             if (tot < c0) {
                                 c1 = c0;
                                 st1 = st0;
@@ -661,14 +648,6 @@ kernel void kir_metal_viterbi_u24_k2p5(
                 }
             }
 #endif
-            {
-                const uint nt = (t + 1u) & 63u;
-                const uint nk0 = K0[nt & 3u];
-                const uint b8 = (tid * nk0) & 0xFFu;
-                const int cv = (int)(b8 >> 4u) - (int)(b8 & 0xFu);
-                const float d0 = (float)cv - ysrc[nt * 4u];
-                s_e0[tid] = d0 * d0;
-            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (pass == 0u && tid == 0u) s_s0 = sm_state(s_sm[0]) & STATE_MASK;

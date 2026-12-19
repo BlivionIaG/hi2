@@ -185,61 +185,6 @@ static inline float eval_step(uint win, uint k0, uint k1,
 }
 
 
-// Lower bound used to skip branches: lane 0's error depends only on the low
-// byte of the window (the low byte of win * k0 and win * k1 depends only on
-// the low byte of win). Same arithmetic as lane 0 of eval_step; E0_GUARD
-// absorbs any last-bit difference. Since every lane error is >= 0 and float
-// addition is monotone, pc + s_e0[win & 255] <= pc + eval_step(win), so a
-// branch with pc + s_e0 >= c1 cannot change the thread's top two.
-constant float E0_GUARD = 1.0f - 1.0f / 4096.0f;
-
-static inline float lane0_err(uint x, uint k0, uint k1, float yv) {
-    const uint a = (x & 0xFFu) * k0;
-    int c;
-#if KIR_FAM == 0
-    (void)k1;
-    c = (int)((a >> 4u) & 0x0Fu) - (int)(a & 0x0Fu);
-#elif KIR_FAM == 1
-    const uint b = (x & 0xFFu) * k1;
-    c = (int)((a & 0x0Fu) + ((a >> 4u) & 0x0Fu)) - (int)((b & 0x0Fu) + ((b >> 4u) & 0x0Fu));
-#elif KIR_FAM == 3
-    (void)k1;
-    const uint bk = a & 0xFFu;
-    c = CB3_A[(bk >> 5u) & 7u] + CB3_B[(bk >> 1u) & 7u];
-#else
-    (void)k1;
-    const uint bk = a & 0xFFu;
-    c = CB4_A[(bk >> 4u) & 15u] + CB4_B[bk & 15u];
-#endif
-    int tot;
-#if KIR_FB == 0
-    tot = c;
-#elif KIR_FB == 1
-    const int f = (yv > (float)c) ? 1 : 0;
-    tot = kir_clamp_int(c + (int)DELTA * (2 * f - 1), -127, 127);
-#elif KIR_FB == 2
-    const float dscale = (float)DELTA;
-    const float arg = (yv - (float)c) / (2.0f * dscale) + 1.5f;
-    float r = kir_round_even_f32(arg);
-    if (r < 0.0f) r = 0.0f;
-    if (r > 3.0f) r = 3.0f;
-    const int f = (int)r;
-    tot = kir_clamp_int(c + (int)DELTA * (2 * f - 3), -127, 127);
-#else
-    const int fmax = (1 << KIR_FB) - 1;
-    const int bias = 1 << (KIR_FB - 1);
-    const float arg = (yv - (float)c) / (float)DELTA;
-    float r = kir_round_even_f32(arg) + (float)bias;
-    if (r < 0.0f) r = 0.0f;
-    if (r > (float)fmax) r = (float)fmax;
-    const int f = (int)r;
-    tot = kir_clamp_int(c + (int)DELTA * (f - bias), -127, 127);
-#endif
-    const float d = (float)tot - yv;
-    return d * d;
-}
-
-
 #if KIR_KS <= 9
 #define KIR_HIST_BINS 256u
 #else
@@ -641,7 +586,6 @@ kernel void kir_metal_viterbi_u24_generic(
     uint gid [[threadgroup_position_in_grid]])
 {
     threadgroup float s_y[64 * 4];
-    threadgroup float s_e0[256];
     threadgroup uint s_c[CAND];
     threadgroup uint s_sm[CAND];
 #if KIR_KS <= 9
@@ -675,7 +619,6 @@ kernel void kir_metal_viterbi_u24_generic(
 
     const uint tile = gid;
     s_y[tid] = src[tile * 256u + tid];
-    s_e0[tid] = lane0_err(tid, K0[0], K1[0], src[tile * 256u]) * E0_GUARD;
     if (tid == 0u) {
         s_s0 = 0u;
 #if KIR_KS <= 10
@@ -774,10 +717,26 @@ kernel void kir_metal_viterbi_u24_generic(
                     uint a_cur = (base_win + b_start) * k0;
                     uint b_cur = (base_win + b_start) * k1;
                     if (req_mask == 0u) {
+#if KIR_FAM == 0 || KIR_KS <= 8
+                        for (uint b = 0u; b < HALF_N; b += 2u, a_cur += 2u * k0, b_cur += 2u * k1) {
+                            const uint br0 = b_start + b;
+                            const uint br1 = br0 + 1u;
+#if KIR_USE_SD_LUT
+                            const float t_a = pc + eval_lut_prod(a_cur, b_cur, s_d);
+                            const float t_b = pc + eval_lut_prod(a_cur + k0, b_cur + k1, s_d);
+#else
+                            const float t_a = pc + eval_step(base_win | br0, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+                            const float t_b = pc + eval_step(base_win | br1, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
+#endif
+                            if (t_a < c0) { c1 = c0; b1 = b0; c0 = t_a; b0 = br0; }
+                            else if (t_a < c1) { c1 = t_a; b1 = br0; }
+                            if (t_b < c0) { c1 = c0; b1 = b0; c0 = t_b; b0 = br1; }
+                            else if (t_b < c1) { c1 = t_b; b1 = br1; }
+                        }
+#else
                         for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
                             const uint branch = b_start + b;
                             const uint win = base_win | branch;
-                            if (pc + s_e0[win & 0xFFu] >= c1) continue;
 #if KIR_USE_SD_LUT
                             const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
 #else
@@ -786,12 +745,12 @@ kernel void kir_metal_viterbi_u24_generic(
                             if (tot < c0) { c1 = c0; b1 = b0; c0 = tot; b0 = branch; }
                             else if (tot < c1) { c1 = tot; b1 = branch; }
                         }
+#endif
                     } else {
                         for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
                             const uint branch = b_start + b;
                             if ((branch & req_mask) != req_val) continue;
                             const uint win = base_win | branch;
-                            if (pc + s_e0[win & 0xFFu] >= c1) continue;
 #if KIR_USE_SD_LUT
                             const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
 #else
@@ -982,12 +941,6 @@ kernel void kir_metal_viterbi_u24_generic(
                 }
             }
 #endif
-            {
-                // s_e0 is read only during this step's branch loop, which
-                // every thread has left (sort barriers), so refresh it here.
-                const uint nt = (t + 1u) & 63u;
-                s_e0[tid] = lane0_err(tid, K0[nt & 3u], K1[nt & 3u], src[tile * 256u + nt * 4u]) * E0_GUARD;
-            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (pass == 0u && tid == 0u) s_s0 = sm_state(s_sm[0]) & STATE_MASK;
