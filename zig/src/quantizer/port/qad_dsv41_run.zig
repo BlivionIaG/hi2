@@ -359,6 +359,7 @@ fn writeReportJson(
     io: std.Io,
     path: []const u8,
     opts: Options,
+    effective_steps: usize,
     plan: qad.CodePlan,
     lr_profile: qad.QadLrProfile,
     lr_scale: f32,
@@ -382,7 +383,9 @@ fn writeReportJson(
     try writeJsonString(w, opts.calibration_corpus);
     try w.writeAll(",\n  \"out_dir\": ");
     try writeJsonString(w, opts.out_dir);
-    try w.print(",\n  \"steps\": {d},\n", .{opts.steps});
+    try w.print(",\n  \"steps\": {d},\n", .{effective_steps});
+    try w.print("  \"requested_steps\": {d},\n", .{opts.steps});
+    try w.print("  \"full_corpus\": {},\n", .{opts.full_corpus});
     try w.print("  \"seq_len\": {d},\n", .{opts.seq_len});
     try w.print("  \"eval_seqs\": {d},\n", .{opts.eval_seqs});
     try w.print("  \"seed\": {d},\n", .{opts.seed});
@@ -1554,6 +1557,7 @@ pub fn runQadDsv41(
         io,
         default_report,
         opts,
+        resolved_steps,
         plan,
         lr_profile,
         lr_scale,
@@ -1569,6 +1573,7 @@ pub fn runQadDsv41(
                 io,
                 report_path,
                 opts,
+                resolved_steps,
                 plan,
                 lr_profile,
                 lr_scale,
@@ -2077,4 +2082,34 @@ test "qad-dsv41 candidate block guard and per-layer --resume bit-parity across p
     defer allocator.free(gen_bytes);
     try std.testing.expectEqual(gen_bytes.len, try gen_f.readPositionalAll(io, gen_bytes, 0));
     try std.testing.expectEqualSlices(u8, full_bytes, gen_bytes);
+
+    // Full-corpus report records resolved optimizer steps (1 for 4 train windows @ batch=4),
+    // distinct from requested `opts.steps`.
+    const out_fc = try std.fs.path.join(allocator, &.{ root, "out_fc" });
+    defer allocator.free(out_fc);
+    const scratch_fc = try std.fs.path.join(allocator, &.{ root, "scratch_fc" });
+    defer allocator.free(scratch_fc);
+    _ = try runQadDsv41(allocator, io, .{
+        .checkpoint_dir = ptq_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_fc,
+        .teacher_dir = teacher_dir,
+        .scratch_dir = scratch_fc,
+        .seq_len = 8,
+        .eval_seqs = 1,
+        .full_corpus = true,
+        .epochs = 1,
+        .max_windows = 5,
+        .max_layers = 1,
+    });
+    const fc_rep_p = try std.fs.path.join(allocator, &.{ out_fc, "qad.json" });
+    defer allocator.free(fc_rep_p);
+    const fc_rf = try std.Io.Dir.openFileAbsolute(io, fc_rep_p, .{});
+    defer fc_rf.close(io);
+    const fc_rbytes = try allocator.alloc(u8, @intCast(try fc_rf.length(io)));
+    defer allocator.free(fc_rbytes);
+    try std.testing.expectEqual(fc_rbytes.len, try fc_rf.readPositionalAll(io, fc_rbytes, 0));
+    try std.testing.expect(std.mem.indexOf(u8, fc_rbytes, "\"steps\": 1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_rbytes, "\"requested_steps\": 200,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_rbytes, "\"full_corpus\": true,") != null);
 }
