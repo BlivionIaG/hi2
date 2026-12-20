@@ -2681,6 +2681,62 @@ pub const Layer = struct {
         return cache.sparse.?.sparse.?.out;
     }
 
+fn accumulateLinearNoTransposeInPlace(
+    lhs: []const f32,
+    rhs: []const f32,
+    dst: []f32,
+    rows: usize,
+    cols: usize,
+    inner: usize,
+) void {
+    if (rows == 0 or cols == 0 or inner == 0) return;
+    if ((rows *| cols *| inner) >= 65536) {
+        const ok = hi4_calib_accel.gemmF32Auto(
+            lhs,
+            rhs,
+            dst,
+            rows,
+            cols,
+            inner,
+            .{ .accumulate = true },
+        ) catch false;
+        if (ok) return;
+    }
+    const Ctx = struct {
+        lhs: []const f32,
+        rhs: []const f32,
+        dst: []f32,
+        cols: usize,
+        inner: usize,
+        fn run(c: @This(), t0: usize, t1: usize) void {
+            const dim_n = c.cols;
+            const dim_k = c.inner;
+            for (t0..t1) |t| {
+                const drow = c.dst[t * dim_n ..][0..dim_n];
+                for (0..dim_k) |k| {
+                    const lv = c.lhs[t * dim_k + k];
+                    if (lv == 0.0) continue;
+                    const rrow = c.rhs[k * dim_n ..][0..dim_n];
+                    const lvv: @Vector(8, f32) = @splat(lv);
+                    var n: usize = 0;
+                    while (n + 8 <= dim_n) : (n += 8) {
+                        const dv: @Vector(8, f32) = drow[n..][0..8].*;
+                        const rv: @Vector(8, f32) = rrow[n..][0..8].*;
+                        drow[n..][0..8].* = @mulAdd(@Vector(8, f32), lvv, rv, dv);
+                    }
+                    while (n < dim_n) : (n += 1) drow[n] += lv * rrow[n];
+                }
+            }
+        }
+    };
+    qad.runParallelRows(
+        rows,
+        rows *| cols *| inner,
+        Ctx{ .lhs = lhs, .rhs = rhs, .dst = dst, .cols = cols, .inner = inner },
+        Ctx.run,
+    );
+}
+
     pub fn forwardFfnGrad(
         self: *const Layer,
         allocator: Allocator,
@@ -2902,29 +2958,24 @@ pub const Layer = struct {
                 const ratio = sc.compress_ratio;
                 const visible = sc.compress_groups * ratio;
                 if (cb.grad_kv.len != visible * D) return error.InvalidShape;
-                for (0..visible) |t| {
-                    const gx = grad_input_norm[t * H ..][0..H];
-                    for (0..D) |d| {
-                        const gkv: f64 = @floatCast(cb.grad_kv[t * D + d]);
-                        const gg: f64 = if (cb.grad_gate) |gate_grad|
-                            @floatCast(gate_grad[t * D + d])
-                        else
-                            0.0;
-                        if (gkv == 0.0 and gg == 0.0) continue;
-                        const wkv = comp.wkv[d * H ..][0..H];
-                        if (gg == 0.0) {
-                            for (0..H) |h| {
-                                gx[h] = @floatCast(@as(f64, @floatCast(gx[h])) +
-                                    gkv * @as(f64, @floatCast(wkv[h])));
-                            }
-                        } else {
-                            const wgate = comp.wgate[d * H ..][0..H];
-                            for (0..H) |h| {
-                                gx[h] = @floatCast(@as(f64, @floatCast(gx[h])) +
-                                    gkv * @as(f64, @floatCast(wkv[h])) +
-                                    gg * @as(f64, @floatCast(wgate[h])));
-                            }
-                        }
+                if (visible > 0) {
+                    accumulateLinearNoTransposeInPlace(
+                        cb.grad_kv,
+                        comp.wkv,
+                        grad_input_norm[0 .. visible * H],
+                        visible,
+                        H,
+                        D,
+                    );
+                    if (cb.grad_gate) |gate_grad| {
+                        accumulateLinearNoTransposeInPlace(
+                            gate_grad,
+                            comp.wgate,
+                            grad_input_norm[0 .. visible * H],
+                            visible,
+                            H,
+                            D,
+                        );
                     }
                 }
             }
