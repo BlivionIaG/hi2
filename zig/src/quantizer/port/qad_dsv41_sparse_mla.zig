@@ -455,72 +455,28 @@ inline fn dot4HeadsF32Simd(
     return out;
 }
 
-/// Lightning-indexer forward: project query hidden states and compressed KV
-/// rows, apply partial interleaved RoPE with the layer's YaRN scaling, score
-/// each causally visible compressed row and return the top-k row indices per
-/// token (`[tokens, topk]`, `-1` for unused slots).
-///
-/// Real production layout:
-/// - `q_norm` is `[tokens, query_dim]` (`q_lora_rank`),
-/// - `hidden` is `[tokens, hidden_size]`,
-/// - `wq` is `wq_b` `[num_heads * head_dim, query_dim]`,
-/// - `wk` is `[head_dim, compressed_dim]`,
-/// - `weights_proj` is `[num_heads, hidden_size]`,
-/// - `k_norm` is `[head_dim]`.
-pub fn indexerSelect(
+/// Compute shared indexer keys (`wk` projection + RMSNorm + partial RoPE at
+/// group positions) from pre-RoPE compressed latent `[compressed_rows, D]`.
+/// Returns `[compressed_rows, head_dim]`.
+pub fn computeIndexerKeys(
     allocator: Allocator,
-    q_norm: []const f32,
-    hidden: []const f32,
     compressed_pre_rope: []const f32,
-    wq: []const f32,
     wk: []const f32,
-    weights_proj: []const f32,
     k_norm: []const f32,
     opts: IndexerOptions,
-) ![]i32 {
-    const T = opts.tokens;
-    const ih = opts.num_heads;
+) ![]f32 {
     const id = opts.head_dim;
-    const H = opts.hidden_size;
     const D = opts.compressed_dim;
     const G = opts.compressed_rows;
-    const Q = opts.query_dim;
-    if (T == 0 or ih == 0 or id == 0 or H == 0 or D == 0 or Q == 0) return error.InvalidShape;
+    if (id == 0 or D == 0) return error.InvalidShape;
     if (opts.rope_dim == 0 or opts.rope_dim % 2 != 0 or opts.rope_dim > id) return error.InvalidShape;
     if (opts.compress_ratio == 0) return error.InvalidConfig;
     if (!std.math.isFinite(opts.rms_eps) or opts.rms_eps <= 0.0) return error.InvalidConfig;
-    if (q_norm.len != T * Q) return error.InvalidShape;
-    if (hidden.len != T * H) return error.InvalidShape;
     if (compressed_pre_rope.len != G * D) return error.InvalidShape;
-    if (wq.len != ih * id * Q) return error.InvalidShape;
     if (wk.len != id * D) return error.InvalidShape;
-    if (weights_proj.len != ih * H) return error.InvalidShape;
     if (k_norm.len != id) return error.InvalidShape;
+    if (G == 0) return allocator.alloc(f32, 0);
 
-    const out = try allocator.alloc(i32, T * opts.topk);
-    @memset(out, -1);
-    if (opts.topk == 0) return out;
-    if (G == 0) return out;
-
-    // Per-token indexer head weights from weights_proj(hidden).
-    const tok_weights = try denseLinearForward(allocator, hidden, weights_proj, T, ih, H);
-    defer allocator.free(tok_weights);
-
-    // Query projection (`wq_b` over normalized q_lora) + RoPE.
-    const q_raw = try denseLinearForward(allocator, q_norm, wq, T, ih * id, Q);
-    defer allocator.free(q_raw);
-    const pos_t = try buildPositions(allocator, T, opts.position_offset, 1);
-    defer allocator.free(pos_t);
-    var q_rope = try ops.ropeForward(allocator, q_raw, .{
-        .n_heads = ih,
-        .head_dim = id,
-        .rope_dim = opts.rope_dim,
-        .positions = pos_t,
-        .scaling = opts.scaling,
-    });
-    defer q_rope.deinit();
-
-    // Shared indexer key projection + key RMSNorm + RoPE at group positions.
     const k_raw = try denseLinearForward(allocator, compressed_pre_rope, wk, G, id, D);
     defer allocator.free(k_raw);
     const k_normed = try allocator.alloc(f32, G * id);
@@ -548,7 +504,60 @@ pub fn indexerSelect(
         .positions = pos_g,
         .scaling = opts.scaling,
     });
-    defer k_rope.deinit();
+    const out = k_rope.out;
+    k_rope.cache.deinit();
+    return out;
+}
+
+/// Lightning-indexer selection from precomputed RoPE'd indexer keys
+/// `k_rope` (`[compressed_rows, head_dim]`, e.g. cached from a `kv_source`
+/// layer in DeepSeek-V4.1).
+pub fn indexerSelectFromKeys(
+    allocator: Allocator,
+    q_norm: []const f32,
+    hidden: []const f32,
+    k_rope: []const f32,
+    wq: []const f32,
+    weights_proj: []const f32,
+    opts: IndexerOptions,
+) ![]i32 {
+    const T = opts.tokens;
+    const ih = opts.num_heads;
+    const id = opts.head_dim;
+    const H = opts.hidden_size;
+    const G = opts.compressed_rows;
+    const Q = opts.query_dim;
+    if (T == 0 or ih == 0 or id == 0 or H == 0 or Q == 0) return error.InvalidShape;
+    if (opts.rope_dim == 0 or opts.rope_dim % 2 != 0 or opts.rope_dim > id) return error.InvalidShape;
+    if (opts.compress_ratio == 0) return error.InvalidConfig;
+    if (!std.math.isFinite(opts.rms_eps) or opts.rms_eps <= 0.0) return error.InvalidConfig;
+    if (q_norm.len != T * Q) return error.InvalidShape;
+    if (hidden.len != T * H) return error.InvalidShape;
+    if (k_rope.len != G * id) return error.InvalidShape;
+    if (wq.len != ih * id * Q) return error.InvalidShape;
+    if (weights_proj.len != ih * H) return error.InvalidShape;
+
+    const out = try allocator.alloc(i32, T * opts.topk);
+    @memset(out, -1);
+    if (opts.topk == 0 or G == 0) return out;
+
+    // Per-token indexer head weights from weights_proj(hidden).
+    const tok_weights = try denseLinearForward(allocator, hidden, weights_proj, T, ih, H);
+    defer allocator.free(tok_weights);
+
+    // Query projection (`wq_b` over normalized q_lora) + RoPE.
+    const q_raw = try denseLinearForward(allocator, q_norm, wq, T, ih * id, Q);
+    defer allocator.free(q_raw);
+    const pos_t = try buildPositions(allocator, T, opts.position_offset, 1);
+    defer allocator.free(pos_t);
+    var q_rope = try ops.ropeForward(allocator, q_raw, .{
+        .n_heads = ih,
+        .head_dim = id,
+        .rope_dim = opts.rope_dim,
+        .positions = pos_t,
+        .scaling = opts.scaling,
+    });
+    defer q_rope.deinit();
 
     const IndexerCtx = struct {
         q_rope: []const f32,
@@ -654,7 +663,7 @@ pub fn indexerSelect(
 
     var ctx = IndexerCtx{
         .q_rope = q_rope.out,
-        .k_rope = k_rope.out,
+        .k_rope = k_rope,
         .tok_weights = tok_weights,
         .out = out,
         .tokens = T,
@@ -682,6 +691,26 @@ pub fn indexerSelect(
     if (ctx.alloc_failed.load(.monotonic)) return error.OutOfMemory;
     if (ctx.non_finite.load(.monotonic)) return error.NonFiniteOutput;
     return out;
+}
+
+/// Lightning-indexer forward: project query hidden states and compressed KV
+/// rows, apply partial interleaved RoPE with the layer's YaRN scaling, score
+/// each causally visible compressed row and return the top-k row indices per
+/// token (`[tokens, topk]`, `-1` for unused slots).
+pub fn indexerSelect(
+    allocator: Allocator,
+    q_norm: []const f32,
+    hidden: []const f32,
+    compressed_pre_rope: []const f32,
+    wq: []const f32,
+    wk: []const f32,
+    weights_proj: []const f32,
+    k_norm: []const f32,
+    opts: IndexerOptions,
+) ![]i32 {
+    const k_rope = try computeIndexerKeys(allocator, compressed_pre_rope, wk, k_norm, opts);
+    defer allocator.free(k_rope);
+    return indexerSelectFromKeys(allocator, q_norm, hidden, k_rope, wq, weights_proj, opts);
 }
 
 test "indexerSelect parallel 4-head + pdq sort matches scalar insertion reference" {

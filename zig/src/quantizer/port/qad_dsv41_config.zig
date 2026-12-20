@@ -14,6 +14,7 @@ pub const Error = error{
     InvalidConfig,
     UnsupportedModel,
     UnsupportedSharedExperts,
+    UnsupportedCandidateBlockFiltering,
     MissingField,
     WrongFieldType,
 };
@@ -126,11 +127,77 @@ pub const Config = struct {
     eps_owner: Allocator,
     compress_ratios: []u32 = &.{},
     layer_kinds: []LayerKind = &.{},
+    kv_source_layer_ids: []usize = &.{},
+    index_source_layer_ids: []usize = &.{},
+    candidate_source_layer_id: isize = -1,
+    candidate_topk_blocks: usize = 0,
+    candidate_block_size: usize = 0,
 
     pub fn deinit(self: *Config) void {
         self.eps_owner.free(self.compress_ratios);
         self.eps_owner.free(self.layer_kinds);
+        self.eps_owner.free(self.kv_source_layer_ids);
+        self.eps_owner.free(self.index_source_layer_ids);
         self.* = undefined;
+    }
+
+    pub fn hasKvSourceList(self: *const Config) bool {
+        return self.kv_source_layer_ids.len > 0;
+    }
+
+    pub fn isKvSourceLayer(self: *const Config, index: usize) bool {
+        for (self.kv_source_layer_ids) |id| {
+            if (id == index) return true;
+        }
+        return false;
+    }
+
+    pub fn kvSourceForLayer(self: *const Config, index: usize) ?usize {
+        var best: ?usize = null;
+        for (self.kv_source_layer_ids) |id| {
+            if (id <= index and (best == null or id > best.?)) best = id;
+        }
+        return best;
+    }
+
+    pub fn hasIndexSourceList(self: *const Config) bool {
+        return self.index_source_layer_ids.len > 0;
+    }
+
+    pub fn isIndexSourceLayer(self: *const Config, index: usize) bool {
+        for (self.index_source_layer_ids) |id| {
+            if (id == index) return true;
+        }
+        return false;
+    }
+
+    pub fn indexSourceForLayer(self: *const Config, index: usize) ?usize {
+        var best: ?usize = null;
+        for (self.index_source_layer_ids) |id| {
+            if (id <= index and (best == null or id > best.?)) best = id;
+        }
+        return best;
+    }
+
+    /// Guard against V4.1 two-level candidate block filtering (`candidate_source_layer_id`).
+    /// When `num_blocks <= candidate_topk_blocks` (e.g. `seq_len <= 16384` for V4.1's
+    /// 2048 blocks x 8), every reachable block fits and no masking occurs; if `seq_len`
+    /// exceeds that cap, fail fast rather than silently diverging from reference.
+    pub fn validateCandidateSeqLen(self: *const Config, seq_len: usize) !void {
+        if (self.candidate_source_layer_id < 0 or self.candidate_topk_blocks == 0 or self.candidate_block_size == 0) {
+            return;
+        }
+        const cand_src: usize = @intCast(self.candidate_source_layer_id);
+        for (0..self.num_hidden_layers) |li| {
+            if (li <= cand_src) continue;
+            const ratio: usize = @intCast(self.layer(li).compress_ratio);
+            if (ratio == 0) continue;
+            const g = seq_len / ratio;
+            const num_blocks = (g + self.candidate_block_size - 1) / self.candidate_block_size;
+            if (num_blocks > self.candidate_topk_blocks) {
+                return Error.UnsupportedCandidateBlockFiltering;
+            }
+        }
     }
 
     pub fn layer(self: *const Config, index: usize) LayerInfo {
@@ -275,6 +342,33 @@ fn getInt(o: std.json.ObjectMap, name: []const u8) !usize {
     return asInt(o.get(name) orelse return Error.MissingField) orelse Error.WrongFieldType;
 }
 
+fn asIsize(v: std.json.Value) ?isize {
+    return switch (v) {
+        .integer => |x| std.math.cast(isize, x),
+        else => null,
+    };
+}
+
+fn optIsize(o: std.json.ObjectMap, name: []const u8, default: isize) !isize {
+    const v = o.get(name) orelse return default;
+    return asIsize(v) orelse Error.WrongFieldType;
+}
+
+fn parseUsizeArray(allocator: Allocator, o: std.json.ObjectMap, name: []const u8) ![]usize {
+    const v = o.get(name) orelse return &.{};
+    const arr = switch (v) {
+        .array => |a| a,
+        .null => return &.{},
+        else => return Error.WrongFieldType,
+    };
+    const out = try allocator.alloc(usize, arr.items.len);
+    errdefer allocator.free(out);
+    for (arr.items, 0..) |item, i| {
+        out[i] = asInt(item) orelse return Error.WrongFieldType;
+    }
+    return out;
+}
+
 fn optInt(o: std.json.ObjectMap, name: []const u8, default: usize) !usize {
     const v = o.get(name) orelse return default;
     return asInt(v) orelse Error.WrongFieldType;
@@ -369,6 +463,9 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
         .index_topk = try optInt(tc, "index_topk", try optInt(tc, "indexer_topk", 0)),
         .index_n_heads = try optInt(tc, "index_n_heads", try optInt(tc, "indexer_num_heads", 0)),
         .index_head_dim = try optInt(tc, "index_head_dim", try optInt(tc, "indexer_head_dim", 0)),
+        .candidate_source_layer_id = try optIsize(tc, "candidate_source_layer_id", try optIsize(tc, "candidate_source_layer", -1)),
+        .candidate_topk_blocks = try optInt(tc, "candidate_topk_blocks", 0),
+        .candidate_block_size = try optInt(tc, "candidate_block_size", 0),
         .compress_ratios = &.{},
         .layer_kinds = &.{},
     };
@@ -482,6 +579,15 @@ pub fn parse(allocator: Allocator, bytes: []const u8) !Config {
             },
             else => {},
         }
+    }
+
+    cfg.kv_source_layer_ids = try parseUsizeArray(allocator, tc, "kv_source_layer_ids");
+    if (cfg.kv_source_layer_ids.len == 0) {
+        cfg.kv_source_layer_ids = try parseUsizeArray(allocator, tc, "kv_source_layers");
+    }
+    cfg.index_source_layer_ids = try parseUsizeArray(allocator, tc, "index_source_layer_ids");
+    if (cfg.index_source_layer_ids.len == 0) {
+        cfg.index_source_layer_ids = try parseUsizeArray(allocator, tc, "index_source_layers");
     }
 
     if (cfg.n_shared_experts != 1) return Error.UnsupportedSharedExperts;
@@ -628,4 +734,31 @@ test "reject non-DeepSeek model" {
         \\"n_routed_experts":2,"num_experts_per_tok":1,"qk_rope_head_dim":2,"v_head_dim":16}}
     ;
     try std.testing.expectError(Error.UnsupportedModel, parse(std.testing.allocator, json));
+}
+
+test "parse DeepSeek-V4.1 source layer ids and candidate block guard" {
+    const json =
+        \\{"model_type":"deepseek_v41","text_config":{
+        \\"model_type":"deepseek_v41_text","vocab_size":64,"hidden_size":128,
+        \\"num_hidden_layers":6,"num_attention_heads":4,"q_lora_rank":128,
+        \\"kv_lora_rank":128,"o_lora_rank":128,"o_groups":2,"moe_intermediate_size":128,
+        \\"n_routed_experts":2,"num_experts_per_tok":1,"qk_nope_head_dim":32,"qk_rope_head_dim":16,"v_head_dim":64,
+        \\"compress_ratios":[0,2,2,1,1,1],
+        \\"kv_source_layer_ids":[1,3],
+        \\"index_source_layer_ids":[1,3,4],
+        \\"candidate_source_layer_id":3,
+        \\"candidate_topk_blocks":4,
+        \\"candidate_block_size":8}}
+    ;
+    var cfg = try parse(std.testing.allocator, json);
+    defer cfg.deinit();
+    try std.testing.expect(cfg.isKvSourceLayer(1));
+    try std.testing.expect(!cfg.isKvSourceLayer(4));
+    try std.testing.expectEqual(@as(?usize, 3), cfg.kvSourceForLayer(5));
+    try std.testing.expect(cfg.isIndexSourceLayer(4));
+    try std.testing.expectEqual(@as(?usize, 4), cfg.indexSourceForLayer(5));
+    // 32 tokens / ratio 1 = 32 compressed rows = 4 blocks <= 4 topk_blocks -> OK.
+    try cfg.validateCandidateSeqLen(32);
+    // 33 tokens / ratio 1 = 33 compressed rows = 5 blocks > 4 topk_blocks -> Error.
+    try std.testing.expectError(Error.UnsupportedCandidateBlockFiltering, cfg.validateCandidateSeqLen(33));
 }

@@ -1328,15 +1328,28 @@ fn layerHasIndexerSlot(sl: *const LayerSlots) bool {
 const ResolvedSparseSlots = struct {
     slots: LayerSlots,
     has_sparse: bool,
+    is_kv_source: bool,
+    is_index_source: bool,
     has_compressor: bool,
     has_indexer: bool,
     has_local_compressor: bool,
+    has_local_indexer: bool,
+    kv_source_layer: ?usize,
+    index_source_layer: ?usize,
 };
 
-/// Resolve V4.1 cross-layer compressor/indexer source sharing. Source layers
-/// own the sparse-MLA tensors; consumers with `compress_ratio > 0` reuse the
-/// most recent source layer below them (matching `kv_source_layer_ids` and
-/// `index_source_layer_ids` semantics without requiring the config fields).
+fn layerHasIdxQuerySlot(sl: *const LayerSlots) bool {
+    return sl.indexer_wq_b.has() or sl.indexer_weights_proj.has();
+}
+
+fn layerHasIdxKeySlot(sl: *const LayerSlots) bool {
+    return sl.indexer_wk.has() or sl.indexer_k_norm != null;
+}
+
+/// Resolve V4.1 cross-layer compressor/indexer ownership (`is_kv_source`,
+/// `is_index_source`, and nearest upstream sources) using `kv_source_layer_ids`
+/// / `index_source_layer_ids` when present, falling back to checkpoint slot
+/// presence for synthetic configs that omit those arrays.
 fn resolveSparseLayerSlots(
     all_slots: []const LayerSlots,
     layer_index: usize,
@@ -1344,61 +1357,116 @@ fn resolveSparseLayerSlots(
     compress_ratio: u32,
 ) ResolvedSparseSlots {
     const sl = &all_slots[layer_index];
-    var out = sl.*;
     const has_local_compressor = layerHasCompressorSlot(sl);
-    const has_local_indexer = layerHasIndexerSlot(sl);
-    var compressor_source: ?usize = if (has_local_compressor) layer_index else null;
-    var indexer_source: ?usize = if (has_local_indexer) layer_index else null;
+    const has_local_idx_query = layerHasIdxQuerySlot(sl);
+    const has_local_idx_key = layerHasIdxKeySlot(sl);
+    const has_local_indexer = has_local_idx_query or has_local_idx_key;
+
+    var kv_source_layer: ?usize = null;
+    var index_source_layer: ?usize = null;
+    var is_kv_source = false;
+    var is_index_source = false;
 
     if (compress_ratio > 0) {
-        if (compressor_source == null) {
-            var s = layer_index;
+        if (cfg.hasKvSourceList()) {
+            kv_source_layer = cfg.kvSourceForLayer(layer_index);
+            is_kv_source = cfg.isKvSourceLayer(layer_index);
+        } else {
+            is_kv_source = has_local_compressor;
+            var s = layer_index + 1;
             while (s > 0) {
                 s -= 1;
                 if (layerHasCompressorSlot(&all_slots[s])) {
-                    compressor_source = s;
+                    kv_source_layer = s;
                     break;
                 }
             }
         }
-        if (indexer_source == null and cfg.index_topk > 0) {
-            var s = layer_index;
-            while (s > 0) {
-                s -= 1;
-                if (layerHasIndexerSlot(&all_slots[s])) {
-                    indexer_source = s;
-                    break;
+        if (cfg.index_topk > 0) {
+            if (cfg.hasIndexSourceList()) {
+                index_source_layer = cfg.indexSourceForLayer(layer_index);
+                is_index_source = cfg.isIndexSourceLayer(layer_index);
+            } else {
+                is_index_source = has_local_idx_query;
+                var s = layer_index + 1;
+                while (s > 0) {
+                    s -= 1;
+                    if (layerHasIdxQuerySlot(&all_slots[s])) {
+                        index_source_layer = s;
+                        break;
+                    }
                 }
             }
         }
     }
 
-    if (compressor_source) |src| {
-        if (src != layer_index) {
-            out.compressor_wkv = all_slots[src].compressor_wkv;
-            out.compressor_wgate = all_slots[src].compressor_wgate;
-            out.compressor_norm = all_slots[src].compressor_norm;
-        }
-    }
-    if (indexer_source) |src| {
-        if (src != layer_index) {
-            out.indexer_wq_b = all_slots[src].indexer_wq_b;
-            out.indexer_wk = all_slots[src].indexer_wk;
-            out.indexer_weights_proj = all_slots[src].indexer_weights_proj;
-            out.indexer_k_norm = all_slots[src].indexer_k_norm;
-        }
-    }
-
-    const has_compressor = compressor_source != null;
-    const has_indexer = indexer_source != null;
+    const has_compressor = kv_source_layer != null;
+    const has_indexer = index_source_layer != null;
     return .{
-        .slots = out,
+        .slots = sl.*,
         .has_sparse = sl.attn_sink != null or has_local_compressor or has_local_indexer or
             (compress_ratio > 0 and (has_compressor or has_indexer)),
+        .is_kv_source = is_kv_source,
+        .is_index_source = is_index_source,
         .has_compressor = has_compressor,
         .has_indexer = has_indexer,
         .has_local_compressor = has_local_compressor,
+        .has_local_indexer = has_local_indexer,
+        .kv_source_layer = kv_source_layer,
+        .index_source_layer = index_source_layer,
     };
+}
+
+fn validateSparseLayerSlots(
+    all_slots: []const LayerSlots,
+    li: usize,
+    cfg: *const ds_cfg.Config,
+    lc: ds_layer.Config,
+) !ResolvedSparseSlots {
+    const sl = &all_slots[li];
+    const resolved = resolveSparseLayerSlots(all_slots, li, cfg, lc.compress_ratio);
+    if (resolved.has_local_indexer and cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
+    if (resolved.has_local_compressor and lc.compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
+    if (resolved.has_sparse) {
+        if (sl.attn_sink == null) return error.MissingSparseProductionTensor;
+        if (lc.compress_ratio > 0) {
+            const kv_src = resolved.kv_source_layer orelse return error.MissingSparseProductionTensor;
+            const kv_sl = &all_slots[kv_src];
+            if (!kv_sl.compressor_wkv.has() or kv_sl.compressor_norm == null) {
+                return error.MissingSparseProductionTensor;
+            }
+            if (lc.compress_ratio > 1 and !kv_sl.compressor_wgate.has()) {
+                return error.MissingSparseProductionTensor;
+            }
+            if (resolved.is_kv_source) {
+                if (!sl.compressor_wkv.has() or sl.compressor_norm == null) return error.MissingSparseProductionTensor;
+                if (lc.compress_ratio > 1 and !sl.compressor_wgate.has()) return error.MissingSparseProductionTensor;
+                if (cfg.index_topk > 0 and (!sl.indexer_wk.has() or sl.indexer_k_norm == null)) {
+                    return error.MissingSparseProductionTensor;
+                }
+            } else if (resolved.has_local_compressor or layerHasIdxKeySlot(sl)) {
+                return error.MissingSparseProductionTensor;
+            }
+            if (cfg.index_topk > 0) {
+                const idx_src = resolved.index_source_layer orelse return error.MissingSparseProductionTensor;
+                const idx_sl = &all_slots[idx_src];
+                if (!kv_sl.indexer_wk.has() or kv_sl.indexer_k_norm == null) return error.MissingSparseProductionTensor;
+                if (!idx_sl.indexer_wq_b.has() or !idx_sl.indexer_weights_proj.has()) {
+                    return error.MissingSparseProductionTensor;
+                }
+                if (resolved.is_index_source) {
+                    if (!sl.indexer_wq_b.has() or !sl.indexer_weights_proj.has()) {
+                        return error.MissingSparseProductionTensor;
+                    }
+                } else if (layerHasIdxQuerySlot(sl)) {
+                    return error.MissingSparseProductionTensor;
+                }
+            }
+        }
+    } else if (sl.kv_b == null) {
+        return error.MissingTensor;
+    }
+    return resolved;
 }
 
 fn buildLayerConfigAt(cfg: *const ds_cfg.Config, qmeta: QuantMeta, layer_index: usize) !ds_layer.Config {
@@ -1580,7 +1648,7 @@ fn loadLayerSparseProduction(
     const sink_name = sl.attn_sink orelse return error.MissingSparseProductionTensor;
     sp.sink = try loadDenseF32Exact(allocator, sf, sink_name, &.{layer_cfg.num_heads});
 
-    if (layer_cfg.compress_ratio > 0) {
+    if (layer_cfg.compress_ratio > 0 and layer_cfg.is_kv_source) {
         var cp = ds_layer.CompressorParams{};
         errdefer cp.deinit(allocator);
         cp.wkv = try loadSparseWeightF32(allocator, arena, sf, &sl.compressor_wkv, D, H, qmeta);
@@ -1595,16 +1663,22 @@ fn loadLayerSparseProduction(
         cp = .{};
     }
 
-    if (layer_cfg.indexer_topk > 0) {
+    if (layer_cfg.compress_ratio > 0 and layer_cfg.indexer_topk > 0 and
+        (layer_cfg.is_kv_source or layer_cfg.is_index_source))
+    {
         const ih = layer_cfg.indexer_num_heads;
         const id = layer_cfg.indexer_head_dim;
         var ix = ds_layer.IndexerParams{};
         errdefer ix.deinit(allocator);
-        ix.wq = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wq_b, ih * id, layer_cfg.q_lora_rank, qmeta);
-        ix.wk = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wk, id, D, qmeta);
-        ix.weights_proj = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_weights_proj, ih, H, qmeta);
-        const kn_name = sl.indexer_k_norm orelse return error.MissingSparseProductionTensor;
-        ix.k_norm = try loadDenseF32Exact(allocator, sf, kn_name, &.{id});
+        if (layer_cfg.is_index_source) {
+            ix.wq = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wq_b, ih * id, layer_cfg.q_lora_rank, qmeta);
+            ix.weights_proj = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_weights_proj, ih, H, qmeta);
+        }
+        if (layer_cfg.is_kv_source) {
+            ix.wk = try loadSparseWeightF32(allocator, arena, sf, &sl.indexer_wk, id, D, qmeta);
+            const kn_name = sl.indexer_k_norm orelse return error.MissingSparseProductionTensor;
+            ix.k_norm = try loadDenseF32Exact(allocator, sf, kn_name, &.{id});
+        }
         sp.indexer = ix;
         ix = .{};
     }
@@ -2101,13 +2175,13 @@ pub const Model = struct {
             errdefer p.deinit();
 
             var layer_cfg_li = try buildLayerConfigAt(&cfg, qmeta, li);
-            const resolved_sparse = resolveSparseLayerSlots(slots, li, &cfg, layer_cfg_li.compress_ratio);
+            const resolved_sparse = try validateSparseLayerSlots(slots, li, &cfg, layer_cfg_li);
             const rslots = resolved_sparse.slots;
             if (resolved_sparse.has_sparse) {
                 layer_cfg_li.sparse_mla = true;
+                layer_cfg_li.is_kv_source = resolved_sparse.is_kv_source;
+                layer_cfg_li.is_index_source = resolved_sparse.is_index_source;
                 layer_cfg_li.indexer_topk = if (resolved_sparse.has_indexer) cfg.index_topk else 0;
-                if (resolved_sparse.has_indexer and cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
-                if (resolved_sparse.has_local_compressor and layer_cfg_li.compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
                 try layer_cfg_li.validate();
                 p.production = try loadLayerSparseProduction(allocator, la, &sf, &rslots, layer_cfg_li, qmeta);
             }
@@ -2618,13 +2692,48 @@ pub const Model = struct {
         return out;
     }
 
-    fn forwardAttentionSublayer(
+    fn forwardAttentionSublayerShared(
         layer: *const ds_layer.Layer,
         allocator: Allocator,
         x: []const f32,
         tokens: usize,
+        shared_in: ?ds_layer.SharedAttnWindowIn,
+        shared_out: ?*ds_layer.SharedAttnWindowOut,
     ) ![]f32 {
-        return layer.forwardAttentionNoGrad(allocator, x, tokens);
+        return layer.forwardAttentionNoGradShared(allocator, x, tokens, shared_in, shared_out);
+    }
+
+    fn layerNeedsSharedIn(cfg: ds_layer.Config) bool {
+        return cfg.usesSparseMla() and cfg.compress_ratio > 0 and
+            (!cfg.is_kv_source or (cfg.indexer_topk > 0 and !cfg.is_index_source));
+    }
+
+    fn layerProducesSharedOut(cfg: ds_layer.Config) bool {
+        return cfg.usesSparseMla() and cfg.compress_ratio > 0 and
+            (cfg.is_kv_source or (cfg.indexer_topk > 0 and cfg.is_index_source));
+    }
+
+    fn applySharedWindowOutUpdate(
+        state: *ds_layer.SharedAttnWindowOut,
+        out_from_layer: *ds_layer.SharedAttnWindowOut,
+        cfg: ds_layer.Config,
+    ) void {
+        const a = state.allocator;
+        if (cfg.is_kv_source) {
+            if (state.compress_kv) |old| a.free(old);
+            state.compress_kv = out_from_layer.compress_kv;
+            out_from_layer.compress_kv = null;
+            state.compress_groups = out_from_layer.compress_groups;
+            if (state.index_k) |old| a.free(old);
+            state.index_k = out_from_layer.index_k;
+            out_from_layer.index_k = null;
+        }
+        if (cfg.is_index_source) {
+            if (state.topk_idxs) |old| a.free(old);
+            state.topk_idxs = out_from_layer.topk_idxs;
+            out_from_layer.topk_idxs = null;
+        }
+        out_from_layer.deinit();
     }
 
     fn forwardFfnSublayer(
@@ -2651,10 +2760,12 @@ pub const Model = struct {
         if (tokens == 0 or residual_owned.len != tokens * hc * H) return error.InvalidShape;
         var residual = residual_owned;
         var prev_pre: ?[]f32 = null;
+        var shared_state = ds_layer.SharedAttnWindowOut{ .allocator = allocator };
         errdefer {
             allocator.free(residual);
             if (prev_pre) |p| allocator.free(p);
         }
+        defer shared_state.deinit();
 
         for (0..self.layers.len) |li| {
             const layer = &self.layers[li];
@@ -2674,8 +2785,25 @@ pub const Model = struct {
                 defer gates.deinit(allocator);
                 const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
                 defer allocator.free(layer_in);
-                const attn_delta = try forwardAttentionSublayer(layer, allocator, layer_in, tokens);
+                const sin: ?ds_layer.SharedAttnWindowIn = if (layerNeedsSharedIn(layer.cfg)) .{
+                    .compress_kv = shared_state.compress_kv,
+                    .compress_groups = shared_state.compress_groups,
+                    .index_k = shared_state.index_k,
+                    .topk_idxs = shared_state.topk_idxs,
+                } else null;
+                var sout = ds_layer.SharedAttnWindowOut{ .allocator = allocator };
+                errdefer sout.deinit();
+                const produce = layerProducesSharedOut(layer.cfg);
+                const attn_delta = try forwardAttentionSublayerShared(
+                    layer,
+                    allocator,
+                    layer_in,
+                    tokens,
+                    sin,
+                    if (produce) &sout else null,
+                );
                 defer allocator.free(attn_delta);
+                if (produce) applySharedWindowOutUpdate(&shared_state, &sout, layer.cfg);
                 const next_res = try postStreams(
                     allocator,
                     attn_delta,
@@ -2757,10 +2885,12 @@ pub const Model = struct {
         if (tokens == 0 or residual_owned.len != tokens * hc * H) return error.InvalidShape;
         var residual = residual_owned;
         var prev_pre: ?[]f32 = null;
+        var shared_state = ds_layer.SharedAttnWindowOut{ .allocator = allocator };
         errdefer {
             allocator.free(residual);
             if (prev_pre) |p| allocator.free(p);
         }
+        defer shared_state.deinit();
 
         const layer_inputs = try allocator.alloc([]f32, self.layers.len);
         var captured: usize = 0;
@@ -2788,8 +2918,25 @@ pub const Model = struct {
                 const layer_in = try collapseStreams(allocator, residual, prev_pre, tokens, hc, H);
                 layer_inputs[li] = layer_in;
                 captured = li + 1;
-                const attn_delta = try forwardAttentionSublayer(layer, allocator, layer_in, tokens);
+                const sin: ?ds_layer.SharedAttnWindowIn = if (layerNeedsSharedIn(layer.cfg)) .{
+                    .compress_kv = shared_state.compress_kv,
+                    .compress_groups = shared_state.compress_groups,
+                    .index_k = shared_state.index_k,
+                    .topk_idxs = shared_state.topk_idxs,
+                } else null;
+                var sout = ds_layer.SharedAttnWindowOut{ .allocator = allocator };
+                errdefer sout.deinit();
+                const produce = layerProducesSharedOut(layer.cfg);
+                const attn_delta = try forwardAttentionSublayerShared(
+                    layer,
+                    allocator,
+                    layer_in,
+                    tokens,
+                    sin,
+                    if (produce) &sout else null,
+                );
                 defer allocator.free(attn_delta);
+                if (produce) applySharedWindowOutUpdate(&shared_state, &sout, layer.cfg);
                 const next_res = try postStreams(
                     allocator,
                     attn_delta,
@@ -3810,6 +3957,9 @@ pub const QadLayerOptions = struct {
     /// unquantized `--teacher` checkpoint). When set, `qadLayerStreaming`
     /// reads targets per sequence and skips snapshotting PTQ weights.
     target_store: ?*CalibStore = null,
+    /// Optional disk-backed student cross-layer `SharedAttnStores` reused by
+    /// non-`kv_source` and consumer layers during QAD steps and evaluation.
+    shared_stores: ?*SharedAttnStores = null,
     overlay: ?*QadOverlay = null,
     exporter: ?*CheckpointExporter = null,
 };
@@ -3833,6 +3983,10 @@ pub const QadLayer = struct {
     /// `target_store` or computes the teacher target one sequence at a time.
     store: ?*CalibStore = null,
     target_store: ?*CalibStore = null,
+    shared_stores: ?*SharedAttnStores = null,
+    shared_ckv_buf: []f32 = &.{},
+    shared_ik_buf: []f32 = &.{},
+    shared_topk_buf: []i32 = &.{},
     teacher: ?ds_layer.TeacherLayer = null,
     x_buf: []f32 = &.{},
     tgt_buf: []f32 = &.{},
@@ -3861,6 +4015,9 @@ pub const QadLayer = struct {
         if (self.x_buf.len > 0) self.allocator.free(self.x_buf);
         if (self.tgt_buf.len > 0) self.allocator.free(self.tgt_buf);
         if (self.grad_out.len > 0) self.allocator.free(self.grad_out);
+        if (self.shared_ckv_buf.len > 0) self.allocator.free(self.shared_ckv_buf);
+        if (self.shared_ik_buf.len > 0) self.allocator.free(self.shared_ik_buf);
+        if (self.shared_topk_buf.len > 0) self.allocator.free(self.shared_topk_buf);
         if (self.teacher) |*t| t.deinit();
         self.* = undefined;
     }
@@ -3898,13 +4055,25 @@ pub const QadLayer = struct {
         return self.inputs[seq * seq_elems ..][0..seq_elems];
     }
 
+    fn loadSharedIn(self: *QadLayer, seq: usize) !?ds_layer.SharedAttnWindowIn {
+        if (!Model.layerNeedsSharedIn(self.layer.cfg)) return null;
+        const ss = self.shared_stores orelse return error.MissingSharedAttnCache;
+        return try ss.readWindowIn(
+            seq,
+            self.layer.cfg,
+            self.shared_ckv_buf,
+            self.shared_ik_buf,
+            self.shared_topk_buf,
+        );
+    }
+
     fn computeTargetSeq(self: *QadLayer, x: []const f32, seq_elems: usize, seq: usize) !?[]f32 {
         if (self.target_store != null) return null;
         if (self.store == null) return null;
         const teacher_ptr = if (self.teacher) |*t| t else return error.InvalidStreamingState;
         _ = seq_elems;
-        _ = seq;
-        return try teacher_ptr.forward(std.heap.page_allocator, x, self.tokens);
+        const sin = try self.loadSharedIn(seq);
+        return try teacher_ptr.forwardShared(std.heap.page_allocator, x, self.tokens, sin, null);
     }
 
     fn loadTargetSeq(self: *QadLayer, x: []const f32, seq_elems: usize, seq: usize, owned_out: *?[]f32) ![]const f32 {
@@ -3952,7 +4121,8 @@ pub const QadLayer = struct {
             var tgt_owned: ?[]f32 = null;
             const tgt = try self.loadTargetSeq(x, seq_elems, seq, &tgt_owned);
             defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-            var fwd = try layer.forwardGrad(sa, x, self.tokens);
+            const sin = try self.loadSharedIn(seq);
+            var fwd = try layer.forwardGradShared(sa, x, self.tokens, sin, null);
             defer fwd.deinit();
             const mse = try qad.mseLoss(fwd.out, tgt);
             loss_f64 += @as(f64, mse) * @as(f64, loss_scale);
@@ -3975,7 +4145,8 @@ pub const QadLayer = struct {
         defer if (self.step_arena) |*ar| {
             _ = ar.reset(.retain_capacity);
         };
-        const out = try layer.forwardNoGrad(sa, x, self.tokens);
+        const sin = try self.loadSharedIn(seq_index);
+        const out = try layer.forwardNoGradShared(sa, x, self.tokens, sin, null);
         defer sa.free(out);
         return qad.mseLoss(out, tgt);
     }
@@ -4100,7 +4271,23 @@ pub fn freeSpaceAtNearestExisting(allocator: Allocator, path: []const u8) !u64 {
     return freeBytesAtPath(allocator, ".");
 }
 
-pub const CalibDtype = enum { bf16, f32 };
+pub const CalibDtype = enum { bf16, f32, i32 };
+
+fn renameAny(io: std.Io, old_path: []const u8, new_path: []const u8) !void {
+    if (std.fs.path.isAbsolute(old_path) and std.fs.path.isAbsolute(new_path)) {
+        try std.Io.Dir.renameAbsolute(old_path, new_path, io);
+        return;
+    }
+    try std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, io);
+}
+
+fn deleteFileIfExists(io: std.Io, path: []const u8) void {
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+}
 
 pub const CalibStore = struct {
     allocator: Allocator,
@@ -4126,7 +4313,7 @@ pub const CalibStore = struct {
         const seq_elems = std.math.mul(usize, seq_len, hidden) catch return error.InvalidShape;
         const elem_bytes: usize = switch (dtype) {
             .bf16 => 2,
-            .f32 => 4,
+            .f32, .i32 => 4,
         };
         const seq_bytes = std.math.mul(usize, seq_elems, elem_bytes) catch return error.InvalidShape;
         return std.math.mul(u64, @intCast(num_sequences), @as(u64, @intCast(seq_bytes))) catch
@@ -4147,7 +4334,7 @@ pub const CalibStore = struct {
         const seq_elems = std.math.mul(usize, seq_len, hidden) catch return error.InvalidShape;
         const elem_bytes: usize = switch (dtype) {
             .bf16 => 2,
-            .f32 => 4,
+            .f32, .i32 => 4,
         };
         const seq_bytes = std.math.mul(usize, seq_elems, elem_bytes) catch return error.InvalidShape;
         const work_buf = try allocator.alloc(u8, @min(seq_bytes, 8 << 20));
@@ -4177,6 +4364,95 @@ pub const CalibStore = struct {
             .total_bytes = total,
             .work_buf = work_buf,
         };
+    }
+
+    pub fn openExisting(
+        allocator: Allocator,
+        io: std.Io,
+        path: []const u8,
+        num_sequences: usize,
+        seq_len: usize,
+        hidden: usize,
+        dtype: CalibDtype,
+    ) !CalibStore {
+        if (path.len == 0) return error.InvalidScratchPath;
+        const total = try totalBytesFor(num_sequences, seq_len, hidden, dtype);
+        const seq_elems = std.math.mul(usize, seq_len, hidden) catch return error.InvalidShape;
+        const elem_bytes: usize = switch (dtype) {
+            .bf16 => 2,
+            .f32, .i32 => 4,
+        };
+        const seq_bytes = std.math.mul(usize, seq_elems, elem_bytes) catch return error.InvalidShape;
+        const work_buf = try allocator.alloc(u8, @min(seq_bytes, 8 << 20));
+        errdefer allocator.free(work_buf);
+        const file = try openFileReadWrite(io, path);
+        errdefer file.close(io);
+        const actual_len = try file.length(io);
+        if (actual_len != total) return error.UnexpectedResumeStoreSize;
+        const path_dup = try allocator.dupe(u8, path);
+        errdefer allocator.free(path_dup);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .file = file,
+            .path = path_dup,
+            .num_sequences = num_sequences,
+            .seq_len = seq_len,
+            .hidden = hidden,
+            .dtype = dtype,
+            .seq_elems = seq_elems,
+            .bytes_per_elem = elem_bytes,
+            .total_bytes = total,
+            .work_buf = work_buf,
+        };
+    }
+
+    pub fn sync(self: *const CalibStore) !void {
+        try self.file.sync(self.io);
+    }
+
+    pub fn cloneTo(self: *const CalibStore, dst_path: []const u8) !CalibStore {
+        try self.sync();
+        deleteFileIfExists(self.io, dst_path);
+        var full_copy_checked = false;
+        try cloneOrCopyFile(
+            self.allocator,
+            self.io,
+            self.path,
+            dst_path,
+            &full_copy_checked,
+            self.total_bytes,
+            dst_path,
+        );
+        return openExisting(
+            self.allocator,
+            self.io,
+            dst_path,
+            self.num_sequences,
+            self.seq_len,
+            self.hidden,
+            self.dtype,
+        );
+    }
+
+    /// Atomically swap `src_tmp` onto `self`'s path, syncing `src_tmp` first.
+    /// On success `src_tmp` is consumed (set to undefined; do NOT call `deinit`).
+    pub fn replaceFrom(self: *CalibStore, src_tmp: *CalibStore) !void {
+        if (self.num_sequences != src_tmp.num_sequences or
+            self.seq_len != src_tmp.seq_len or
+            self.hidden != src_tmp.hidden or
+            self.dtype != src_tmp.dtype)
+        {
+            return error.InvalidShape;
+        }
+        try src_tmp.file.sync(src_tmp.io);
+        src_tmp.file.close(src_tmp.io);
+        self.file.close(self.io);
+        try renameAny(self.io, src_tmp.path, self.path);
+        self.file = try openFileReadWrite(self.io, self.path);
+        self.allocator.free(src_tmp.work_buf);
+        self.allocator.free(src_tmp.path);
+        src_tmp.* = undefined;
     }
 
     pub fn deinit(self: *CalibStore) void {
@@ -4220,6 +4496,7 @@ pub const CalibStore = struct {
                     offset += @intCast(bytes.len);
                 }
             },
+            .i32 => return error.InvalidDtype,
         }
     }
 
@@ -4261,7 +4538,542 @@ pub const CalibStore = struct {
                     offset += @intCast(want);
                 }
             },
+            .i32 => return error.InvalidDtype,
         }
+    }
+
+    pub fn writeSeqI32(self: *CalibStore, seq: usize, x: []const i32) !void {
+        if (self.dtype != .i32) return error.InvalidDtype;
+        if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
+        if (x.len != self.seq_elems) return error.InvalidShape;
+        const seq_bytes = std.math.mul(usize, self.seq_elems, 4) catch return error.InvalidShape;
+        var offset: u64 = @as(u64, @intCast(seq)) * @as(u64, @intCast(seq_bytes));
+        const buf = self.work_buf;
+        var idx: usize = 0;
+        while (idx < x.len) {
+            const n = @min(x.len - idx, buf.len / 4);
+            for (0..n) |i| {
+                std.mem.writeInt(i32, buf[i * 4 ..][0..4], x[idx + i], .little);
+            }
+            const bytes = buf[0 .. n * 4];
+            try self.file.writePositionalAll(self.io, bytes, offset);
+            idx += n;
+            offset += @intCast(bytes.len);
+        }
+    }
+
+    pub fn readSeqI32Into(self: *CalibStore, seq: usize, out: []i32) !void {
+        if (self.dtype != .i32) return error.InvalidDtype;
+        if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
+        if (out.len != self.seq_elems) return error.InvalidShape;
+        const seq_bytes = std.math.mul(usize, self.seq_elems, 4) catch return error.InvalidShape;
+        var offset: u64 = @as(u64, @intCast(seq)) * @as(u64, @intCast(seq_bytes));
+        const buf = self.work_buf;
+        var idx: usize = 0;
+        while (idx < out.len) {
+            const n = @min(out.len - idx, buf.len / 4);
+            const want = n * 4;
+            const got = try self.file.readPositionalAll(self.io, buf[0..want], offset);
+            if (got != want) return error.UnexpectedEndOfFile;
+            for (0..n) |i| {
+                out[idx + i] = std.mem.readInt(i32, buf[i * 4 ..][0..4], .little);
+            }
+            idx += n;
+            offset += @intCast(want);
+        }
+    }
+};
+
+/// Disk-backed cross-layer sparse-MLA activation stores (`compress_kv`,
+/// `index_k`, `topk_idxs`) across all calibration sequences, with optional
+/// `.tmp` staging + atomic commit so per-layer resume never sees half-written
+/// prefix updates.
+pub const SharedAttnStores = struct {
+    allocator: Allocator,
+    io: std.Io,
+    dir: []u8,
+    prefix: []u8,
+    num_sequences: usize,
+    seq_len: usize,
+    qk_dim: usize,
+    index_head_dim: usize,
+    topk: usize,
+    compress_groups: usize = 0,
+    ckv_gen: u8 = 0,
+    ik_gen: u8 = 0,
+    topk_gen: u8 = 0,
+    compress_kv: ?CalibStore = null,
+    index_k: ?CalibStore = null,
+    topk_idxs: ?CalibStore = null,
+    staged_compress_groups: usize = 0,
+    staged_ckv_gen: u8 = 0,
+    staged_ik_gen: u8 = 0,
+    staged_topk_gen: u8 = 0,
+    staged_compress_kv: ?CalibStore = null,
+    staged_index_k: ?CalibStore = null,
+    staged_topk_idxs: ?CalibStore = null,
+    staged_clear_kv: bool = false,
+
+    pub fn init(
+        allocator: Allocator,
+        io: std.Io,
+        dir: []const u8,
+        prefix: []const u8,
+        num_sequences: usize,
+        seq_len: usize,
+        qk_dim: usize,
+        index_head_dim: usize,
+        topk: usize,
+    ) !SharedAttnStores {
+        const dir_dup = try allocator.dupe(u8, dir);
+        errdefer allocator.free(dir_dup);
+        const prefix_dup = try allocator.dupe(u8, prefix);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir_dup,
+            .prefix = prefix_dup,
+            .num_sequences = num_sequences,
+            .seq_len = seq_len,
+            .qk_dim = qk_dim,
+            .index_head_dim = index_head_dim,
+            .topk = topk,
+        };
+    }
+
+    pub fn deinit(self: *SharedAttnStores) void {
+        self.discardStaged();
+        if (self.compress_kv) |*s| s.deinit();
+        if (self.index_k) |*s| s.deinit();
+        if (self.topk_idxs) |*s| s.deinit();
+        self.allocator.free(self.dir);
+        self.allocator.free(self.prefix);
+        self.* = undefined;
+    }
+
+    fn storePathGen(self: *const SharedAttnStores, stem: []const u8, ext: []const u8, gen: u8) ![]u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "{s}_{s}.gen{d}.{s}", .{ self.prefix, stem, gen, ext });
+        defer self.allocator.free(name);
+        return std.fs.path.join(self.allocator, &.{ self.dir, name });
+    }
+
+    pub fn deleteAllFiles(self: *const SharedAttnStores) void {
+        const specs = [_]struct { stem: []const u8, ext: []const u8 }{
+            .{ .stem = "compress_kv", .ext = "f32" },
+            .{ .stem = "index_k", .ext = "f32" },
+            .{ .stem = "topk_idxs", .ext = "i32" },
+        };
+        for (specs) |sp| {
+            for ([_]u8{ 0, 1 }) |g| {
+                const p = self.storePathGen(sp.stem, sp.ext, g) catch continue;
+                defer self.allocator.free(p);
+                deleteFileIfExists(self.io, p);
+            }
+        }
+    }
+
+    pub fn hasCompress(self: *const SharedAttnStores) bool {
+        return self.compress_kv != null;
+    }
+
+    pub fn hasIndexK(self: *const SharedAttnStores) bool {
+        return self.index_k != null;
+    }
+
+    pub fn hasTopk(self: *const SharedAttnStores) bool {
+        return self.topk_idxs != null;
+    }
+
+    pub fn effectiveCompressGroups(self: *const SharedAttnStores) usize {
+        if (self.staged_clear_kv) return 0;
+        if (self.staged_compress_kv != null) return self.staged_compress_groups;
+        return self.compress_groups;
+    }
+
+    pub fn effectiveHasCompress(self: *const SharedAttnStores) bool {
+        if (self.staged_clear_kv) return false;
+        return self.staged_compress_kv != null or self.compress_kv != null;
+    }
+
+    pub fn effectiveHasIndexK(self: *const SharedAttnStores) bool {
+        if (self.staged_clear_kv) return false;
+        return self.staged_index_k != null or self.index_k != null;
+    }
+
+    pub fn effectiveHasTopk(self: *const SharedAttnStores) bool {
+        return self.staged_topk_idxs != null or self.topk_idxs != null;
+    }
+
+    pub fn effectiveCkvGen(self: *const SharedAttnStores) u8 {
+        if (self.staged_clear_kv) return 0;
+        return if (self.staged_compress_kv != null) self.staged_ckv_gen else self.ckv_gen;
+    }
+
+    pub fn effectiveIkGen(self: *const SharedAttnStores) u8 {
+        if (self.staged_clear_kv) return 0;
+        return if (self.staged_index_k != null) self.staged_ik_gen else self.ik_gen;
+    }
+
+    pub fn effectiveTopkGen(self: *const SharedAttnStores) u8 {
+        return if (self.staged_topk_idxs != null) self.staged_topk_gen else self.topk_gen;
+    }
+
+    pub fn discardStaged(self: *SharedAttnStores) void {
+        if (self.staged_compress_kv) |*s| {
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
+            s.deinit();
+            self.staged_compress_kv = null;
+            if (p_dup) |pd| {
+                deleteFileIfExists(self.io, pd);
+                self.allocator.free(pd);
+            }
+        }
+        if (self.staged_index_k) |*s| {
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
+            s.deinit();
+            self.staged_index_k = null;
+            if (p_dup) |pd| {
+                deleteFileIfExists(self.io, pd);
+                self.allocator.free(pd);
+            }
+        }
+        if (self.staged_topk_idxs) |*s| {
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
+            s.deinit();
+            self.staged_topk_idxs = null;
+            if (p_dup) |pd| {
+                deleteFileIfExists(self.io, pd);
+                self.allocator.free(pd);
+            }
+        }
+        self.staged_compress_groups = 0;
+        self.staged_clear_kv = false;
+    }
+
+    pub fn reopenExisting(
+        self: *SharedAttnStores,
+        groups: usize,
+        has_compress: bool,
+        has_index_k: bool,
+        has_topk: bool,
+        ckv_gen: u8,
+        ik_gen: u8,
+        topk_gen: u8,
+    ) !void {
+        self.discardStaged();
+        if (self.compress_kv) |*s| {
+            s.deinit();
+            self.compress_kv = null;
+        }
+        if (self.index_k) |*s| {
+            s.deinit();
+            self.index_k = null;
+        }
+        if (self.topk_idxs) |*s| {
+            s.deinit();
+            self.topk_idxs = null;
+        }
+        self.compress_groups = 0;
+        self.ckv_gen = ckv_gen & 1;
+        self.ik_gen = ik_gen & 1;
+        self.topk_gen = topk_gen & 1;
+
+        if (has_compress and groups > 0) {
+            const p = try self.storePathGen("compress_kv", "f32", self.ckv_gen);
+            defer self.allocator.free(p);
+            self.compress_kv = try CalibStore.openExisting(
+                self.allocator,
+                self.io,
+                p,
+                self.num_sequences,
+                groups,
+                self.qk_dim,
+                .f32,
+            );
+            self.compress_groups = groups;
+        }
+        if (has_index_k and groups > 0) {
+            const p = try self.storePathGen("index_k", "f32", self.ik_gen);
+            defer self.allocator.free(p);
+            self.index_k = try CalibStore.openExisting(
+                self.allocator,
+                self.io,
+                p,
+                self.num_sequences,
+                groups,
+                self.index_head_dim,
+                .f32,
+            );
+        }
+        if (has_topk and self.topk > 0) {
+            const p = try self.storePathGen("topk_idxs", "i32", self.topk_gen);
+            defer self.allocator.free(p);
+            self.topk_idxs = try CalibStore.openExisting(
+                self.allocator,
+                self.io,
+                p,
+                self.num_sequences,
+                self.seq_len,
+                self.topk,
+                .i32,
+            );
+        }
+    }
+
+    pub fn prepareWrite(
+        self: *SharedAttnStores,
+        cfg: ds_layer.Config,
+        groups: usize,
+        stage: bool,
+    ) !void {
+        if (!cfg.usesSparseMla() or cfg.compress_ratio == 0) return;
+        if (stage) {
+            self.discardStaged();
+            errdefer self.discardStaged();
+            if (cfg.is_kv_source) {
+                if (groups > 0) {
+                    self.staged_ckv_gen = if (self.compress_kv != null) 1 - self.ckv_gen else 0;
+                    const ckv_p = try self.storePathGen("compress_kv", "f32", self.staged_ckv_gen);
+                    defer self.allocator.free(ckv_p);
+                    self.staged_compress_kv = try CalibStore.initFile(
+                        self.allocator,
+                        self.io,
+                        ckv_p,
+                        self.num_sequences,
+                        groups,
+                        self.qk_dim,
+                        .f32,
+                    );
+                    if (cfg.indexer_topk > 0) {
+                        self.staged_ik_gen = if (self.index_k != null) 1 - self.ik_gen else 0;
+                        const ik_p = try self.storePathGen("index_k", "f32", self.staged_ik_gen);
+                        defer self.allocator.free(ik_p);
+                        self.staged_index_k = try CalibStore.initFile(
+                            self.allocator,
+                            self.io,
+                            ik_p,
+                            self.num_sequences,
+                            groups,
+                            self.index_head_dim,
+                            .f32,
+                        );
+                    }
+                    self.staged_compress_groups = groups;
+                } else {
+                    self.staged_clear_kv = true;
+                }
+            }
+            if (cfg.indexer_topk > 0 and cfg.is_index_source) {
+                self.staged_topk_gen = if (self.topk_idxs != null) 1 - self.topk_gen else 0;
+                const tp_p = try self.storePathGen("topk_idxs", "i32", self.staged_topk_gen);
+                defer self.allocator.free(tp_p);
+                self.staged_topk_idxs = try CalibStore.initFile(
+                    self.allocator,
+                    self.io,
+                    tp_p,
+                    self.num_sequences,
+                    self.seq_len,
+                    self.topk,
+                    .i32,
+                );
+            }
+            return;
+        }
+
+        if (cfg.is_kv_source) {
+            if (groups == 0) {
+                if (self.compress_kv) |*s| {
+                    s.deinit();
+                    self.compress_kv = null;
+                }
+                if (self.index_k) |*s| {
+                    s.deinit();
+                    self.index_k = null;
+                }
+                self.compress_groups = 0;
+            } else {
+                if (self.compress_kv == null or self.compress_groups != groups) {
+                    if (self.compress_kv) |*s| {
+                        s.deinit();
+                        self.compress_kv = null;
+                    }
+                    self.ckv_gen = 0;
+                    const p = try self.storePathGen("compress_kv", "f32", 0);
+                    defer self.allocator.free(p);
+                    self.compress_kv = try CalibStore.initFile(
+                        self.allocator,
+                        self.io,
+                        p,
+                        self.num_sequences,
+                        groups,
+                        self.qk_dim,
+                        .f32,
+                    );
+                }
+                if (cfg.indexer_topk > 0 and (self.index_k == null or self.compress_groups != groups)) {
+                    if (self.index_k) |*s| {
+                        s.deinit();
+                        self.index_k = null;
+                    }
+                    self.ik_gen = 0;
+                    const p = try self.storePathGen("index_k", "f32", 0);
+                    defer self.allocator.free(p);
+                    self.index_k = try CalibStore.initFile(
+                        self.allocator,
+                        self.io,
+                        p,
+                        self.num_sequences,
+                        groups,
+                        self.index_head_dim,
+                        .f32,
+                    );
+                }
+                self.compress_groups = groups;
+            }
+        }
+        if (cfg.indexer_topk > 0 and cfg.is_index_source and self.topk_idxs == null) {
+            self.topk_gen = 0;
+            const p = try self.storePathGen("topk_idxs", "i32", 0);
+            defer self.allocator.free(p);
+            self.topk_idxs = try CalibStore.initFile(
+                self.allocator,
+                self.io,
+                p,
+                self.num_sequences,
+                self.seq_len,
+                self.topk,
+                .i32,
+            );
+        }
+    }
+
+    pub fn writeWindowOut(
+        self: *SharedAttnStores,
+        wi: usize,
+        out: *const ds_layer.SharedAttnWindowOut,
+        cfg: ds_layer.Config,
+        stage: bool,
+    ) !void {
+        if (cfg.is_kv_source) {
+            if (out.compress_kv) |ckv| {
+                const st = if (stage) &self.staged_compress_kv else &self.compress_kv;
+                try st.*.?.writeSeq(wi, ckv);
+            }
+            if (out.index_k) |ik| {
+                const st = if (stage) &self.staged_index_k else &self.index_k;
+                try st.*.?.writeSeq(wi, ik);
+            }
+        }
+        if (cfg.indexer_topk > 0 and cfg.is_index_source) {
+            if (out.topk_idxs) |tk| {
+                const st = if (stage) &self.staged_topk_idxs else &self.topk_idxs;
+                try st.*.?.writeSeqI32(wi, tk);
+            }
+        }
+    }
+
+    pub fn syncStaged(self: *const SharedAttnStores) !void {
+        if (self.staged_compress_kv) |*s| try s.sync();
+        if (self.staged_index_k) |*s| try s.sync();
+        if (self.staged_topk_idxs) |*s| try s.sync();
+    }
+
+    /// Activate the staged `.gen<next>` stores ONLY AFTER the resume file has
+    /// atomically switched to `next`, then unlink the replaced old-generation files.
+    pub fn activateStaged(self: *SharedAttnStores) void {
+        const swapStore = struct {
+            fn swap(alloc: Allocator, io: std.Io, active: *?CalibStore, staged: *?CalibStore) void {
+                if (staged.* == null) return;
+                if (active.*) |*old| {
+                    const old_path = alloc.dupe(u8, old.path) catch null;
+                    old.deinit();
+                    if (old_path) |p| {
+                        deleteFileIfExists(io, p);
+                        alloc.free(p);
+                    }
+                }
+                active.* = staged.*;
+                staged.* = null;
+            }
+        }.swap;
+
+        if (self.staged_clear_kv) {
+            if (self.compress_kv) |*old| {
+                const old_path = self.allocator.dupe(u8, old.path) catch null;
+                old.deinit();
+                self.compress_kv = null;
+                if (old_path) |p| {
+                    deleteFileIfExists(self.io, p);
+                    self.allocator.free(p);
+                }
+            }
+            if (self.index_k) |*old| {
+                const old_path = self.allocator.dupe(u8, old.path) catch null;
+                old.deinit();
+                self.index_k = null;
+                if (old_path) |p| {
+                    deleteFileIfExists(self.io, p);
+                    self.allocator.free(p);
+                }
+            }
+            self.compress_groups = 0;
+            self.staged_clear_kv = false;
+        }
+        if (self.staged_compress_kv != null) {
+            swapStore(self.allocator, self.io, &self.compress_kv, &self.staged_compress_kv);
+            self.compress_groups = self.staged_compress_groups;
+            self.ckv_gen = self.staged_ckv_gen;
+            self.staged_compress_groups = 0;
+        }
+        if (self.staged_index_k != null) {
+            swapStore(self.allocator, self.io, &self.index_k, &self.staged_index_k);
+            self.ik_gen = self.staged_ik_gen;
+        }
+        if (self.staged_topk_idxs != null) {
+            swapStore(self.allocator, self.io, &self.topk_idxs, &self.staged_topk_idxs);
+            self.topk_gen = self.staged_topk_gen;
+        }
+    }
+
+    pub fn syncActive(self: *const SharedAttnStores) !void {
+        if (self.compress_kv) |*s| try s.sync();
+        if (self.index_k) |*s| try s.sync();
+        if (self.topk_idxs) |*s| try s.sync();
+    }
+
+    pub fn readWindowIn(
+        self: *SharedAttnStores,
+        wi: usize,
+        cfg: ds_layer.Config,
+        ckv_buf: []f32,
+        ik_buf: []f32,
+        topk_buf: []i32,
+    ) !ds_layer.SharedAttnWindowIn {
+        var sin = ds_layer.SharedAttnWindowIn{};
+        const G: usize = if (cfg.compress_ratio > 0)
+            self.seq_len / @as(usize, @intCast(cfg.compress_ratio))
+        else
+            0;
+        if (!cfg.is_kv_source and G > 0) {
+            const cstore = if (self.compress_kv) |*s| s else return error.MissingSharedAttnCache;
+            if (self.compress_groups != G or ckv_buf.len != G * self.qk_dim) return error.InvalidShape;
+            try cstore.readSeqInto(wi, ckv_buf);
+            sin.compress_kv = ckv_buf;
+            sin.compress_groups = G;
+            if (cfg.indexer_topk > 0 and cfg.is_index_source) {
+                const istore = if (self.index_k) |*s| s else return error.MissingSharedAttnCache;
+                if (ik_buf.len != G * self.index_head_dim) return error.InvalidShape;
+                try istore.readSeqInto(wi, ik_buf);
+                sin.index_k = ik_buf;
+            }
+        }
+        if (cfg.indexer_topk > 0 and !cfg.is_index_source) {
+            const tstore = if (self.topk_idxs) |*s| s else return error.MissingSharedAttnCache;
+            if (topk_buf.len != self.seq_len * self.topk) return error.InvalidShape;
+            try tstore.readSeqI32Into(wi, topk_buf);
+            sin.topk_idxs = topk_buf;
+        }
+        return sin;
     }
 };
 
@@ -4380,20 +5192,110 @@ pub const QadOverlay = struct {
     allocator: Allocator,
     map: std.StringHashMap(usize),
     patches: std.ArrayList(LayerPatch),
+    owned_bases: std.ArrayList([]u8),
 
     pub fn init(allocator: Allocator) QadOverlay {
         return .{
             .allocator = allocator,
             .map = std.StringHashMap(usize).init(allocator),
             .patches = .empty,
+            .owned_bases = .empty,
         };
     }
 
     pub fn deinit(self: *QadOverlay) void {
         for (self.patches.items) |p| self.allocator.free(p.row_scale);
         self.patches.deinit(self.allocator);
+        for (self.owned_bases.items) |b| self.allocator.free(b);
+        self.owned_bases.deinit(self.allocator);
         self.map.deinit();
         self.* = undefined;
+    }
+
+    pub fn serialize(self: *const QadOverlay, out: *std.ArrayList(u8), alloc: Allocator) !void {
+        try out.appendSlice(alloc, "HI2OVLY1");
+        var u64_buf: [8]u8 = undefined;
+        var u32_buf: [4]u8 = undefined;
+        std.mem.writeInt(u64, &u64_buf, @intCast(self.patches.items.len), .little);
+        try out.appendSlice(alloc, &u64_buf);
+        for (self.patches.items) |p| {
+            std.mem.writeInt(u32, &u32_buf, @intCast(p.base.len), .little);
+            try out.appendSlice(alloc, &u32_buf);
+            try out.appendSlice(alloc, p.base);
+            std.mem.writeInt(u32, &u32_buf, @intCast(p.row_scale.len), .little);
+            try out.appendSlice(alloc, &u32_buf);
+            for (p.row_scale) |v| {
+                std.mem.writeInt(u32, &u32_buf, @bitCast(v), .little);
+                try out.appendSlice(alloc, &u32_buf);
+            }
+            const flags: u8 = (@as(u8, @intFromBool(p.cb3_a != null))) |
+                (@as(u8, @intFromBool(p.cb3_b != null)) << 1);
+            try out.append(alloc, flags);
+            if (p.cb3_a) |ca| {
+                var cb: [8]u8 = undefined;
+                for (0..8) |i| cb[i] = @bitCast(ca[i]);
+                try out.appendSlice(alloc, &cb);
+            }
+            if (p.cb3_b) |cb_arr| {
+                var cb: [8]u8 = undefined;
+                for (0..8) |i| cb[i] = @bitCast(cb_arr[i]);
+                try out.appendSlice(alloc, &cb);
+            }
+        }
+    }
+
+    pub fn deserializeInto(self: *QadOverlay, data: []const u8, pos: *usize) !void {
+        if (pos.* + 16 > data.len) return error.CorruptResumeState;
+        if (!std.mem.eql(u8, data[pos.*..][0..8], "HI2OVLY1")) return error.CorruptResumeState;
+        pos.* += 8;
+        const count = std.mem.readInt(u64, data[pos.*..][0..8], .little);
+        pos.* += 8;
+        for (0..@intCast(count)) |_| {
+            if (pos.* + 4 > data.len) return error.CorruptResumeState;
+            const base_len: usize = @intCast(std.mem.readInt(u32, data[pos.*..][0..4], .little));
+            pos.* += 4;
+            if (pos.* + base_len + 4 > data.len) return error.CorruptResumeState;
+            const base_copy = try self.allocator.dupe(u8, data[pos.*..][0..base_len]);
+            errdefer self.allocator.free(base_copy);
+            pos.* += base_len;
+            const rs_len: usize = @intCast(std.mem.readInt(u32, data[pos.*..][0..4], .little));
+            pos.* += 4;
+            if (pos.* + rs_len * 4 + 1 > data.len) return error.CorruptResumeState;
+            const rs = try self.allocator.alloc(f32, rs_len);
+            errdefer self.allocator.free(rs);
+            for (0..rs_len) |i| {
+                rs[i] = @bitCast(std.mem.readInt(u32, data[pos.* + i * 4 ..][0..4], .little));
+            }
+            pos.* += rs_len * 4;
+            const flags = data[pos.*];
+            pos.* += 1;
+            var ca_opt: ?[8]i8 = null;
+            var cb_opt: ?[8]i8 = null;
+            if ((flags & 1) != 0) {
+                if (pos.* + 8 > data.len) return error.CorruptResumeState;
+                var ca: [8]i8 = undefined;
+                for (0..8) |i| ca[i] = @bitCast(data[pos.* + i]);
+                ca_opt = ca;
+                pos.* += 8;
+            }
+            if ((flags & 2) != 0) {
+                if (pos.* + 8 > data.len) return error.CorruptResumeState;
+                var cb: [8]i8 = undefined;
+                for (0..8) |i| cb[i] = @bitCast(data[pos.* + i]);
+                cb_opt = cb;
+                pos.* += 8;
+            }
+            if (self.map.contains(base_copy)) return error.DuplicateQadPatch;
+            try self.owned_bases.append(self.allocator, base_copy);
+            const idx = self.patches.items.len;
+            try self.patches.append(self.allocator, .{
+                .base = base_copy,
+                .row_scale = rs,
+                .cb3_a = ca_opt,
+                .cb3_b = cb_opt,
+            });
+            try self.map.put(base_copy, idx);
+        }
     }
 
     pub fn getPatch(self: *const QadOverlay, base: []const u8) ?*const LayerPatch {
@@ -4588,6 +5490,7 @@ pub const CheckpointExporter = struct {
     updated_row_scales: usize,
     updated_cb3_fields: usize,
     committed: bool,
+    keep_on_error: bool = false,
 
     pub fn begin(
         allocator: Allocator,
@@ -4655,6 +5558,53 @@ pub const CheckpointExporter = struct {
         };
     }
 
+    pub fn resumeExisting(
+        allocator: Allocator,
+        io: std.Io,
+        shell: *const ModelShell,
+        out_dir: []const u8,
+        updated_row_scales: usize,
+        updated_cb3_fields: usize,
+    ) !CheckpointExporter {
+        if (out_dir.len == 0) return error.InvalidOutputDirectory;
+        var existing = try openDirFlex(io, out_dir, false);
+        existing.close(io);
+        for (shell.sf.shards) |shard| {
+            const rel = relativeShardPath(shell.checkpoint_dir, shard.path);
+            const out_path = try std.fs.path.join(allocator, &.{ out_dir, rel });
+            defer allocator.free(out_path);
+            const f = try openFileReadWrite(io, out_path);
+            defer f.close(io);
+            const len = try f.length(io);
+            if (len != shard.mapped.len) return error.CorruptResumeOutputDirectory;
+        }
+        const shard_files = try allocator.alloc(?std.Io.File, shell.sf.shards.len);
+        errdefer allocator.free(shard_files);
+        for (shard_files) |*slot| slot.* = null;
+        const src_dup = try allocator.dupe(u8, shell.checkpoint_dir);
+        errdefer allocator.free(src_dup);
+        const out_dup = try allocator.dupe(u8, out_dir);
+        errdefer allocator.free(out_dup);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .src_dir = src_dup,
+            .out_dir = out_dup,
+            .shard_files = shard_files,
+            .tensor_count = shell.sf.tensors.len,
+            .updated_row_scales = updated_row_scales,
+            .updated_cb3_fields = updated_cb3_fields,
+            .committed = false,
+            .keep_on_error = true,
+        };
+    }
+
+    pub fn syncShards(self: *CheckpointExporter) !void {
+        for (self.shard_files) |slot| {
+            if (slot) |f| try f.sync(self.io);
+        }
+    }
+
     fn closeShardFiles(self: *CheckpointExporter) void {
         for (self.shard_files) |*slot| {
             if (slot.*) |f| {
@@ -4667,7 +5617,7 @@ pub const CheckpointExporter = struct {
     pub fn deinit(self: *CheckpointExporter) void {
         self.closeShardFiles();
         self.allocator.free(self.shard_files);
-        if (!self.committed) {
+        if (!self.committed and !self.keep_on_error) {
             std.Io.Dir.cwd().deleteTree(self.io, self.out_dir) catch {};
         }
         self.allocator.free(self.src_dir);
@@ -4883,13 +5833,13 @@ pub const LayerLoader = struct {
         errdefer p.deinit();
 
         var layer_cfg_li = try buildLayerConfigAt(&shell.cfg, shell.quant, layer_index);
-        const resolved_sparse = resolveSparseLayerSlots(shell.slots, layer_index, &shell.cfg, layer_cfg_li.compress_ratio);
+        const resolved_sparse = try validateSparseLayerSlots(shell.slots, layer_index, &shell.cfg, layer_cfg_li);
         const rslots = resolved_sparse.slots;
         if (resolved_sparse.has_sparse) {
             layer_cfg_li.sparse_mla = true;
+            layer_cfg_li.is_kv_source = resolved_sparse.is_kv_source;
+            layer_cfg_li.is_index_source = resolved_sparse.is_index_source;
             layer_cfg_li.indexer_topk = if (resolved_sparse.has_indexer) shell.cfg.index_topk else 0;
-            if (resolved_sparse.has_indexer and shell.cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
-            if (resolved_sparse.has_local_compressor and layer_cfg_li.compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
             try layer_cfg_li.validate();
             p.production = try loadLayerSparseProduction(layer_alloc, la, &shell.sf, &rslots, layer_cfg_li, shell.quant);
         }
@@ -5473,15 +6423,7 @@ pub const ModelShell = struct {
             for (sl.experts) |es| {
                 if (es.gate == null or es.up == null or es.down == null) return error.MissingTensor;
             }
-            const resolved = resolveSparseLayerSlots(slots, li, &cfg, lc.compress_ratio);
-            if (resolved.has_sparse) {
-                if (resolved.has_indexer and cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
-                if (resolved.has_local_compressor and lc.compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
-                if (lc.compress_ratio > 0 and !resolved.has_compressor) return error.MissingSparseProductionTensor;
-                if (sl.attn_sink == null) return error.MissingSparseProductionTensor;
-            } else if (sl.kv_b == null) {
-                return error.MissingTensor;
-            }
+            _ = try validateSparseLayerSlots(slots, li, &cfg, lc);
         }
 
         const embed_weight = try loadDenseF32Exact(
@@ -5532,6 +6474,28 @@ pub const ModelShell = struct {
         return total;
     }
 
+    pub fn contentFingerprint(self: *const ModelShell) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const mixU64 = struct {
+            fn f(h: *std.hash.Wyhash, v: u64) void {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, v, .little);
+                h.update(&buf);
+            }
+        }.f;
+        mixU64(&hasher, self.sf.shards.len);
+        mixU64(&hasher, self.sf.tensors.len);
+        for (self.sf.shards) |shard| {
+            const base = std.fs.path.basename(shard.path);
+            mixU64(&hasher, base.len);
+            hasher.update(base);
+            mixU64(&hasher, shard.mapped.len);
+            mixU64(&hasher, shard.payload_start);
+            hasher.update(shard.mapped);
+        }
+        return hasher.final();
+    }
+
     pub fn estimateOutputPatchBytes(self: *const ModelShell) u64 {
         var total: u64 = 0;
         for (self.sf.tensors) |tm| {
@@ -5554,6 +6518,21 @@ pub const ModelShell = struct {
         prev_pre: []f32,
         tokens: usize,
         use_prev_pre: bool,
+    ) !void {
+        return self.applyLayerToWindowShared(layer, mhc, allocator, residual, prev_pre, tokens, use_prev_pre, null, null);
+    }
+
+    fn applyLayerToWindowShared(
+        self: *const ModelShell,
+        layer: *const ds_layer.Layer,
+        mhc: *const LayerMhc,
+        allocator: Allocator,
+        residual: []f32,
+        prev_pre: []f32,
+        tokens: usize,
+        use_prev_pre: bool,
+        shared_in: ?ds_layer.SharedAttnWindowIn,
+        shared_out: ?*ds_layer.SharedAttnWindowOut,
     ) !void {
         const hc = self.cfg.hc_mult;
         const H = self.cfg.hidden_size;
@@ -5580,7 +6559,7 @@ pub const ModelShell = struct {
                 H,
             );
             defer allocator.free(layer_in);
-            const attn_delta = try layer.forwardAttentionNoGrad(allocator, layer_in, tokens);
+            const attn_delta = try layer.forwardAttentionNoGradShared(allocator, layer_in, tokens, shared_in, shared_out);
             defer allocator.free(attn_delta);
             try postStreamsInPlace(allocator, attn_delta, residual, gates.post_mix, gates.comb_mix, tokens, hc, H);
             @memcpy(prev_pre, gates.pre_mix);
@@ -5677,13 +6656,30 @@ pub const ModelShell = struct {
                 }
             }
 
+            const win_shared = try big_alloc.alloc(ds_layer.SharedAttnWindowOut, count);
+            for (win_shared) |*ws| ws.* = .{ .allocator = big_alloc };
+            defer {
+                for (win_shared) |*ws| ws.deinit();
+                big_alloc.free(win_shared);
+            }
+
             for (0..target_layer) |k| {
                 var loader = try LayerLoader.load(self, k, overlay);
                 defer loader.deinit();
+                const need_in = Model.layerNeedsSharedIn(loader.layer.cfg);
+                const produce = Model.layerProducesSharedOut(loader.layer.cfg);
                 for (0..count) |j| {
                     const win_off = j * seq_len * hc_hidden;
                     const pp_off = j * seq_len * hc;
-                    try self.applyLayerToWindow(
+                    const sin: ?ds_layer.SharedAttnWindowIn = if (need_in) .{
+                        .compress_kv = win_shared[j].compress_kv,
+                        .compress_groups = win_shared[j].compress_groups,
+                        .index_k = win_shared[j].index_k,
+                        .topk_idxs = win_shared[j].topk_idxs,
+                    } else null;
+                    var sout = ds_layer.SharedAttnWindowOut{ .allocator = big_alloc };
+                    errdefer sout.deinit();
+                    try self.applyLayerToWindowShared(
                         &loader.layer,
                         &loader.mhc,
                         allocator,
@@ -5691,7 +6687,10 @@ pub const ModelShell = struct {
                         pp_chunk[pp_off..][0 .. seq_len * hc],
                         seq_len,
                         k > 0,
+                        sin,
+                        if (produce) &sout else null,
                     );
+                    if (produce) Model.applySharedWindowOutUpdate(&win_shared[j], &sout, loader.layer.cfg);
                 }
             }
 
@@ -5805,6 +6804,21 @@ pub const ModelShell = struct {
         seq_len: usize,
         use_prev_pre: bool,
     ) !void {
+        return self.advancePrefixStreamsShared(allocator, layer, mhc, res_store, pp_store, seq_len, use_prev_pre, null, false);
+    }
+
+    pub fn advancePrefixStreamsShared(
+        self: *const ModelShell,
+        allocator: Allocator,
+        layer: *const ds_layer.Layer,
+        mhc: *const LayerMhc,
+        res_store: *CalibStore,
+        pp_store: *CalibStore,
+        seq_len: usize,
+        use_prev_pre: bool,
+        shared_stores: ?*SharedAttnStores,
+        stage_writes: bool,
+    ) !void {
         const hidden = self.cfg.hidden_size;
         const hc = self.cfg.hc_mult;
         const hc_hidden = std.math.mul(usize, hc, hidden) catch return error.InvalidShape;
@@ -5814,6 +6828,35 @@ pub const ModelShell = struct {
         {
             return error.InvalidShape;
         }
+        const need_in = Model.layerNeedsSharedIn(layer.cfg);
+        const produce_out = Model.layerProducesSharedOut(layer.cfg);
+        if ((need_in or produce_out) and shared_stores == null) return error.MissingSharedAttnCache;
+        const ratio: usize = if (layer.cfg.compress_ratio > 0) @intCast(layer.cfg.compress_ratio) else 1;
+        const groups: usize = if (layer.cfg.compress_ratio > 0) seq_len / ratio else 0;
+        if (produce_out) {
+            try shared_stores.?.prepareWrite(layer.cfg, groups, stage_writes);
+        }
+        var ckv_buf: []f32 = &.{};
+        var ik_buf: []f32 = &.{};
+        var topk_buf: []i32 = &.{};
+        if (need_in) {
+            const ss = shared_stores.?;
+            if (!layer.cfg.is_kv_source and groups > 0) {
+                ckv_buf = try allocator.alloc(f32, groups * ss.qk_dim);
+                if (layer.cfg.indexer_topk > 0 and layer.cfg.is_index_source) {
+                    ik_buf = try allocator.alloc(f32, groups * ss.index_head_dim);
+                }
+            }
+            if (layer.cfg.indexer_topk > 0 and !layer.cfg.is_index_source) {
+                topk_buf = try allocator.alloc(i32, seq_len * ss.topk);
+            }
+        }
+        defer {
+            if (ckv_buf.len > 0) allocator.free(ckv_buf);
+            if (ik_buf.len > 0) allocator.free(ik_buf);
+            if (topk_buf.len > 0) allocator.free(topk_buf);
+        }
+
         var prefix_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer prefix_arena_state.deinit();
         const res_win = try allocator.alloc(f32, seq_len * hc_hidden);
@@ -5824,7 +6867,12 @@ pub const ModelShell = struct {
             _ = prefix_arena_state.reset(.retain_capacity);
             try res_store.readSeqInto(wi, res_win);
             try pp_store.readSeqInto(wi, pp_win);
-            try self.applyLayerToWindow(
+            const sin: ?ds_layer.SharedAttnWindowIn = if (need_in)
+                try shared_stores.?.readWindowIn(wi, layer.cfg, ckv_buf, ik_buf, topk_buf)
+            else
+                null;
+            var sout = ds_layer.SharedAttnWindowOut{ .allocator = prefix_arena_state.allocator() };
+            try self.applyLayerToWindowShared(
                 layer,
                 mhc,
                 prefix_arena_state.allocator(),
@@ -5832,7 +6880,12 @@ pub const ModelShell = struct {
                 pp_win,
                 seq_len,
                 use_prev_pre,
+                sin,
+                if (produce_out) &sout else null,
             );
+            if (produce_out) {
+                try shared_stores.?.writeWindowOut(wi, &sout, layer.cfg, stage_writes);
+            }
             try res_store.writeSeq(wi, res_win);
             try pp_store.writeSeq(wi, pp_win);
         }
@@ -5893,6 +6946,30 @@ pub const ModelShell = struct {
             allocator.free(params);
         }
 
+        var shared_ckv_buf: []f32 = &.{};
+        var shared_ik_buf: []f32 = &.{};
+        var shared_topk_buf: []i32 = &.{};
+        errdefer {
+            if (shared_ckv_buf.len > 0) allocator.free(shared_ckv_buf);
+            if (shared_ik_buf.len > 0) allocator.free(shared_ik_buf);
+            if (shared_topk_buf.len > 0) allocator.free(shared_topk_buf);
+        }
+        if (Model.layerNeedsSharedIn(loader.layer.cfg)) {
+            const ss = options.shared_stores orelse return error.MissingSharedAttnCache;
+            const lc = loader.layer.cfg;
+            const ratio: usize = if (lc.compress_ratio > 0) @intCast(lc.compress_ratio) else 1;
+            const groups = tokens_per_sequence / ratio;
+            if (!lc.is_kv_source and groups > 0) {
+                shared_ckv_buf = try allocator.alloc(f32, groups * ss.qk_dim);
+                if (lc.indexer_topk > 0 and lc.is_index_source) {
+                    shared_ik_buf = try allocator.alloc(f32, groups * ss.index_head_dim);
+                }
+            }
+            if (lc.indexer_topk > 0 and !lc.is_index_source) {
+                shared_topk_buf = try allocator.alloc(i32, tokens_per_sequence * ss.topk);
+            }
+        }
+
         var lw_cfg = options.layerwise;
         lw_cfg.layer_index = loader.layer_index;
         return QadLayer{
@@ -5909,6 +6986,10 @@ pub const ModelShell = struct {
             .num_sequences = store.num_sequences,
             .store = store,
             .target_store = options.target_store,
+            .shared_stores = options.shared_stores,
+            .shared_ckv_buf = shared_ckv_buf,
+            .shared_ik_buf = shared_ik_buf,
+            .shared_topk_buf = shared_topk_buf,
             .teacher = teacher_opt,
             .x_buf = x_buf,
             .tgt_buf = tgt_buf,
@@ -6075,12 +7156,25 @@ fn teacherHasIndexerSlot(sl: *const TeacherLayerSlots) bool {
         sl.indexer_weights_proj != null or sl.indexer_k_norm != null;
 }
 
+fn teacherHasIdxQuerySlot(sl: *const TeacherLayerSlots) bool {
+    return sl.indexer_wq_b != null or sl.indexer_weights_proj != null;
+}
+
+fn teacherHasIdxKeySlot(sl: *const TeacherLayerSlots) bool {
+    return sl.indexer_wk != null or sl.indexer_k_norm != null;
+}
+
 const ResolvedTeacherSparse = struct {
     slots: TeacherLayerSlots,
     has_sparse: bool,
+    is_kv_source: bool,
+    is_index_source: bool,
     has_compressor: bool,
     has_indexer: bool,
     has_local_compressor: bool,
+    has_local_indexer: bool,
+    kv_source_layer: ?usize,
+    index_source_layer: ?usize,
 };
 
 fn resolveTeacherSparseSlots(
@@ -6090,56 +7184,109 @@ fn resolveTeacherSparseSlots(
     compress_ratio: u32,
 ) ResolvedTeacherSparse {
     const sl = &all_slots[layer_index];
-    var out = sl.*;
     const has_local_compressor = teacherHasCompressorSlot(sl);
-    const has_local_indexer = teacherHasIndexerSlot(sl);
-    var compressor_source: ?usize = if (has_local_compressor) layer_index else null;
-    var indexer_source: ?usize = if (has_local_indexer) layer_index else null;
+    const has_local_idx_query = teacherHasIdxQuerySlot(sl);
+    const has_local_idx_key = teacherHasIdxKeySlot(sl);
+    const has_local_indexer = has_local_idx_query or has_local_idx_key;
+
+    var kv_source_layer: ?usize = null;
+    var index_source_layer: ?usize = null;
+    var is_kv_source = false;
+    var is_index_source = false;
 
     if (compress_ratio > 0) {
-        if (compressor_source == null) {
-            var s = layer_index;
+        if (cfg.hasKvSourceList()) {
+            kv_source_layer = cfg.kvSourceForLayer(layer_index);
+            is_kv_source = cfg.isKvSourceLayer(layer_index);
+        } else {
+            is_kv_source = has_local_compressor;
+            var s = layer_index + 1;
             while (s > 0) {
                 s -= 1;
                 if (teacherHasCompressorSlot(&all_slots[s])) {
-                    compressor_source = s;
+                    kv_source_layer = s;
                     break;
                 }
             }
         }
-        if (indexer_source == null and cfg.index_topk > 0) {
-            var s = layer_index;
-            while (s > 0) {
-                s -= 1;
-                if (teacherHasIndexerSlot(&all_slots[s])) {
-                    indexer_source = s;
-                    break;
+        if (cfg.index_topk > 0) {
+            if (cfg.hasIndexSourceList()) {
+                index_source_layer = cfg.indexSourceForLayer(layer_index);
+                is_index_source = cfg.isIndexSourceLayer(layer_index);
+            } else {
+                is_index_source = has_local_idx_query;
+                var s = layer_index + 1;
+                while (s > 0) {
+                    s -= 1;
+                    if (teacherHasIdxQuerySlot(&all_slots[s])) {
+                        index_source_layer = s;
+                        break;
+                    }
                 }
             }
         }
     }
-    if (compressor_source) |src_idx| {
-        const src_sl = &all_slots[src_idx];
-        out.compressor_wkv = src_sl.compressor_wkv;
-        out.compressor_wgate = src_sl.compressor_wgate;
-        out.compressor_norm = src_sl.compressor_norm;
-    }
-    if (indexer_source) |src_idx| {
-        const src_sl = &all_slots[src_idx];
-        out.indexer_wq_b = src_sl.indexer_wq_b;
-        out.indexer_wk = src_sl.indexer_wk;
-        out.indexer_weights_proj = src_sl.indexer_weights_proj;
-        out.indexer_k_norm = src_sl.indexer_k_norm;
-    }
-    const has_compressor = teacherHasCompressorSlot(&out);
-    const has_indexer = teacherHasIndexerSlot(&out);
+
+    const has_compressor = kv_source_layer != null;
+    const has_indexer = index_source_layer != null;
     return .{
-        .slots = out,
-        .has_sparse = has_compressor or has_indexer or out.attn_sink != null,
+        .slots = sl.*,
+        .has_sparse = sl.attn_sink != null or has_local_compressor or has_local_indexer or
+            (compress_ratio > 0 and (has_compressor or has_indexer)),
+        .is_kv_source = is_kv_source,
+        .is_index_source = is_index_source,
         .has_compressor = has_compressor,
         .has_indexer = has_indexer,
         .has_local_compressor = has_local_compressor,
+        .has_local_indexer = has_local_indexer,
+        .kv_source_layer = kv_source_layer,
+        .index_source_layer = index_source_layer,
     };
+}
+
+fn validateTeacherSparseLayerSlots(
+    all_slots: []const TeacherLayerSlots,
+    li: usize,
+    cfg: *const ds_cfg.Config,
+    compress_ratio: u32,
+) !ResolvedTeacherSparse {
+    const sl = &all_slots[li];
+    const resolved = resolveTeacherSparseSlots(all_slots, li, cfg, compress_ratio);
+    const is_teacher_sparse = sl.attn_sink != null or sl.kv_b == null or
+        resolved.has_local_compressor or resolved.has_local_indexer or
+        cfg.hasKvSourceList() or cfg.hasIndexSourceList();
+    if (!is_teacher_sparse) return resolved;
+
+    if (resolved.has_local_indexer and cfg.index_topk == 0) return error.MissingIndexerTopkConfig;
+    if (resolved.has_local_compressor and compress_ratio == 0) return error.UnexpectedCompressorWithoutCompressRatio;
+    if (sl.attn_sink == null) return error.MissingSparseProductionTensor;
+    if (compress_ratio > 0) {
+        const kv_src = resolved.kv_source_layer orelse return error.MissingSparseProductionTensor;
+        const kv_sl = &all_slots[kv_src];
+        if (kv_sl.compressor_wkv == null or kv_sl.compressor_norm == null) return error.MissingSparseProductionTensor;
+        if (compress_ratio > 1 and kv_sl.compressor_wgate == null) return error.MissingSparseProductionTensor;
+        if (resolved.is_kv_source) {
+            if (sl.compressor_wkv == null or sl.compressor_norm == null) return error.MissingSparseProductionTensor;
+            if (compress_ratio > 1 and sl.compressor_wgate == null) return error.MissingSparseProductionTensor;
+            if (cfg.index_topk > 0 and (sl.indexer_wk == null or sl.indexer_k_norm == null)) {
+                return error.MissingSparseProductionTensor;
+            }
+        } else if (resolved.has_local_compressor or teacherHasIdxKeySlot(sl)) {
+            return error.MissingSparseProductionTensor;
+        }
+        if (cfg.index_topk > 0) {
+            const idx_src = resolved.index_source_layer orelse return error.MissingSparseProductionTensor;
+            const idx_sl = &all_slots[idx_src];
+            if (kv_sl.indexer_wk == null or kv_sl.indexer_k_norm == null) return error.MissingSparseProductionTensor;
+            if (idx_sl.indexer_wq_b == null or idx_sl.indexer_weights_proj == null) return error.MissingSparseProductionTensor;
+            if (resolved.is_index_source) {
+                if (sl.indexer_wq_b == null or sl.indexer_weights_proj == null) return error.MissingSparseProductionTensor;
+            } else if (teacherHasIdxQuerySlot(sl)) {
+                return error.MissingSparseProductionTensor;
+            }
+        }
+    }
+    return resolved;
 }
 
 /// Unquantized raw source checkpoint (`--teacher`) used to compute clean FP32
@@ -6294,6 +7441,8 @@ pub const TeacherSource = struct {
             } else {
                 if (sl.experts.len == 0 or sl.experts[0].down == null) return error.MissingTensor;
             }
+            const layer_info = active_cfg.layer(li);
+            _ = try validateTeacherSparseLayerSlots(slots, li, active_cfg, layer_info.compress_ratio);
         }
 
         return .{
@@ -6313,6 +7462,58 @@ pub const TeacherSource = struct {
         self.* = undefined;
     }
 
+    pub fn contentFingerprint(self: *const TeacherSource) !u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const mixU64 = struct {
+            fn f(h: *std.hash.Wyhash, v: u64) void {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, v, .little);
+                h.update(&buf);
+            }
+        }.f;
+        const cfg_path = try std.fs.path.join(self.allocator, &.{ self.src.dir_path, "config.json" });
+        defer self.allocator.free(cfg_path);
+        const cfg_f_opt: ?std.Io.File = if (std.fs.path.isAbsolute(cfg_path))
+            std.Io.Dir.openFileAbsolute(self.src.io, cfg_path, .{}) catch null
+        else
+            std.Io.Dir.cwd().openFile(self.src.io, cfg_path, .{}) catch null;
+        if (cfg_f_opt) |cf| {
+            defer cf.close(self.src.io);
+            const clen = try cf.length(self.src.io);
+            if (clen > 0 and clen <= 16 * 1024 * 1024) {
+                const cbuf = try self.allocator.alloc(u8, @intCast(clen));
+                defer self.allocator.free(cbuf);
+                const got = try cf.readPositionalAll(self.src.io, cbuf, 0);
+                mixU64(&hasher, got);
+                hasher.update(cbuf[0..got]);
+            }
+        }
+        mixU64(&hasher, self.src.shards.len);
+        mixU64(&hasher, self.src.entries.len);
+        const chunk_buf = try self.allocator.alloc(u8, 4 * 1024 * 1024);
+        defer self.allocator.free(chunk_buf);
+        for (self.src.shards) |shard| {
+            mixU64(&hasher, shard.name.len);
+            hasher.update(shard.name);
+            mixU64(&hasher, shard.size);
+            mixU64(&hasher, shard.payload_start);
+            const sf = if (std.fs.path.isAbsolute(shard.path))
+                try std.Io.Dir.openFileAbsolute(self.src.io, shard.path, .{})
+            else
+                try std.Io.Dir.cwd().openFile(self.src.io, shard.path, .{});
+            defer sf.close(self.src.io);
+            var pos: usize = 0;
+            while (pos < shard.size) {
+                const n = @min(chunk_buf.len, shard.size - pos);
+                const got = try sf.readPositionalAll(self.src.io, chunk_buf[0..n], pos);
+                if (got != n) return error.UnexpectedEndOfFile;
+                hasher.update(chunk_buf[0..n]);
+                pos += n;
+            }
+        }
+        return hasher.final();
+    }
+
     pub fn loadLayer(
         self: *const TeacherSource,
         layer_alloc: Allocator,
@@ -6323,10 +7524,12 @@ pub const TeacherSource = struct {
         const sl = &self.slots[layer_index];
 
         var layer_cfg = try buildLayerConfigAt(&self.cfg, quant_meta, layer_index);
-        const resolved_sparse = resolveTeacherSparseSlots(self.slots, layer_index, &self.cfg, layer_cfg.compress_ratio);
+        const resolved_sparse = try validateTeacherSparseLayerSlots(self.slots, layer_index, &self.cfg, layer_cfg.compress_ratio);
         const rslots = resolved_sparse.slots;
         if (resolved_sparse.has_sparse) {
             layer_cfg.sparse_mla = true;
+            layer_cfg.is_kv_source = resolved_sparse.is_kv_source;
+            layer_cfg.is_index_source = resolved_sparse.is_index_source;
             layer_cfg.indexer_topk = if (resolved_sparse.has_indexer) self.cfg.index_topk else 0;
             try layer_cfg.validate();
         } else if (sl.kv_b == null) {
@@ -6485,7 +7688,7 @@ pub const TeacherSource = struct {
             errdefer sp.deinit(layer_alloc);
             const sink_name = rslots.attn_sink orelse return error.MissingSparseProductionTensor;
             sp.sink = try readTeacherDenseF32Exact(layer_alloc, &self.src, sink_name, &.{layer_cfg.num_heads});
-            if (layer_cfg.compress_ratio > 0) {
+            if (layer_cfg.compress_ratio > 0 and layer_cfg.is_kv_source) {
                 var cp = ds_layer.CompressorParams{};
                 errdefer cp.deinit(layer_alloc);
                 cp.wkv = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.compressor_wkv orelse return error.MissingSparseProductionTensor, D, shape.hidden, shape.hidden);
@@ -6495,15 +7698,21 @@ pub const TeacherSource = struct {
                 cp.norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, rslots.compressor_norm orelse return error.MissingSparseProductionTensor, &.{D});
                 sp.compressor = cp;
             }
-            if (layer_cfg.indexer_topk > 0) {
+            if (layer_cfg.compress_ratio > 0 and layer_cfg.indexer_topk > 0 and
+                (layer_cfg.is_kv_source or layer_cfg.is_index_source))
+            {
                 const ih = layer_cfg.indexer_num_heads;
                 const id = layer_cfg.indexer_head_dim;
                 var ix = ds_layer.IndexerParams{};
                 errdefer ix.deinit(layer_alloc);
-                ix.wq = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wq_b orelse return error.MissingSparseProductionTensor, ih * id, layer_cfg.q_lora_rank, layer_cfg.q_lora_rank);
-                ix.wk = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wk orelse return error.MissingSparseProductionTensor, id, D, D);
-                ix.weights_proj = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_weights_proj orelse return error.MissingSparseProductionTensor, ih, shape.hidden, shape.hidden);
-                ix.k_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, rslots.indexer_k_norm orelse return error.MissingSparseProductionTensor, &.{id});
+                if (layer_cfg.is_index_source) {
+                    ix.wq = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wq_b orelse return error.MissingSparseProductionTensor, ih * id, layer_cfg.q_lora_rank, layer_cfg.q_lora_rank);
+                    ix.weights_proj = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_weights_proj orelse return error.MissingSparseProductionTensor, ih, shape.hidden, shape.hidden);
+                }
+                if (layer_cfg.is_kv_source) {
+                    ix.wk = try decodeTeacherMatrixOwned(layer_alloc, &self.src, rslots.indexer_wk orelse return error.MissingSparseProductionTensor, id, D, D);
+                    ix.k_norm = try readTeacherDenseF32Exact(layer_alloc, &self.src, rslots.indexer_k_norm orelse return error.MissingSparseProductionTensor, &.{id});
+                }
                 sp.indexer = ix;
             }
             production = .{ .sparse = sp };
@@ -6571,6 +7780,19 @@ pub const TeacherSource = struct {
         target_store: *CalibStore,
         seq_len: usize,
     ) !void {
+        return self.computeLayerTargetsShared(allocator, student_shell, layer_index, in_store, target_store, seq_len, null);
+    }
+
+    pub fn computeLayerTargetsShared(
+        self: *const TeacherSource,
+        allocator: Allocator,
+        student_shell: *const ModelShell,
+        layer_index: usize,
+        in_store: *CalibStore,
+        target_store: *CalibStore,
+        seq_len: usize,
+        shared_stores: ?*SharedAttnStores,
+    ) !void {
         const H = self.cfg.hidden_size;
         if (in_store.seq_len != seq_len or target_store.seq_len != seq_len or
             in_store.hidden != H or target_store.hidden != H or
@@ -6581,12 +7803,43 @@ pub const TeacherSource = struct {
         var teacher = try self.loadLayer(std.heap.page_allocator, student_shell.quant, layer_index);
         defer teacher.deinit();
 
+        const need_in = Model.layerNeedsSharedIn(teacher.cfg);
+        const produce_out = Model.layerProducesSharedOut(teacher.cfg);
+        if ((need_in or produce_out) and shared_stores == null) return error.MissingSharedAttnCache;
+        const ratio: usize = if (teacher.cfg.compress_ratio > 0) @intCast(teacher.cfg.compress_ratio) else 1;
+        const groups: usize = if (teacher.cfg.compress_ratio > 0) seq_len / ratio else 0;
+        if (produce_out) {
+            try shared_stores.?.prepareWrite(teacher.cfg, groups, false);
+        }
+
         const batch_cap: usize = 4;
+        const max_b = @min(batch_cap, in_store.num_sequences);
         const win_elems = std.math.mul(usize, seq_len, H) catch return error.InvalidShape;
-        const xs = try allocator.alloc(f32, @min(batch_cap, in_store.num_sequences) * win_elems);
+        const xs = try allocator.alloc(f32, max_b * win_elems);
         defer allocator.free(xs);
-        const outs = try allocator.alloc(f32, @min(batch_cap, in_store.num_sequences) * win_elems);
+        const outs = try allocator.alloc(f32, max_b * win_elems);
         defer allocator.free(outs);
+
+        const ckv_pool: []f32 = if (need_in and !teacher.cfg.is_kv_source and groups > 0)
+            try allocator.alloc(f32, max_b * groups * shared_stores.?.qk_dim)
+        else
+            &.{};
+        defer if (ckv_pool.len > 0) allocator.free(ckv_pool);
+        const ik_pool: []f32 = if (need_in and !teacher.cfg.is_kv_source and groups > 0 and teacher.cfg.indexer_topk > 0 and teacher.cfg.is_index_source)
+            try allocator.alloc(f32, max_b * groups * shared_stores.?.index_head_dim)
+        else
+            &.{};
+        defer if (ik_pool.len > 0) allocator.free(ik_pool);
+        const topk_pool: []i32 = if (need_in and teacher.cfg.indexer_topk > 0 and !teacher.cfg.is_index_source)
+            try allocator.alloc(i32, max_b * seq_len * shared_stores.?.topk)
+        else
+            &.{};
+        defer if (topk_pool.len > 0) allocator.free(topk_pool);
+
+        var batch_ins = try allocator.alloc(ds_layer.SharedAttnWindowIn, max_b);
+        defer allocator.free(batch_ins);
+        var batch_outs = try allocator.alloc(ds_layer.SharedAttnWindowOut, max_b);
+        defer allocator.free(batch_outs);
 
         var tgt_arena = std.heap.ArenaAllocator.init(allocator);
         defer tgt_arena.deinit();
@@ -6596,13 +7849,37 @@ pub const TeacherSource = struct {
             const b = @min(batch_cap, in_store.num_sequences - wi);
             for (0..b) |j| {
                 try in_store.readSeqInto(wi + j, xs[j * win_elems ..][0..win_elems]);
+                if (need_in) {
+                    const ss = shared_stores.?;
+                    const ckv_slice = if (ckv_pool.len > 0) ckv_pool[j * groups * ss.qk_dim ..][0 .. groups * ss.qk_dim] else ckv_pool;
+                    const ik_slice = if (ik_pool.len > 0) ik_pool[j * groups * ss.index_head_dim ..][0 .. groups * ss.index_head_dim] else ik_pool;
+                    const tk_slice = if (topk_pool.len > 0) topk_pool[j * seq_len * ss.topk ..][0 .. seq_len * ss.topk] else topk_pool;
+                    batch_ins[j] = try ss.readWindowIn(wi + j, teacher.cfg, ckv_slice, ik_slice, tk_slice);
+                }
+                if (produce_out) {
+                    batch_outs[j] = .{ .allocator = tgt_arena.allocator() };
+                }
             }
-            try teacher.forwardWindowBatch(tgt_arena.allocator(), xs[0 .. b * win_elems], b, seq_len, outs[0 .. b * win_elems]);
-            _ = tgt_arena.reset(.retain_capacity);
+            try teacher.forwardWindowBatchShared(
+                tgt_arena.allocator(),
+                xs[0 .. b * win_elems],
+                b,
+                seq_len,
+                outs[0 .. b * win_elems],
+                if (need_in) batch_ins[0..b] else null,
+                if (produce_out) batch_outs[0..b] else null,
+            );
             for (0..b) |j| {
+                if (produce_out) {
+                    try shared_stores.?.writeWindowOut(wi + j, &batch_outs[j], teacher.cfg, false);
+                }
                 try target_store.writeSeq(wi + j, outs[j * win_elems ..][0..win_elems]);
             }
+            _ = tgt_arena.reset(.retain_capacity);
             wi += b;
+        }
+        if (produce_out) {
+            try shared_stores.?.syncActive();
         }
     }
 };
@@ -8095,4 +9372,464 @@ test "dsv41 parallel SIMD seam gates, collapseStreams, and postStreamsInPlace ma
     for (residual, res_ref) |got, want| {
         try testing.expect(@abs(got - want) < 1e-6);
     }
+}
+
+pub fn buildPartialSparseV41FixtureForTest(
+    allocator: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    quantized: bool,
+    amp: f32,
+    omit_tensor: ?[]const u8,
+    candidate_limit: ?usize,
+) !void {
+    if (!@import("builtin").is_test) @compileError("test-only helper");
+    const dims = TestFixtureDims{
+        .hidden = 128,
+        .num_heads = 4,
+        .q_lora = 128,
+        .kv_lora = 64,
+        .o_lora = 128,
+        .o_groups = 2,
+        .moe_inter = 128,
+        .shared_inter = 128,
+        .num_experts = 2,
+        .top_k = 1,
+        .qk_nope = 48,
+        .qk_rope = 16,
+        .v_dim = 64,
+        .index_n_heads = 2,
+        .index_head_dim = 32,
+        .index_topk = 2,
+    };
+    const num_layers: usize = 5;
+    const hc_mult: usize = 4;
+    const mix_hc = (2 + hc_mult) * hc_mult;
+    const hc_dim = hc_mult * dims.hidden;
+    const group_heads = dims.num_heads / dims.o_groups;
+    const group_in = group_heads * dims.v_dim;
+    const o_lora_per_group = dims.o_lora / dims.o_groups;
+    const qk_dim = dims.qk_nope + dims.qk_rope;
+    const ih = dims.index_n_heads;
+    const id = dims.index_head_dim;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const cand_str = if (candidate_limit) |lim|
+        try std.fmt.allocPrint(a,
+            \\    "candidate_source_layer_id": 2,
+            \\    "candidate_topk_blocks": 1,
+            \\    "candidate_block_size": {d},
+        , .{lim})
+    else
+        "";
+    const quant_str = if (quantized)
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "6.2",
+        \\    "outer_svh": true,
+        \\    "rot_in": 128,
+        \\    "rot_out": 1,
+        \\    "col_seed": 305419896,
+        \\    "row_seed": 2654435769,
+        \\    "activation_quant": "pertok_sym_int8",
+        \\    "tile": [16, 16],
+        \\    "qad": false
+        \\  }
+    else
+        \\  "source": "teacher_partial_sparse_test"
+    ;
+    const cfg_json = try std.fmt.allocPrint(a,
+        \\{{
+        \\  "architectures": ["DeepseekV41ForCausalLM"],
+        \\  "model_type": "deepseek_v41",
+        \\  "text_config": {{
+        \\    "model_type": "deepseek_v41_text",
+        \\    "vocab_size": 256,
+        \\    "hidden_size": {d},
+        \\    "moe_intermediate_size": {d},
+        \\    "num_hidden_layers": {d},
+        \\    "num_attention_heads": {d},
+        \\    "num_key_value_heads": 1,
+        \\    "q_lora_rank": {d},
+        \\    "kv_lora_rank": {d},
+        \\    "o_lora_rank": {d},
+        \\    "o_groups": {d},
+        \\    "n_routed_experts": {d},
+        \\    "n_shared_experts": 1,
+        \\    "num_experts_per_tok": {d},
+        \\    "first_k_dense_replace": 0,
+        \\    "qk_nope_head_dim": {d},
+        \\    "qk_rope_head_dim": {d},
+        \\    "v_head_dim": {d},
+        \\    "sliding_window": 128,
+        \\    "rope_theta": 10000.0,
+        \\    "compress_rope_theta": 160000.0,
+        \\    "hc_mult": 4,
+        \\    "hc_sinkhorn_iters": 20,
+        \\    "hc_eps": 0.000001,
+        \\    "rope_scaling": {{
+        \\      "main": {{"factor": 1.0, "beta_fast": 32.0, "beta_slow": 1.0, "original_max_position_embeddings": 1048576}},
+        \\      "compress": {{"factor": 16.0, "beta_fast": 32.0, "beta_slow": 1.0, "original_max_position_embeddings": 65536}}
+        \\    }},
+        \\    "rms_norm_eps": 0.00001,
+        \\    "swiglu_limit": 10.0,
+        \\    "routed_scaling_factor": 1.5,
+        \\    "scoring_func": "sqrtsoftplus",
+        \\    "norm_topk_prob": true,
+        \\    "index_topk": {d},
+        \\    "index_n_heads": {d},
+        \\    "index_head_dim": {d},
+        \\    {s}
+        \\    "kv_source_layer_ids": [1, 2],
+        \\    "index_source_layer_ids": [1, 2, 3],
+        \\    "compress_ratios": [0, 2, 1, 1, 1]
+        \\  }},
+        \\{s}
+        \\}}
+    , .{
+        dims.hidden,
+        dims.moe_inter,
+        num_layers,
+        dims.num_heads,
+        dims.q_lora,
+        dims.kv_lora,
+        o_lora_per_group,
+        dims.o_groups,
+        dims.num_experts,
+        dims.top_k,
+        dims.qk_nope,
+        dims.qk_rope,
+        dims.v_dim,
+        dims.index_topk,
+        dims.index_n_heads,
+        dims.index_head_dim,
+        cand_str,
+        quant_str,
+    });
+    const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    try writeBytes(io, cfg_path, cfg_json);
+
+    var list = std.ArrayList(TestTensor).empty;
+    const embed_shape = [_]usize{ 256, dims.hidden };
+    const embed_bytes = try a.alloc(u8, embed_shape[0] * embed_shape[1] * 2);
+    for (0..embed_shape[0] * embed_shape[1]) |i| {
+        const v = (@as(f32, @floatFromInt(testMix32(@intCast(i + 3)) % 2000)) / 1000.0 - 1.0) * 0.05;
+        const bits: u32 = @bitCast(v);
+        const bf: u16 = @intCast(bits >> 16);
+        std.mem.writeInt(u16, embed_bytes[i * 2 ..][0..2], bf, .little);
+    }
+    try list.append(a, .{
+        .name = "embed.weight",
+        .dtype = "BF16",
+        .shape = try a.dupe(usize, &embed_shape),
+        .data = embed_bytes,
+    });
+    try testAddF32Tensor(a, &list, "norm.weight", &.{dims.hidden}, 1.0);
+    try testAddF32Tensor(a, &list, "head.weight", &.{ 256, dims.hidden }, if (quantized) amp * 0.2 else amp);
+
+    const maybeOmit = struct {
+        fn skip(omit: ?[]const u8, name: []const u8) bool {
+            const o = omit orelse return false;
+            return std.mem.eql(u8, o, name);
+        }
+    }.skip;
+
+    for (0..num_layers) |li| {
+        const prefix = try std.fmt.allocPrint(a, "layers.{d}", .{li});
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_fn", .{prefix}), &.{ mix_hc, hc_dim }, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_scale", .{prefix}), &.{3}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_attn_base", .{prefix}), &.{mix_hc}, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_fn", .{prefix}), &.{ mix_hc, hc_dim }, 0.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_scale", .{prefix}), &.{3}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.hc_ffn_base", .{prefix}), &.{mix_hc}, 0.0);
+
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn_norm.weight", .{prefix}), &.{dims.hidden}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.q_norm.weight", .{prefix}), &.{dims.q_lora}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.attn.kv_norm.weight", .{prefix}), &.{dims.kv_lora}, 1.0);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.gate.weight", .{prefix}), &.{ dims.num_experts, dims.hidden }, 0.01);
+        try testAddF32Tensor(a, &list, try std.fmt.allocPrint(a, "{s}.ffn.gate.bias", .{prefix}), &.{dims.num_experts}, 0.0);
+
+        const projs = [_]struct { suf: []const u8, rows: usize, cols: usize, p3: bool, cb3: bool }{
+            .{ .suf = "attn.wq_a", .rows = dims.q_lora, .cols = dims.hidden, .p3 = false, .cb3 = false },
+            .{ .suf = "attn.wq_b", .rows = dims.num_heads * qk_dim, .cols = dims.q_lora, .p3 = true, .cb3 = true },
+            .{ .suf = "attn.wkv", .rows = qk_dim, .cols = dims.hidden, .p3 = false, .cb3 = false },
+            .{ .suf = "attn.wo_a", .rows = dims.o_lora, .cols = group_in, .p3 = false, .cb3 = false },
+            .{ .suf = "attn.wo_b", .rows = dims.hidden, .cols = dims.o_lora, .p3 = true, .cb3 = true },
+            .{ .suf = "ffn.shared_experts.w1", .rows = dims.shared_inter, .cols = dims.hidden, .p3 = false, .cb3 = false },
+            .{ .suf = "ffn.shared_experts.w3", .rows = dims.shared_inter, .cols = dims.hidden, .p3 = false, .cb3 = false },
+            .{ .suf = "ffn.shared_experts.w2", .rows = dims.hidden, .cols = dims.shared_inter, .p3 = true, .cb3 = false },
+        };
+        inline for (projs, 0..) |pj, pi| {
+            const base = try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, pj.suf });
+            if (quantized) {
+                try testAddQadTensor(a, &list, base, pj.rows, pj.cols, pj.p3, pj.cb3, @intCast(li * 1000 + pi * 37 + 11), true, false);
+            } else {
+                const wname = try std.fmt.allocPrint(a, "{s}.weight", .{base});
+                try testAddF32Tensor(a, &list, wname, try a.dupe(usize, &.{ pj.rows, pj.cols }), amp);
+            }
+        }
+        for (0..dims.num_experts) |e| {
+            const e_projs = [_]struct { suf: []const u8, rows: usize, cols: usize, s: u32 }{
+                .{ .suf = "w1", .rows = dims.moe_inter, .cols = dims.hidden, .s = 101 },
+                .{ .suf = "w3", .rows = dims.moe_inter, .cols = dims.hidden, .s = 103 },
+                .{ .suf = "w2", .rows = dims.hidden, .cols = dims.moe_inter, .s = 107 },
+            };
+            inline for (e_projs) |ep| {
+                const base = try std.fmt.allocPrint(a, "{s}.ffn.experts.{d}.{s}", .{ prefix, e, ep.suf });
+                if (quantized) {
+                    try testAddQadTensor(a, &list, base, ep.rows, ep.cols, false, false, @intCast(li * 1000 + e * 17 + ep.s), true, false);
+                } else {
+                    const wname = try std.fmt.allocPrint(a, "{s}.weight", .{base});
+                    try testAddF32Tensor(a, &list, wname, try a.dupe(usize, &.{ ep.rows, ep.cols }), amp);
+                }
+            }
+        }
+
+        // Sparse MLA weights: L0=SWA(sink only), L1=kv+idx(ratio2+wgate),
+        // L2=kv+idx(ratio1, no wgate), L3=index_source only(wq_b+weights_proj),
+        // L4=consumer(sink only).
+        const sink_name = try std.fmt.allocPrint(a, "{s}.attn.attn_sink", .{prefix});
+        if (!maybeOmit(omit_tensor, sink_name)) {
+            try testAddF32Tensor(a, &list, sink_name, &.{dims.num_heads}, 0.25);
+        }
+        if (li == 1 or li == 2) {
+            const comp_wkv = try std.fmt.allocPrint(a, "{s}.attn.compressor.wkv.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, comp_wkv)) try testAddF32Tensor(a, &list, comp_wkv, &.{ qk_dim, dims.hidden }, 0.02);
+            if (li == 1) {
+                const comp_wgate = try std.fmt.allocPrint(a, "{s}.attn.compressor.wgate.weight", .{prefix});
+                if (!maybeOmit(omit_tensor, comp_wgate)) try testAddF32Tensor(a, &list, comp_wgate, &.{ qk_dim, dims.hidden }, 0.02);
+            }
+            const comp_norm = try std.fmt.allocPrint(a, "{s}.attn.compressor.norm.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, comp_norm)) try testAddF32Tensor(a, &list, comp_norm, &.{qk_dim}, 1.0);
+
+            const wk = try std.fmt.allocPrint(a, "{s}.attn.indexer.wk.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, wk)) try testAddF32Tensor(a, &list, wk, &.{ id, qk_dim }, 0.02);
+            const kn = try std.fmt.allocPrint(a, "{s}.attn.indexer.k_norm.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, kn)) try testAddF32Tensor(a, &list, kn, &.{id}, 1.0);
+        }
+        if (li == 1 or li == 2 or li == 3) {
+            const wqb = try std.fmt.allocPrint(a, "{s}.attn.indexer.wq_b.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, wqb)) try testAddF32Tensor(a, &list, wqb, &.{ ih * id, dims.q_lora }, 0.02);
+            const wp = try std.fmt.allocPrint(a, "{s}.attn.indexer.weights_proj.weight", .{prefix});
+            if (!maybeOmit(omit_tensor, wp)) try testAddF32Tensor(a, &list, wp, &.{ ih, dims.hidden }, 0.02);
+        }
+    }
+
+    const out_fields = try a.alloc(safetensors_write.Field, list.items.len);
+    for (list.items, 0..) |t, i| {
+        out_fields[i] = .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .data = t.data };
+    }
+    const st_path = try std.fs.path.join(a, &.{ dir, "model.safetensors" });
+    try safetensors_write.writeWithMetadata(allocator, io, st_path, out_fields, &.{});
+}
+
+test "dsv41 startup validation enforces partial kv_source/index_source ownership across all layers" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    // Valid 5-layer V4.1 partial-indexer checkpoint succeeds for both ModelShell and TeacherSource.
+    const ptq_ok = try std.fs.path.join(allocator, &.{ root, "ptq_ok" });
+    defer allocator.free(ptq_ok);
+    const tch_ok = try std.fs.path.join(allocator, &.{ root, "tch_ok" });
+    defer allocator.free(tch_ok);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_ok, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_ok, false, 0.05, null, null);
+
+    var shell = try ModelShell.init(allocator, io, ptq_ok, .{});
+    defer shell.deinit();
+    var tsrc = try TeacherSource.init(allocator, io, tch_ok, &shell.cfg);
+    defer tsrc.deinit();
+
+    // Missing wk on kv_source layer 2 (shared by layer 3) fails at startup in BOTH ModelShell & TeacherSource.
+    const ptq_no_wk = try std.fs.path.join(allocator, &.{ root, "ptq_no_wk" });
+    defer allocator.free(ptq_no_wk);
+    const tch_no_wk = try std.fs.path.join(allocator, &.{ root, "tch_no_wk" });
+    defer allocator.free(tch_no_wk);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_no_wk, true, 0.05, "layers.2.attn.indexer.wk.weight", null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_no_wk, false, 0.05, "layers.2.attn.indexer.wk.weight", null);
+    try testing.expectError(error.MissingSparseProductionTensor, ModelShell.init(allocator, io, ptq_no_wk, .{}));
+    try testing.expectError(error.MissingSparseProductionTensor, TeacherSource.init(allocator, io, tch_no_wk, &shell.cfg));
+
+    // Missing wq_b on index_source-only layer 3 fails at startup in BOTH ModelShell & TeacherSource.
+    const ptq_no_wqb = try std.fs.path.join(allocator, &.{ root, "ptq_no_wqb" });
+    defer allocator.free(ptq_no_wqb);
+    const tch_no_wqb = try std.fs.path.join(allocator, &.{ root, "tch_no_wqb" });
+    defer allocator.free(tch_no_wqb);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_no_wqb, true, 0.05, "layers.3.attn.indexer.wq_b.weight", null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_no_wqb, false, 0.05, "layers.3.attn.indexer.wq_b.weight", null);
+    try testing.expectError(error.MissingSparseProductionTensor, ModelShell.init(allocator, io, ptq_no_wqb, .{}));
+    try testing.expectError(error.MissingSparseProductionTensor, TeacherSource.init(allocator, io, tch_no_wqb, &shell.cfg));
+
+    // Missing attn_sink on consumer layer 4 fails at startup.
+    const ptq_no_sink = try std.fs.path.join(allocator, &.{ root, "ptq_no_sink" });
+    defer allocator.free(ptq_no_sink);
+    const tch_no_sink = try std.fs.path.join(allocator, &.{ root, "tch_no_sink" });
+    defer allocator.free(tch_no_sink);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_no_sink, true, 0.05, "layers.4.attn.attn_sink", null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_no_sink, false, 0.05, "layers.4.attn.attn_sink", null);
+    try testing.expectError(error.MissingSparseProductionTensor, ModelShell.init(allocator, io, ptq_no_sink, .{}));
+    try testing.expectError(error.MissingSparseProductionTensor, TeacherSource.init(allocator, io, tch_no_sink, &shell.cfg));
+}
+
+test "dsv41 multi-layer shared attn TeacherSource and streaming parity vs Model.forwardTokensCapture" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    const ptq_dir = try std.fs.path.join(allocator, &.{ root, "ptq" });
+    defer allocator.free(ptq_dir);
+    const teacher_dir = try std.fs.path.join(allocator, &.{ root, "teacher" });
+    defer allocator.free(teacher_dir);
+    const scratch_dir = try std.fs.path.join(allocator, &.{ root, "scratch" });
+    defer allocator.free(scratch_dir);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_dir, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, teacher_dir, false, 0.05, null, null);
+
+    var shell = try ModelShell.init(allocator, io, ptq_dir, .{});
+    defer shell.deinit();
+    var tsrc = try TeacherSource.init(allocator, io, teacher_dir, &shell.cfg);
+    defer tsrc.deinit();
+    var full_model = try Model.init(allocator, io, ptq_dir, .{});
+    defer full_model.deinit();
+
+    const seq_len: usize = 6;
+    const n_windows: usize = 3;
+    const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+    const H = shell.hiddenSize();
+    const qk_dim = shell.cfg.qk_nope_head_dim + shell.cfg.qk_rope_head_dim;
+
+    const res_path = try std.fs.path.join(allocator, &.{ scratch_dir, "res.f32" });
+    defer allocator.free(res_path);
+    var res_store = try CalibStore.initFile(allocator, io, res_path, n_windows, seq_len, shell.cfg.hc_mult * H, .f32);
+    defer res_store.deinit();
+    // Free joined paths cleanly without leaking.
+    const pp_path = try std.fs.path.join(allocator, &.{ scratch_dir, "pp.f32" });
+    defer allocator.free(pp_path);
+    const in_path = try std.fs.path.join(allocator, &.{ scratch_dir, "in.f32" });
+    defer allocator.free(in_path);
+    const tgt_path = try std.fs.path.join(allocator, &.{ scratch_dir, "tgt.f32" });
+    defer allocator.free(tgt_path);
+
+    var pp_store = try CalibStore.initFile(allocator, io, pp_path, n_windows, seq_len, shell.cfg.hc_mult, .f32);
+    defer pp_store.deinit();
+    var in_store = try CalibStore.initFile(allocator, io, in_path, n_windows, seq_len, H, .f32);
+    defer in_store.deinit();
+    var tgt_store = try CalibStore.initFile(allocator, io, tgt_path, n_windows, seq_len, H, .f32);
+    defer tgt_store.deinit();
+    var student_shared = try SharedAttnStores.init(allocator, io, scratch_dir, "student", n_windows, seq_len, qk_dim, shell.cfg.index_head_dim, shell.cfg.index_topk);
+    defer student_shared.deinit();
+    var teacher_shared = try SharedAttnStores.init(allocator, io, scratch_dir, "teacher", n_windows, seq_len, qk_dim, shell.cfg.index_head_dim, shell.cfg.index_topk);
+    defer teacher_shared.deinit();
+
+    var overlay = QadOverlay.init(allocator);
+    defer overlay.deinit();
+    try shell.initPrefixStreams(allocator, &tokens, seq_len, &res_store, &pp_store);
+
+    var cap0 = try full_model.forwardTokensCapture(allocator, tokens[0..seq_len]);
+    defer cap0.deinit();
+    const got_in = try allocator.alloc(f32, seq_len * H);
+    defer allocator.free(got_in);
+
+    // Walk all 5 layers: L0(SWA) -> L1(kv+idx r2) -> L2(kv+idx r1) -> L3(idx only) -> L4(consumer).
+    for (0..shell.layerCount()) |li| {
+        if (li == 0) {
+            try shell.captureLayerInputs(allocator, &tokens, seq_len, 0, &in_store, &overlay);
+        } else {
+            try shell.collapsePrefixToStore(allocator, &res_store, &pp_store, seq_len, &in_store);
+        }
+        try in_store.readSeqInto(0, got_in);
+        for (cap0.layer_inputs[li], got_in) |want, got| {
+            try testing.expectApproxEqAbs(want, got, 1e-4);
+        }
+        try tsrc.computeLayerTargetsShared(allocator, &shell, li, &in_store, &tgt_store, seq_len, &teacher_shared);
+        const tgt0 = try allocator.alloc(f32, seq_len * H);
+        defer allocator.free(tgt0);
+        try tgt_store.readSeqInto(0, tgt0);
+        for (tgt0) |v| try testing.expect(std.math.isFinite(v));
+
+        var loader = try LayerLoader.load(&shell, li, &overlay);
+        defer loader.deinit();
+        if (li + 1 < shell.layerCount()) {
+            try shell.advancePrefixStreamsShared(allocator, &loader.layer, &loader.mhc, &res_store, &pp_store, seq_len, li > 0, &student_shared, false);
+        }
+    }
+    try testing.expect(student_shared.hasCompress());
+    try testing.expect(student_shared.hasIndexK());
+    try testing.expect(student_shared.hasTopk());
+    try testing.expect(teacher_shared.hasCompress());
+    try testing.expect(teacher_shared.hasIndexK());
+    try testing.expect(teacher_shared.hasTopk());
+}
+
+test "dsv41 contentFingerprint hashes full payload of >1 MiB shards" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    const ptq_a = try std.fs.path.join(allocator, &.{ root, "ptq_a" });
+    defer allocator.free(ptq_a);
+    const ptq_b = try std.fs.path.join(allocator, &.{ root, "ptq_b" });
+    defer allocator.free(ptq_b);
+    const tch_a = try std.fs.path.join(allocator, &.{ root, "tch_a" });
+    defer allocator.free(tch_a);
+    const tch_b = try std.fs.path.join(allocator, &.{ root, "tch_b" });
+    defer allocator.free(tch_b);
+
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_a, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_b, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_a, false, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_b, false, 0.05, null, null);
+
+    // Flip 1 byte deep inside a >1 MiB safetensors payload (neither start/mid/end 4 KiB
+    // sample boundaries) in both student and teacher copies and verify fingerprints change.
+    const flipShardByte = struct {
+        fn run(io_v: std.Io, a_v: Allocator, dir_v: []const u8) !void {
+            const p = try std.fs.path.join(a_v, &.{ dir_v, "model.safetensors" });
+            defer a_v.free(p);
+            const f = try std.Io.Dir.openFileAbsolute(io_v, p, .{ .mode = .read_write });
+            defer f.close(io_v);
+            const flen = try f.length(io_v);
+            try testing.expect(flen > 1 * 1024 * 1024);
+            const off: u64 = 123456;
+            var byte_buf: [1]u8 = undefined;
+            _ = try f.readPositionalAll(io_v, &byte_buf, off);
+            byte_buf[0] ^= 0x01;
+            try f.writePositionalAll(io_v, &byte_buf, off);
+        }
+    }.run;
+
+    var sa = try ModelShell.init(allocator, io, ptq_a, .{});
+    defer sa.deinit();
+    var ta = try TeacherSource.init(allocator, io, tch_a, &sa.cfg);
+    defer ta.deinit();
+    const s_fp_a = sa.contentFingerprint();
+    const t_fp_a = try ta.contentFingerprint();
+
+    try flipShardByte(io, allocator, ptq_b);
+    try flipShardByte(io, allocator, tch_b);
+
+    var sb = try ModelShell.init(allocator, io, ptq_b, .{});
+    defer sb.deinit();
+    var tb = try TeacherSource.init(allocator, io, tch_b, &sb.cfg);
+    defer tb.deinit();
+    try testing.expect(s_fp_a != sb.contentFingerprint());
+    try testing.expect(t_fp_a != try tb.contentFingerprint());
 }
