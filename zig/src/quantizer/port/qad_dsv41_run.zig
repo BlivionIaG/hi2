@@ -723,7 +723,13 @@ fn writeResumeStateAtomic(
         if (!closed) file.close(io);
         deleteFileFlex(io, tmp_path);
     }
-    try file.writeStreamingAll(io, buf.items);
+    var woff: usize = 0;
+    const chunk: usize = 64 * 1024 * 1024;
+    while (woff < buf.items.len) {
+        const end = @min(woff + chunk, buf.items.len);
+        try file.writeStreamingAll(io, buf.items[woff..end]);
+        woff = end;
+    }
     try file.sync(io);
     file.close(io);
     closed = true;
@@ -745,13 +751,20 @@ fn loadResumeState(
         try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const file_len = try file.length(io);
-    if (file_len < RESUME_MAGIC.len + 66 or file_len > 256 * 1024 * 1024) {
+    const max_resume_bytes: u64 = 4 * @as(u64, 1024 * 1024 * 1024);
+    if (file_len < RESUME_MAGIC.len + 66 or file_len > max_resume_bytes) {
         return error.CorruptResumeState;
     }
     const data = try allocator.alloc(u8, @intCast(file_len));
     defer allocator.free(data);
-    const got = try file.readPositionalAll(io, data, 0);
-    if (got != data.len) return error.CorruptResumeState;
+    var roff: usize = 0;
+    const chunk: usize = 64 * 1024 * 1024;
+    while (roff < data.len) {
+        const end = @min(roff + chunk, data.len);
+        const got = try file.readPositionalAll(io, data[roff..end], roff);
+        if (got != end - roff) return error.CorruptResumeState;
+        roff = end;
+    }
 
     var pos: usize = 0;
     if (!std.mem.eql(u8, data[0..RESUME_MAGIC.len], RESUME_MAGIC)) return error.CorruptResumeState;
