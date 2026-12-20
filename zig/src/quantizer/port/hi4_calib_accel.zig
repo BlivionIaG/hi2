@@ -219,6 +219,32 @@ const MetalApi = struct {
         err: [*]u8,
         err_cap: usize,
     ) callconv(.c) c_int;
+    const FnWrapWeight = *const fn (
+        handle: ?*anyopaque,
+        ptr: *const anyopaque,
+        bytes: usize,
+        out_buf: *?*anyopaque,
+        err: [*]u8,
+        err_cap: usize,
+    ) callconv(.c) c_int;
+    const FnFreeWeight = *const fn (buf: ?*anyopaque) callconv(.c) void;
+    const FnBatchedGemm = *const fn (
+        handle: ?*anyopaque,
+        a: [*]const f32,
+        a_elems: usize,
+        w_ptr: ?[*]const f32,
+        w_buf_opt: ?*anyopaque,
+        w_elems: usize,
+        c: [*]f32,
+        c_elems: usize,
+        n: u32,
+        k: u32,
+        flags: u32,
+        segs: [*]const BatchedGemmSeg,
+        n_segs: u32,
+        err: [*]u8,
+        err_cap: usize,
+    ) callconv(.c) c_int;
     const FnGptqCreate = *const fn (
         handle: ?*anyopaque,
         rows: u32,
@@ -268,6 +294,9 @@ const MetalApi = struct {
     var p_rotate_hessian: ?FnRotateHessian = null;
     var p_rotate_weights: ?FnRotateWeights = null;
     var p_gemm_f32: ?FnGemm = null;
+    var p_wrap_weight: ?FnWrapWeight = null;
+    var p_free_weight: ?FnFreeWeight = null;
+    var p_batched_gemm_f32: ?FnBatchedGemm = null;
     var p_gptq_create: ?FnGptqCreate = null;
     var p_gptq_destroy: ?FnGptqDestroy = null;
     var p_gptq_search: ?FnGptqSearch = null;
@@ -302,6 +331,9 @@ const MetalApi = struct {
         p_rotate_hessian = c_rotate_hessian;
         p_rotate_weights = c_rotate_weights;
         p_gemm_f32 = c_gemm;
+        p_wrap_weight = loadSym(FnWrapWeight, lib, "hi4_accel_metal_wrap_weight");
+        p_free_weight = loadSym(FnFreeWeight, lib, "hi4_accel_metal_free_weight");
+        p_batched_gemm_f32 = loadSym(FnBatchedGemm, lib, "hi4_accel_metal_batched_gemm_f32");
         p_gptq_create = c_gptq_create;
         p_gptq_destroy = c_gptq_destroy;
         p_gptq_search = c_gptq_search;
@@ -373,6 +405,41 @@ const MetalApi = struct {
     ) c_int {
         const f = p_gemm_f32 orelse return 1;
         return f(handle, a, b, c, m, n, k, flags, err, err_cap);
+    }
+    fn hi4_accel_metal_wrap_weight(
+        handle: ?*anyopaque,
+        ptr: *const anyopaque,
+        bytes: usize,
+        out_buf: *?*anyopaque,
+        err: [*]u8,
+        err_cap: usize,
+    ) c_int {
+        const f = p_wrap_weight orelse return 1;
+        return f(handle, ptr, bytes, out_buf, err, err_cap);
+    }
+    fn hi4_accel_metal_free_weight(buf: ?*anyopaque) void {
+        const f = p_free_weight orelse return;
+        f(buf);
+    }
+    fn hi4_accel_metal_batched_gemm_f32(
+        handle: ?*anyopaque,
+        a: [*]const f32,
+        a_elems: usize,
+        w_ptr: ?[*]const f32,
+        w_buf_opt: ?*anyopaque,
+        w_elems: usize,
+        c: [*]f32,
+        c_elems: usize,
+        n: u32,
+        k: u32,
+        flags: u32,
+        segs: [*]const BatchedGemmSeg,
+        n_segs: u32,
+        err: [*]u8,
+        err_cap: usize,
+    ) c_int {
+        const f = p_batched_gemm_f32 orelse return 1;
+        return f(handle, a, a_elems, w_ptr, w_buf_opt, w_elems, c, c_elems, n, k, flags, segs, n_segs, err, err_cap);
     }
     fn hi4_accel_metal_gptq_create(
         handle: ?*anyopaque,
@@ -642,7 +709,8 @@ fn gpuGemm(
         .metal => {
             if (comptime builtin.os.tag == .macos) {
                 const fl: u32 = (if (flags.accumulate) @as(u32, 1) else 0) |
-                    (if (flags.transpose_left) @as(u32, 2) else 0);
+                    (if (flags.transpose_left) @as(u32, 2) else 0) |
+                    (if (flags.transpose_right) @as(u32, 4) else 0);
                 const rc = MetalApi.hi4_accel_metal_gemm_f32(
                     backend.handle,
                     a.ptr,
@@ -689,6 +757,113 @@ fn gpuGemm(
 /// loop. Device FP32 accumulation order may differ from sequential CPU
 /// accumulation in the last bits (~1e-4 relative tolerance for parity
 /// comparisons).
+pub const BatchedGemmSeg = extern struct {
+    a_elem_off: u64,
+    w_elem_off: u64,
+    c_elem_off: u64,
+    m: u32,
+    _pad: u32 = 0,
+};
+
+pub const MetalWeightBuf = struct {
+    raw: ?*anyopaque = null,
+
+    pub fn wrapAligned(buf: []align(16384) const f32) MetalWeightBuf {
+        if (comptime builtin.os.tag != .macos) return .{};
+        if (buf.len == 0) return .{};
+        if (qadNaxMode() == .cpu) return .{};
+        const backend = (getGpuBackend() catch return .{}) orelse return .{};
+        if (backend.kind != .metal) return .{};
+        var out: ?*anyopaque = null;
+        const rc = MetalApi.hi4_accel_metal_wrap_weight(
+            backend.handle,
+            buf.ptr,
+            buf.len * @sizeOf(f32),
+            &out,
+            &g_c_err,
+            g_c_err.len,
+        );
+        if (rc != 0) return .{};
+        return .{ .raw = out };
+    }
+
+    pub fn deinit(self: *MetalWeightBuf) void {
+        if (comptime builtin.os.tag == .macos) {
+            if (self.raw) |r| MetalApi.hi4_accel_metal_free_weight(r);
+        }
+        self.raw = null;
+    }
+};
+
+pub fn metalBatchedAvailable(n: usize, k: usize) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (n == 0 or k == 0) return false;
+    const mode = qadNaxMode();
+    if (mode == .cpu) return false;
+    const gate_cols = @max(n, k);
+    if (mode == .auto and gate_cols < GPU_MIN_COLS) return false;
+    const maybe_backend = if (mode == .gpu)
+        getGpuBackend()
+    else
+        getGpuBackendForCols(gate_cols);
+    const backend = (maybe_backend catch return false) orelse return false;
+    return backend.kind == .metal and MetalApi.p_batched_gemm_f32 != null;
+}
+
+pub fn batchedGemmF32Auto(
+    a: []const f32,
+    w: []const f32,
+    w_buf: ?*const MetalWeightBuf,
+    c: []f32,
+    n: usize,
+    k: usize,
+    flags: GemmF32Flags,
+    segs: []const BatchedGemmSeg,
+) !bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (segs.len == 0) return true;
+    if (n == 0 or k == 0) return false;
+    const mode = qadNaxMode();
+    if (mode == .cpu) return false;
+    const gate_cols = @max(n, k);
+    if (mode == .auto and gate_cols < GPU_MIN_COLS) return false;
+    const maybe_backend = if (mode == .gpu)
+        getGpuBackend()
+    else
+        getGpuBackendForCols(gate_cols);
+    const backend = (maybe_backend catch return false) orelse return false;
+    if (backend.kind != .metal) return false;
+    if (MetalApi.p_batched_gemm_f32 == null) return false;
+    const fl: u32 = (if (flags.accumulate) @as(u32, 1) else 0) |
+        (if (flags.transpose_left) @as(u32, 2) else 0) |
+        (if (flags.transpose_right) @as(u32, 4) else 0);
+    const wb: ?*anyopaque = if (w_buf) |wb_ptr| wb_ptr.raw else null;
+    const rc = MetalApi.hi4_accel_metal_batched_gemm_f32(
+        backend.handle,
+        a.ptr,
+        a.len,
+        w.ptr,
+        wb,
+        w.len,
+        c.ptr,
+        c.len,
+        @intCast(n),
+        @intCast(k),
+        fl,
+        segs.ptr,
+        @intCast(segs.len),
+        &g_c_err,
+        g_c_err.len,
+    );
+    if (rc != 0) {
+        captureCError();
+        setGpuError("metal batched_gemm failed");
+        return error.GpuGemmFailed;
+    }
+    _ = g_gemm_gpu_calls.fetchAdd(segs.len, .monotonic);
+    return true;
+}
+
 pub fn gemmF32Auto(
     a: []const f32,
     b: []const f32,
@@ -712,19 +887,8 @@ pub fn gemmF32Auto(
     else
         getGpuBackendForCols(gate_cols);
     const backend = (maybe_backend catch return false) orelse return false;
-    if (backend.kind == .kfd) {
-        if (mode == .auto and m < kfdMinM()) return false;
-        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
-    } else if (flags.transpose_right) {
-        const bt = std.heap.c_allocator.alloc(f32, b_len) catch return error.OutOfMemory;
-        defer std.heap.c_allocator.free(bt);
-        transposeF32Tiled(b[0..b_len], bt, n, k);
-        var gpu_flags = flags;
-        gpu_flags.transpose_right = false;
-        try gpuGemm(backend, a[0..a_len], bt, c[0..c_len], m, n, k, gpu_flags);
-    } else {
-        try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
-    }
+    if (backend.kind == .kfd and mode == .auto and m < kfdMinM()) return false;
+    try gpuGemm(backend, a[0..a_len], b[0..b_len], c[0..c_len], m, n, k, flags);
     _ = g_gemm_gpu_calls.fetchAdd(1, .monotonic);
     return true;
 }

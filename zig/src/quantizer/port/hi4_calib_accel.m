@@ -25,6 +25,7 @@
 enum {
     HI4_GEMM_FLAG_ACCUMULATE = 1u << 0,
     HI4_GEMM_FLAG_TRANSPOSE_LEFT = 1u << 1,
+    HI4_GEMM_FLAG_TRANSPOSE_RIGHT = 1u << 2,
     HI4_GEMM_NAX_TILE_M = 64,
     HI4_GEMM_NAX_TILE_N = 32,
     HI4_GEMM_NAX_TILE_K = 16,
@@ -43,6 +44,14 @@ typedef struct Hi4GemmArgs {
     uint32_t k;
     uint32_t flags;
 } Hi4GemmArgs;
+
+typedef struct Hi4BatchedSeg {
+    uint64_t a_elem_off;
+    uint64_t w_elem_off;
+    uint64_t c_elem_off;
+    uint32_t m;
+    uint32_t _pad;
+} Hi4BatchedSeg;
 
 typedef struct Hi4RotArgsC {
     uint32_t rows;
@@ -124,6 +133,38 @@ static id<MTLBuffer> hi4_make_shared(id<MTLDevice> device, size_t bytes,
     return buf;
 }
 
+static id<MTLBuffer> hi4_ensure_shared(id<MTLDevice> device,
+                                       id<MTLBuffer> __strong *slot,
+                                       size_t *cap,
+                                       size_t bytes,
+                                       const void *src,
+                                       char *err,
+                                       size_t err_cap) {
+    if (bytes == 0) {
+        hi4_set_error(err, err_cap, "zero-size Metal buffer");
+        return nil;
+    }
+    if (*slot == nil || *cap < bytes) {
+        id<MTLBuffer> buf = [device newBufferWithLength:bytes
+                                                options:MTLResourceStorageModeShared];
+        if (buf == nil) {
+            hi4_set_error(err, err_cap, "failed to allocate Metal shared buffer");
+            return nil;
+        }
+        *slot = buf;
+        *cap = bytes;
+    }
+    if (src != NULL) {
+        void *dst = [*slot contents];
+        if (dst == NULL) {
+            hi4_set_error(err, err_cap, "Metal shared buffer has no host pointer");
+            return nil;
+        }
+        memcpy(dst, src, bytes);
+    }
+    return *slot;
+}
+
 static int hi4_wait_command(id<MTLCommandBuffer> cmd, char *err, size_t cap) {
     if (cmd == nil) {
         hi4_set_error(err, cap, "failed to create Metal command buffer");
@@ -152,6 +193,14 @@ static int hi4_wait_command(id<MTLCommandBuffer> cmd, char *err, size_t cap) {
     id<MTLComputePipelineState> gemm_nax;
     BOOL gemm_nax_available;
     char nax_reason[256];
+    id<MTLBuffer> gemm_buf_a;
+    size_t gemm_cap_a;
+    id<MTLBuffer> gemm_buf_b;
+    size_t gemm_cap_b;
+    id<MTLBuffer> gemm_buf_c;
+    size_t gemm_cap_c;
+    id<MTLBuffer> gemm_buf_args;
+    size_t gemm_cap_args;
 }
 @end
 
@@ -619,7 +668,7 @@ int hi4_accel_metal_gemm_f32(void *handle,
         hi4_set_error(err, err_cap, "invalid GEMM arguments");
         return 1;
     }
-    if ((flags & ~(uint32_t)(HI4_GEMM_FLAG_ACCUMULATE | HI4_GEMM_FLAG_TRANSPOSE_LEFT)) != 0u) {
+    if ((flags & ~(uint32_t)(HI4_GEMM_FLAG_ACCUMULATE | HI4_GEMM_FLAG_TRANSPOSE_LEFT | HI4_GEMM_FLAG_TRANSPOSE_RIGHT)) != 0u) {
         hi4_set_error(err, err_cap, "unsupported GEMM flags");
         return 1;
     }
@@ -633,45 +682,178 @@ int hi4_accel_metal_gemm_f32(void *handle,
             hi4_set_error(err, err_cap, "GEMM size overflow");
             return 1;
         }
-        const bool accumulate = (flags & HI4_GEMM_FLAG_ACCUMULATE) != 0u;
-        id<MTLBuffer> ba = hi4_make_shared(ctx->device, (size_t)ea * sizeof(float), a, err, err_cap);
-        if (ba == nil) return 6;
-        id<MTLBuffer> bb = hi4_make_shared(ctx->device, (size_t)eb * sizeof(float), b, err, err_cap);
-        if (bb == nil) return 6;
-        id<MTLBuffer> bc = hi4_make_shared(ctx->device, (size_t)ec * sizeof(float),
-                                           accumulate ? c : NULL, err, err_cap);
-        if (bc == nil) return 6;
-        Hi4GemmArgs args = { .m = m, .n = n, .k = k, .flags = flags };
-        id<MTLBuffer> bargs = hi4_make_shared(ctx->device, sizeof(args), &args, err, err_cap);
-        if (bargs == nil) return 6;
+        @synchronized(ctx) {
+            const bool accumulate = (flags & HI4_GEMM_FLAG_ACCUMULATE) != 0u;
+            id<MTLBuffer> ba = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_a, &ctx->gemm_cap_a,
+                                                 (size_t)ea * sizeof(float), a, err, err_cap);
+            if (ba == nil) return 6;
+            id<MTLBuffer> bb = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_b, &ctx->gemm_cap_b,
+                                                 (size_t)eb * sizeof(float), b, err, err_cap);
+            if (bb == nil) return 6;
+            id<MTLBuffer> bc = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_c, &ctx->gemm_cap_c,
+                                                 (size_t)ec * sizeof(float),
+                                                 accumulate ? c : NULL, err, err_cap);
+            if (bc == nil) return 6;
+            Hi4GemmArgs args = { .m = m, .n = n, .k = k, .flags = flags };
+            id<MTLBuffer> bargs = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_args, &ctx->gemm_cap_args,
+                                                    sizeof(args), &args, err, err_cap);
+            if (bargs == nil) return 6;
 
-        id<MTLComputePipelineState> pipeline = ctx->gemm_fallback;
-        uint32_t grid_x = 0, grid_y = 0, threads = 0;
-        if (ctx->gemm_nax_available) {
-            pipeline = ctx->gemm_nax;
-            grid_x = (m + HI4_GEMM_NAX_TILE_M - 1) / HI4_GEMM_NAX_TILE_M;
-            grid_y = (n + HI4_GEMM_NAX_TILE_N - 1) / HI4_GEMM_NAX_TILE_N;
-            threads = HI4_GEMM_NAX_THREADS;
-        } else {
-            pipeline = ctx->gemm_fallback;
-            grid_x = (m + HI4_GEMM_FALLBACK_TILE_M - 1) / HI4_GEMM_FALLBACK_TILE_M;
-            grid_y = (n + HI4_GEMM_FALLBACK_TILE_N - 1) / HI4_GEMM_FALLBACK_TILE_N;
-            threads = HI4_GEMM_FALLBACK_THREADS;
+            id<MTLComputePipelineState> pipeline = ctx->gemm_fallback;
+            uint32_t grid_x = 0, grid_y = 0, threads = 0;
+            if (ctx->gemm_nax_available) {
+                pipeline = ctx->gemm_nax;
+                grid_x = (m + HI4_GEMM_NAX_TILE_M - 1) / HI4_GEMM_NAX_TILE_M;
+                grid_y = (n + HI4_GEMM_NAX_TILE_N - 1) / HI4_GEMM_NAX_TILE_N;
+                threads = HI4_GEMM_NAX_THREADS;
+            } else {
+                pipeline = ctx->gemm_fallback;
+                grid_x = (m + HI4_GEMM_FALLBACK_TILE_M - 1) / HI4_GEMM_FALLBACK_TILE_M;
+                grid_y = (n + HI4_GEMM_FALLBACK_TILE_N - 1) / HI4_GEMM_FALLBACK_TILE_N;
+                threads = HI4_GEMM_FALLBACK_THREADS;
+            }
+            id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+            if (cmd == nil) return 7;
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:ba offset:0 atIndex:0];
+            [enc setBuffer:bb offset:0 atIndex:1];
+            [enc setBuffer:bc offset:0 atIndex:2];
+            [enc setBuffer:bargs offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(grid_y, grid_x, 1)
+                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            [enc endEncoding];
+            int rc = hi4_wait_command(cmd, err, err_cap);
+            if (rc != 0) return rc;
+            memcpy(c, [bc contents], (size_t)ec * sizeof(float));
         }
-        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-        if (cmd == nil) return 7;
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        [enc setComputePipelineState:pipeline];
-        [enc setBuffer:ba offset:0 atIndex:0];
-        [enc setBuffer:bb offset:0 atIndex:1];
-        [enc setBuffer:bc offset:0 atIndex:2];
-        [enc setBuffer:bargs offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(grid_y, grid_x, 1)
-                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        [enc endEncoding];
-        int rc = hi4_wait_command(cmd, err, err_cap);
-        if (rc != 0) return rc;
-        memcpy(c, [bc contents], (size_t)ec * sizeof(float));
+    }
+    return 0;
+}
+
+int hi4_accel_metal_wrap_weight(void *handle,
+                                const void *ptr,
+                                size_t bytes,
+                                void **out_buf,
+                                char *err,
+                                size_t err_cap) {
+    if (err != NULL && err_cap > 0) err[0] = '\0';
+    if (handle == NULL || ptr == NULL || bytes == 0 || out_buf == NULL) {
+        hi4_set_error(err, err_cap, "invalid wrap_weight arguments");
+        return 1;
+    }
+    *out_buf = NULL;
+    const size_t pg = (size_t)getpagesize();
+    if (((uintptr_t)ptr % pg) != 0 || (bytes % pg) != 0) {
+        hi4_set_error(err, err_cap, "weight pointer/size not page-aligned");
+        return 1;
+    }
+    @autoreleasepool {
+        Hi4MetalCtx *ctx = (__bridge Hi4MetalCtx *)handle;
+        id<MTLBuffer> buf = [ctx->device newBufferWithBytesNoCopy:(void *)ptr
+                                                           length:bytes
+                                                          options:MTLResourceStorageModeShared
+                                                      deallocator:nil];
+        if (buf == nil) {
+            hi4_set_error(err, err_cap, "newBufferWithBytesNoCopy failed");
+            return 6;
+        }
+        *out_buf = (__bridge_retained void *)buf;
+    }
+    return 0;
+}
+
+void hi4_accel_metal_free_weight(void *buf) {
+    if (buf == NULL) return;
+    @autoreleasepool {
+        id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)buf;
+        (void)b;
+    }
+}
+
+int hi4_accel_metal_batched_gemm_f32(void *handle,
+                                     const float *a,
+                                     size_t a_elems,
+                                     const float *w_ptr,
+                                     void *w_buf_opt,
+                                     size_t w_elems,
+                                     float *c,
+                                     size_t c_elems,
+                                     uint32_t n,
+                                     uint32_t k,
+                                     uint32_t flags,
+                                     const Hi4BatchedSeg *segs,
+                                     uint32_t n_segs,
+                                     char *err,
+                                     size_t err_cap) {
+    if (err != NULL && err_cap > 0) err[0] = '\0';
+    if (handle == NULL || a == NULL || c == NULL || (w_buf_opt == NULL && w_ptr == NULL) ||
+        n == 0 || k == 0 || (n_segs > 0 && segs == NULL)) {
+        hi4_set_error(err, err_cap, "invalid batched GEMM arguments");
+        return 1;
+    }
+    if (n_segs == 0) return 0;
+    if ((flags & ~(uint32_t)(HI4_GEMM_FLAG_ACCUMULATE | HI4_GEMM_FLAG_TRANSPOSE_LEFT | HI4_GEMM_FLAG_TRANSPOSE_RIGHT)) != 0u) {
+        hi4_set_error(err, err_cap, "unsupported GEMM flags");
+        return 1;
+    }
+    const size_t max_elems = (size_t)(SIZE_MAX / sizeof(float));
+    if (a_elems == 0 || w_elems == 0 || c_elems == 0 ||
+        a_elems > max_elems || w_elems > max_elems || c_elems > max_elems) {
+        hi4_set_error(err, err_cap, "batched GEMM size overflow");
+        return 1;
+    }
+    @autoreleasepool {
+        Hi4MetalCtx *ctx = (__bridge Hi4MetalCtx *)handle;
+        @synchronized(ctx) {
+            const bool accumulate = (flags & HI4_GEMM_FLAG_ACCUMULATE) != 0u;
+            id<MTLBuffer> ba = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_a, &ctx->gemm_cap_a,
+                                                 a_elems * sizeof(float), a, err, err_cap);
+            if (ba == nil) return 6;
+            id<MTLBuffer> bw = nil;
+            if (w_buf_opt != NULL) {
+                bw = (__bridge id<MTLBuffer>)w_buf_opt;
+            } else {
+                bw = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_b, &ctx->gemm_cap_b,
+                                       w_elems * sizeof(float), w_ptr, err, err_cap);
+                if (bw == nil) return 6;
+            }
+            id<MTLBuffer> bc = hi4_ensure_shared(ctx->device, &ctx->gemm_buf_c, &ctx->gemm_cap_c,
+                                                 c_elems * sizeof(float),
+                                                 accumulate ? c : NULL, err, err_cap);
+            if (bc == nil) return 6;
+
+            id<MTLComputePipelineState> pipeline = ctx->gemm_nax_available ? ctx->gemm_nax : ctx->gemm_fallback;
+            const uint32_t tile_m = ctx->gemm_nax_available ? HI4_GEMM_NAX_TILE_M : HI4_GEMM_FALLBACK_TILE_M;
+            const uint32_t tile_n = ctx->gemm_nax_available ? HI4_GEMM_NAX_TILE_N : HI4_GEMM_FALLBACK_TILE_N;
+            const uint32_t threads = ctx->gemm_nax_available ? HI4_GEMM_NAX_THREADS : HI4_GEMM_FALLBACK_THREADS;
+            const uint32_t grid_y = (n + tile_n - 1u) / tile_n;
+
+            id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+            if (cmd == nil) return 7;
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (enc == nil) return 7;
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:ba offset:0 atIndex:0];
+            [enc setBuffer:bw offset:0 atIndex:1];
+            [enc setBuffer:bc offset:0 atIndex:2];
+            for (uint32_t i = 0; i < n_segs; i++) {
+                const uint32_t m = segs[i].m;
+                if (m == 0u) continue;
+                const uint32_t grid_x = (m + tile_m - 1u) / tile_m;
+                Hi4GemmArgs args = { .m = m, .n = n, .k = k, .flags = flags };
+                [enc setBufferOffset:(NSUInteger)segs[i].a_elem_off * sizeof(float) atIndex:0];
+                [enc setBufferOffset:(NSUInteger)segs[i].w_elem_off * sizeof(float) atIndex:1];
+                [enc setBufferOffset:(NSUInteger)segs[i].c_elem_off * sizeof(float) atIndex:2];
+                [enc setBytes:&args length:sizeof(args) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(grid_y, grid_x, 1)
+                        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            }
+            [enc endEncoding];
+            int rc = hi4_wait_command(cmd, err, err_cap);
+            if (rc != 0) return rc;
+            memcpy(c, [bc contents], c_elems * sizeof(float));
+        }
     }
     return 0;
 }

@@ -227,7 +227,7 @@ fn validateRotTile(tile: usize) !void {
     if (tile < 2 or tile > 512 or !std.math.isPowerOfTwo(tile)) return error.InvalidRotationTile;
 }
 
-fn runParallelRows(
+pub fn runParallelRows(
     rows: usize,
     work_elems: usize,
     ctx: anytype,
@@ -263,32 +263,29 @@ fn runParallelRows(
     qad_pool.parallelDispatch(n_workers, &st, State.dispatch);
 }
 
-/// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
-/// Uses `kir_compute` for 128-wide tiles and the shared `hi2_v6` f64 FWHT for
-/// 256/512-wide tiles.
-pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
-    if (x.len != rows * cols) return error.InvalidInputShape;
+fn signThenFwhtRowsInPlace(data: []f32, rows: usize, cols: usize, seed: u32, off: u32, tile: usize) !void {
+    if (data.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    const Ctx = struct { x: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const Ctx = struct { data: []f32, cols: usize, seed: u32, off: u32, tile: usize };
     const work = struct {
         fn run(c: Ctx, r0: usize, r1: usize) void {
             for (r0..r1) |r| {
-                const row = c.x[r * c.cols ..][0..c.cols];
+                const row = c.data[r * c.cols ..][0..c.cols];
                 if (c.tile == ROT_TILE) {
                     var base: usize = 0;
                     while (base < c.cols) : (base += ROT_TILE) {
                         const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
-                        kir.rotate128Inplace(block, off, c.col_seed);
+                        const blk_off: u32 = c.off +% @as(u32, @intCast(base));
+                        kir.rotate128Inplace(block, blk_off, c.seed);
                     }
                 } else {
                     var base: usize = 0;
                     var tmp: [512]f64 = undefined;
                     while (base < c.cols) : (base += c.tile) {
                         for (0..c.tile) |j| {
-                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
-                            tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, c.col_seed);
+                            const idx: u32 = c.off +% @as(u32, @intCast(base + j));
+                            tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, c.seed);
                         }
                         v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
                         for (0..c.tile) |j| row[base + j] = @floatCast(tmp[j]);
@@ -297,25 +294,24 @@ pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, c
             }
         }
     };
-    runParallelRows(rows, rows * cols, Ctx{ .x = x, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
+    runParallelRows(rows, rows * cols, Ctx{ .data = data, .cols = cols, .seed = seed, .off = off, .tile = tile }, work.run);
 }
 
-/// Backward transpose of `rotActivationInPlace`: normalized FWHT then signs.
-pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
-    if (grad.len != rows * cols) return error.InvalidInputShape;
+fn fwhtThenSignRowsInPlace(data: []f32, rows: usize, cols: usize, seed: u32, off: u32, tile: usize) !void {
+    if (data.len != rows * cols) return error.InvalidInputShape;
     try validateRotTile(tile);
     if (cols % tile != 0) return error.InvalidRotationLength;
-    const Ctx = struct { grad: []f32, cols: usize, col_seed: u32, col_off: u32, tile: usize };
+    const Ctx = struct { data: []f32, cols: usize, seed: u32, off: u32, tile: usize };
     const work = struct {
         fn run(c: Ctx, r0: usize, r1: usize) void {
             for (r0..r1) |r| {
-                const row = c.grad[r * c.cols ..][0..c.cols];
+                const row = c.data[r * c.cols ..][0..c.cols];
                 if (c.tile == ROT_TILE) {
                     var base: usize = 0;
                     while (base < c.cols) : (base += ROT_TILE) {
                         const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                        const off: u32 = c.col_off +% @as(u32, @intCast(base));
-                        kir.unrotate128Inplace(block, off, c.col_seed);
+                        const blk_off: u32 = c.off +% @as(u32, @intCast(base));
+                        kir.unrotate128Inplace(block, blk_off, c.seed);
                     }
                 } else {
                     var base: usize = 0;
@@ -324,73 +320,37 @@ pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_s
                         for (0..c.tile) |j| tmp[j] = @as(f64, row[base + j]);
                         v6.fwhtTileInplaceF64(tmp[0..c.tile], @intCast(c.tile));
                         for (0..c.tile) |j| {
-                            const idx: u32 = c.col_off +% @as(u32, @intCast(base + j));
-                            row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, c.col_seed));
+                            const idx: u32 = c.off +% @as(u32, @intCast(base + j));
+                            row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, c.seed));
                         }
                     }
                 }
             }
         }
     };
-    runParallelRows(rows, rows * cols, Ctx{ .grad = grad, .cols = cols, .col_seed = col_seed, .col_off = col_off, .tile = tile }, work.run);
+    runParallelRows(rows, rows * cols, Ctx{ .data = data, .cols = cols, .seed = seed, .off = off, .tile = tile }, work.run);
+}
+
+/// Forward HI2 input rotation on rows of `x`: column signs then normalized FWHT.
+/// Uses `kir_compute` for 128-wide tiles and the shared `hi2_v6` f64 FWHT for
+/// 256/512-wide tiles.
+pub fn rotActivationInPlace(x: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
+    return signThenFwhtRowsInPlace(x, rows, cols, col_seed, col_off, tile);
+}
+
+/// Backward transpose of `rotActivationInPlace`: normalized FWHT then signs.
+pub fn rotActivationBackwardInPlace(grad: []f32, rows: usize, cols: usize, col_seed: u32, col_off: u32, tile: usize) !void {
+    return fwhtThenSignRowsInPlace(grad, rows, cols, col_seed, col_off, tile);
 }
 
 /// Output rotation (`unrot_output`): normalized FWHT then row signs.
 pub fn unrotOutputInPlace(y: []f32, rows: usize, cols: usize, row_seed: u32, row_off: u32, tile: usize) !void {
-    if (y.len != rows * cols) return error.InvalidInputShape;
-    try validateRotTile(tile);
-    if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = y[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = row_off +% @as(u32, @intCast(base));
-                kir.unrotate128Inplace(block, off, row_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| tmp[j] = @as(f64, row[base + j]);
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| {
-                    const idx: u32 = row_off +% @as(u32, @intCast(base + j));
-                    row[base + j] = @floatCast(tmp[j] * v6.pwSgnF64(idx, row_seed));
-                }
-            }
-        }
-    }
+    return fwhtThenSignRowsInPlace(y, rows, cols, row_seed, row_off, tile);
 }
 
 /// Transpose of `unrotOutputInPlace`: signs then normalized FWHT.
 pub fn unrotOutputBackwardInPlace(grad: []f32, rows: usize, cols: usize, row_seed: u32, row_off: u32, tile: usize) !void {
-    if (grad.len != rows * cols) return error.InvalidInputShape;
-    try validateRotTile(tile);
-    if (cols % tile != 0) return error.InvalidRotationLength;
-    for (0..rows) |r| {
-        const row = grad[r * cols ..][0..cols];
-        if (tile == ROT_TILE) {
-            var base: usize = 0;
-            while (base < cols) : (base += ROT_TILE) {
-                const block: *[ROT_TILE]f32 = row[base..][0..ROT_TILE];
-                const off: u32 = row_off +% @as(u32, @intCast(base));
-                kir.rotate128Inplace(block, off, row_seed);
-            }
-        } else {
-            var base: usize = 0;
-            var tmp: [512]f64 = undefined;
-            while (base < cols) : (base += tile) {
-                for (0..tile) |j| {
-                    const idx: u32 = row_off +% @as(u32, @intCast(base + j));
-                    tmp[j] = @as(f64, row[base + j]) * v6.pwSgnF64(idx, row_seed);
-                }
-                v6.fwhtTileInplaceF64(tmp[0..tile], @intCast(tile));
-                for (0..tile) |j| row[base + j] = @floatCast(tmp[j]);
-            }
-        }
-    }
+    return signThenFwhtRowsInPlace(grad, rows, cols, row_seed, row_off, tile);
 }
 
 /// `RFSActPertokV6Fn.forward`: per-row/token symmetric int8 quantization with
@@ -2901,6 +2861,10 @@ pub const BatchedExpertsV6 = struct {
     scale_mult_dn: []f32,
     w_gu: []f32,
     w_dn: []f32,
+    w_gu_alloc: []align(16384) f32 = &.{},
+    w_dn_alloc: []align(16384) f32 = &.{},
+    metal_w_gu: hi4_calib_accel.MetalWeightBuf = .{},
+    metal_w_dn: hi4_calib_accel.MetalWeightBuf = .{},
 
     child_projs: []ExpertProjSet,
     child_plain8_flags: []ChildPlain8Flags,
@@ -3001,10 +2965,16 @@ pub const BatchedExpertsV6 = struct {
             }
         }
 
-        const w_gu = try allocator.alloc(f32, num_experts * 2 * inter_dim * h_dim);
-        errdefer allocator.free(w_gu);
-        const w_dn = try allocator.alloc(f32, num_experts * h_dim * inter_dim);
-        errdefer allocator.free(w_dn);
+        const gu_elems = num_experts * 2 * inter_dim * h_dim;
+        const dn_elems = num_experts * h_dim * inter_dim;
+        const gu_aligned = std.mem.alignForward(usize, gu_elems, 4096);
+        const dn_aligned = std.mem.alignForward(usize, dn_elems, 4096);
+        const w_gu_alloc = try allocator.alignedAlloc(f32, .fromByteUnits(16384), gu_aligned);
+        errdefer allocator.free(w_gu_alloc);
+        const w_dn_alloc = try allocator.alignedAlloc(f32, .fromByteUnits(16384), dn_aligned);
+        errdefer allocator.free(w_dn_alloc);
+        const w_gu = w_gu_alloc[0..gu_elems];
+        const w_dn = w_dn_alloc[0..dn_elems];
         for (experts, 0..) |ex, e| {
             const gu_base = e * 2 * inter_dim * h_dim;
             const g_dst = w_gu[gu_base..][0 .. inter_dim * h_dim];
@@ -3017,6 +2987,10 @@ pub const BatchedExpertsV6 = struct {
             ex.up.freeWeightBuffers();
             ex.down.freeWeightBuffers();
         }
+        var metal_w_gu = hi4_calib_accel.MetalWeightBuf.wrapAligned(w_gu_alloc);
+        errdefer metal_w_gu.deinit();
+        var metal_w_dn = hi4_calib_accel.MetalWeightBuf.wrapAligned(w_dn_alloc);
+        errdefer metal_w_dn.deinit();
 
         return BatchedExpertsV6{
             .allocator = allocator,
@@ -3050,6 +3024,10 @@ pub const BatchedExpertsV6 = struct {
             .scale_mult_dn = sm_dn,
             .w_gu = w_gu,
             .w_dn = w_dn,
+            .w_gu_alloc = w_gu_alloc,
+            .w_dn_alloc = w_dn_alloc,
+            .metal_w_gu = metal_w_gu,
+            .metal_w_dn = metal_w_dn,
             .child_projs = child_projs,
             .child_plain8_flags = child_flags,
         };
@@ -3196,6 +3174,8 @@ pub const BatchedExpertsV6 = struct {
     }
 
     pub fn deinit(self: *BatchedExpertsV6) void {
+        self.metal_w_gu.deinit();
+        self.metal_w_dn.deinit();
         self.allocator.free(self.child_projs);
         self.allocator.free(self.child_plain8_flags);
         self.allocator.free(self.plain8_mask_gu);
@@ -3204,8 +3184,16 @@ pub const BatchedExpertsV6 = struct {
         self.allocator.free(self.rs_dn);
         self.allocator.free(self.scale_mult_gu);
         self.allocator.free(self.scale_mult_dn);
-        if (self.w_gu.len != 0) self.allocator.free(self.w_gu);
-        if (self.w_dn.len != 0) self.allocator.free(self.w_dn);
+        if (self.w_gu_alloc.len != 0) {
+            self.allocator.free(self.w_gu_alloc);
+        } else if (self.w_gu.len != 0) {
+            self.allocator.free(self.w_gu);
+        }
+        if (self.w_dn_alloc.len != 0) {
+            self.allocator.free(self.w_dn_alloc);
+        } else if (self.w_dn.len != 0) {
+            self.allocator.free(self.w_dn);
+        }
         if (self.cb3_enabled) |s| self.allocator.free(s);
         if (self.cb3_grad_a) |s| self.allocator.free(s);
         if (self.cb3_grad_b) |s| self.allocator.free(s);
@@ -4051,6 +4039,583 @@ pub const BatchedExpertsV6 = struct {
         }
     };
 
+    fn forwardMetal(
+        self: *const BatchedExpertsV6,
+        allocator: std.mem.Allocator,
+        routing: *const Routing,
+        segs: []const ExpertSegment,
+        x_q: []const f32,
+        dx_opt: ?[]const f32,
+        topk_weights: []const f32,
+        k: usize,
+        want_grad: bool,
+        cache_g_h: ?[]f32,
+        cache_gu_raw: ?[]f32,
+        cache_gu_out: ?[]f32,
+        cache_y_pre: ?[]f32,
+        cache_y_out: ?[]f32,
+        slot_out: []f32,
+    ) !bool {
+        const H = self.h_dim;
+        const I = self.inter_dim;
+        const total = routing.src_tok.len;
+        if (segs.len == 0 or !hi4_calib_accel.metalBatchedAvailable(@max(2 * I, H), @max(H, I))) {
+            return false;
+        }
+
+        const segs_gu = try allocator.alloc(hi4_calib_accel.BatchedGemmSeg, segs.len);
+        defer allocator.free(segs_gu);
+        const segs_dn = try allocator.alloc(hi4_calib_accel.BatchedGemmSeg, segs.len);
+        defer allocator.free(segs_dn);
+        for (segs, 0..) |seg, si| {
+            const n: u32 = @intCast(seg.end - seg.start);
+            segs_gu[si] = .{
+                .a_elem_off = @intCast(seg.start * H),
+                .w_elem_off = @as(u64, seg.expert) * @as(u64, 2 * I * H),
+                .c_elem_off = @intCast(seg.start * 2 * I),
+                .m = n,
+            };
+            segs_dn[si] = .{
+                .a_elem_off = @intCast(seg.start * I),
+                .w_elem_off = @as(u64, seg.expert) * @as(u64, H * I),
+                .c_elem_off = @intCast(seg.start * H),
+                .m = n,
+            };
+        }
+
+        const x_all = try allocator.alloc(f32, total * H);
+        defer allocator.free(x_all);
+        for (0..total) |p| {
+            const t: usize = routing.src_tok[p];
+            @memcpy(x_all[p * H ..][0..H], x_q[t * H ..][0..H]);
+        }
+
+        const gu_raw_all = try allocator.alloc(f32, total * 2 * I);
+        defer allocator.free(gu_raw_all);
+        const used_gu = try hi4_calib_accel.batchedGemmF32Auto(
+            x_all,
+            self.w_gu,
+            &self.metal_w_gu,
+            gu_raw_all,
+            2 * I,
+            H,
+            .{ .transpose_right = true },
+            segs_gu,
+        );
+        if (!used_gu) return false;
+
+        if (want_grad) {
+            @memcpy(cache_gu_raw.?[0 .. total * 2 * I], gu_raw_all);
+        }
+
+        const gu_out_all = try allocator.alloc(f32, if (want_grad) total * 2 * I else 0);
+        defer allocator.free(gu_out_all);
+        const h_all = try allocator.alloc(f32, total * I);
+        defer allocator.free(h_all);
+
+        // Apply dx (if no-grad), row scales, and activation across segments in parallel.
+        const PostGuCtx = struct {
+            self: *const BatchedExpertsV6,
+            segs: []const ExpertSegment,
+            routing: *const Routing,
+            dx_opt: ?[]const f32,
+            want_grad: bool,
+            gu_raw_all: []f32,
+            gu_out_all: []f32,
+            h_all: []f32,
+            fn run(ctx: @This(), s0: usize, s1: usize) void {
+                const bx = ctx.self;
+                const dim_i = bx.inter_dim;
+                var eff_buf: [8192]f32 = undefined;
+                const eff_heap = if (2 * dim_i > eff_buf.len)
+                    std.heap.c_allocator.alloc(f32, 2 * dim_i) catch return
+                else
+                    null;
+                defer if (eff_heap) |eh| std.heap.c_allocator.free(eh);
+                const eff = if (eff_heap) |eh| eh else eff_buf[0 .. 2 * dim_i];
+                for (ctx.segs[s0..s1]) |seg| {
+                    const e = seg.expert;
+                    for (0..2 * dim_i) |r| {
+                        const masked = bx.plain8_mask_gu[e * 2 * dim_i + r];
+                        const sm = if (masked) 1.0 else bx.scale_mult_gu[e * 2 * dim_i + r];
+                        eff[r] = bx.rs_gu[e * 2 * dim_i + r] * sm;
+                    }
+                    for (seg.start..seg.end) |p| {
+                        const gr = ctx.gu_raw_all[p * 2 * dim_i ..][0 .. 2 * dim_i];
+                        if (!ctx.want_grad) {
+                            const t: usize = ctx.routing.src_tok[p];
+                            const dxt = ctx.dx_opt.?[t];
+                            for (gr) |*v| v.* *= dxt;
+                        }
+                        if (ctx.want_grad) {
+                            const go = ctx.gu_out_all[p * 2 * dim_i ..][0 .. 2 * dim_i];
+                            for (0..2 * dim_i) |r| go[r] = gr[r] * eff[r];
+                            for (0..dim_i) |l| ctx.h_all[p * dim_i + l] = bx.actForwardOne(go[l], go[dim_i + l]);
+                        } else {
+                            for (0..dim_i) |l| {
+                                ctx.h_all[p * dim_i + l] = bx.actForwardOne(gr[l] * eff[l], gr[dim_i + l] * eff[dim_i + l]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        runParallelRows(
+            segs.len,
+            total * 2 * I,
+            PostGuCtx{
+                .self = self,
+                .segs = segs,
+                .routing = routing,
+                .dx_opt = dx_opt,
+                .want_grad = want_grad,
+                .gu_raw_all = gu_raw_all,
+                .gu_out_all = gu_out_all,
+                .h_all = h_all,
+            },
+            PostGuCtx.run,
+        );
+        if (want_grad) {
+            @memcpy(cache_gu_out.?[0 .. total * 2 * I], gu_out_all);
+        }
+
+        try rotActivationInPlace(h_all, total, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in);
+        const h_q_all = try allocator.alloc(f32, total * I);
+        defer allocator.free(h_q_all);
+        const dh_all = try allocator.alloc(f32, if (!want_grad) total else 0);
+        defer allocator.free(dh_all);
+        if (want_grad) {
+            try rfsActPertokForward(h_all, total, I, self.dn_rfs_a, h_q_all, cache_g_h.?);
+        } else {
+            try quantizeActivationPertokNoGrad(h_all, total, I, h_q_all, dh_all);
+        }
+
+        const y_raw_all = try allocator.alloc(f32, total * H);
+        defer allocator.free(y_raw_all);
+        const ok_dn = try hi4_calib_accel.batchedGemmF32Auto(
+            h_q_all,
+            self.w_dn,
+            &self.metal_w_dn,
+            y_raw_all,
+            H,
+            I,
+            .{ .transpose_right = true },
+            segs_dn,
+        );
+        if (!ok_dn) return error.GpuGemmFailed;
+
+        if (!want_grad) {
+            const ScaleDhCtx = struct {
+                y_raw_all: []f32,
+                dh_all: []const f32,
+                h_dim: usize,
+                fn run(ctx: @This(), p0: usize, p1: usize) void {
+                    const dim_h = ctx.h_dim;
+                    for (p0..p1) |p| {
+                        const dh = ctx.dh_all[p];
+                        const row = ctx.y_raw_all[p * dim_h ..][0..dim_h];
+                        const dhv: @Vector(8, f32) = @splat(dh);
+                        var r: usize = 0;
+                        while (r + 8 <= dim_h) : (r += 8) {
+                            row[r..][0..8].* = @as(@Vector(8, f32), row[r..][0..8].*) * dhv;
+                        }
+                        while (r < dim_h) : (r += 1) row[r] *= dh;
+                    }
+                }
+            };
+            runParallelRows(
+                total,
+                total * H,
+                ScaleDhCtx{ .y_raw_all = y_raw_all, .dh_all = dh_all, .h_dim = H },
+                ScaleDhCtx.run,
+            );
+        }
+
+        const y_out_all = try allocator.alloc(f32, total * H);
+        defer allocator.free(y_out_all);
+        if (self.dn_outer_svh and self.dn_rot_out > 1) {
+            try unrotOutputInPlace(y_raw_all, total, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
+        }
+        if (want_grad) {
+            @memcpy(cache_y_pre.?[0 .. total * H], y_raw_all);
+        }
+
+        const PostDnCtx = struct {
+            self: *const BatchedExpertsV6,
+            segs: []const ExpertSegment,
+            y_raw_all: []const f32,
+            y_out_all: []f32,
+            fn run(ctx: @This(), s0: usize, s1: usize) void {
+                const bx = ctx.self;
+                const dim_h = bx.h_dim;
+                var eff_buf: [8192]f32 = undefined;
+                const eff_heap = if (dim_h > eff_buf.len)
+                    std.heap.c_allocator.alloc(f32, dim_h) catch return
+                else
+                    null;
+                defer if (eff_heap) |eh| std.heap.c_allocator.free(eh);
+                const eff = if (eff_heap) |eh| eh else eff_buf[0..dim_h];
+                for (ctx.segs[s0..s1]) |seg| {
+                    const e = seg.expert;
+                    for (0..dim_h) |r| {
+                        const masked = bx.plain8_mask_dn[e * dim_h + r];
+                        const sm = if (masked) 1.0 else bx.scale_mult_dn[e * dim_h + r];
+                        eff[r] = bx.rs_dn[e * dim_h + r] * sm;
+                    }
+                    for (seg.start..seg.end) |p| {
+                        const src = ctx.y_raw_all[p * dim_h ..][0..dim_h];
+                        const dst = ctx.y_out_all[p * dim_h ..][0..dim_h];
+                        var r: usize = 0;
+                        while (r + 8 <= dim_h) : (r += 8) {
+                            const sv: @Vector(8, f32) = src[r..][0..8].*;
+                            const ev: @Vector(8, f32) = eff[r..][0..8].*;
+                            dst[r..][0..8].* = sv * ev;
+                        }
+                        while (r < dim_h) : (r += 1) dst[r] = src[r] * eff[r];
+                    }
+                }
+            }
+        };
+        runParallelRows(
+            segs.len,
+            total * H,
+            PostDnCtx{
+                .self = self,
+                .segs = segs,
+                .y_raw_all = y_raw_all,
+                .y_out_all = y_out_all,
+            },
+            PostDnCtx.run,
+        );
+        if (!self.dn_outer_svh and self.dn_rot_out > 1) {
+            try unrotOutputInPlace(y_out_all, total, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
+        }
+        if (want_grad) {
+            @memcpy(cache_y_out.?[0 .. total * H], y_out_all);
+        }
+
+        const SlotScaleCtx = struct {
+            routing: *const Routing,
+            topk_weights: []const f32,
+            y_out_all: []const f32,
+            slot_out: []f32,
+            k: usize,
+            h_dim: usize,
+            fn run(ctx: @This(), p0: usize, p1: usize) void {
+                const dim_h = ctx.h_dim;
+                for (p0..p1) |p| {
+                    const t: usize = ctx.routing.src_tok[p];
+                    const slot: usize = ctx.routing.src_pos[p];
+                    const w = ctx.topk_weights[t * ctx.k + slot];
+                    const dst = ctx.slot_out[p * dim_h ..][0..dim_h];
+                    const src = ctx.y_out_all[p * dim_h ..][0..dim_h];
+                    const wv: @Vector(8, f32) = @splat(w);
+                    var r: usize = 0;
+                    while (r + 8 <= dim_h) : (r += 8) {
+                        dst[r..][0..8].* = @as(@Vector(8, f32), src[r..][0..8].*) * wv;
+                    }
+                    while (r < dim_h) : (r += 1) dst[r] = src[r] * w;
+                }
+            }
+        };
+        runParallelRows(
+            total,
+            total * H,
+            SlotScaleCtx{
+                .routing = routing,
+                .topk_weights = topk_weights,
+                .y_out_all = y_out_all,
+                .slot_out = slot_out,
+                .k = k,
+                .h_dim = H,
+            },
+            SlotScaleCtx.run,
+        );
+        return true;
+    }
+
+    fn backwardMetal(
+        self: *const BatchedExpertsV6,
+        allocator: std.mem.Allocator,
+        cache: *const BatchedForwardCache,
+        segs: []const ExpertSegment,
+        grad_out: []const f32,
+        grads: *BatchedExpertsGrads,
+        slot_gh: []f32,
+    ) !bool {
+        const H = self.h_dim;
+        const I = self.inter_dim;
+        const k = cache.k;
+        const total = cache.tokens * k;
+        if (segs.len == 0 or !hi4_calib_accel.metalBatchedAvailable(@max(2 * I, H), @max(H, I))) {
+            return false;
+        }
+
+        const segs_dn = try allocator.alloc(hi4_calib_accel.BatchedGemmSeg, segs.len);
+        defer allocator.free(segs_dn);
+        const segs_gu = try allocator.alloc(hi4_calib_accel.BatchedGemmSeg, segs.len);
+        defer allocator.free(segs_gu);
+        for (segs, 0..) |seg, si| {
+            const n: u32 = @intCast(seg.end - seg.start);
+            segs_dn[si] = .{
+                .a_elem_off = @intCast(seg.start * H),
+                .w_elem_off = @as(u64, seg.expert) * @as(u64, H * I),
+                .c_elem_off = @intCast(seg.start * I),
+                .m = n,
+            };
+            segs_gu[si] = .{
+                .a_elem_off = @intCast(seg.start * 2 * I),
+                .w_elem_off = @as(u64, seg.expert) * @as(u64, 2 * I * H),
+                .c_elem_off = @intCast(seg.start * H),
+                .m = n,
+            };
+        }
+
+        const buf_h_all = try allocator.alloc(f32, total * H);
+        defer allocator.free(buf_h_all);
+
+        const PreDnBwdCtx = struct {
+            self: *const BatchedExpertsV6,
+            segs: []const ExpertSegment,
+            cache: *const BatchedForwardCache,
+            grad_out: []const f32,
+            grads: *BatchedExpertsGrads,
+            buf_h_all: []f32,
+            k: usize,
+            fn run(ctx: @This(), s0: usize, s1: usize) void {
+                const bx = ctx.self;
+                const dim_h = bx.h_dim;
+                var eff_buf: [8192]f32 = undefined;
+                const eff_heap = if (dim_h > eff_buf.len)
+                    std.heap.c_allocator.alloc(f32, dim_h) catch return
+                else
+                    null;
+                defer if (eff_heap) |eh| std.heap.c_allocator.free(eh);
+                const eff = if (eff_heap) |eh| eh else eff_buf[0..dim_h];
+                for (ctx.segs[s0..s1]) |seg| {
+                    const e = seg.expert;
+                    if (bx.dn_outer_svh) {
+                        for (0..dim_h) |r| {
+                            const masked = bx.plain8_mask_dn[e * dim_h + r];
+                            const sm = if (masked) 1.0 else bx.scale_mult_dn[e * dim_h + r];
+                            eff[r] = bx.rs_dn[e * dim_h + r] * sm;
+                        }
+                    }
+                    for (seg.start..seg.end) |p| {
+                        const t: usize = ctx.cache.src_tok[p];
+                        const slot: usize = ctx.cache.src_pos[p];
+                        const w = ctx.cache.topk_w[t * ctx.k + slot];
+                        const go = ctx.grad_out[t * dim_h ..][0..dim_h];
+                        if (ctx.grads.grad_topk_w) |gtw| {
+                            const yo = ctx.cache.y_out[p * dim_h ..][0..dim_h];
+                            var vacc: @Vector(8, f32) = @splat(0.0);
+                            var r: usize = 0;
+                            while (r + 8 <= dim_h) : (r += 8) {
+                                vacc = @mulAdd(@Vector(8, f32), go[r..][0..8].*, yo[r..][0..8].*, vacc);
+                            }
+                            var acc: f32 = @reduce(.Add, vacc);
+                            while (r < dim_h) : (r += 1) acc += go[r] * yo[r];
+                            gtw[t * ctx.k + slot] += acc;
+                        }
+                        const bh = ctx.buf_h_all[p * dim_h ..][0..dim_h];
+                        if (bx.dn_outer_svh) {
+                            const yp = ctx.cache.y_pre[p * dim_h ..][0..dim_h];
+                            const sm_g = ctx.grads.scale_mult_dn[e * dim_h ..][0..dim_h];
+                            for (0..dim_h) |r| {
+                                const g = go[r] * w;
+                                bh[r] = g * eff[r];
+                                if (!bx.plain8_mask_dn[e * dim_h + r]) {
+                                    sm_g[r] += g * yp[r] * bx.rs_dn[e * dim_h + r];
+                                }
+                            }
+                        } else {
+                            const wv: @Vector(8, f32) = @splat(w);
+                            var r: usize = 0;
+                            while (r + 8 <= dim_h) : (r += 8) {
+                                bh[r..][0..8].* = @as(@Vector(8, f32), go[r..][0..8].*) * wv;
+                            }
+                            while (r < dim_h) : (r += 1) bh[r] = go[r] * w;
+                        }
+                    }
+                }
+            }
+        };
+        runParallelRows(
+            segs.len,
+            total * H,
+            PreDnBwdCtx{
+                .self = self,
+                .segs = segs,
+                .cache = cache,
+                .grad_out = grad_out,
+                .grads = grads,
+                .buf_h_all = buf_h_all,
+                .k = k,
+            },
+            PreDnBwdCtx.run,
+        );
+
+        if (self.dn_rot_out > 1) {
+            try unrotOutputBackwardInPlace(buf_h_all, total, H, self.dn_row_seed, self.dn_row_off, self.dn_rot_out);
+        }
+
+        if (!self.dn_outer_svh) {
+            const ScaleDnCtx = struct {
+                self: *const BatchedExpertsV6,
+                segs: []const ExpertSegment,
+                cache: *const BatchedForwardCache,
+                grads: *BatchedExpertsGrads,
+                buf_h_all: []f32,
+                fn run(ctx: @This(), s0: usize, s1: usize) void {
+                    const bx = ctx.self;
+                    const dim_h = bx.h_dim;
+                    var eff_buf: [8192]f32 = undefined;
+                    const eff_heap = if (dim_h > eff_buf.len)
+                        std.heap.c_allocator.alloc(f32, dim_h) catch return
+                    else
+                        null;
+                    defer if (eff_heap) |eh| std.heap.c_allocator.free(eh);
+                    const eff = if (eff_heap) |eh| eh else eff_buf[0..dim_h];
+                    for (ctx.segs[s0..s1]) |seg| {
+                        const e = seg.expert;
+                        for (0..dim_h) |r| {
+                            const masked = bx.plain8_mask_dn[e * dim_h + r];
+                            const sm = if (masked) 1.0 else bx.scale_mult_dn[e * dim_h + r];
+                            eff[r] = bx.rs_dn[e * dim_h + r] * sm;
+                        }
+                        const sm_g = ctx.grads.scale_mult_dn[e * dim_h ..][0..dim_h];
+                        for (seg.start..seg.end) |p| {
+                            const bh = ctx.buf_h_all[p * dim_h ..][0..dim_h];
+                            const yp = ctx.cache.y_pre[p * dim_h ..][0..dim_h];
+                            for (0..dim_h) |r| {
+                                const gm = bh[r];
+                                if (!bx.plain8_mask_dn[e * dim_h + r]) {
+                                    sm_g[r] += gm * yp[r] * bx.rs_dn[e * dim_h + r];
+                                }
+                                bh[r] = gm * eff[r];
+                            }
+                        }
+                    }
+                }
+            };
+            runParallelRows(
+                segs.len,
+                total * H,
+                ScaleDnCtx{
+                    .self = self,
+                    .segs = segs,
+                    .cache = cache,
+                    .grads = grads,
+                    .buf_h_all = buf_h_all,
+                },
+                ScaleDnCtx.run,
+            );
+        }
+
+        const grad_h_all = try allocator.alloc(f32, total * I);
+        defer allocator.free(grad_h_all);
+        const ok_dn = try hi4_calib_accel.batchedGemmF32Auto(
+            buf_h_all,
+            self.w_dn,
+            &self.metal_w_dn,
+            grad_h_all,
+            I,
+            H,
+            .{},
+            segs_dn,
+        );
+        if (!ok_dn) return error.GpuGemmFailed;
+
+        {
+            var idx: usize = 0;
+            while (idx + 8 <= total * I) : (idx += 8) {
+                const gv: @Vector(8, f32) = grad_h_all[idx..][0..8].*;
+                const ghv: @Vector(8, f32) = cache.g_h[idx..][0..8].*;
+                grad_h_all[idx..][0..8].* = gv * ghv;
+            }
+            while (idx < total * I) : (idx += 1) grad_h_all[idx] *= cache.g_h[idx];
+        }
+        try rotActivationBackwardInPlace(grad_h_all, total, I, self.dn_col_seed, self.dn_col_off, self.dn_rot_in);
+
+        const grad_gu_all = try allocator.alloc(f32, total * 2 * I);
+        defer allocator.free(grad_gu_all);
+        const ActGuBwdCtx = struct {
+            self: *const BatchedExpertsV6,
+            segs: []const ExpertSegment,
+            cache: *const BatchedForwardCache,
+            grads: *BatchedExpertsGrads,
+            grad_h_all: []const f32,
+            grad_gu_all: []f32,
+            fn run(ctx: @This(), s0: usize, s1: usize) void {
+                const bx = ctx.self;
+                const dim_i = bx.inter_dim;
+                var eff_buf: [8192]f32 = undefined;
+                const eff_heap = if (2 * dim_i > eff_buf.len)
+                    std.heap.c_allocator.alloc(f32, 2 * dim_i) catch return
+                else
+                    null;
+                defer if (eff_heap) |eh| std.heap.c_allocator.free(eh);
+                const eff = if (eff_heap) |eh| eh else eff_buf[0 .. 2 * dim_i];
+                for (ctx.segs[s0..s1]) |seg| {
+                    const e = seg.expert;
+                    for (0..2 * dim_i) |r| {
+                        const masked = bx.plain8_mask_gu[e * 2 * dim_i + r];
+                        const sm = if (masked) 1.0 else bx.scale_mult_gu[e * 2 * dim_i + r];
+                        eff[r] = bx.rs_gu[e * 2 * dim_i + r] * sm;
+                    }
+                    const sm_g = ctx.grads.scale_mult_gu[e * 2 * dim_i ..][0 .. 2 * dim_i];
+                    for (seg.start..seg.end) |p| {
+                        const g_gu = ctx.grad_gu_all[p * 2 * dim_i ..][0 .. 2 * dim_i];
+                        const go_p = ctx.cache.gu_out[p * 2 * dim_i ..][0 .. 2 * dim_i];
+                        const gr_p = ctx.cache.gu_raw[p * 2 * dim_i ..][0 .. 2 * dim_i];
+                        for (0..dim_i) |l| {
+                            var dg: f32 = 0.0;
+                            var du: f32 = 0.0;
+                            bx.actBackwardOne(go_p[l], go_p[dim_i + l], ctx.grad_h_all[p * dim_i + l], &dg, &du);
+                            g_gu[l] = dg;
+                            g_gu[dim_i + l] = du;
+                        }
+                        for (0..2 * dim_i) |r| {
+                            const g_go = g_gu[r];
+                            if (!bx.plain8_mask_gu[e * 2 * dim_i + r]) {
+                                sm_g[r] += g_go * gr_p[r] * bx.rs_gu[e * 2 * dim_i + r];
+                            }
+                            g_gu[r] = g_go * eff[r];
+                        }
+                    }
+                }
+            }
+        };
+        runParallelRows(
+            segs.len,
+            total * 2 * I,
+            ActGuBwdCtx{
+                .self = self,
+                .segs = segs,
+                .cache = cache,
+                .grads = grads,
+                .grad_h_all = grad_h_all,
+                .grad_gu_all = grad_gu_all,
+            },
+            ActGuBwdCtx.run,
+        );
+
+        if (grads.grad_hidden != null) {
+            const ok_gu = try hi4_calib_accel.batchedGemmF32Auto(
+                grad_gu_all,
+                self.w_gu,
+                &self.metal_w_gu,
+                slot_gh,
+                H,
+                2 * I,
+                .{},
+                segs_gu,
+            );
+            if (!ok_gu) return error.GpuGemmFailed;
+        }
+        return true;
+    }
+
     fn forwardImpl(
         self: *const BatchedExpertsV6,
         allocator: std.mem.Allocator,
@@ -4166,43 +4731,66 @@ pub const BatchedExpertsV6 = struct {
         const slot_out = try allocator.alloc(f32, total * H);
         defer allocator.free(slot_out);
 
-        var next_seg = std.atomic.Value(usize).init(0);
-        const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
-        const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
-            @min(cpus, seg_info.segs.len)
+        const try_metal = (total *| H *| I) >= 1_048_576;
+        const used_metal = if (try_metal)
+            try self.forwardMetal(
+                allocator,
+                &routing,
+                seg_info.segs,
+                x_q,
+                dx_opt,
+                topk_weights,
+                k,
+                want_grad,
+                cache_g_h,
+                cache_gu_raw,
+                cache_gu_out,
+                cache_y_pre,
+                cache_y_out,
+                slot_out,
+            )
         else
-            1;
-        var w_ctxs: [32]BatchedFwdWorker = undefined;
-        var threads: [31]std.Thread = undefined;
-        for (0..want_workers) |wi| {
-            w_ctxs[wi] = .{
-                .self = self,
-                .segs = seg_info.segs,
-                .max_n = seg_info.max_n,
-                .routing = &routing,
-                .x_q = x_q,
-                .dx_opt = dx_opt,
-                .topk_weights = topk_weights,
-                .k = k,
-                .want_grad = want_grad,
-                .cache_g_h = cache_g_h,
-                .cache_gu_raw = cache_gu_raw,
-                .cache_gu_out = cache_gu_out,
-                .cache_y_pre = cache_y_pre,
-                .cache_y_out = cache_y_out,
-                .slot_out = slot_out,
-                .next_seg = &next_seg,
-            };
-        }
-        var spawned: usize = 0;
-        for (1..want_workers) |wi| {
-            threads[spawned] = std.Thread.spawn(.{}, BatchedFwdWorker.run, .{&w_ctxs[wi]}) catch break;
-            spawned += 1;
-        }
-        BatchedFwdWorker.run(&w_ctxs[0]);
-        for (threads[0..spawned]) |th| th.join();
-        for (0..want_workers) |wi| {
-            if (w_ctxs[wi].err) |e| return e;
+            false;
+
+        if (!used_metal) {
+            var next_seg = std.atomic.Value(usize).init(0);
+            const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+            const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
+                @min(cpus, seg_info.segs.len)
+            else
+                1;
+            var w_ctxs: [32]BatchedFwdWorker = undefined;
+            var threads: [31]std.Thread = undefined;
+            for (0..want_workers) |wi| {
+                w_ctxs[wi] = .{
+                    .self = self,
+                    .segs = seg_info.segs,
+                    .max_n = seg_info.max_n,
+                    .routing = &routing,
+                    .x_q = x_q,
+                    .dx_opt = dx_opt,
+                    .topk_weights = topk_weights,
+                    .k = k,
+                    .want_grad = want_grad,
+                    .cache_g_h = cache_g_h,
+                    .cache_gu_raw = cache_gu_raw,
+                    .cache_gu_out = cache_gu_out,
+                    .cache_y_pre = cache_y_pre,
+                    .cache_y_out = cache_y_out,
+                    .slot_out = slot_out,
+                    .next_seg = &next_seg,
+                };
+            }
+            var spawned: usize = 0;
+            for (1..want_workers) |wi| {
+                threads[spawned] = std.Thread.spawn(.{}, BatchedFwdWorker.run, .{&w_ctxs[wi]}) catch break;
+                spawned += 1;
+            }
+            BatchedFwdWorker.run(&w_ctxs[0]);
+            for (threads[0..spawned]) |th| th.join();
+            for (0..want_workers) |wi| {
+                if (w_ctxs[wi].err) |e| return e;
+            }
         }
 
         for (0..total) |p| {
@@ -4528,35 +5116,43 @@ pub const BatchedExpertsV6 = struct {
         const slot_gh = try allocator.alloc(f32, if (grads.grad_hidden != null) total * H else 0);
         defer allocator.free(slot_gh);
 
-        var next_seg = std.atomic.Value(usize).init(0);
-        const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
-        const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
-            @min(cpus, seg_info.segs.len)
+        const try_metal = (total *| H *| I) >= 1_048_576;
+        const used_metal = if (try_metal)
+            try self.backwardMetal(allocator, cache, seg_info.segs, grad_out, grads, slot_gh)
         else
-            1;
-        var w_ctxs: [32]BatchedBwdWorker = undefined;
-        var threads: [31]std.Thread = undefined;
-        for (0..want_workers) |wi| {
-            w_ctxs[wi] = .{
-                .self = self,
-                .segs = seg_info.segs,
-                .max_n = seg_info.max_n,
-                .cache = cache,
-                .grad_out = grad_out,
-                .grads = grads,
-                .slot_gh = slot_gh,
-                .next_seg = &next_seg,
-            };
-        }
-        var spawned: usize = 0;
-        for (1..want_workers) |wi| {
-            threads[spawned] = std.Thread.spawn(.{}, BatchedBwdWorker.run, .{&w_ctxs[wi]}) catch break;
-            spawned += 1;
-        }
-        BatchedBwdWorker.run(&w_ctxs[0]);
-        for (threads[0..spawned]) |th| th.join();
-        for (0..want_workers) |wi| {
-            if (w_ctxs[wi].err) |e| return e;
+            false;
+
+        if (!used_metal) {
+            var next_seg = std.atomic.Value(usize).init(0);
+            const cpus = @min(std.Thread.getCpuCount() catch 1, 32);
+            const want_workers = if (total > 64 and seg_info.segs.len > 1 and cpus > 1)
+                @min(cpus, seg_info.segs.len)
+            else
+                1;
+            var w_ctxs: [32]BatchedBwdWorker = undefined;
+            var threads: [31]std.Thread = undefined;
+            for (0..want_workers) |wi| {
+                w_ctxs[wi] = .{
+                    .self = self,
+                    .segs = seg_info.segs,
+                    .max_n = seg_info.max_n,
+                    .cache = cache,
+                    .grad_out = grad_out,
+                    .grads = grads,
+                    .slot_gh = slot_gh,
+                    .next_seg = &next_seg,
+                };
+            }
+            var spawned: usize = 0;
+            for (1..want_workers) |wi| {
+                threads[spawned] = std.Thread.spawn(.{}, BatchedBwdWorker.run, .{&w_ctxs[wi]}) catch break;
+                spawned += 1;
+            }
+            BatchedBwdWorker.run(&w_ctxs[0]);
+            for (threads[0..spawned]) |th| th.join();
+            for (0..want_workers) |wi| {
+                if (w_ctxs[wi].err) |e| return e;
+            }
         }
 
         if (grads.grad_hidden) |gh| {
@@ -6209,4 +6805,135 @@ test "extract p3sum scaled cb3 table decomposition" {
         val = clampF32(val, -127.0, 127.0);
         try testing.expectEqual(@as(i8, @intFromFloat(val)), decoded[i]);
     }
+}
+
+test "batched experts v6 metal forward/backward matches cpu" {
+    const allocator = testing.allocator;
+    const H: usize = 256;
+    const I: usize = 256;
+    const E: usize = 3;
+    const tokens: usize = 16;
+    const k: usize = 2;
+
+    var tensors: [E * 3]TestTensorBuf = undefined;
+    var qms: [E * 3]QadLinear = undefined;
+    var built: usize = 0;
+    defer {
+        for (0..built) |i| qms[i].deinit();
+        for (0..built) |i| tensors[i].deinit();
+    }
+
+    const row_scale_i = try allocator.alloc(f32, I);
+    defer allocator.free(row_scale_i);
+    const row_scale_h = try allocator.alloc(f32, H);
+    defer allocator.free(row_scale_h);
+    for (0..I) |i| row_scale_i[i] = 0.004 + 0.00003 * @as(f32, @floatFromInt(i % 17));
+    for (0..H) |i| row_scale_h[i] = 0.004 + 0.00003 * @as(f32, @floatFromInt(i % 19));
+
+    for (0..E) |e| {
+        for (0..3) |p| {
+            const rows = if (p < 2) I else H;
+            const cols = if (p < 2) H else I;
+            const rs = if (p < 2) row_scale_i else row_scale_h;
+            tensors[built] = try packUniformWordsTensor(
+                allocator,
+                5, // u24_tri_f1_k2p75_d4
+                rows,
+                cols,
+                rs,
+                @intCast((e * 3 + p) * 1000),
+                @intCast(e * 17 + p * 5 + 3),
+            );
+            qms[built] = try QadLinear.init(allocator, tensors[built].view(rows, cols), .{
+                .rfs_a = QAD_RFS_A,
+                .tune_cb3 = true,
+                .precache_weight_f32 = true,
+            });
+            built += 1;
+        }
+    }
+
+    var projs: [E]ExpertProjSet = undefined;
+    for (0..E) |e| {
+        projs[e] = .{ .gate = &qms[e * 3], .up = &qms[e * 3 + 1], .down = &qms[e * 3 + 2] };
+    }
+    var batched = try BatchedExpertsV6.init(allocator, &projs, .{ .clamped_swiglu = 10.0 }, true, true);
+    defer batched.deinit();
+
+    if (!hi4_calib_accel.metalBatchedAvailable(2 * I, H)) {
+        std.debug.print("SKIP batched experts metal parity: Metal batched GEMM unavailable\n", .{});
+        return;
+    }
+
+    const hidden = try allocator.alloc(f32, tokens * H);
+    defer allocator.free(hidden);
+    const grad_out = try allocator.alloc(f32, tokens * H);
+    defer allocator.free(grad_out);
+    for (0..tokens * H) |i| {
+        hidden[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 29) % 41)) - 20)) * 0.04;
+        grad_out[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 37)) - 18)) * 0.03;
+    }
+    const topk_idx = try allocator.alloc(u32, tokens * k);
+    defer allocator.free(topk_idx);
+    const topk_w = try allocator.alloc(f32, tokens * k);
+    defer allocator.free(topk_w);
+    for (0..tokens) |t| {
+        topk_idx[t * k] = @intCast(t % E);
+        topk_idx[t * k + 1] = @intCast((t + 1) % E);
+        topk_w[t * k] = 0.65;
+        topk_w[t * k + 1] = 0.35;
+    }
+
+    // Run CPU reference first.
+    hi4_calib_accel.setBackendModeOverride(.cpu);
+    defer hi4_calib_accel.setBackendModeOverride(null);
+    var res_cpu = try batched.forwardWithGrad(allocator, hidden, tokens, topk_idx, topk_w, k);
+    defer res_cpu.deinit();
+    const sm_gu_cpu = try allocator.alloc(f32, E * 2 * I);
+    defer allocator.free(sm_gu_cpu);
+    const sm_dn_cpu = try allocator.alloc(f32, E * H);
+    defer allocator.free(sm_dn_cpu);
+    const gh_cpu = try allocator.alloc(f32, tokens * H);
+    defer allocator.free(gh_cpu);
+    const gtw_cpu = try allocator.alloc(f32, tokens * k);
+    defer allocator.free(gtw_cpu);
+    @memset(sm_gu_cpu, 0.0);
+    @memset(sm_dn_cpu, 0.0);
+    @memset(gtw_cpu, 0.0);
+    var grads_cpu = BatchedExpertsGrads{
+        .scale_mult_gu = sm_gu_cpu,
+        .scale_mult_dn = sm_dn_cpu,
+        .grad_hidden = gh_cpu,
+        .grad_topk_w = gtw_cpu,
+    };
+    try batched.backward(&res_cpu, grad_out, &grads_cpu);
+
+    // Run Metal batched path.
+    hi4_calib_accel.setBackendModeOverride(null);
+    var res_gpu = try batched.forwardWithGrad(allocator, hidden, tokens, topk_idx, topk_w, k);
+    defer res_gpu.deinit();
+    const sm_gu_gpu = try allocator.alloc(f32, E * 2 * I);
+    defer allocator.free(sm_gu_gpu);
+    const sm_dn_gpu = try allocator.alloc(f32, E * H);
+    defer allocator.free(sm_dn_gpu);
+    const gh_gpu = try allocator.alloc(f32, tokens * H);
+    defer allocator.free(gh_gpu);
+    const gtw_gpu = try allocator.alloc(f32, tokens * k);
+    defer allocator.free(gtw_gpu);
+    @memset(sm_gu_gpu, 0.0);
+    @memset(sm_dn_gpu, 0.0);
+    @memset(gtw_gpu, 0.0);
+    var grads_gpu = BatchedExpertsGrads{
+        .scale_mult_gu = sm_gu_gpu,
+        .scale_mult_dn = sm_dn_gpu,
+        .grad_hidden = gh_gpu,
+        .grad_topk_w = gtw_gpu,
+    };
+    try batched.backward(&res_gpu, grad_out, &grads_gpu);
+
+    try expectSliceClose(res_gpu.out, res_cpu.out, 2e-3);
+    try expectSliceClose(gh_gpu, gh_cpu, 5e-3);
+    try expectSliceClose(gtw_gpu, gtw_cpu, 2e-3);
+    try expectSliceClose(sm_gu_gpu, sm_gu_cpu, 5e-3);
+    try expectSliceClose(sm_dn_gpu, sm_dn_cpu, 5e-3);
 }
