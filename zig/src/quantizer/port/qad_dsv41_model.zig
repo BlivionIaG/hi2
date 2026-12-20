@@ -6475,45 +6475,25 @@ pub const ModelShell = struct {
     }
 
     pub fn contentFingerprint(self: *const ModelShell) u64 {
-        var h: u64 = 14695981039346656037;
-        const fnv = struct {
-            fn mix(acc: *u64, bytes: []const u8) void {
-                for (bytes) |b| {
-                    acc.* ^= b;
-                    acc.* *%= 1099511628211;
-                }
-            }
-            fn mixU64(acc: *u64, v: u64) void {
+        var hasher = std.hash.Wyhash.init(0);
+        const mixU64 = struct {
+            fn f(h: *std.hash.Wyhash, v: u64) void {
                 var buf: [8]u8 = undefined;
                 std.mem.writeInt(u64, &buf, v, .little);
-                mix(acc, &buf);
+                h.update(&buf);
             }
-        };
-        fnv.mixU64(&h, self.sf.shards.len);
-        fnv.mixU64(&h, self.sf.tensors.len);
+        }.f;
+        mixU64(&hasher, self.sf.shards.len);
+        mixU64(&hasher, self.sf.tensors.len);
         for (self.sf.shards) |shard| {
             const base = std.fs.path.basename(shard.path);
-            fnv.mixU64(&h, base.len);
-            fnv.mix(&h, base);
-            fnv.mixU64(&h, shard.mapped.len);
-            fnv.mixU64(&h, shard.payload_start);
-            const hdr_end = @min(shard.mapped.len, shard.payload_start);
-            fnv.mix(&h, shard.mapped[0..hdr_end]);
-            if (shard.mapped.len > shard.payload_start) {
-                const payload = shard.mapped[shard.payload_start..];
-                if (payload.len <= (1 << 20)) {
-                    fnv.mix(&h, payload);
-                } else {
-                    const sample_len: usize = @min(@as(usize, 4096), payload.len);
-                    const n_samples: usize = 32;
-                    for (0..n_samples) |si| {
-                        const off = if (n_samples == 1) 0 else ((payload.len - sample_len) * si) / (n_samples - 1);
-                        fnv.mix(&h, payload[off..][0..sample_len]);
-                    }
-                }
-            }
+            mixU64(&hasher, base.len);
+            hasher.update(base);
+            mixU64(&hasher, shard.mapped.len);
+            mixU64(&hasher, shard.payload_start);
+            hasher.update(shard.mapped);
         }
-        return h;
+        return hasher.final();
     }
 
     pub fn estimateOutputPatchBytes(self: *const ModelShell) u64 {
@@ -7483,20 +7463,14 @@ pub const TeacherSource = struct {
     }
 
     pub fn contentFingerprint(self: *const TeacherSource) !u64 {
-        var h: u64 = 14695981039346656037;
-        const fnv = struct {
-            fn mix(acc: *u64, bytes: []const u8) void {
-                for (bytes) |b| {
-                    acc.* ^= b;
-                    acc.* *%= 1099511628211;
-                }
-            }
-            fn mixU64(acc: *u64, v: u64) void {
+        var hasher = std.hash.Wyhash.init(0);
+        const mixU64 = struct {
+            fn f(h: *std.hash.Wyhash, v: u64) void {
                 var buf: [8]u8 = undefined;
                 std.mem.writeInt(u64, &buf, v, .little);
-                mix(acc, &buf);
+                h.update(&buf);
             }
-        };
+        }.f;
         const cfg_path = try std.fs.path.join(self.allocator, &.{ self.src.dir_path, "config.json" });
         defer self.allocator.free(cfg_path);
         const cfg_f_opt: ?std.Io.File = if (std.fs.path.isAbsolute(cfg_path))
@@ -7510,56 +7484,34 @@ pub const TeacherSource = struct {
                 const cbuf = try self.allocator.alloc(u8, @intCast(clen));
                 defer self.allocator.free(cbuf);
                 const got = try cf.readPositionalAll(self.src.io, cbuf, 0);
-                fnv.mixU64(&h, got);
-                fnv.mix(&h, cbuf[0..got]);
+                mixU64(&hasher, got);
+                hasher.update(cbuf[0..got]);
             }
         }
-        fnv.mixU64(&h, self.src.shards.len);
-        fnv.mixU64(&h, self.src.entries.len);
-        var sample: [4096]u8 = undefined;
+        mixU64(&hasher, self.src.shards.len);
+        mixU64(&hasher, self.src.entries.len);
+        const chunk_buf = try self.allocator.alloc(u8, 4 * 1024 * 1024);
+        defer self.allocator.free(chunk_buf);
         for (self.src.shards) |shard| {
-            fnv.mixU64(&h, shard.name.len);
-            fnv.mix(&h, shard.name);
-            fnv.mixU64(&h, shard.size);
-            fnv.mixU64(&h, shard.payload_start);
+            mixU64(&hasher, shard.name.len);
+            hasher.update(shard.name);
+            mixU64(&hasher, shard.size);
+            mixU64(&hasher, shard.payload_start);
             const sf = if (std.fs.path.isAbsolute(shard.path))
                 try std.Io.Dir.openFileAbsolute(self.src.io, shard.path, .{})
             else
                 try std.Io.Dir.cwd().openFile(self.src.io, shard.path, .{});
             defer sf.close(self.src.io);
             var pos: usize = 0;
-            const hdr_end = @min(shard.size, shard.payload_start);
-            while (pos < hdr_end) {
-                const n = @min(sample.len, hdr_end - pos);
-                const got = try sf.readPositionalAll(self.src.io, sample[0..n], pos);
+            while (pos < shard.size) {
+                const n = @min(chunk_buf.len, shard.size - pos);
+                const got = try sf.readPositionalAll(self.src.io, chunk_buf[0..n], pos);
                 if (got != n) return error.UnexpectedEndOfFile;
-                fnv.mix(&h, sample[0..n]);
+                hasher.update(chunk_buf[0..n]);
                 pos += n;
             }
-            if (shard.size > shard.payload_start) {
-                const payload_len = shard.size - shard.payload_start;
-                if (payload_len <= (1 << 20)) {
-                    var ppos = shard.payload_start;
-                    while (ppos < shard.size) {
-                        const n = @min(sample.len, shard.size - ppos);
-                        const got = try sf.readPositionalAll(self.src.io, sample[0..n], ppos);
-                        if (got != n) return error.UnexpectedEndOfFile;
-                        fnv.mix(&h, sample[0..n]);
-                        ppos += n;
-                    }
-                } else {
-                    const slen = @min(sample.len, payload_len);
-                    const n_samples: usize = 32;
-                    for (0..n_samples) |si| {
-                        const off = shard.payload_start + if (n_samples == 1) 0 else ((payload_len - slen) * si) / (n_samples - 1);
-                        const got = try sf.readPositionalAll(self.src.io, sample[0..slen], off);
-                        if (got != slen) return error.UnexpectedEndOfFile;
-                        fnv.mix(&h, sample[0..slen]);
-                    }
-                }
-            }
         }
-        return h;
+        return hasher.final();
     }
 
     pub fn loadLayer(
@@ -9821,4 +9773,63 @@ test "dsv41 multi-layer shared attn TeacherSource and streaming parity vs Model.
     try testing.expect(teacher_shared.hasCompress());
     try testing.expect(teacher_shared.hasIndexK());
     try testing.expect(teacher_shared.hasTopk());
+}
+
+test "dsv41 contentFingerprint hashes full payload of >1 MiB shards" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    const ptq_a = try std.fs.path.join(allocator, &.{ root, "ptq_a" });
+    defer allocator.free(ptq_a);
+    const ptq_b = try std.fs.path.join(allocator, &.{ root, "ptq_b" });
+    defer allocator.free(ptq_b);
+    const tch_a = try std.fs.path.join(allocator, &.{ root, "tch_a" });
+    defer allocator.free(tch_a);
+    const tch_b = try std.fs.path.join(allocator, &.{ root, "tch_b" });
+    defer allocator.free(tch_b);
+
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_a, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_b, true, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_a, false, 0.05, null, null);
+    try buildPartialSparseV41FixtureForTest(allocator, io, tch_b, false, 0.05, null, null);
+
+    // Flip 1 byte deep inside a >1 MiB safetensors payload (neither start/mid/end 4 KiB
+    // sample boundaries) in both student and teacher copies and verify fingerprints change.
+    const flipShardByte = struct {
+        fn run(io_v: std.Io, a_v: Allocator, dir_v: []const u8) !void {
+            const p = try std.fs.path.join(a_v, &.{ dir_v, "model.safetensors" });
+            defer a_v.free(p);
+            const f = try std.Io.Dir.openFileAbsolute(io_v, p, .{ .mode = .read_write });
+            defer f.close(io_v);
+            const flen = try f.length(io_v);
+            try testing.expect(flen > 1 * 1024 * 1024);
+            const off: u64 = 123456;
+            var byte_buf: [1]u8 = undefined;
+            _ = try f.readPositionalAll(io_v, &byte_buf, off);
+            byte_buf[0] ^= 0x01;
+            try f.writePositionalAll(io_v, &byte_buf, off);
+        }
+    }.run;
+
+    var sa = try ModelShell.init(allocator, io, ptq_a, .{});
+    defer sa.deinit();
+    var ta = try TeacherSource.init(allocator, io, tch_a, &sa.cfg);
+    defer ta.deinit();
+    const s_fp_a = sa.contentFingerprint();
+    const t_fp_a = try ta.contentFingerprint();
+
+    try flipShardByte(io, allocator, ptq_b);
+    try flipShardByte(io, allocator, tch_b);
+
+    var sb = try ModelShell.init(allocator, io, ptq_b, .{});
+    defer sb.deinit();
+    var tb = try TeacherSource.init(allocator, io, tch_b, &sb.cfg);
+    defer tb.deinit();
+    try testing.expect(s_fp_a != sb.contentFingerprint());
+    try testing.expect(t_fp_a != try tb.contentFingerprint());
 }

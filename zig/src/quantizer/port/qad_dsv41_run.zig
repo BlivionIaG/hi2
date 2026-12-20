@@ -468,6 +468,27 @@ pub fn computeBoundedWindows(
     return window_cap;
 }
 
+pub fn resolveBoundedWindowCap(
+    has_teacher: bool,
+    explicit_max: ?usize,
+    eval_seqs: usize,
+    per_window_scratch: u64,
+    scratch_free: u64,
+    patch_est: u64,
+    has_resume_file: bool,
+    saved_windows_opt: ?usize,
+) !usize {
+    const raw_cap = try computeBoundedWindows(
+        has_teacher,
+        explicit_max,
+        eval_seqs,
+        if (has_resume_file) 0 else per_window_scratch,
+        scratch_free,
+        if (has_resume_file) 0 else patch_est,
+    );
+    return if (saved_windows_opt) |sw| @min(raw_cap, sw) else raw_cap;
+}
+
 /// Full-corpus QAD covers every non-held-out window: each optimizer step sees
 /// `layerwise.Config.batch` windows, so ceil(train_windows / batch) steps per
 /// epoch. This is the production override for `--steps`.
@@ -547,6 +568,7 @@ fn computeRunFingerprint(
     student_identity: u64,
     teacher_identity: ?u64,
     active_layers: usize,
+    requested_max_windows: ?usize,
     window_count: usize,
     seq_len: usize,
     eval_seqs: usize,
@@ -574,6 +596,7 @@ fn computeRunFingerprint(
     fnv.mixU64(&h, @intFromBool(teacher_identity != null));
     fnv.mixU64(&h, teacher_identity orelse 0);
     fnv.mixU64(&h, active_layers);
+    fnv.mixU64(&h, if (requested_max_windows) |mw| @as(u64, mw) else std.math.maxInt(u64));
     fnv.mixU64(&h, window_count);
     fnv.mixU64(&h, seq_len);
     fnv.mixU64(&h, eval_seqs);
@@ -675,11 +698,32 @@ fn readLayerReport(data: []const u8, pos: *usize) !layerwise.LayerReport {
     };
 }
 
+fn peekResumeWindowCount(io: std.Io, path: []const u8) !usize {
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const hdr_len = RESUME_MAGIC.len + 16;
+    var hdr: [RESUME_MAGIC.len + 16]u8 = undefined;
+    const file_len = try file.length(io);
+    if (file_len < hdr_len) return error.CorruptResumeState;
+    const got = try file.readPositionalAll(io, &hdr, 0);
+    if (got != hdr_len) return error.CorruptResumeState;
+    if (!std.mem.eql(u8, hdr[0..RESUME_MAGIC.len], RESUME_MAGIC)) return error.CorruptResumeState;
+    const saved_windows_u64 = std.mem.readInt(u64, hdr[RESUME_MAGIC.len + 8 ..][0..8], .little);
+    if (saved_windows_u64 == 0 or saved_windows_u64 > std.math.maxInt(usize)) {
+        return error.CorruptResumeState;
+    }
+    return @intCast(saved_windows_u64);
+}
+
 fn writeResumeStateAtomic(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     fingerprint: u64,
+    window_count: usize,
     completed_layers: usize,
     expected_exports: usize,
     prefix_gen: u8,
@@ -693,6 +737,7 @@ fn writeResumeStateAtomic(
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, RESUME_MAGIC);
     try appendU64(&buf, allocator, fingerprint);
+    try appendU64(&buf, allocator, window_count);
     try appendU64(&buf, allocator, completed_layers);
     try appendU64(&buf, allocator, expected_exports);
     try appendU64(&buf, allocator, exporter.updated_row_scales);
@@ -766,7 +811,7 @@ fn loadResumeState(
     defer file.close(io);
     const file_len = try file.length(io);
     const max_resume_bytes: u64 = 4 * @as(u64, 1024 * 1024 * 1024);
-    if (file_len < RESUME_MAGIC.len + 66 or file_len > max_resume_bytes) {
+    if (file_len < RESUME_MAGIC.len + 74 or file_len > max_resume_bytes) {
         return error.CorruptResumeState;
     }
     const data = try allocator.alloc(u8, @intCast(file_len));
@@ -785,6 +830,7 @@ fn loadResumeState(
     pos += RESUME_MAGIC.len;
     const fp = try readU64(data, &pos);
     if (fp != expected_fingerprint) return error.ResumeConfigMismatch;
+    _ = try readU64(data, &pos); // saved window_count (already enforced in fingerprint & window_cap)
     const completed_layers: usize = @intCast(try readU64(data, &pos));
     if (completed_layers > active_layers or completed_layers > reports_out.len) {
         return error.CorruptResumeState;
@@ -940,14 +986,19 @@ pub fn runQadDsv41(
         0;
     const per_window_scratch = one_store +| one_target +| one_res +| one_pp +| one_shared_side +| one_teacher_shared;
 
-    const effective_patch_for_cap: u64 = if (has_resume_file) 0 else patch_est;
-    const window_cap = try computeBoundedWindows(
+    const saved_windows_opt: ?usize = if (has_resume_file)
+        try peekResumeWindowCount(io, resume_file)
+    else
+        null;
+    const window_cap = try resolveBoundedWindowCap(
         opts.teacher_dir != null,
         opts.max_windows,
         opts.eval_seqs,
-        if (has_resume_file) 0 else per_window_scratch,
+        per_window_scratch,
         scratch_free,
-        effective_patch_for_cap,
+        patch_est,
+        has_resume_file,
+        saved_windows_opt,
     );
     if (corpus.split.window_count > window_cap) {
         const capped_tokens = std.math.mul(usize, window_cap, opts.seq_len) catch
@@ -1070,6 +1121,7 @@ pub fn runQadDsv41(
         student_identity,
         teacher_identity,
         active_layers,
+        opts.max_windows,
         corpus.split.window_count,
         opts.seq_len,
         opts.eval_seqs,
@@ -1264,6 +1316,7 @@ pub fn runQadDsv41(
                 io,
                 resume_file,
                 fingerprint,
+                corpus.split.window_count,
                 0,
                 0,
                 0,
@@ -1280,6 +1333,7 @@ pub fn runQadDsv41(
             io,
             resume_file,
             fingerprint,
+            corpus.split.window_count,
             0,
             0,
             0,
@@ -1393,6 +1447,7 @@ pub fn runQadDsv41(
                 io,
                 resume_file,
                 fingerprint,
+                corpus.split.window_count,
                 li + 1,
                 expected_exports,
                 next_gen,
@@ -1421,6 +1476,7 @@ pub fn runQadDsv41(
                 io,
                 resume_file,
                 fingerprint,
+                corpus.split.window_count,
                 li + 1,
                 expected_exports,
                 prefix_gen,
@@ -1695,6 +1751,10 @@ test "qad-dsv41 parses --teacher and --max-windows options" {
     try std.testing.expectEqual(@as(usize, 180), try computeBoundedWindows(true, null, 8, dsv41_per_win, gi36, mi100));
     const tight_cap = try computeBoundedWindows(true, 180, 8, dsv41_per_win, gi16, mi100);
     try std.testing.expect(tight_cap > 8 and tight_cap < 120);
+    // On resume, passing per_window_scratch=0 must still preserve the original
+    // disk-capped `saved_windows` instead of expanding back to `DEFAULT_TEACHER_MAX_WINDOWS`.
+    const resumed_cap = try resolveBoundedWindowCap(true, null, 8, dsv41_per_win, gi16, mi100, true, tight_cap);
+    try std.testing.expectEqual(tight_cap, resumed_cap);
     try std.testing.expectError(
         error.InsufficientScratchSpace,
         computeBoundedWindows(true, null, 8, dsv41_per_win, 2 * 1024 * 1024 * 1024, mi100),
