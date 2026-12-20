@@ -489,6 +489,28 @@ pub fn resolveBoundedWindowCap(
     return if (saved_windows_opt) |sw| @min(raw_cap, sw) else raw_cap;
 }
 
+pub fn estimatePeakScratchStoresBytes(
+    stream_prefix: bool,
+    store_total: u64,
+    target_total: u64,
+    prefix_res_total: u64,
+    prefix_pp_total: u64,
+    student_shared_total: u64,
+    teacher_shared_total: u64,
+    has_resume_file: bool,
+) !u64 {
+    const staged_delta: u64 = if (stream_prefix)
+        std.math.add(u64, prefix_res_total, std.math.add(u64, prefix_pp_total, student_shared_total) catch return error.DiskSpaceOverflow) catch return error.DiskSpaceOverflow
+    else
+        0;
+    if (has_resume_file) {
+        return std.math.add(u64, store_total +| target_total, staged_delta);
+    }
+    const prefix_live_plus_staged = std.math.mul(u64, staged_delta, 2) catch return error.DiskSpaceOverflow;
+    const base_stores = std.math.add(u64, store_total +| target_total, teacher_shared_total) catch return error.DiskSpaceOverflow;
+    return std.math.add(u64, base_stores, prefix_live_plus_staged);
+}
+
 /// Full-corpus QAD covers every non-held-out window: each optimizer step sees
 /// `layerwise.Config.batch` windows, so ceil(train_windows / batch) steps per
 /// epoch. This is the production override for `--steps`.
@@ -984,7 +1006,8 @@ pub fn runQadDsv41(
                 0)
     else
         0;
-    const per_window_scratch = one_store +| one_target +| one_res +| one_pp +| one_shared_side +| one_teacher_shared;
+    const staged_mult: u64 = if (stream_prefix) 2 else 1;
+    const per_window_scratch = one_store +| one_target +| (one_res *| staged_mult) +| (one_pp *| staged_mult) +| (one_shared_side *| staged_mult) +| one_teacher_shared;
 
     const saved_windows_opt: ?usize = if (has_resume_file)
         try peekResumeWindowCount(io, resume_file)
@@ -1044,14 +1067,26 @@ pub fn runQadDsv41(
         )
     else
         0;
-    const shared_total_est: u64 = std.math.mul(
+    const student_shared_total: u64 = if (stream_prefix)
+        std.math.mul(u64, @intCast(corpus.split.window_count), one_shared_side) catch return error.DiskSpaceOverflow
+    else
+        0;
+    const teacher_shared_total: u64 = std.math.mul(
         u64,
         @intCast(corpus.split.window_count),
-        one_shared_side +| one_teacher_shared,
+        one_teacher_shared,
     ) catch return error.DiskSpaceOverflow;
 
-    const scratch_stores = std.math.add(u64, store_total +| target_total, std.math.add(u64, prefix_res_total +| shared_total_est, prefix_pp_total) catch
-        return error.DiskSpaceOverflow) catch return error.DiskSpaceOverflow;
+    const scratch_stores = try estimatePeakScratchStoresBytes(
+        stream_prefix,
+        store_total,
+        target_total,
+        prefix_res_total,
+        prefix_pp_total,
+        student_shared_total,
+        teacher_shared_total,
+        has_resume_file,
+    );
     if (!has_resume_file) {
         const scratch_with_patch = std.math.add(u64, scratch_stores, patch_est) catch
             return error.DiskSpaceOverflow;
@@ -1059,7 +1094,8 @@ pub fn runQadDsv41(
             return error.DiskSpaceOverflow;
         if (scratch_free < scratch_need) return error.InsufficientScratchSpace;
     } else {
-        const resume_headroom = store_total +| target_total +| ds_model.MIN_DISK_SAFETY_BYTES;
+        const resume_headroom = std.math.add(u64, scratch_stores, ds_model.MIN_DISK_SAFETY_BYTES) catch
+            return error.DiskSpaceOverflow;
         if (scratch_free < resume_headroom) return error.InsufficientScratchSpace;
     }
 
@@ -1759,6 +1795,12 @@ test "qad-dsv41 parses --teacher and --max-windows options" {
         error.InsufficientScratchSpace,
         computeBoundedWindows(true, null, 8, dsv41_per_win, 2 * 1024 * 1024 * 1024, mi100),
     );
+    // Multi-layer scratch budget accounts for two simultaneous prefix + student-shared generations
+    // on initial run and one additional staged generation on resume.
+    const fresh_peak = try estimatePeakScratchStoresBytes(true, 100, 200, 400, 20, 80, 90, false);
+    try std.testing.expectEqual(@as(u64, 100 + 200 + 90 + 2 * (400 + 20 + 80)), fresh_peak);
+    const resume_peak = try estimatePeakScratchStoresBytes(true, 100, 200, 400, 20, 80, 90, true);
+    try std.testing.expectEqual(@as(u64, 100 + 200 + 400 + 20 + 80), resume_peak);
 }
 
 test "qad-dsv41 parses --resume option" {
