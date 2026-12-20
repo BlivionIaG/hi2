@@ -4599,10 +4599,16 @@ pub const SharedAttnStores = struct {
     index_head_dim: usize,
     topk: usize,
     compress_groups: usize = 0,
+    ckv_gen: u8 = 0,
+    ik_gen: u8 = 0,
+    topk_gen: u8 = 0,
     compress_kv: ?CalibStore = null,
     index_k: ?CalibStore = null,
     topk_idxs: ?CalibStore = null,
     staged_compress_groups: usize = 0,
+    staged_ckv_gen: u8 = 0,
+    staged_ik_gen: u8 = 0,
+    staged_topk_gen: u8 = 0,
     staged_compress_kv: ?CalibStore = null,
     staged_index_k: ?CalibStore = null,
     staged_topk_idxs: ?CalibStore = null,
@@ -4645,10 +4651,25 @@ pub const SharedAttnStores = struct {
         self.* = undefined;
     }
 
-    fn storePath(self: *const SharedAttnStores, suffix: []const u8) ![]u8 {
-        const name = try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ self.prefix, suffix });
+    fn storePathGen(self: *const SharedAttnStores, stem: []const u8, ext: []const u8, gen: u8) ![]u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "{s}_{s}.gen{d}.{s}", .{ self.prefix, stem, gen, ext });
         defer self.allocator.free(name);
         return std.fs.path.join(self.allocator, &.{ self.dir, name });
+    }
+
+    pub fn deleteAllFiles(self: *const SharedAttnStores) void {
+        const specs = [_]struct { stem: []const u8, ext: []const u8 }{
+            .{ .stem = "compress_kv", .ext = "f32" },
+            .{ .stem = "index_k", .ext = "f32" },
+            .{ .stem = "topk_idxs", .ext = "i32" },
+        };
+        for (specs) |sp| {
+            for ([_]u8{ 0, 1 }) |g| {
+                const p = self.storePathGen(sp.stem, sp.ext, g) catch continue;
+                defer self.allocator.free(p);
+                deleteFileIfExists(self.io, p);
+            }
+        }
     }
 
     pub fn hasCompress(self: *const SharedAttnStores) bool {
@@ -4663,10 +4684,43 @@ pub const SharedAttnStores = struct {
         return self.topk_idxs != null;
     }
 
+    pub fn effectiveCompressGroups(self: *const SharedAttnStores) usize {
+        if (self.staged_clear_kv) return 0;
+        if (self.staged_compress_kv != null) return self.staged_compress_groups;
+        return self.compress_groups;
+    }
+
+    pub fn effectiveHasCompress(self: *const SharedAttnStores) bool {
+        if (self.staged_clear_kv) return false;
+        return self.staged_compress_kv != null or self.compress_kv != null;
+    }
+
+    pub fn effectiveHasIndexK(self: *const SharedAttnStores) bool {
+        if (self.staged_clear_kv) return false;
+        return self.staged_index_k != null or self.index_k != null;
+    }
+
+    pub fn effectiveHasTopk(self: *const SharedAttnStores) bool {
+        return self.staged_topk_idxs != null or self.topk_idxs != null;
+    }
+
+    pub fn effectiveCkvGen(self: *const SharedAttnStores) u8 {
+        if (self.staged_clear_kv) return 0;
+        return if (self.staged_compress_kv != null) self.staged_ckv_gen else self.ckv_gen;
+    }
+
+    pub fn effectiveIkGen(self: *const SharedAttnStores) u8 {
+        if (self.staged_clear_kv) return 0;
+        return if (self.staged_index_k != null) self.staged_ik_gen else self.ik_gen;
+    }
+
+    pub fn effectiveTopkGen(self: *const SharedAttnStores) u8 {
+        return if (self.staged_topk_idxs != null) self.staged_topk_gen else self.topk_gen;
+    }
+
     pub fn discardStaged(self: *SharedAttnStores) void {
         if (self.staged_compress_kv) |*s| {
-            const p = s.path;
-            const p_dup = self.allocator.dupe(u8, p) catch null;
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
             s.deinit();
             self.staged_compress_kv = null;
             if (p_dup) |pd| {
@@ -4675,8 +4729,7 @@ pub const SharedAttnStores = struct {
             }
         }
         if (self.staged_index_k) |*s| {
-            const p = s.path;
-            const p_dup = self.allocator.dupe(u8, p) catch null;
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
             s.deinit();
             self.staged_index_k = null;
             if (p_dup) |pd| {
@@ -4685,8 +4738,7 @@ pub const SharedAttnStores = struct {
             }
         }
         if (self.staged_topk_idxs) |*s| {
-            const p = s.path;
-            const p_dup = self.allocator.dupe(u8, p) catch null;
+            const p_dup = self.allocator.dupe(u8, s.path) catch null;
             s.deinit();
             self.staged_topk_idxs = null;
             if (p_dup) |pd| {
@@ -4704,6 +4756,9 @@ pub const SharedAttnStores = struct {
         has_compress: bool,
         has_index_k: bool,
         has_topk: bool,
+        ckv_gen: u8,
+        ik_gen: u8,
+        topk_gen: u8,
     ) !void {
         self.discardStaged();
         if (self.compress_kv) |*s| {
@@ -4719,9 +4774,12 @@ pub const SharedAttnStores = struct {
             self.topk_idxs = null;
         }
         self.compress_groups = 0;
+        self.ckv_gen = ckv_gen & 1;
+        self.ik_gen = ik_gen & 1;
+        self.topk_gen = topk_gen & 1;
 
         if (has_compress and groups > 0) {
-            const p = try self.storePath("compress_kv.f32");
+            const p = try self.storePathGen("compress_kv", "f32", self.ckv_gen);
             defer self.allocator.free(p);
             self.compress_kv = try CalibStore.openExisting(
                 self.allocator,
@@ -4735,7 +4793,7 @@ pub const SharedAttnStores = struct {
             self.compress_groups = groups;
         }
         if (has_index_k and groups > 0) {
-            const p = try self.storePath("index_k.f32");
+            const p = try self.storePathGen("index_k", "f32", self.ik_gen);
             defer self.allocator.free(p);
             self.index_k = try CalibStore.openExisting(
                 self.allocator,
@@ -4748,7 +4806,7 @@ pub const SharedAttnStores = struct {
             );
         }
         if (has_topk and self.topk > 0) {
-            const p = try self.storePath("topk_idxs.i32");
+            const p = try self.storePathGen("topk_idxs", "i32", self.topk_gen);
             defer self.allocator.free(p);
             self.topk_idxs = try CalibStore.openExisting(
                 self.allocator,
@@ -4774,7 +4832,8 @@ pub const SharedAttnStores = struct {
             errdefer self.discardStaged();
             if (cfg.is_kv_source) {
                 if (groups > 0) {
-                    const ckv_p = try self.storePath("compress_kv.f32.tmp");
+                    self.staged_ckv_gen = if (self.compress_kv != null) 1 - self.ckv_gen else 0;
+                    const ckv_p = try self.storePathGen("compress_kv", "f32", self.staged_ckv_gen);
                     defer self.allocator.free(ckv_p);
                     self.staged_compress_kv = try CalibStore.initFile(
                         self.allocator,
@@ -4786,7 +4845,8 @@ pub const SharedAttnStores = struct {
                         .f32,
                     );
                     if (cfg.indexer_topk > 0) {
-                        const ik_p = try self.storePath("index_k.f32.tmp");
+                        self.staged_ik_gen = if (self.index_k != null) 1 - self.ik_gen else 0;
+                        const ik_p = try self.storePathGen("index_k", "f32", self.staged_ik_gen);
                         defer self.allocator.free(ik_p);
                         self.staged_index_k = try CalibStore.initFile(
                             self.allocator,
@@ -4804,7 +4864,8 @@ pub const SharedAttnStores = struct {
                 }
             }
             if (cfg.indexer_topk > 0 and cfg.is_index_source) {
-                const tp_p = try self.storePath("topk_idxs.i32.tmp");
+                self.staged_topk_gen = if (self.topk_idxs != null) 1 - self.topk_gen else 0;
+                const tp_p = try self.storePathGen("topk_idxs", "i32", self.staged_topk_gen);
                 defer self.allocator.free(tp_p);
                 self.staged_topk_idxs = try CalibStore.initFile(
                     self.allocator,
@@ -4836,7 +4897,8 @@ pub const SharedAttnStores = struct {
                         s.deinit();
                         self.compress_kv = null;
                     }
-                    const p = try self.storePath("compress_kv.f32");
+                    self.ckv_gen = 0;
+                    const p = try self.storePathGen("compress_kv", "f32", 0);
                     defer self.allocator.free(p);
                     self.compress_kv = try CalibStore.initFile(
                         self.allocator,
@@ -4853,7 +4915,8 @@ pub const SharedAttnStores = struct {
                         s.deinit();
                         self.index_k = null;
                     }
-                    const p = try self.storePath("index_k.f32");
+                    self.ik_gen = 0;
+                    const p = try self.storePathGen("index_k", "f32", 0);
                     defer self.allocator.free(p);
                     self.index_k = try CalibStore.initFile(
                         self.allocator,
@@ -4869,7 +4932,8 @@ pub const SharedAttnStores = struct {
             }
         }
         if (cfg.indexer_topk > 0 and cfg.is_index_source and self.topk_idxs == null) {
-            const p = try self.storePath("topk_idxs.i32");
+            self.topk_gen = 0;
+            const p = try self.storePathGen("topk_idxs", "i32", 0);
             defer self.allocator.free(p);
             self.topk_idxs = try CalibStore.initFile(
                 self.allocator,
@@ -4908,50 +4972,66 @@ pub const SharedAttnStores = struct {
         }
     }
 
-    fn promoteStagedStore(self: *SharedAttnStores, active: *?CalibStore, staged: *?CalibStore, suffix: []const u8) !void {
-        if (staged.* == null) return;
-        const active_path = try self.storePath(suffix);
-        defer self.allocator.free(active_path);
-        try staged.*.?.sync();
-        const staged_path = try self.allocator.dupe(u8, staged.*.?.path);
-        defer self.allocator.free(staged_path);
-        const nseq = staged.*.?.num_sequences;
-        const slen = staged.*.?.seq_len;
-        const hid = staged.*.?.hidden;
-        const dt = staged.*.?.dtype;
-        staged.*.?.deinit();
-        staged.* = null;
-        if (active.*) |*old| {
-            old.deinit();
-            active.* = null;
-        }
-        try renameAny(self.io, staged_path, active_path);
-        active.* = try CalibStore.openExisting(self.allocator, self.io, active_path, nseq, slen, hid, dt);
+    pub fn syncStaged(self: *const SharedAttnStores) !void {
+        if (self.staged_compress_kv) |*s| try s.sync();
+        if (self.staged_index_k) |*s| try s.sync();
+        if (self.staged_topk_idxs) |*s| try s.sync();
     }
 
-    pub fn commitStaged(self: *SharedAttnStores) !void {
-        if (self.staged_clear_kv) {
-            if (self.compress_kv) |*s| {
-                s.deinit();
-                self.compress_kv = null;
+    /// Activate the staged `.gen<next>` stores ONLY AFTER the resume file has
+    /// atomically switched to `next`, then unlink the replaced old-generation files.
+    pub fn activateStaged(self: *SharedAttnStores) void {
+        const swapStore = struct {
+            fn swap(alloc: Allocator, io: std.Io, active: *?CalibStore, staged: *?CalibStore) void {
+                if (staged.* == null) return;
+                if (active.*) |*old| {
+                    const old_path = alloc.dupe(u8, old.path) catch null;
+                    old.deinit();
+                    if (old_path) |p| {
+                        deleteFileIfExists(io, p);
+                        alloc.free(p);
+                    }
+                }
+                active.* = staged.*;
+                staged.* = null;
             }
-            if (self.index_k) |*s| {
-                s.deinit();
+        }.swap;
+
+        if (self.staged_clear_kv) {
+            if (self.compress_kv) |*old| {
+                const old_path = self.allocator.dupe(u8, old.path) catch null;
+                old.deinit();
+                self.compress_kv = null;
+                if (old_path) |p| {
+                    deleteFileIfExists(self.io, p);
+                    self.allocator.free(p);
+                }
+            }
+            if (self.index_k) |*old| {
+                const old_path = self.allocator.dupe(u8, old.path) catch null;
+                old.deinit();
                 self.index_k = null;
+                if (old_path) |p| {
+                    deleteFileIfExists(self.io, p);
+                    self.allocator.free(p);
+                }
             }
             self.compress_groups = 0;
             self.staged_clear_kv = false;
         }
         if (self.staged_compress_kv != null) {
-            try self.promoteStagedStore(&self.compress_kv, &self.staged_compress_kv, "compress_kv.f32");
+            swapStore(self.allocator, self.io, &self.compress_kv, &self.staged_compress_kv);
             self.compress_groups = self.staged_compress_groups;
+            self.ckv_gen = self.staged_ckv_gen;
             self.staged_compress_groups = 0;
         }
         if (self.staged_index_k != null) {
-            try self.promoteStagedStore(&self.index_k, &self.staged_index_k, "index_k.f32");
+            swapStore(self.allocator, self.io, &self.index_k, &self.staged_index_k);
+            self.ik_gen = self.staged_ik_gen;
         }
         if (self.staged_topk_idxs != null) {
-            try self.promoteStagedStore(&self.topk_idxs, &self.staged_topk_idxs, "topk_idxs.i32");
+            swapStore(self.allocator, self.io, &self.topk_idxs, &self.staged_topk_idxs);
+            self.topk_gen = self.staged_topk_gen;
         }
     }
 
@@ -6394,6 +6474,48 @@ pub const ModelShell = struct {
         return total;
     }
 
+    pub fn contentFingerprint(self: *const ModelShell) u64 {
+        var h: u64 = 14695981039346656037;
+        const fnv = struct {
+            fn mix(acc: *u64, bytes: []const u8) void {
+                for (bytes) |b| {
+                    acc.* ^= b;
+                    acc.* *%= 1099511628211;
+                }
+            }
+            fn mixU64(acc: *u64, v: u64) void {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, v, .little);
+                mix(acc, &buf);
+            }
+        };
+        fnv.mixU64(&h, self.sf.shards.len);
+        fnv.mixU64(&h, self.sf.tensors.len);
+        for (self.sf.shards) |shard| {
+            const base = std.fs.path.basename(shard.path);
+            fnv.mixU64(&h, base.len);
+            fnv.mix(&h, base);
+            fnv.mixU64(&h, shard.mapped.len);
+            fnv.mixU64(&h, shard.payload_start);
+            const hdr_end = @min(shard.mapped.len, shard.payload_start);
+            fnv.mix(&h, shard.mapped[0..hdr_end]);
+            if (shard.mapped.len > shard.payload_start) {
+                const payload = shard.mapped[shard.payload_start..];
+                if (payload.len <= (1 << 20)) {
+                    fnv.mix(&h, payload);
+                } else {
+                    const sample_len: usize = @min(@as(usize, 4096), payload.len);
+                    const n_samples: usize = 32;
+                    for (0..n_samples) |si| {
+                        const off = if (n_samples == 1) 0 else ((payload.len - sample_len) * si) / (n_samples - 1);
+                        fnv.mix(&h, payload[off..][0..sample_len]);
+                    }
+                }
+            }
+        }
+        return h;
+    }
+
     pub fn estimateOutputPatchBytes(self: *const ModelShell) u64 {
         var total: u64 = 0;
         for (self.sf.tensors) |tm| {
@@ -7358,6 +7480,86 @@ pub const TeacherSource = struct {
         self.src.deinit();
         if (self.owns_cfg) self.cfg.deinit();
         self.* = undefined;
+    }
+
+    pub fn contentFingerprint(self: *const TeacherSource) !u64 {
+        var h: u64 = 14695981039346656037;
+        const fnv = struct {
+            fn mix(acc: *u64, bytes: []const u8) void {
+                for (bytes) |b| {
+                    acc.* ^= b;
+                    acc.* *%= 1099511628211;
+                }
+            }
+            fn mixU64(acc: *u64, v: u64) void {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, v, .little);
+                mix(acc, &buf);
+            }
+        };
+        const cfg_path = try std.fs.path.join(self.allocator, &.{ self.src.dir_path, "config.json" });
+        defer self.allocator.free(cfg_path);
+        const cfg_f_opt: ?std.Io.File = if (std.fs.path.isAbsolute(cfg_path))
+            std.Io.Dir.openFileAbsolute(self.src.io, cfg_path, .{}) catch null
+        else
+            std.Io.Dir.cwd().openFile(self.src.io, cfg_path, .{}) catch null;
+        if (cfg_f_opt) |cf| {
+            defer cf.close(self.src.io);
+            const clen = try cf.length(self.src.io);
+            if (clen > 0 and clen <= 16 * 1024 * 1024) {
+                const cbuf = try self.allocator.alloc(u8, @intCast(clen));
+                defer self.allocator.free(cbuf);
+                const got = try cf.readPositionalAll(self.src.io, cbuf, 0);
+                fnv.mixU64(&h, got);
+                fnv.mix(&h, cbuf[0..got]);
+            }
+        }
+        fnv.mixU64(&h, self.src.shards.len);
+        fnv.mixU64(&h, self.src.entries.len);
+        var sample: [4096]u8 = undefined;
+        for (self.src.shards) |shard| {
+            fnv.mixU64(&h, shard.name.len);
+            fnv.mix(&h, shard.name);
+            fnv.mixU64(&h, shard.size);
+            fnv.mixU64(&h, shard.payload_start);
+            const sf = if (std.fs.path.isAbsolute(shard.path))
+                try std.Io.Dir.openFileAbsolute(self.src.io, shard.path, .{})
+            else
+                try std.Io.Dir.cwd().openFile(self.src.io, shard.path, .{});
+            defer sf.close(self.src.io);
+            var pos: usize = 0;
+            const hdr_end = @min(shard.size, shard.payload_start);
+            while (pos < hdr_end) {
+                const n = @min(sample.len, hdr_end - pos);
+                const got = try sf.readPositionalAll(self.src.io, sample[0..n], pos);
+                if (got != n) return error.UnexpectedEndOfFile;
+                fnv.mix(&h, sample[0..n]);
+                pos += n;
+            }
+            if (shard.size > shard.payload_start) {
+                const payload_len = shard.size - shard.payload_start;
+                if (payload_len <= (1 << 20)) {
+                    var ppos = shard.payload_start;
+                    while (ppos < shard.size) {
+                        const n = @min(sample.len, shard.size - ppos);
+                        const got = try sf.readPositionalAll(self.src.io, sample[0..n], ppos);
+                        if (got != n) return error.UnexpectedEndOfFile;
+                        fnv.mix(&h, sample[0..n]);
+                        ppos += n;
+                    }
+                } else {
+                    const slen = @min(sample.len, payload_len);
+                    const n_samples: usize = 32;
+                    for (0..n_samples) |si| {
+                        const off = shard.payload_start + if (n_samples == 1) 0 else ((payload_len - slen) * si) / (n_samples - 1);
+                        const got = try sf.readPositionalAll(self.src.io, sample[0..slen], off);
+                        if (got != slen) return error.UnexpectedEndOfFile;
+                        fnv.mix(&h, sample[0..slen]);
+                    }
+                }
+            }
+        }
+        return h;
     }
 
     pub fn loadLayer(
@@ -9283,7 +9485,7 @@ pub fn buildPartialSparseV41FixtureForTest(
         \\    "row_seed": 2654435769,
         \\    "activation_quant": "pertok_sym_int8",
         \\    "tile": [16, 16],
-        \\    "qad": true
+        \\    "qad": false
         \\  }
     else
         \\  "source": "teacher_partial_sparse_test"
@@ -9294,7 +9496,7 @@ pub fn buildPartialSparseV41FixtureForTest(
         \\  "model_type": "deepseek_v41",
         \\  "text_config": {{
         \\    "model_type": "deepseek_v41_text",
-        \\    "vocab_size": 64,
+        \\    "vocab_size": 256,
         \\    "hidden_size": {d},
         \\    "moe_intermediate_size": {d},
         \\    "num_hidden_layers": {d},
@@ -9360,7 +9562,7 @@ pub fn buildPartialSparseV41FixtureForTest(
     try writeBytes(io, cfg_path, cfg_json);
 
     var list = std.ArrayList(TestTensor).empty;
-    const embed_shape = [_]usize{ 64, dims.hidden };
+    const embed_shape = [_]usize{ 256, dims.hidden };
     const embed_bytes = try a.alloc(u8, embed_shape[0] * embed_shape[1] * 2);
     for (0..embed_shape[0] * embed_shape[1]) |i| {
         const v = (@as(f32, @floatFromInt(testMix32(@intCast(i + 3)) % 2000)) / 1000.0 - 1.0) * 0.05;
@@ -9375,7 +9577,7 @@ pub fn buildPartialSparseV41FixtureForTest(
         .data = embed_bytes,
     });
     try testAddF32Tensor(a, &list, "norm.weight", &.{dims.hidden}, 1.0);
-    try testAddF32Tensor(a, &list, "head.weight", &.{ 64, dims.hidden }, if (quantized) 0.01 else amp);
+    try testAddF32Tensor(a, &list, "head.weight", &.{ 256, dims.hidden }, if (quantized) amp * 0.2 else amp);
 
     const maybeOmit = struct {
         fn skip(omit: ?[]const u8, name: []const u8) bool {

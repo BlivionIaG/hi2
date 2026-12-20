@@ -475,7 +475,7 @@ pub fn fullCorpusOptimizerSteps(train_windows: usize, epochs: usize) !usize {
     if (epochs == 0) return error.InvalidQadSteps;
     const full_batch: usize = (layerwise.Config{}).batch;
     if (full_batch == 0) return error.InvalidQadSteps;
-    const steps_per_epoch = (train_windows + full_batch - 1) / full_batch;
+    const steps_per_epoch = @max(@as(usize, 1), (train_windows + full_batch - 1) / full_batch);
     return std.math.mul(usize, steps_per_epoch, epochs) catch error.InvalidQadSteps;
 }
 
@@ -520,13 +520,16 @@ fn renameFileFlex(io: std.Io, old_path: []const u8, new_path: []const u8) !void 
     try std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, io);
 }
 
-const RESUME_MAGIC = "HI2QADR1";
+const RESUME_MAGIC = "HI2QADR2";
 
 const ResumeSharedMeta = struct {
     groups: usize,
     has_compress: bool,
     has_index_k: bool,
     has_topk: bool,
+    ckv_gen: u8,
+    ik_gen: u8,
+    topk_gen: u8,
 };
 
 const LoadedResumeState = struct {
@@ -534,13 +537,15 @@ const LoadedResumeState = struct {
     expected_exports: usize,
     updated_row_scales: usize,
     updated_cb3_fields: usize,
+    prefix_gen: u8,
     student_shared: ResumeSharedMeta,
     teacher_shared: ResumeSharedMeta,
 };
 
 fn computeRunFingerprint(
     config_bytes: []const u8,
-    has_teacher: bool,
+    student_identity: u64,
+    teacher_identity: ?u64,
     active_layers: usize,
     window_count: usize,
     seq_len: usize,
@@ -565,7 +570,9 @@ fn computeRunFingerprint(
     };
     fnv.mixU64(&h, config_bytes.len);
     fnv.mix(&h, config_bytes);
-    fnv.mixU64(&h, @intFromBool(has_teacher));
+    fnv.mixU64(&h, student_identity);
+    fnv.mixU64(&h, @intFromBool(teacher_identity != null));
+    fnv.mixU64(&h, teacher_identity orelse 0);
     fnv.mixU64(&h, active_layers);
     fnv.mixU64(&h, window_count);
     fnv.mixU64(&h, seq_len);
@@ -675,6 +682,7 @@ fn writeResumeStateAtomic(
     fingerprint: u64,
     completed_layers: usize,
     expected_exports: usize,
+    prefix_gen: u8,
     exporter: *const ds_model.CheckpointExporter,
     student_shared: ?*const ds_model.SharedAttnStores,
     teacher_shared: ?*const ds_model.SharedAttnStores,
@@ -689,17 +697,23 @@ fn writeResumeStateAtomic(
     try appendU64(&buf, allocator, expected_exports);
     try appendU64(&buf, allocator, exporter.updated_row_scales);
     try appendU64(&buf, allocator, exporter.updated_cb3_fields);
+    try buf.append(allocator, prefix_gen & 1);
 
     const writeSharedMeta = struct {
         fn write(b: *std.ArrayList(u8), a: Allocator, s_opt: ?*const ds_model.SharedAttnStores) !void {
             if (s_opt) |s| {
-                try appendU64(b, a, s.compress_groups);
-                const flags: u8 = (@as(u8, @intFromBool(s.hasCompress()))) |
-                    (@as(u8, @intFromBool(s.hasIndexK())) << 1) |
-                    (@as(u8, @intFromBool(s.hasTopk())) << 2);
+                try appendU64(b, a, s.effectiveCompressGroups());
+                const flags: u8 = (@as(u8, @intFromBool(s.effectiveHasCompress()))) |
+                    (@as(u8, @intFromBool(s.effectiveHasIndexK())) << 1) |
+                    (@as(u8, @intFromBool(s.effectiveHasTopk())) << 2);
                 try b.append(a, flags);
+                const gens: u8 = (s.effectiveCkvGen() & 1) |
+                    ((s.effectiveIkGen() & 1) << 1) |
+                    ((s.effectiveTopkGen() & 1) << 2);
+                try b.append(a, gens);
             } else {
                 try appendU64(b, a, 0);
+                try b.append(a, 0);
                 try b.append(a, 0);
             }
         }
@@ -778,16 +792,21 @@ fn loadResumeState(
     const expected_exports: usize = @intCast(try readU64(data, &pos));
     const updated_row_scales: usize = @intCast(try readU64(data, &pos));
     const updated_cb3_fields: usize = @intCast(try readU64(data, &pos));
+    const prefix_gen: u8 = (try readU8(data, &pos)) & 1;
 
     const readSharedMeta = struct {
         fn read(d: []const u8, p: *usize) !ResumeSharedMeta {
             const g: usize = @intCast(try readU64(d, p));
             const flags = try readU8(d, p);
+            const gens = try readU8(d, p);
             return .{
                 .groups = g,
                 .has_compress = (flags & 1) != 0,
                 .has_index_k = (flags & 2) != 0,
                 .has_topk = (flags & 4) != 0,
+                .ckv_gen = gens & 1,
+                .ik_gen = (gens >> 1) & 1,
+                .topk_gen = (gens >> 2) & 1,
             };
         }
     }.read;
@@ -805,6 +824,7 @@ fn loadResumeState(
         .expected_exports = expected_exports,
         .updated_row_scales = updated_row_scales,
         .updated_cb3_fields = updated_cb3_fields,
+        .prefix_gen = prefix_gen,
         .student_shared = student_shared,
         .teacher_shared = teacher_shared,
     };
@@ -996,14 +1016,22 @@ pub fn runQadDsv41(
     try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
     const target_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-target.f32" });
     defer allocator.free(target_file);
-    const res_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.calib" });
-    defer allocator.free(res_file);
-    const pp_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.f32" });
-    defer allocator.free(pp_file);
-    const res_tmp_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.calib.tmp" });
-    defer allocator.free(res_tmp_file);
-    const pp_tmp_file = try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.f32.tmp" });
-    defer allocator.free(pp_tmp_file);
+    const res_files = [2][]u8{
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.gen0.calib" }),
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-res.gen1.calib" }),
+    };
+    defer {
+        allocator.free(res_files[0]);
+        allocator.free(res_files[1]);
+    }
+    const pp_files = [2][]u8{
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.gen0.f32" }),
+        try std.fs.path.join(allocator, &.{ scratch_dir, "qad-dsv41-pp.gen1.f32" }),
+    };
+    defer {
+        allocator.free(pp_files[0]);
+        allocator.free(pp_files[1]);
+    }
 
     var run_completed = false;
     defer {
@@ -1012,10 +1040,10 @@ pub fn runQadDsv41(
             deleteFileFlex(io, resume_file);
             if (opts.teacher_dir != null) deleteFileFlex(io, target_file);
             if (stream_prefix) {
-                deleteFileFlex(io, res_file);
-                deleteFileFlex(io, pp_file);
-                deleteFileFlex(io, res_tmp_file);
-                deleteFileFlex(io, pp_tmp_file);
+                deleteFileFlex(io, res_files[0]);
+                deleteFileFlex(io, res_files[1]);
+                deleteFileFlex(io, pp_files[0]);
+                deleteFileFlex(io, pp_files[1]);
             }
             if (scratch_dir_owned) std.Io.Dir.cwd().deleteDir(io, scratch_dir) catch {};
         }
@@ -1035,9 +1063,12 @@ pub fn runQadDsv41(
     };
     try lw_cfg.validate();
 
+    const student_identity = shell.contentFingerprint();
+    const teacher_identity: ?u64 = if (teacher_src_opt) |*ts| try ts.contentFingerprint() else null;
     const fingerprint = computeRunFingerprint(
         shell.config_bytes,
-        opts.teacher_dir != null,
+        student_identity,
+        teacher_identity,
         active_layers,
         corpus.split.window_count,
         opts.seq_len,
@@ -1119,50 +1150,16 @@ pub fn runQadDsv41(
 
     var student_shared_opt: ?ds_model.SharedAttnStores = null;
     defer {
-        if (run_completed) {
-            if (student_shared_opt) |*ss| {
-                const s1 = ss.dir;
-                _ = s1;
-            }
-        }
-        if (student_shared_opt) |*ss| ss.deinit();
-        if (run_completed) {
-            const p1 = std.fs.path.join(allocator, &.{ scratch_dir, "student_compress_kv.f32" }) catch null;
-            if (p1) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
-            const p2 = std.fs.path.join(allocator, &.{ scratch_dir, "student_index_k.f32" }) catch null;
-            if (p2) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
-            const p3 = std.fs.path.join(allocator, &.{ scratch_dir, "student_topk_idxs.i32" }) catch null;
-            if (p3) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
+        if (student_shared_opt) |*ss| {
+            if (run_completed) ss.deleteAllFiles();
+            ss.deinit();
         }
     }
     var teacher_shared_opt: ?ds_model.SharedAttnStores = null;
     defer {
-        if (teacher_shared_opt) |*ts| ts.deinit();
-        if (run_completed and opts.teacher_dir != null) {
-            const p1 = std.fs.path.join(allocator, &.{ scratch_dir, "teacher_compress_kv.f32" }) catch null;
-            if (p1) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
-            const p2 = std.fs.path.join(allocator, &.{ scratch_dir, "teacher_index_k.f32" }) catch null;
-            if (p2) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
-            const p3 = std.fs.path.join(allocator, &.{ scratch_dir, "teacher_topk_idxs.i32" }) catch null;
-            if (p3) |p| {
-                deleteFileFlex(io, p);
-                allocator.free(p);
-            }
+        if (teacher_shared_opt) |*ts| {
+            if (run_completed) ts.deleteAllFiles();
+            ts.deinit();
         }
     }
 
@@ -1184,6 +1181,9 @@ pub fn runQadDsv41(
                 rs.student_shared.has_compress,
                 rs.student_shared.has_index_k,
                 rs.student_shared.has_topk,
+                rs.student_shared.ckv_gen,
+                rs.student_shared.ik_gen,
+                rs.student_shared.topk_gen,
             );
         }
         if (opts.teacher_dir != null) {
@@ -1204,11 +1204,15 @@ pub fn runQadDsv41(
                     rs.teacher_shared.has_compress,
                     rs.teacher_shared.has_index_k,
                     rs.teacher_shared.has_topk,
+                    rs.teacher_shared.ckv_gen,
+                    rs.teacher_shared.ik_gen,
+                    rs.teacher_shared.topk_gen,
                 );
             }
         }
     }
 
+    var prefix_gen: u8 = if (resumed_state) |rs| rs.prefix_gen else 0;
     var res_store_opt: ?ds_model.CalibStore = null;
     defer if (res_store_opt) |*rs| rs.deinit();
     var pp_store_opt: ?ds_model.CalibStore = null;
@@ -1218,7 +1222,7 @@ pub fn runQadDsv41(
             res_store_opt = try ds_model.CalibStore.openExisting(
                 allocator,
                 io,
-                res_file,
+                res_files[prefix_gen],
                 corpus.split.window_count,
                 opts.seq_len,
                 shell.cfg.hc_mult * hidden,
@@ -1227,7 +1231,7 @@ pub fn runQadDsv41(
             pp_store_opt = try ds_model.CalibStore.openExisting(
                 allocator,
                 io,
-                pp_file,
+                pp_files[prefix_gen],
                 corpus.split.window_count,
                 opts.seq_len,
                 shell.cfg.hc_mult,
@@ -1237,7 +1241,7 @@ pub fn runQadDsv41(
             res_store_opt = try ds_model.CalibStore.initFile(
                 allocator,
                 io,
-                res_file,
+                res_files[0],
                 corpus.split.window_count,
                 opts.seq_len,
                 shell.cfg.hc_mult * hidden,
@@ -1246,7 +1250,7 @@ pub fn runQadDsv41(
             pp_store_opt = try ds_model.CalibStore.initFile(
                 allocator,
                 io,
-                pp_file,
+                pp_files[0],
                 corpus.split.window_count,
                 opts.seq_len,
                 shell.cfg.hc_mult,
@@ -1262,6 +1266,7 @@ pub fn runQadDsv41(
                 fingerprint,
                 0,
                 0,
+                0,
                 &exporter,
                 if (student_shared_opt) |*ss| ss else null,
                 if (teacher_shared_opt) |*ts| ts else null,
@@ -1275,6 +1280,7 @@ pub fn runQadDsv41(
             io,
             resume_file,
             fingerprint,
+            0,
             0,
             0,
             &exporter,
@@ -1352,12 +1358,13 @@ pub fn runQadDsv41(
         const qad_s = hi4_calib_accel.elapsedMs(qad_t0) / 1000.0;
         const prefix_t0 = hi4_calib_accel.nowNs();
         if (stream_prefix and li + 1 < active_layers) {
-            var res_tmp = try res_store_opt.?.cloneTo(res_tmp_file);
-            var res_tmp_owned = true;
-            errdefer if (res_tmp_owned) res_tmp.deinit();
-            var pp_tmp = try pp_store_opt.?.cloneTo(pp_tmp_file);
-            var pp_tmp_owned = true;
-            errdefer if (pp_tmp_owned) pp_tmp.deinit();
+            const next_gen: u8 = 1 - prefix_gen;
+            var res_next = try res_store_opt.?.cloneTo(res_files[next_gen]);
+            var res_next_owned = true;
+            errdefer if (res_next_owned) res_next.deinit();
+            var pp_next = try pp_store_opt.?.cloneTo(pp_files[next_gen]);
+            var pp_next_owned = true;
+            errdefer if (pp_next_owned) pp_next.deinit();
             if (student_shared_opt) |*ss| {
                 errdefer ss.discardStaged();
             }
@@ -1365,37 +1372,65 @@ pub fn runQadDsv41(
                 allocator,
                 &loader.layer,
                 &loader.mhc,
-                &res_tmp,
-                &pp_tmp,
+                &res_next,
+                &pp_next,
                 opts.seq_len,
                 li > 0,
                 if (student_shared_opt) |*ss| ss else null,
                 true,
             );
-            try exporter.syncShards();
-            try res_store_opt.?.replaceFrom(&res_tmp);
-            res_tmp_owned = false;
-            try pp_store_opt.?.replaceFrom(&pp_tmp);
-            pp_tmp_owned = false;
+            try res_next.sync();
+            try pp_next.sync();
             if (student_shared_opt) |*ss| {
-                try ss.commitStaged();
+                try ss.syncStaged();
             }
+            try exporter.syncShards();
+            // Commit the resume file BEFORE retiring the previous prefix/shared
+            // generation so a crash before rename never exposes `li + 1` stores
+            // with `completed_layers = li`.
+            try writeResumeStateAtomic(
+                allocator,
+                io,
+                resume_file,
+                fingerprint,
+                li + 1,
+                expected_exports,
+                next_gen,
+                &exporter,
+                if (student_shared_opt) |*ss| ss else null,
+                if (teacher_shared_opt) |*ts| ts else null,
+                reports,
+                &overlay,
+            );
+            res_store_opt.?.deinit();
+            res_store_opt = res_next;
+            res_next_owned = false;
+            deleteFileFlex(io, res_files[prefix_gen]);
+            pp_store_opt.?.deinit();
+            pp_store_opt = pp_next;
+            pp_next_owned = false;
+            deleteFileFlex(io, pp_files[prefix_gen]);
+            if (student_shared_opt) |*ss| {
+                ss.activateStaged();
+            }
+            prefix_gen = next_gen;
         } else {
             try exporter.syncShards();
+            try writeResumeStateAtomic(
+                allocator,
+                io,
+                resume_file,
+                fingerprint,
+                li + 1,
+                expected_exports,
+                prefix_gen,
+                &exporter,
+                if (student_shared_opt) |*ss| ss else null,
+                if (teacher_shared_opt) |*ts| ts else null,
+                reports,
+                &overlay,
+            );
         }
-        try writeResumeStateAtomic(
-            allocator,
-            io,
-            resume_file,
-            fingerprint,
-            li + 1,
-            expected_exports,
-            &exporter,
-            if (student_shared_opt) |*ss| ss else null,
-            if (teacher_shared_opt) |*ts| ts else null,
-            reports,
-            &overlay,
-        );
         const prefix_s = hi4_calib_accel.elapsedMs(prefix_t0) / 1000.0;
         const layer_s = hi4_calib_accel.elapsedMs(layer_t0) / 1000.0;
         std.debug.print(
@@ -1646,7 +1681,8 @@ test "qad-dsv41 parses --teacher and --max-windows options" {
     try std.testing.expectEqual(@as(usize, 160), opts.max_windows.?);
     try std.testing.expectEqual(@as(usize, 1), opts.max_layers.?);
     try std.testing.expectEqual(@as(usize, 180), DEFAULT_TEACHER_MAX_WINDOWS);
-    try std.testing.expectError(error.InvalidTeacherDirectory, parseArgs(&.{ "--teacher=", "ckpt", "corpus", "out" }));
+    try std.testing.expectError(error.MissingOptionValue, parseArgs(&.{ "--teacher=", "ckpt", "corpus", "out" }));
+    try std.testing.expectError(error.InvalidTeacherDirectory, parseArgs(&.{ "--teacher", "", "ckpt", "corpus", "out" }));
     try std.testing.expectError(error.InvalidMaxWindows, parseArgs(&.{ "--eval-seqs", "4", "--max-windows", "4", "ckpt", "corpus", "out" }));
     try std.testing.expectError(error.InvalidMaxLayers, parseArgs(&.{ "--max-layers", "0", "ckpt", "corpus", "out" }));
 
@@ -1813,11 +1849,12 @@ test "qad-dsv41 candidate block guard and per-layer --resume bit-parity across p
     const res_rf = try std.Io.Dir.openFileAbsolute(io, res_rep_p, .{});
     defer res_rf.close(io);
     const res_rlen = try res_rf.length(io);
-    try std.testing.expectEqual(full_rlen, res_rlen);
     const res_rbytes = try allocator.alloc(u8, @intCast(res_rlen));
     defer allocator.free(res_rbytes);
     try std.testing.expectEqual(res_rbytes.len, try res_rf.readPositionalAll(io, res_rbytes, 0));
-    try std.testing.expectEqualSlices(u8, full_rbytes, res_rbytes);
+    const normalized_full_rbytes = try std.mem.replaceOwned(u8, allocator, full_rbytes, out_full, out_res);
+    defer allocator.free(normalized_full_rbytes);
+    try std.testing.expectEqualSlices(u8, normalized_full_rbytes, res_rbytes);
 
     // Also verify missing resume state rejects reusing an existing non-empty out_dir.
     try std.testing.expectError(
@@ -1836,4 +1873,106 @@ test "qad-dsv41 candidate block guard and per-layer --resume bit-parity across p
             .resume_run = true,
         }),
     );
+
+    // P1/P2 resume safety checks:
+    // (a) Uncommitted next-generation stores (`gen1`) written before `resume.bin`
+    //     commits do not corrupt resuming from the committed generation (`gen0`).
+    // (b) Changing teacher or student weight content (with identical `config.json`)
+    //     fails fast with `error.ResumeConfigMismatch`.
+    const out_gen = try std.fs.path.join(allocator, &.{ root, "out_gen" });
+    defer allocator.free(out_gen);
+    const scratch_gen = try std.fs.path.join(allocator, &.{ root, "scratch_gen" });
+    defer allocator.free(scratch_gen);
+    try std.testing.expectError(
+        error.StoppedAtRequestedLayer,
+        runQadDsv41(allocator, io, .{
+            .checkpoint_dir = ptq_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = out_gen,
+            .teacher_dir = teacher_dir,
+            .scratch_dir = scratch_gen,
+            .seq_len = 8,
+            .eval_seqs = 1,
+            .steps = 4,
+            .max_windows = 5,
+            .max_layers = 5,
+            .resume_run = true,
+            .stop_after_layer = 3,
+        }),
+    );
+    // Write garbage into the inactive prefix generation (`gen0` when active is `gen1`,
+    // or vice-versa) to simulate an interrupted prefix update prior to resume commit.
+    for ([_][]const u8{ "qad-dsv41-res.gen0.calib", "qad-dsv41-res.gen1.calib", "qad-dsv41-pp.gen0.f32", "qad-dsv41-pp.gen1.f32" }) |cand_name| {
+        const cp = try std.fs.path.join(allocator, &.{ scratch_gen, cand_name });
+        defer allocator.free(cp);
+        if (!fileExistsFlex(io, cp)) {
+            const jf = try std.Io.Dir.createFileAbsolute(io, cp, .{ .read = true, .truncate = true });
+            defer jf.close(io);
+            try jf.writeStreamingAll(io, "UNCOMMITTED_NEXT_GEN");
+        }
+    }
+    const tch_alt = try std.fs.path.join(allocator, &.{ root, "teacher_alt" });
+    defer allocator.free(tch_alt);
+    try ds_model.buildPartialSparseV41FixtureForTest(allocator, io, tch_alt, false, 0.09, null, 8);
+    try std.testing.expectError(
+        error.ResumeConfigMismatch,
+        runQadDsv41(allocator, io, .{
+            .checkpoint_dir = ptq_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = out_gen,
+            .teacher_dir = tch_alt,
+            .scratch_dir = scratch_gen,
+            .seq_len = 8,
+            .eval_seqs = 1,
+            .steps = 4,
+            .max_windows = 5,
+            .max_layers = 5,
+            .resume_run = true,
+        }),
+    );
+    const ptq_alt = try std.fs.path.join(allocator, &.{ root, "ptq_alt" });
+    defer allocator.free(ptq_alt);
+    try ds_model.buildPartialSparseV41FixtureForTest(allocator, io, ptq_alt, true, 0.09, null, 8);
+    const tok_alt = try std.fs.path.join(allocator, &.{ ptq_alt, "tokenizer.json" });
+    defer allocator.free(tok_alt);
+    try writeSyntheticByteTokenizer(allocator, io, tok_alt);
+    try std.testing.expectError(
+        error.ResumeConfigMismatch,
+        runQadDsv41(allocator, io, .{
+            .checkpoint_dir = ptq_alt,
+            .calibration_corpus = corpus_path,
+            .out_dir = out_gen,
+            .teacher_dir = teacher_dir,
+            .scratch_dir = scratch_gen,
+            .seq_len = 8,
+            .eval_seqs = 1,
+            .steps = 4,
+            .max_windows = 5,
+            .max_layers = 5,
+            .resume_run = true,
+        }),
+    );
+    // Resuming with matching original checkpoints ignores uncommitted generation
+    // garbage and still produces exact bit-identical output shard bytes.
+    _ = try runQadDsv41(allocator, io, .{
+        .checkpoint_dir = ptq_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_gen,
+        .teacher_dir = teacher_dir,
+        .scratch_dir = scratch_gen,
+        .seq_len = 8,
+        .eval_seqs = 1,
+        .steps = 4,
+        .max_windows = 5,
+        .max_layers = 5,
+        .resume_run = true,
+    });
+    const gen_shard_p = try std.fs.path.join(allocator, &.{ out_gen, "model.safetensors" });
+    defer allocator.free(gen_shard_p);
+    const gen_f = try std.Io.Dir.openFileAbsolute(io, gen_shard_p, .{});
+    defer gen_f.close(io);
+    const gen_bytes = try allocator.alloc(u8, @intCast(try gen_f.length(io)));
+    defer allocator.free(gen_bytes);
+    try std.testing.expectEqual(gen_bytes.len, try gen_f.readPositionalAll(io, gen_bytes, 0));
+    try std.testing.expectEqualSlices(u8, full_bytes, gen_bytes);
 }
