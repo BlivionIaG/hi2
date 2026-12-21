@@ -332,6 +332,8 @@ const KfdPool = struct {
 };
 
 var g_pool: ?*KfdPool = null;
+var g_init_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var g_init_err: anyerror = error.GpuUnavailable;
 var g_init_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
 
 fn lockInit() void {
@@ -366,6 +368,19 @@ fn loadOptionalQadMoeKernels(device: HalDevice, module: ModuleHandle) ?QadMoeKer
     };
 }
 
+const EXE_REL_HSACO_DIRS = [_][]const u8{
+    "../hsaco",
+    "../../hsaco",
+    "../../../hsaco",
+    "../../../../hsaco",
+    "../../../../../hsaco",
+    "../zig-out/hsaco",
+    "../../zig-out/hsaco",
+    "../../../zig-out/hsaco",
+    "../../../../zig-out/hsaco",
+    "../../../../kernels/hip/quant",
+};
+
 fn loadModule(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -387,7 +402,7 @@ fn loadModule(
         return try device.loadHsacoFile(allocator, io, dev_idx, path, HSACO_FILE);
     }
 
-    var path_buf: [512]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_dirs = [_][]const u8{
         "kernels/hip/quant",
         "zig-out/hsaco",
@@ -406,14 +421,7 @@ fn loadModule(
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
         const exe_dir = dir_buf[0..dir_len];
-        const rel_dirs = [_][]const u8{
-            "../hsaco",
-            "../../hsaco",
-            "../../../hsaco",
-            "../../../../hsaco",
-            "../../../../../hsaco",
-        };
-        for (rel_dirs) |rel| {
+        for (EXE_REL_HSACO_DIRS) |rel| {
             const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ exe_dir, rel }) catch continue;
             if (device.loadHsacoFile(allocator, io, dev_idx, joined, HSACO_FILE)) |mod| {
                 return mod;
@@ -566,10 +574,18 @@ fn initPool() !*KfdPool {
 
 pub fn acquire(mode: AcquireMode) !?*anyopaque {
     if (@atomicLoad(?*KfdPool, &g_pool, .acquire)) |pool| return @ptrCast(pool);
+    if (g_init_failed.load(.acquire)) return if (mode == .required) g_init_err else null;
     lockInit();
     defer unlockInit();
     if (@atomicLoad(?*KfdPool, &g_pool, .acquire)) |pool| return @ptrCast(pool);
+    if (g_init_failed.load(.acquire)) return if (mode == .required) g_init_err else null;
     const pool = initPool() catch |err| {
+        g_init_err = err;
+        g_init_failed.store(true, .release);
+        std.debug.print(
+            "[hi4_calib_kfd] KFD init failed ({s}); falling back to CPU (set HI2_HI4_KFD_HSACO if {s} is in a custom path)\n",
+            .{ @errorName(err), HSACO_FILE },
+        );
         if (mode == .required) return err;
         return null;
     };
@@ -1645,6 +1661,7 @@ pub fn deinit() void {
         std.heap.page_allocator.destroy(pool);
         @atomicStore(?*KfdPool, &g_pool, null, .release);
     }
+    g_init_failed.store(false, .release);
 }
 
 test "kfd backend compiles and exposes calibration surface" {
@@ -1712,4 +1729,15 @@ test "kfd resident weight forward and backward GEMM parity" {
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), gx_gpu[ri * cols + ci], 1e-4);
         }
     }
+}
+
+test "kfd hsaco search paths include quantizer zig-out layout" {
+    var has_quantizer_zig_out = false;
+    var has_parent_hsaco = false;
+    for (EXE_REL_HSACO_DIRS) |rel| {
+        if (std.mem.eql(u8, rel, "../../../../zig-out/hsaco")) has_quantizer_zig_out = true;
+        if (std.mem.eql(u8, rel, "../hsaco")) has_parent_hsaco = true;
+    }
+    try std.testing.expect(has_quantizer_zig_out);
+    try std.testing.expect(has_parent_hsaco);
 }

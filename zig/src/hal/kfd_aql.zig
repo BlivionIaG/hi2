@@ -481,7 +481,7 @@ const DeviceCtx = struct {
     ap: KfdProcessDeviceApertures,
     hdp_buf: ?hal.GpuBuf = null,
     trap_buf: ?hal.GpuBuf = null,
-    sig_pool_buf: hal.GpuBuf,
+    sig_pool_buf: ?hal.GpuBuf = null,
     sig_next: usize = 0,
     sig_free_stack: [SIG_POOL_CAP]u16 = @splat(0),
     sig_free_len: usize = 0,
@@ -705,6 +705,10 @@ pub const KfdAql = struct {
             const drm_rc = linux.open(drm_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
             if (linux.errno(drm_rc) != .SUCCESS) return error.OpenFailed;
             const drm_fd: i32 = @intCast(drm_rc);
+            var owns_drm_fd = true;
+            errdefer if (owns_drm_fd) {
+                _ = linux.close(drm_fd);
+            };
             drainVmInitSdma(drm_fd);
 
             var acq = KfdAcquireVmArgs{ .drm_fd = @intCast(drm_fd), .gpu_id = topo.gpu_id };
@@ -764,9 +768,10 @@ pub const KfdAql = struct {
                 .ap = ap,
                 .hdp_buf = null,
                 .trap_buf = null,
-                .sig_pool_buf = undefined,
+                .sig_pool_buf = null,
             };
             self.num_devs = @intCast(i + 1);
+            owns_drm_fd = false;
 
             // Map MMIO_REMAP (HDP flush page) required for GFX10 MEC doorbell/HDP coherency.
             const hdp_va = try reserveVa(ap, 4096);
@@ -860,7 +865,7 @@ pub const KfdAql = struct {
         self.modules.deinit(self.allocator);
         for (self.devs[0..self.num_devs]) |d| {
             if (d.blit_stage) |bs| self.freeMemInternal(bs);
-            self.freeMemInternal(d.sig_pool_buf);
+            if (d.sig_pool_buf) |sp| self.freeMemInternal(sp);
             if (d.trap_buf) |tb| self.freeMemInternal(tb);
             if (d.hdp_buf) |hb| self.freeMemInternal(hb);
             _ = linux.close(d.drm_fd);
@@ -2235,6 +2240,7 @@ pub const KfdAql = struct {
     fn allocSignalInternal(self: *KfdAql, dev: u32) hal.Error!hal.Signal {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = &self.devs[dev];
+        const sp = d.sig_pool_buf orelse return error.InvalidGpu;
         const idx: usize = if (d.sig_free_len > 0) blk: {
             d.sig_free_len -= 1;
             break :blk d.sig_free_stack[d.sig_free_len];
@@ -2245,7 +2251,7 @@ pub const KfdAql = struct {
             break :blk i;
         };
         const off = idx * 64;
-        const sig: *AmdSignal = @ptrCast(@alignCast(d.sig_pool_buf.host_ptr.? + off));
+        const sig: *AmdSignal = @ptrCast(@alignCast(sp.host_ptr.? + off));
         sig.* = .{
             .kind = 1, // AMD_SIGNAL_KIND_USER
             .value = 1,
@@ -2258,7 +2264,7 @@ pub const KfdAql = struct {
             .reserved3 = .{ 0, 0 },
         };
         return .{
-            .handle_va = d.sig_pool_buf.va + off,
+            .handle_va = sp.va + off,
             .host_ptr = @ptrCast(&sig.value),
         };
     }
@@ -2273,8 +2279,9 @@ pub const KfdAql = struct {
     fn freeSignalInternal(self: *KfdAql, dev: u32, sig: hal.Signal) void {
         if (dev >= self.num_devs) return;
         const d = &self.devs[dev];
-        if (sig.handle_va < d.sig_pool_buf.va) return;
-        const off = sig.handle_va - d.sig_pool_buf.va;
+        const sp = d.sig_pool_buf orelse return;
+        if (sig.handle_va < sp.va) return;
+        const off = sig.handle_va - sp.va;
         if (off >= SIG_POOL_CAP * 64 or (off & 63) != 0) return;
         if (d.sig_free_len < SIG_POOL_CAP) {
             d.sig_free_stack[d.sig_free_len] = @intCast(off / 64);
