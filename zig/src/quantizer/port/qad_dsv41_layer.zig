@@ -3695,6 +3695,328 @@ fn accumulateLinearNoTransposeInPlace(
         defer teacher.deinit();
         return teacher.forward(allocator, x, tokens);
     }
+
+    pub const FrozenPrefixSeq = struct {
+        moe_norm_out: []f32,
+        base_minus_tgt: []f32,
+        w_ffn: []f32,
+        route_ids: []u32,
+        route_weights: []f32,
+        shared_frozen: bool,
+
+        pub fn deinit(self: *FrozenPrefixSeq, allocator: Allocator) void {
+            allocator.free(self.moe_norm_out);
+            allocator.free(self.base_minus_tgt);
+            allocator.free(self.w_ffn);
+            allocator.free(self.route_ids);
+            allocator.free(self.route_weights);
+            self.* = undefined;
+        }
+    };
+
+    pub fn evalFrozenPrefixSeq(
+        self: *const Layer,
+        allocator: Allocator,
+        scratch_alloc: Allocator,
+        x: []const f32,
+        tokens: usize,
+        shared_in: ?SharedAttnWindowIn,
+        target: []const f32,
+        shared_frozen: bool,
+    ) !FrozenPrefixSeq {
+        const cfg = self.cfg;
+        const sh = self.shape;
+        const H = sh.hidden;
+        if (tokens == 0 or x.len != tokens * H or target.len != tokens * H) return error.InvalidShape;
+
+        const attn_out = try self.forwardAttentionNoGradShared(scratch_alloc, x, tokens, shared_in, null);
+        const ffn_in = try scratch_alloc.alloc(f32, tokens * H);
+        const w_ffn = try allocator.alloc(f32, tokens);
+        errdefer allocator.free(w_ffn);
+        const base_minus_tgt = try allocator.alloc(f32, tokens * H);
+        errdefer allocator.free(base_minus_tgt);
+
+        if (cfg.usesMhc()) {
+            const mhc_params = try validateMhcParams(cfg, self.production);
+            const hc = cfg.hc_mult;
+            const n = hc * H;
+            const initial = try scratch_alloc.alloc(f32, tokens * n);
+            for (0..tokens) |t| {
+                for (0..hc) |h| {
+                    @memcpy(initial[(t * hc + h) * H ..][0..H], x[t * H ..][0..H]);
+                }
+            }
+            const pre_opts = ops.MhcPreOptions{
+                .tokens = tokens,
+                .hc_mult = hc,
+                .hidden_size = H,
+                .rms_eps = cfg.hc_rms_eps,
+                .pre_eps = cfg.hc_eps,
+                .sinkhorn_eps = cfg.hc_eps,
+                .post_mult = cfg.hc_post_alpha,
+                .sinkhorn_iters = cfg.hc_sinkhorn_iters,
+            };
+            const post_opts = ops.MhcPostOptions{
+                .tokens = tokens,
+                .hc_mult = hc,
+                .hidden_size = H,
+            };
+            var attn_pre = try ops.mhcPreForward(scratch_alloc, initial, mhc_params.attn_fn, mhc_params.attn_scale[0..], mhc_params.attn_base, pre_opts);
+            defer attn_pre.deinit();
+            var attn_post = try ops.mhcPostForward(scratch_alloc, attn_out, initial, attn_pre.post_mix, attn_pre.comb_mix, post_opts);
+            defer attn_post.deinit();
+            var ffn_pre = try ops.mhcPreForward(scratch_alloc, attn_post.out, mhc_params.ffn_fn, mhc_params.ffn_scale[0..], mhc_params.ffn_base, pre_opts);
+            defer ffn_pre.deinit();
+            var ffn_input_coll = try ops.mhcCollapseForward(scratch_alloc, attn_post.out, attn_pre.cache.pre_mix, .{
+                .tokens = tokens,
+                .hc_mult = hc,
+                .hidden_size = H,
+            });
+            defer ffn_input_coll.deinit();
+            @memcpy(ffn_in, ffn_input_coll.out);
+
+            for (0..tokens) |t| {
+                var w_sum: f64 = 0.0;
+                for (0..hc) |s| {
+                    w_sum += @as(f64, @floatCast(ffn_pre.cache.pre_mix[t * hc + s])) *
+                        @as(f64, @floatCast(ffn_pre.post_mix[t * hc + s]));
+                }
+                w_ffn[t] = @floatCast(w_sum);
+
+                for (0..H) |d| {
+                    var b_acc: f64 = 0.0;
+                    for (0..hc) |s| {
+                        var stream_sum: f64 = 0.0;
+                        for (0..hc) |i| {
+                            stream_sum += @as(f64, @floatCast(ffn_pre.comb_mix[t * hc * hc + i * hc + s])) *
+                                @as(f64, @floatCast(attn_post.out[(t * hc + i) * H + d]));
+                        }
+                        b_acc += @as(f64, @floatCast(ffn_pre.cache.pre_mix[t * hc + s])) * stream_sum;
+                    }
+                    base_minus_tgt[t * H + d] = @as(f32, @floatCast(b_acc)) - target[t * H + d];
+                }
+            }
+        } else {
+            @memset(w_ffn, 1.0);
+            for (0..tokens * H) |i| {
+                const v = x[i] + attn_out[i];
+                ffn_in[i] = v;
+                base_minus_tgt[i] = v - target[i];
+            }
+        }
+
+        const moe_norm_out = try allocator.alloc(f32, tokens * H);
+        errdefer allocator.free(moe_norm_out);
+        rmsNormRows(moe_norm_out, ffn_in, self.post_norm, tokens, H, cfg.rms_norm_eps, null);
+
+        const router = try computeRouter(
+            scratch_alloc,
+            cfg,
+            sh,
+            self.router_weight,
+            self.router_bias,
+            moe_norm_out,
+            tokens,
+        );
+        const route_ids = try allocator.dupe(u32, router.index);
+        errdefer allocator.free(route_ids);
+        const route_weights = try allocator.dupe(f32, router.weights);
+        errdefer allocator.free(route_weights);
+
+        if (shared_frozen) {
+            const moe_padded = try padRows(scratch_alloc, moe_norm_out, tokens, H, sh.pad_hidden);
+            const shared_gate_out = try self.shared_gate.forwardNoGrad(scratch_alloc, moe_padded, tokens);
+            const shared_up_out = try self.shared_up.forwardNoGrad(scratch_alloc, moe_padded, tokens);
+            const shared_h_act = try scratch_alloc.alloc(f32, tokens * sh.shared_inter);
+            for (0..tokens * sh.shared_inter) |i| {
+                shared_h_act[i] = clampedSwiGluFwd(shared_gate_out[i], shared_up_out[i], cfg.swiglu_limit);
+            }
+            const shared_down_padded = try padRows(scratch_alloc, shared_h_act, tokens, sh.shared_inter, self.shared_down.cols);
+            const shared_out = try self.shared_down.forwardNoGrad(scratch_alloc, shared_down_padded, tokens);
+            for (0..tokens) |t| {
+                const wf = w_ffn[t];
+                for (0..H) |c| {
+                    base_minus_tgt[t * H + c] += wf * shared_out[t * H + c];
+                }
+            }
+        }
+
+        return .{
+            .moe_norm_out = moe_norm_out,
+            .base_minus_tgt = base_minus_tgt,
+            .w_ffn = w_ffn,
+            .route_ids = route_ids,
+            .route_weights = route_weights,
+            .shared_frozen = shared_frozen,
+        };
+    }
+
+    fn evalFfnOutputsNoGradFrozen(
+        self: *const Layer,
+        allocator: Allocator,
+        moe_padded: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        shared_frozen: bool,
+        tokens: usize,
+    ) ![]f32 {
+        const cfg = self.cfg;
+        const sh = self.shape;
+        const H = sh.hidden;
+        const routed_out = try self.batched.forwardNoGrad(allocator, moe_padded, tokens, route_ids, route_weights, sh.top_k);
+        const out = try allocator.alloc(f32, tokens * H);
+        if (shared_frozen) {
+            for (0..tokens) |t| {
+                @memcpy(out[t * H ..][0..H], routed_out[t * self.batched.h_dim ..][0..H]);
+            }
+            return out;
+        }
+        const shared_gate_out = try self.shared_gate.forwardNoGrad(allocator, moe_padded, tokens);
+        const shared_up_out = try self.shared_up.forwardNoGrad(allocator, moe_padded, tokens);
+        const shared_h_act = try allocator.alloc(f32, tokens * sh.shared_inter);
+        for (0..tokens * sh.shared_inter) |i| {
+            shared_h_act[i] = clampedSwiGluFwd(shared_gate_out[i], shared_up_out[i], cfg.swiglu_limit);
+        }
+        const shared_down_padded = try padRows(allocator, shared_h_act, tokens, sh.shared_inter, self.shared_down.cols);
+        const shared_out = try self.shared_down.forwardNoGrad(allocator, shared_down_padded, tokens);
+        for (0..tokens) |t| {
+            for (0..H) |c| {
+                out[t * H + c] = shared_out[t * H + c] + routed_out[t * self.batched.h_dim + c];
+            }
+        }
+        return out;
+    }
+
+    pub fn evalMseFfnFrozen(
+        self: *const Layer,
+        allocator: Allocator,
+        moe_norm_out: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        w_ffn: []const f32,
+        base_minus_tgt: []const f32,
+        shared_frozen: bool,
+        tokens: usize,
+    ) !f32 {
+        const sh = self.shape;
+        const H = sh.hidden;
+        if (tokens == 0 or moe_norm_out.len != tokens * H or base_minus_tgt.len != tokens * H or w_ffn.len != tokens) {
+            return error.InvalidShape;
+        }
+        const moe_padded = try padRows(allocator, moe_norm_out, tokens, H, sh.pad_hidden);
+        const ffn_out = try self.evalFfnOutputsNoGradFrozen(allocator, moe_padded, route_ids, route_weights, shared_frozen, tokens);
+        var sq_sum: f64 = 0.0;
+        for (0..tokens) |t| {
+            const wf = w_ffn[t];
+            for (0..H) |c| {
+                const diff = wf * ffn_out[t * H + c] + base_minus_tgt[t * H + c];
+                sq_sum += @as(f64, diff) * @as(f64, diff);
+            }
+        }
+        return @floatCast(sq_sum / @as(f64, @floatFromInt(tokens * H)));
+    }
+
+    pub fn lossAndBackwardFfnFrozen(
+        self: *const Layer,
+        allocator: Allocator,
+        moe_norm_out: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        w_ffn: []const f32,
+        base_minus_tgt: []const f32,
+        shared_frozen: bool,
+        tokens: usize,
+        loss_scale: f32,
+        grads: *LayerGrads,
+    ) !f32 {
+        const cfg = self.cfg;
+        const sh = self.shape;
+        const H = sh.hidden;
+        if (tokens == 0 or moe_norm_out.len != tokens * H or base_minus_tgt.len != tokens * H or w_ffn.len != tokens) {
+            return error.InvalidShape;
+        }
+        if (grads.tokens != tokens) return error.InvalidGradShape;
+
+        const moe_padded = try padRows(allocator, moe_norm_out, tokens, H, sh.pad_hidden);
+
+        var sh_gate_fwd: ?qad.QadForwardResult = null;
+        var sh_up_fwd: ?qad.QadForwardResult = null;
+        var sh_down_fwd: ?qad.QadForwardResult = null;
+        if (!shared_frozen) {
+            sh_gate_fwd = try self.shared_gate.forwardGrad(allocator, moe_padded, tokens);
+            sh_up_fwd = try self.shared_up.forwardGrad(allocator, moe_padded, tokens);
+            const shared_h_act = try allocator.alloc(f32, tokens * sh.shared_inter);
+            for (0..tokens * sh.shared_inter) |i| {
+                shared_h_act[i] = clampedSwiGluFwd(sh_gate_fwd.?.out[i], sh_up_fwd.?.out[i], cfg.swiglu_limit);
+            }
+            const shared_down_padded = try padRows(allocator, shared_h_act, tokens, sh.shared_inter, self.shared_down.cols);
+            sh_down_fwd = try self.shared_down.forwardGrad(allocator, shared_down_padded, tokens);
+        }
+
+        const batched_fwd = try self.batched.forwardWithGrad(allocator, moe_padded, tokens, route_ids, route_weights, sh.top_k);
+        const routed_out = batched_fwd.out;
+        const h_dim = self.batched.h_dim;
+
+        const grad_ffn_out = try allocator.alloc(f32, tokens * H);
+        const n_total: f32 = @floatFromInt(tokens * H);
+        const grad_scale: f32 = (2.0 * loss_scale) / n_total;
+        var sq_sum: f64 = 0.0;
+        for (0..tokens) |t| {
+            const wf = w_ffn[t];
+            for (0..H) |c| {
+                const ffn_v = if (shared_frozen)
+                    routed_out[t * h_dim + c]
+                else
+                    sh_down_fwd.?.out[t * H + c] + routed_out[t * h_dim + c];
+                const diff = wf * ffn_v + base_minus_tgt[t * H + c];
+                sq_sum += @as(f64, diff) * @as(f64, diff);
+                grad_ffn_out[t * H + c] = wf * grad_scale * diff;
+            }
+        }
+
+        if (!shared_frozen) {
+            const grad_h_pad = try allocator.alloc(f32, tokens * self.shared_down.cols);
+            var sd_grads = passGrads(&grads.shared_down, grad_h_pad);
+            try self.shared_down.backward(&sh_down_fwd.?, grad_ffn_out, &sd_grads);
+
+            const grad_gate_act = try allocator.alloc(f32, tokens * sh.shared_inter);
+            const grad_up_act = try allocator.alloc(f32, tokens * sh.shared_inter);
+            for (0..tokens) |t| {
+                for (0..sh.shared_inter) |c| {
+                    const i = t * sh.shared_inter + c;
+                    const gh = grad_h_pad[t * self.shared_down.cols + c];
+                    var dg: f32 = 0.0;
+                    var du: f32 = 0.0;
+                    clampedSwiGluBwd(sh_gate_fwd.?.out[i], sh_up_fwd.?.out[i], cfg.swiglu_limit, gh, &dg, &du);
+                    grad_gate_act[i] = dg;
+                    grad_up_act[i] = du;
+                }
+            }
+            const grad_gate_x = try allocator.alloc(f32, tokens * self.shared_gate.cols);
+            var sg_grads = passGrads(&grads.shared_gate, grad_gate_x);
+            try self.shared_gate.backward(&sh_gate_fwd.?, grad_gate_act, &sg_grads);
+            const grad_up_x = try allocator.alloc(f32, tokens * self.shared_up.cols);
+            var su_grads = passGrads(&grads.shared_up, grad_up_x);
+            try self.shared_up.backward(&sh_up_fwd.?, grad_up_act, &su_grads);
+        }
+
+        const grad_routed = try allocator.alloc(f32, tokens * h_dim);
+        @memset(grad_routed, 0.0);
+        addFirstCols(grad_routed, grad_ffn_out, tokens, h_dim, H, H);
+        const grad_hidden_batched = try allocator.alloc(f32, tokens * h_dim);
+        @memset(grad_hidden_batched, 0.0);
+        const grad_topk = try allocator.alloc(f32, tokens * sh.top_k);
+        @memset(grad_topk, 0.0);
+
+        var bg = qad.BatchedExpertsGrads{
+            .scale_mult_gu = grads.expert_scale_mult_gu,
+            .scale_mult_dn = grads.expert_scale_mult_dn,
+            .grad_hidden = grad_hidden_batched,
+            .grad_topk_w = grad_topk,
+        };
+        try self.batched.backward(&batched_fwd, grad_routed, &bg);
+        return @floatCast(sq_sum / @as(f64, @floatFromInt(tokens * H)));
+    }
 };
 
 // ---------------------------------------------------------------------------

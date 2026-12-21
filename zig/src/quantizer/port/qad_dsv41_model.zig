@@ -3450,7 +3450,7 @@ pub const Model = struct {
 
         var lw_cfg = options.layerwise;
         lw_cfg.layer_index = layer_index;
-        return QadLayer{
+        var ql = QadLayer{
             .allocator = allocator,
             .model = self,
             .layer = &self.layers[layer_index],
@@ -3465,6 +3465,11 @@ pub const Model = struct {
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
+        if (FrozenPrefixCache.canUse(ql.layer, selection)) {
+            errdefer ql.deinit();
+            ql.frozen_cache = try FrozenPrefixCache.init(allocator, &ql);
+        }
+        return ql;
     }
 
     /// Export the current QAD state to a new checkpoint directory:
@@ -3964,6 +3969,82 @@ pub const QadLayerOptions = struct {
     exporter: ?*CheckpointExporter = null,
 };
 
+pub const FrozenPrefixCache = struct {
+    allocator: Allocator,
+    num_sequences: usize,
+    tokens: usize,
+    hidden: usize,
+    top_k: usize,
+    shared_frozen: bool,
+    seqs: []ds_layer.Layer.FrozenPrefixSeq,
+
+    pub fn canUse(layer: *const ds_layer.Layer, selection: LayerParamSelection) bool {
+        _ = layer;
+        return !selection.attn_has_trainable;
+    }
+
+    pub fn sharedIsFrozen(layer: *const ds_layer.Layer) bool {
+        return qadLinearAllPlain8(&layer.shared_gate) and
+            qadLinearAllPlain8(&layer.shared_up) and
+            qadLinearAllPlain8(&layer.shared_down);
+    }
+
+    pub fn init(allocator: Allocator, ql: *QadLayer) !FrozenPrefixCache {
+        const layer = ql.layer;
+        const shared_frozen = sharedIsFrozen(layer);
+        const n_seqs = ql.num_sequences;
+        const T = ql.tokens;
+        const H = ql.hidden;
+        const seq_elems = T * H;
+        const top_k = layer.shape.top_k;
+
+        const seqs = try allocator.alloc(ds_layer.Layer.FrozenPrefixSeq, n_seqs);
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| seqs[i].deinit(allocator);
+            allocator.free(seqs);
+        }
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        for (0..n_seqs) |si| {
+            _ = arena.reset(.retain_capacity);
+            const x = try ql.loadInputSeq(si, seq_elems);
+            var tgt_owned: ?[]f32 = null;
+            const tgt = try ql.loadTargetSeq(x, seq_elems, si, &tgt_owned);
+            defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
+            const sin = try ql.loadSharedIn(si);
+            seqs[si] = try layer.evalFrozenPrefixSeq(
+                allocator,
+                arena.allocator(),
+                x,
+                T,
+                sin,
+                tgt,
+                shared_frozen,
+            );
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .num_sequences = n_seqs,
+            .tokens = T,
+            .hidden = H,
+            .top_k = top_k,
+            .shared_frozen = shared_frozen,
+            .seqs = seqs,
+        };
+    }
+
+    pub fn deinit(self: *FrozenPrefixCache) void {
+        for (self.seqs) |*s| s.deinit(self.allocator);
+        self.allocator.free(self.seqs);
+        self.* = undefined;
+    }
+};
+
 pub const QadLayer = struct {
     allocator: Allocator,
     model: ?*Model = null,
@@ -3995,6 +4076,7 @@ pub const QadLayer = struct {
     params: []layerwise.Param,
     layerwise_cfg: layerwise.Config,
     exported: bool,
+    frozen_cache: ?FrozenPrefixCache = null,
     step_arena: ?std.heap.ArenaAllocator = null,
 
     fn stepAlloc(self: *QadLayer) Allocator {
@@ -4018,6 +4100,7 @@ pub const QadLayer = struct {
         if (self.shared_ckv_buf.len > 0) self.allocator.free(self.shared_ckv_buf);
         if (self.shared_ik_buf.len > 0) self.allocator.free(self.shared_ik_buf);
         if (self.shared_topk_buf.len > 0) self.allocator.free(self.shared_topk_buf);
+        if (self.frozen_cache) |*fc| fc.deinit();
         if (self.teacher) |*t| t.deinit();
         self.* = undefined;
     }
@@ -4115,6 +4198,26 @@ pub const QadLayer = struct {
             _ = ar.reset(.retain_capacity);
         };
         var loss_f64: f64 = 0.0;
+        if (self.frozen_cache) |*fc| {
+            for (seq_indices) |seq| {
+                if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
+                const fs = &fc.seqs[seq];
+                const mse = try layer.lossAndBackwardFfnFrozen(
+                    sa,
+                    fs.moe_norm_out,
+                    fs.route_ids,
+                    fs.route_weights,
+                    fs.w_ffn,
+                    fs.base_minus_tgt,
+                    fs.shared_frozen,
+                    self.tokens,
+                    loss_scale,
+                    self.grads,
+                );
+                loss_f64 += @as(f64, mse) * @as(f64, loss_scale);
+            }
+            return @floatCast(loss_f64);
+        }
         for (seq_indices) |seq| {
             if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
             const x = try self.loadInputSeq(seq, seq_elems);
@@ -4136,15 +4239,28 @@ pub const QadLayer = struct {
         const self = asSelf(ctx);
         if (seq_index >= self.num_sequences) return error.InvalidSequenceIndex;
         const layer = self.layer;
+        const sa = self.stepAlloc();
+        defer if (self.step_arena) |*ar| {
+            _ = ar.reset(.retain_capacity);
+        };
+        if (self.frozen_cache) |*fc| {
+            const fs = &fc.seqs[seq_index];
+            return layer.evalMseFfnFrozen(
+                sa,
+                fs.moe_norm_out,
+                fs.route_ids,
+                fs.route_weights,
+                fs.w_ffn,
+                fs.base_minus_tgt,
+                fs.shared_frozen,
+                self.tokens,
+            );
+        }
         const seq_elems = self.seqElems();
         const x = try self.loadInputSeq(seq_index, seq_elems);
         var tgt_owned: ?[]f32 = null;
         const tgt = try self.loadTargetSeq(x, seq_elems, seq_index, &tgt_owned);
         defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-        const sa = self.stepAlloc();
-        defer if (self.step_arena) |*ar| {
-            _ = ar.reset(.retain_capacity);
-        };
         const sin = try self.loadSharedIn(seq_index);
         const out = try layer.forwardNoGradShared(sa, x, self.tokens, sin, null);
         defer sa.free(out);
@@ -6972,7 +7088,7 @@ pub const ModelShell = struct {
 
         var lw_cfg = options.layerwise;
         lw_cfg.layer_index = loader.layer_index;
-        return QadLayer{
+        var ql = QadLayer{
             .allocator = allocator,
             .model = null,
             .shell = self,
@@ -6999,6 +7115,11 @@ pub const ModelShell = struct {
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
+        if (FrozenPrefixCache.canUse(ql.layer, selection)) {
+            errdefer ql.deinit();
+            ql.frozen_cache = try FrozenPrefixCache.init(allocator, &ql);
+        }
+        return ql;
     }
 };
 
@@ -9832,4 +9953,117 @@ test "dsv41 contentFingerprint hashes full payload of >1 MiB shards" {
     defer tb.deinit();
     try testing.expect(s_fp_a != sb.contentFingerprint());
     try testing.expect(t_fp_a != try tb.contentFingerprint());
+}
+
+test "dsv41 FrozenPrefixCache matches un-cached evalMse and microbatch gradients with mHC" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..tmp_len];
+
+    const ptq_dir = try std.fs.path.join(allocator, &.{ root, "ptq" });
+    defer allocator.free(ptq_dir);
+    try buildPartialSparseV41FixtureForTest(allocator, io, ptq_dir, true, 0.05, null, null);
+
+    var shell = try ModelShell.init(allocator, io, ptq_dir, .{});
+    defer shell.deinit();
+    var overlay = QadOverlay.init(allocator);
+    defer overlay.deinit();
+    var loader = try LayerLoader.load(&shell, 0, &overlay);
+    defer loader.deinit();
+    for (&[_]*qad.QadLinear{ &loader.layer.q_a, &loader.layer.q_b, &loader.layer.kv_a, &loader.layer.o_b }) |qm| {
+        if (qm.tile_code_id.len > 0) @memset(qm.tile_code_id, hi2_v6.PLAIN8_CODE_ID);
+    }
+    for (loader.layer.o_a) |*qm| {
+        if (qm.tile_code_id.len > 0) @memset(qm.tile_code_id, hi2_v6.PLAIN8_CODE_ID);
+    }
+
+    const seq_len: usize = 6;
+    const n_seqs: usize = 2;
+    const H = shell.hiddenSize();
+    const qk_dim = shell.cfg.qk_nope_head_dim + shell.cfg.qk_rope_head_dim;
+    const total_elems = n_seqs * seq_len * H;
+    const inputs = try allocator.alloc(f32, total_elems);
+    defer allocator.free(inputs);
+    const targets = try allocator.alloc(f32, total_elems);
+    defer allocator.free(targets);
+    for (inputs, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.03;
+    for (targets, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 23)) - 11)) * 0.04;
+
+    const in_path = try std.fs.path.join(allocator, &.{ root, "fc_in.f32" });
+    defer allocator.free(in_path);
+    const tgt_path = try std.fs.path.join(allocator, &.{ root, "fc_tgt.f32" });
+    defer allocator.free(tgt_path);
+    var cal_in = try CalibStore.initFile(allocator, io, in_path, n_seqs, seq_len, H, .f32);
+    defer cal_in.deinit();
+    var cal_tgt = try CalibStore.initFile(allocator, io, tgt_path, n_seqs, seq_len, H, .f32);
+    defer cal_tgt.deinit();
+    for (0..n_seqs) |si| {
+        try cal_in.writeSeq(si, inputs[si * seq_len * H ..][0 .. seq_len * H]);
+        try cal_tgt.writeSeq(si, targets[si * seq_len * H ..][0 .. seq_len * H]);
+    }
+
+    var shared = try SharedAttnStores.init(allocator, io, root, "fc_sh", n_seqs, seq_len, qk_dim, shell.cfg.index_head_dim, shell.cfg.index_topk);
+    defer shared.deinit();
+    // Populate shared stores if layer 0 produces/uses them via eval with shared_out or simply use layer 0 (which is index/kv source and needs no shared_in).
+
+    var ql = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{ .target_store = &cal_tgt, .shared_stores = &shared });
+    defer ql.deinit();
+    const fc = ql.frozen_cache orelse return error.MissingFrozenPrefixCache;
+    try testing.expectEqual(n_seqs, fc.num_sequences);
+
+    const hooks = ql.hooks();
+    const eval_cached = try hooks.eval_mse(hooks.ctx, 0);
+
+    // Compute exact uncached MSE and gradient via forwardGradShared + backward.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var fwd = try loader.layer.forwardGradShared(arena.allocator(), inputs[0 .. seq_len * H], seq_len, null, null);
+    defer fwd.deinit();
+    const eval_ref = try qad.mseLoss(fwd.out, targets[0 .. seq_len * H]);
+    try testing.expectApproxEqAbs(eval_ref, eval_cached, 1e-4);
+
+    // Verify microbatch gradient matches exact layer.backward gradient.
+    var grads_ref = try ds_layer.LayerGrads.init(allocator, &loader.layer, seq_len);
+    defer grads_ref.deinit();
+    grads_ref.zero();
+    const grad_out_ref = try allocator.alloc(f32, seq_len * H);
+    defer allocator.free(grad_out_ref);
+    try qad.mseLossGrad(fwd.out, targets[0 .. seq_len * H], 0.5, grad_out_ref);
+    try loader.layer.backward(&fwd, grad_out_ref, &grads_ref);
+
+    try hooks.begin_step.?(hooks.ctx, 0, n_seqs);
+    const seq_ids = [_]usize{0};
+    const mb_loss = try hooks.microbatch(hooks.ctx, 0, 0, &seq_ids, 0.5);
+    try testing.expectApproxEqAbs(eval_ref * 0.5, mb_loss, 1e-4);
+    try testing.expectEqual(grads_ref.expert_scale_mult_gu.len, ql.grads.expert_scale_mult_gu.len);
+    for (grads_ref.expert_scale_mult_gu, ql.grads.expert_scale_mult_gu) |gr, gc| {
+        try testing.expectApproxEqAbs(gr, gc, 1e-4);
+    }
+    for (grads_ref.expert_scale_mult_dn, ql.grads.expert_scale_mult_dn) |gr, gc| {
+        try testing.expectApproxEqAbs(gr, gc, 1e-4);
+    }
+
+    // Also verify shared_frozen=true path (production 2.75 bpw has plain8 shared_experts).
+    for (&[_]*qad.QadLinear{ &loader.layer.shared_gate, &loader.layer.shared_up, &loader.layer.shared_down }) |qm| {
+        if (qm.tile_code_id.len > 0) @memset(qm.tile_code_id, hi2_v6.PLAIN8_CODE_ID);
+    }
+    var ql_sf = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{ .target_store = &cal_tgt, .shared_stores = &shared });
+    defer ql_sf.deinit();
+    const fc_sf = ql_sf.frozen_cache orelse return error.MissingFrozenPrefixCache;
+    try testing.expect(fc_sf.seqs[0].shared_frozen);
+    const hooks_sf = ql_sf.hooks();
+    try testing.expectApproxEqAbs(eval_ref, try hooks_sf.eval_mse(hooks_sf.ctx, 0), 1e-4);
+    try hooks_sf.begin_step.?(hooks_sf.ctx, 0, n_seqs);
+    const mb_loss_sf = try hooks_sf.microbatch(hooks_sf.ctx, 0, 0, &seq_ids, 0.5);
+    try testing.expectApproxEqAbs(eval_ref * 0.5, mb_loss_sf, 1e-4);
+    for (grads_ref.expert_scale_mult_gu, ql_sf.grads.expert_scale_mult_gu) |gr, gc| {
+        try testing.expectApproxEqAbs(gr, gc, 1e-4);
+    }
+    for (grads_ref.expert_scale_mult_dn, ql_sf.grads.expert_scale_mult_dn) |gr, gc| {
+        try testing.expectApproxEqAbs(gr, gc, 1e-4);
+    }
 }
