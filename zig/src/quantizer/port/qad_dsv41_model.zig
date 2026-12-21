@@ -3978,9 +3978,10 @@ pub const FrozenPrefixCache = struct {
     pub const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
     const Slot = struct {
+        occupied: bool = false,
         seq_idx: usize = 0,
         last_used: u64 = 0,
-        seq: ds_layer.Layer.FrozenPrefixSeq,
+        seq: ds_layer.Layer.FrozenPrefixSeq = undefined,
     };
 
     allocator: Allocator,
@@ -4026,7 +4027,11 @@ pub const FrozenPrefixCache = struct {
     }
 
     pub fn residentCount(self: *const FrozenPrefixCache) usize {
-        return self.used_slots;
+        var count: usize = 0;
+        for (self.slots[0..self.used_slots]) |slot| {
+            if (slot.occupied) count += 1;
+        }
+        return count;
     }
 
     pub fn init(allocator: Allocator, ql: *QadLayer) !FrozenPrefixCache {
@@ -4052,6 +4057,7 @@ pub const FrozenPrefixCache = struct {
 
         const slots = try allocator.alloc(Slot, max_slots);
         errdefer allocator.free(slots);
+        @memset(slots, .{});
 
         var spill_io: ?std.Io = null;
         var spill_file: ?std.Io.File = null;
@@ -4114,7 +4120,7 @@ pub const FrozenPrefixCache = struct {
 
     pub fn deinit(self: *FrozenPrefixCache) void {
         for (self.slots[0..self.used_slots]) |*slot| {
-            slot.seq.deinit(self.allocator);
+            if (slot.occupied) slot.seq.deinit(self.allocator);
         }
         self.allocator.free(self.slots);
         self.allocator.free(self.slot_of_seq);
@@ -4178,33 +4184,44 @@ pub const FrozenPrefixCache = struct {
             return &self.slots[slot_i].seq;
         }
 
-        const reuse_evicted = (self.used_slots >= self.slots.len);
         var slot_i: usize = undefined;
-        if (!reuse_evicted) {
+        if (self.used_slots < self.slots.len) {
             slot_i = self.used_slots;
+            self.used_slots += 1;
         } else {
+            var free_i: ?usize = null;
             var best_i: usize = 0;
             var best_tick = self.slots[0].last_used;
-            for (1..self.slots.len) |k| {
-                if (self.slots[k].last_used < best_tick) {
-                    best_tick = self.slots[k].last_used;
+            for (self.slots, 0..) |slot, k| {
+                if (!slot.occupied) {
+                    free_i = k;
+                    break;
+                }
+                if (slot.last_used < best_tick) {
+                    best_tick = slot.last_used;
                     best_i = k;
                 }
             }
-            slot_i = best_i;
-            self.slot_of_seq[self.slots[slot_i].seq_idx] = null;
+            slot_i = free_i orelse best_i;
         }
 
-        if (reuse_evicted and self.spill_file != null and self.spilled[seq_idx]) {
-            if (self.readSpillSeqInto(seq_idx, &self.slots[slot_i].seq)) {
-                self.slots[slot_i].seq_idx = seq_idx;
-                self.slots[slot_i].last_used = self.tick;
-                self.slot_of_seq[seq_idx] = slot_i;
-                return &self.slots[slot_i].seq;
-            } else |_| {
-                // Fall back to recomputing if spill read fails.
-                self.spilled[seq_idx] = false;
+        if (self.slots[slot_i].occupied) {
+            self.slot_of_seq[self.slots[slot_i].seq_idx] = null;
+            if (self.spill_file != null and self.spilled[seq_idx]) {
+                if (self.readSpillSeqInto(seq_idx, &self.slots[slot_i].seq)) {
+                    self.slots[slot_i].seq_idx = seq_idx;
+                    self.slots[slot_i].last_used = self.tick;
+                    self.slot_of_seq[seq_idx] = slot_i;
+                    return &self.slots[slot_i].seq;
+                } else |_| {
+                    // Fall back to recomputing if spill read fails.
+                    self.spilled[seq_idx] = false;
+                }
             }
+            // Release victim buffers before allocating the replacement so peak
+            // cache residency never exceeds `max_slots`.
+            self.slots[slot_i].seq.deinit(self.allocator);
+            self.slots[slot_i].occupied = false;
         }
 
         _ = self.eval_arena.reset(.retain_capacity);
@@ -4223,12 +4240,8 @@ pub const FrozenPrefixCache = struct {
             tgt,
             self.shared_frozen,
         );
-        if (reuse_evicted) {
-            self.slots[slot_i].seq.deinit(self.allocator);
-        } else {
-            self.used_slots += 1;
-        }
         self.slots[slot_i] = .{
+            .occupied = true,
             .seq_idx = seq_idx,
             .last_used = self.tick,
             .seq = new_seq,
