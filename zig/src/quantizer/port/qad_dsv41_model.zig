@@ -3466,7 +3466,6 @@ pub const Model = struct {
             .exported = false,
         };
         if (FrozenPrefixCache.canUse(ql.layer, selection)) {
-            errdefer ql.deinit();
             ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
@@ -7326,7 +7325,6 @@ pub const ModelShell = struct {
             .exported = false,
         };
         if (FrozenPrefixCache.canUse(ql.layer, selection)) {
-            errdefer ql.deinit();
             ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
