@@ -4014,9 +4014,9 @@ const QuantModelBuildCtx = struct {
         var codes_all = std.ArrayList(u32).empty;
         defer codes_all.deinit(self.alloc);
         const tile_ids_all = try self.alloc.alloc(u8, n_rt_total);
-        errdefer self.alloc.free(tile_ids_all);
+        defer self.alloc.free(tile_ids_all);
         const row_scale_all = try self.alloc.alloc(f32, r_total);
-        errdefer self.alloc.free(row_scale_all);
+        defer self.alloc.free(row_scale_all);
         var rt_cursor: usize = 0;
 
         for (part.classes) |pc| {
@@ -4098,39 +4098,18 @@ const QuantModelBuildCtx = struct {
             128,
         );
         defer self.alloc.free(vhb_blob_aligned);
+        try self.owned_raw_data.ensureUnusedCapacity(self.alloc, 1);
         const vhb_blob_bytes = try self.alloc.dupe(u8, vhb_blob_aligned);
-        try self.owned_raw_data.append(self.alloc, vhb_blob_bytes);
+        self.owned_raw_data.appendAssumeCapacity(vhb_blob_bytes);
 
-        const codes_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(codes_all.items));
-        try self.owned_raw_data.append(self.alloc, codes_bytes);
-        try self.owned_raw_data.append(self.alloc, tile_ids_all);
-        const scale_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(row_scale_all));
-        self.alloc.free(row_scale_all);
-        try self.owned_raw_data.append(self.alloc, scale_bytes);
-        const row_ids_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(part.row_ids));
-        try self.owned_raw_data.append(self.alloc, row_ids_bytes);
+        const blob_name = try std.fmt.allocPrint(self.alloc, "{s}.vocab_v6blob", .{base});
+        try self.owned_names.append(self.alloc, blob_name);
 
-        const names = [5][]u8{
-            try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_codes", .{base}),
-            try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_tile_code_id", .{base}),
-            try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_row_scale", .{base}),
-            try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_row_ids", .{base}),
-            try std.fmt.allocPrint(self.alloc, "{s}.vocab_v6blob", .{base}),
-        };
-        for (names) |nm| try self.owned_names.append(self.alloc, nm);
-
-        const dims = try self.alloc.create([3]usize);
-        dims.* = .{ codes_all.items.len, n_rt_total, r_total };
-        try self.shape_ptrs.append(self.alloc, dims);
         const blob_dims = try self.alloc.create([3]usize);
         blob_dims.* = .{ vhb_blob_bytes.len, 0, 0 };
         try self.shape_ptrs.append(self.alloc, blob_dims);
 
-        try self.fields.append(self.alloc, .{ .name = names[0], .dtype = "I32", .shape = dims[0..1], .data = codes_bytes });
-        try self.fields.append(self.alloc, .{ .name = names[1], .dtype = "U8", .shape = dims[1..2], .data = tile_ids_all });
-        try self.fields.append(self.alloc, .{ .name = names[2], .dtype = "F32", .shape = dims[2..3], .data = scale_bytes });
-        try self.fields.append(self.alloc, .{ .name = names[3], .dtype = "U32", .shape = dims[2..3], .data = row_ids_bytes });
-        try self.fields.append(self.alloc, .{ .name = names[4], .dtype = "U8", .shape = blob_dims[0..1], .data = vhb_blob_bytes });
+        try self.fields.append(self.alloc, .{ .name = blob_name, .dtype = "U8", .shape = blob_dims[0..1], .data = vhb_blob_bytes });
 
         self.total_quant_weights += @intCast(rows * cols);
         self.total_code_words += @intCast(codes_all.items.len);
@@ -9043,70 +9022,21 @@ test "mistral5 Option C4 end-to-end PTQ emits mixed cid=5/2/9/23, embed_row_i8, 
     try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_i8") != null);
     try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_scale") != null);
 
-    // Verify output.hi2v6_* HIX2VHB1 packing & logit accuracy.
+    // Verify output.vocab_v6blob (HIX2VHB1 single-blob representation) & logit accuracy.
     try std.testing.expect(out_sf.get("output.weight") == null);
-    const out_codes_m = out_sf.get("output.hi2v6_codes").?;
-    const out_tc_m = out_sf.get("output.hi2v6_tile_code_id").?;
-    const out_rs_m = out_sf.get("output.hi2v6_row_scale").?;
-    const out_ri_m = out_sf.get("output.hi2v6_row_ids").?;
-    const r_total = out_ri_m.numel();
-    try std.testing.expect(r_total >= vocab and r_total % 16 == 0);
-    try std.testing.expectEqual(r_total / 16, out_tc_m.numel());
-    try std.testing.expectEqual(r_total, out_rs_m.numel());
+    try std.testing.expect(out_sf.get("output.hi2v6_codes") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_tile_code_id") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_scale") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") == null);
 
-    const codes_u32 = try allocator.alloc(u32, out_codes_m.numel());
-    defer allocator.free(codes_u32);
-    for (codes_u32, 0..) |*dst, idx| {
-        dst.* = std.mem.readInt(u32, out_sf.data(out_codes_m)[idx * 4 ..][0..4], .little);
-    }
-    const row_scales_f32 = try allocator.alloc(f32, r_total);
-    defer allocator.free(row_scales_f32);
-    for (row_scales_f32, 0..) |*dst, idx| {
-        dst.* = @bitCast(std.mem.readInt(u32, out_sf.data(out_rs_m)[idx * 4 ..][0..4], .little));
-    }
-    const row_ids_u32 = try allocator.alloc(u32, r_total);
-    defer allocator.free(row_ids_u32);
-    for (row_ids_u32, 0..) |*dst, idx| {
-        dst.* = std.mem.readInt(u32, out_sf.data(out_ri_m)[idx * 4 ..][0..4], .little);
-    }
-    const slim_tids = out_sf.data(out_tc_m);
-    const n_rt = r_total / 16;
-    const n_kt = cols / 16;
-    const expanded_tids = try allocator.alloc(u8, n_rt * n_kt);
-    defer allocator.free(expanded_tids);
-    const tile_off = try allocator.alloc(u32, n_rt * n_kt + 1);
-    defer allocator.free(tile_off);
-    tile_off[0] = 0;
-    for (0..n_rt) |rt| {
-        const cid_rt = slim_tids[rt];
-        const sp_rt = try v6.codeSpec(cid_rt);
-        for (0..n_kt) |kt| {
-            const tid = rt * n_kt + kt;
-            expanded_tids[tid] = cid_rt;
-            tile_off[tid + 1] = tile_off[tid] + sp_rt.n_words;
-        }
-    }
-    const vhb_blob = try vocab_head.packVocabHeadFromHi2V6(
-        allocator,
-        @intCast(r_total),
-        @intCast(cols),
-        codes_u32,
-        tile_off,
-        expanded_tids,
-        row_scales_f32,
-        null,
-        0,
-        row_ids_u32,
-        128,
-    );
-    defer allocator.free(vhb_blob);
     const emitted_vhb_m = out_sf.get("output.vocab_v6blob").?;
     const emitted_vhb = out_sf.data(emitted_vhb_m);
-    try std.testing.expectEqualSlices(u8, vhb_blob, emitted_vhb);
     const emitted_vhb_aligned = try allocator.alignedAlloc(u8, .@"64", emitted_vhb.len);
     defer allocator.free(emitted_vhb_aligned);
     @memcpy(emitted_vhb_aligned, emitted_vhb);
     const parsed_vhb = try vocab_head.parseVocabHeadHeader(emitted_vhb_aligned);
+    try std.testing.expectEqual(@as(u32, vocab), parsed_vhb.header.vocab_total);
+    try std.testing.expectEqual(@as(u32, cols), parsed_vhb.header.k_cols);
     try std.testing.expectEqual(@as(u32, 4), parsed_vhb.header.n_classes);
     try std.testing.expectEqual(@as(u8, 23), parsed_vhb.classes[0].code_id);
     try std.testing.expectEqual(@as(u8, 22), parsed_vhb.classes[1].code_id);
@@ -9118,7 +9048,7 @@ test "mistral5 Option C4 end-to-end PTQ emits mixed cid=5/2/9/23, embed_row_i8, 
     for (&x_in, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.23) * 0.5;
     const logits_vhb = try allocator.alloc(f64, vocab);
     defer allocator.free(logits_vhb);
-    try vocab_head.evalVocabHeadA16F64(allocator, vhb_blob, &x_in, 1, logits_vhb);
+    try vocab_head.evalVocabHeadA16F64(allocator, emitted_vhb_aligned, &x_in, 1, logits_vhb);
     var ref_sq: f64 = 0.0;
     var err_sq: f64 = 0.0;
     for (0..vocab) |r| {
@@ -9129,35 +9059,60 @@ test "mistral5 Option C4 end-to-end PTQ emits mixed cid=5/2/9/23, embed_row_i8, 
         err_sq += d * d;
     }
     try std.testing.expect(ref_sq > 0.0);
-    const deq_f64 = try v6.dequantizeLinearV6F64(
-        allocator,
-        codes_u32,
-        tile_off,
-        expanded_tids,
-        row_scales_f32,
-        @intCast(r_total),
-        @intCast(cols),
-        .{ .rot_in = 128 },
-    );
-    defer allocator.free(deq_f64);
+
     var w_ref_sq: f64 = 0.0;
     var w_err_sq: f64 = 0.0;
     var dot_deq_err: f64 = 0.0;
-    for (0..r_total) |r| {
-        const gid = row_ids_u32[r];
-        if (gid == vocab_head.ROW_SENTINEL) continue;
-        var acc_ref: f64 = 0.0;
-        var acc_deq: f64 = 0.0;
-        for (0..cols) |c| {
-            const rw: f64 = w_out[@as(usize, gid) * cols + c];
-            const dw: f64 = deq_f64[r * cols + c];
-            w_ref_sq += rw * rw;
-            w_err_sq += (dw - rw) * (dw - rw);
-            acc_ref += rw * @as(f64, x_in[c]);
-            acc_deq += dw * @as(f64, x_in[c]);
+    var seen_rows: [vocab]bool = @splat(false);
+    const n_kt = cols / 16;
+    for (parsed_vhb.classes, 0..) |ch, ci| {
+        const r_c: usize = ch.n_rows_padded;
+        const n_tiles_c = (r_c / 16) * n_kt;
+        const cid_c: u8 = @intCast(ch.code_id);
+        const sp_c = try v6.codeSpec(cid_c);
+        const tile_code_id_c = try allocator.alloc(u8, n_tiles_c);
+        defer allocator.free(tile_code_id_c);
+        @memset(tile_code_id_c, cid_c);
+        const tile_off_c = try allocator.alloc(u32, n_tiles_c + 1);
+        defer allocator.free(tile_off_c);
+        tile_off_c[0] = 0;
+        for (0..n_tiles_c) |tid| tile_off_c[tid + 1] = tile_off_c[tid] + sp_c.n_words;
+
+        const deq_f64 = try v6.dequantizeLinearV6F64(
+            allocator,
+            parsed_vhb.classCodes(ci),
+            tile_off_c,
+            tile_code_id_c,
+            parsed_vhb.classScales(ci),
+            @intCast(r_c),
+            @intCast(cols),
+            .{
+                .rot_in = parsed_vhb.header.rot_in,
+                .rot_out = parsed_vhb.header.rot_out,
+                .col_seed = parsed_vhb.header.col_seed,
+                .row_seed = parsed_vhb.header.row_seed,
+            },
+        );
+        defer allocator.free(deq_f64);
+        for (0..r_c) |r| {
+            const gid = parsed_vhb.row_ids[ch.stage_off + r];
+            if (gid == vocab_head.ROW_SENTINEL) continue;
+            try std.testing.expect(gid < vocab and !seen_rows[gid]);
+            seen_rows[gid] = true;
+            var acc_ref: f64 = 0.0;
+            var acc_deq: f64 = 0.0;
+            for (0..cols) |c| {
+                const rw: f64 = w_out[@as(usize, gid) * cols + c];
+                const dw: f64 = deq_f64[r * cols + c];
+                w_ref_sq += rw * rw;
+                w_err_sq += (dw - rw) * (dw - rw);
+                acc_ref += rw * @as(f64, x_in[c]);
+                acc_deq += dw * @as(f64, x_in[c]);
+            }
+            dot_deq_err += (acc_deq - acc_ref) * (acc_deq - acc_ref);
         }
-        dot_deq_err += (acc_deq - acc_ref) * (acc_deq - acc_ref);
     }
+    for (seen_rows) |ok| try std.testing.expect(ok);
     try std.testing.expect(w_ref_sq > 0.0 and w_err_sq / w_ref_sq < 0.025);
     try std.testing.expect(err_sq / ref_sq < 0.05);
     try std.testing.expect(@abs((err_sq / ref_sq) - (dot_deq_err / ref_sq)) < 0.001);
@@ -9291,8 +9246,9 @@ test "mistral5 Option C4 normalizes model.embed_tokens and lm_head aliases to to
     try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_i8") != null);
     try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_scale") != null);
     try std.testing.expect(out_sf.get("model.embed_tokens.hi2v5_row_i8") == null);
-    try std.testing.expect(out_sf.get("output.hi2v6_codes") != null);
-    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") != null);
     try std.testing.expect(out_sf.get("output.vocab_v6blob") != null);
+    try std.testing.expect(out_sf.get("output.hi2v6_codes") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") == null);
+    try std.testing.expect(out_sf.get("lm_head.vocab_v6blob") == null);
     try std.testing.expect(out_sf.get("lm_head.hi2v6_codes") == null);
 }

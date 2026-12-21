@@ -28,6 +28,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const hi2_v6 = @import("hi2_v6");
+const vocab_head = @import("vocab_head");
 const safetensors_write = @import("safetensors_write");
 const shards = @import("safetensors_shards");
 const qad = @import("qad_v6.zig");
@@ -374,6 +375,72 @@ fn readOutputWeightF32(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const sa = scratch.allocator();
+
+    for (prefixes) |prefix| {
+        const vhb_name = std.fmt.bufPrint(&pbuf, "{s}.vocab_v6blob", .{prefix}) catch unreachable;
+        if (reader.getField(vhb_name)) |vhb_field| {
+            const vhb_raw = try reader.readField(sa, vhb_field);
+            const vhb_aligned = try sa.alignedAlloc(u8, .@"64", vhb_raw.len);
+            @memcpy(vhb_aligned, vhb_raw);
+            const parsed = try vocab_head.parseVocabHeadHeader(vhb_aligned);
+            if (parsed.header.vocab_total != vocab_size or parsed.header.k_cols != dim) {
+                return error.UnexpectedTensorShape;
+            }
+            if (dim % hi2_v6.TILE_W_V6 != 0) return error.InvalidHi2V6Shape;
+
+            const out = try allocator.alloc(f32, expected);
+            errdefer allocator.free(out);
+            @memset(out, 0.0);
+
+            const n_kt = dim / hi2_v6.TILE_W_V6;
+            for (parsed.classes, 0..) |ch, ci| {
+                if (parsed.classBlkScales(ci) != null) return error.UnsupportedHi2V6BlkScale;
+                const r_c: usize = ch.n_rows_padded;
+                if (r_c == 0) continue;
+                if (r_c % hi2_v6.TILE_H_V6 != 0) return error.InvalidHi2V6Shape;
+                const n_tiles_c = (r_c / hi2_v6.TILE_H_V6) * n_kt;
+                const cid: u8 = std.math.cast(u8, ch.code_id) orelse return error.InvalidHi2V6Shape;
+                const spec = try hi2_v6.codeSpec(cid);
+                const tile_code_id = try sa.alloc(u8, n_tiles_c);
+                @memset(tile_code_id, cid);
+                const tile_off = try sa.alloc(u32, n_tiles_c + 1);
+                tile_off[0] = 0;
+                for (0..n_tiles_c) |tid| {
+                    tile_off[tid + 1] = tile_off[tid] + spec.n_words;
+                }
+
+                const w_f64 = try hi2_v6.dequantizeLinearV6F64(
+                    allocator,
+                    parsed.classCodes(ci),
+                    tile_off,
+                    tile_code_id,
+                    parsed.classScales(ci),
+                    @intCast(r_c),
+                    @intCast(dim),
+                    .{
+                        .rot_in = @intCast(parsed.header.rot_in),
+                        .rot_out = @intCast(parsed.header.rot_out),
+                        .outer_svh = false,
+                        .col_seed = parsed.header.col_seed,
+                        .row_seed = parsed.header.row_seed,
+                    },
+                );
+                defer allocator.free(w_f64);
+
+                for (0..r_c) |r| {
+                    const gid = parsed.row_ids[ch.stage_off + r];
+                    if (gid == vocab_head.ROW_SENTINEL) continue;
+                    if (gid >= vocab_size) return error.UnexpectedTensorShape;
+                    const src_off = r * dim;
+                    const dst_off = @as(usize, gid) * dim;
+                    for (0..dim) |c| {
+                        out[dst_off + c] = @floatCast(w_f64[src_off + c]);
+                    }
+                }
+            }
+            return out;
+        }
+    }
 
     var matched_prefix: ?[]const u8 = null;
     var codes_field_opt: ?*const shards.SourceField = null;
@@ -3661,4 +3728,93 @@ test "qad_mistral5_model accepts model.embed_tokens and lm_head aliases" {
     defer alloc.free(out_loaded);
     try std.testing.expectEqual(@as(usize, 16 * 128), out_loaded.len);
     for (out_loaded) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "readOutputWeightF32 decodes single-blob output.vocab_v6blob with parity to hi2v6_codes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ckpt_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(ckpt_dir);
+
+    const vocab: usize = 32;
+    const dim: usize = 128;
+    const n_rt: usize = vocab / hi2_v6.TILE_H_V6;
+    const n_kt: usize = dim / hi2_v6.TILE_W_V6;
+    const tids = [_]u8{ 23, 6 };
+    const sp23 = try hi2_v6.codeSpec(23);
+    const sp6 = try hi2_v6.codeSpec(6);
+
+    const tile_off = try alloc.alloc(u32, n_rt * n_kt + 1);
+    defer alloc.free(tile_off);
+    const expanded_tids = try alloc.alloc(u8, n_rt * n_kt);
+    defer alloc.free(expanded_tids);
+    tile_off[0] = 0;
+    for (0..n_rt) |rt| {
+        const cid = tids[rt];
+        const sp = try hi2_v6.codeSpec(cid);
+        for (0..n_kt) |kt| {
+            const tid = rt * n_kt + kt;
+            expanded_tids[tid] = cid;
+            tile_off[tid + 1] = tile_off[tid] + sp.n_words;
+        }
+    }
+    const codes = try alloc.alloc(u32, n_kt * (sp23.n_words + sp6.n_words));
+    defer alloc.free(codes);
+    for (codes, 0..) |*c, idx| c.* = @truncate(((idx * 0x0103_0507) ^ 0x1234_5678) & 0x1F1F_1F1F);
+    var row_scales: [vocab]f32 = undefined;
+    var row_ids: [vocab]u32 = undefined;
+    for (0..vocab) |r| {
+        row_scales[r] = 0.01 + @as(f32, @floatFromInt(r)) * 0.001;
+        row_ids[r] = @intCast(vocab - 1 - r);
+    }
+
+    const vhb_blob = try vocab_head.packVocabHeadFromHi2V6(
+        alloc,
+        @intCast(vocab),
+        @intCast(dim),
+        codes,
+        tile_off,
+        expanded_tids,
+        &row_scales,
+        null,
+        0,
+        &row_ids,
+        128,
+    );
+    defer alloc.free(vhb_blob);
+
+    const ref_f64 = try hi2_v6.dequantizeLinearV6F64(
+        alloc,
+        codes,
+        tile_off,
+        expanded_tids,
+        &row_scales,
+        @intCast(vocab),
+        @intCast(dim),
+        .{ .rot_in = 128 },
+    );
+    defer alloc.free(ref_f64);
+
+    const st_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "model.safetensors" });
+    defer alloc.free(st_p);
+    const vhb_shape = [_]usize{vhb_blob.len};
+    try safetensors_write.write(alloc, io, st_p, &.{
+        .{ .name = "output.vocab_v6blob", .dtype = "U8", .shape = &vhb_shape, .data = vhb_blob },
+    });
+
+    var rdr = try shards.SourceReader.open(alloc, io, ckpt_dir, .{});
+    defer rdr.deinit();
+    const got = try readOutputWeightF32(alloc, &rdr, vocab, dim, .{ .rot_in = 128, .outer_svh = true });
+    defer alloc.free(got);
+
+    for (0..vocab) |r| {
+        const gid = row_ids[r];
+        for (0..dim) |c| {
+            const want: f32 = @floatCast(ref_f64[r * dim + c]);
+            try std.testing.expectEqual(want, got[@as(usize, gid) * dim + c]);
+        }
+    }
 }
