@@ -3465,7 +3465,7 @@ pub const Model = struct {
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
-        if (FrozenPrefixCache.canUse(ql.layer, selection)) {
+        if (FrozenPrefixCache.canUseForBudget(ql.layer, selection, tokens_per_sequence, hidden, options.frozen_cache_max_bytes)) {
             ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
@@ -4004,6 +4004,16 @@ pub const FrozenPrefixCache = struct {
         return !selection.attn_has_trainable;
     }
 
+    pub fn canUseForBudget(
+        layer: *const ds_layer.Layer,
+        selection: LayerParamSelection,
+        tokens: usize,
+        hidden: usize,
+        max_bytes: usize,
+    ) bool {
+        return canUse(layer, selection) and max_bytes >= bytesPerSeq(tokens, hidden, layer.shape.top_k);
+    }
+
     pub fn sharedIsFrozen(layer: *const ds_layer.Layer) bool {
         return qadLinearAllPlain8(&layer.shared_gate) and
             qadLinearAllPlain8(&layer.shared_up) and
@@ -4047,8 +4057,11 @@ pub const FrozenPrefixCache = struct {
         const per_seq = @max(@as(usize, 1), bytesPerSeq(T, H, top_k));
         const max_slots: usize = if (n_seqs == 0)
             0
-        else
-            @max(@as(usize, 1), @min(n_seqs, max_bytes / per_seq));
+        else blk: {
+            const fit = @min(n_seqs, max_bytes / per_seq);
+            if (fit == 0) return error.CacheBudgetTooSmall;
+            break :blk fit;
+        };
 
         const slot_of_seq = try allocator.alloc(?usize, n_seqs);
         errdefer allocator.free(slot_of_seq);
@@ -7324,7 +7337,7 @@ pub const ModelShell = struct {
             .layerwise_cfg = lw_cfg,
             .exported = false,
         };
-        if (FrozenPrefixCache.canUse(ql.layer, selection)) {
+        if (FrozenPrefixCache.canUseForBudget(ql.layer, selection, tokens_per_sequence, hidden, options.frozen_cache_max_bytes)) {
             ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
@@ -10297,4 +10310,19 @@ test "dsv41 FrozenPrefixCache matches un-cached evalMse and microbatch gradients
         }
     }
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, spill_path_check, .{}));
+
+    // Sub-window budgets must skip cache allocation and evaluate uncached cleanly.
+    var ql_tiny = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{
+        .target_store = &cal_tgt,
+        .shared_stores = &shared,
+        .frozen_cache_max_bytes = one_seq_bytes - 1,
+    });
+    defer ql_tiny.deinit();
+    try testing.expect(ql_tiny.frozen_cache == null);
+    try testing.expectError(
+        error.CacheBudgetTooSmall,
+        FrozenPrefixCache.initWithMaxBytes(allocator, &ql_tiny, one_seq_bytes - 1),
+    );
+    const hooks_tiny = ql_tiny.hooks();
+    try testing.expectApproxEqAbs(eval_ref, try hooks_tiny.eval_mse(hooks_tiny.ctx, 0), 1e-4);
 }
