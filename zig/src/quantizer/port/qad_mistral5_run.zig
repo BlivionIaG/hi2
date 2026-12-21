@@ -252,6 +252,44 @@ fn writeBytesFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
+fn deleteFileFlex(io: std.Io, path: []const u8) void {
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    } else {
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+}
+
+fn renameFileFlex(io: std.Io, old_path: []const u8, new_path: []const u8) !void {
+    if (std.fs.path.isAbsolute(old_path) and std.fs.path.isAbsolute(new_path)) {
+        try std.Io.Dir.renameAbsolute(old_path, new_path, io);
+        return;
+    }
+    try std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), new_path, io);
+}
+
+fn writeBytesFileAtomic(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_path);
+    const file = if (std.fs.path.isAbsolute(tmp_path))
+        try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true })
+    else
+        try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+    var closed = false;
+    errdefer {
+        if (!closed) file.close(io);
+        deleteFileFlex(io, tmp_path);
+    }
+    try file.writeStreamingAll(io, bytes);
+    try file.sync(io);
+    file.close(io);
+    closed = true;
+    try renameFileFlex(io, tmp_path, path);
+}
+
 pub fn tokenizeCorpusWindows(
     allocator: Allocator,
     io: std.Io,
@@ -349,6 +387,7 @@ fn writeResumeJson(
     io: std.Io,
     path: []const u8,
     opts: Options,
+    scratch_dir: []const u8,
     corpus_hash: u64,
     resolved_steps: usize,
     effective_target_bpw: f64,
@@ -364,6 +403,8 @@ fn writeResumeJson(
     try w.writeAll("  \"schema\": \"qad_mistral5_resume_v1\",\n");
     try w.writeAll("  \"checkpoint\": ");
     try writeJsonString(w, opts.checkpoint_dir);
+    try w.writeAll(",\n  \"scratch_dir\": ");
+    try writeJsonString(w, scratch_dir);
     try w.writeAll(",\n  \"calibration_corpus\": ");
     try writeJsonString(w, opts.calibration_corpus);
     try w.print(",\n  \"corpus_hash\": {d},\n", .{corpus_hash});
@@ -430,7 +471,7 @@ fn writeResumeJson(
         try w.writeByte('\n');
     }
     try w.writeAll("  ]\n}\n");
-    try writeBytesFile(io, path, out.written());
+    try writeBytesFileAtomic(allocator, io, path, out.written());
 }
 
 fn jsonNumberMatches(v: std.json.Value, expected: f64) !bool {
@@ -449,6 +490,7 @@ fn loadResumeJson(
     io: std.Io,
     path: []const u8,
     opts: Options,
+    scratch_dir: []const u8,
     corpus_hash: u64,
     resolved_steps: usize,
     effective_target_bpw: f64,
@@ -482,6 +524,9 @@ fn loadResumeJson(
 
     const ckpt_v = obj.get("checkpoint") orelse return error.CorruptResumeState;
     if (ckpt_v != .string or !std.mem.eql(u8, ckpt_v.string, opts.checkpoint_dir)) return error.ResumeConfigMismatch;
+    const sdir_v = obj.get("scratch_dir") orelse return error.ResumeConfigMismatch;
+    if (sdir_v != .string) return error.CorruptResumeState;
+    if (!std.mem.eql(u8, sdir_v.string, scratch_dir)) return error.ResumeConfigMismatch;
     const corp_v = obj.get("calibration_corpus") orelse return error.ResumeConfigMismatch;
     if (corp_v != .string) return error.CorruptResumeState;
     if (!std.mem.eql(u8, corp_v.string, opts.calibration_corpus)) return error.ResumeConfigMismatch;
@@ -707,7 +752,7 @@ fn writeReportJson(
         try w.writeByte('\n');
     }
     try w.writeAll("  ]\n}\n");
-    try writeBytesFile(io, path, out.written());
+    try writeBytesFileAtomic(allocator, io, path, out.written());
 }
 
 fn tuneLinuxAllocator() void {
@@ -788,7 +833,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     defer allocator.free(layer_bpws);
 
     const resumed_state: ?ResumeState = if (opts.resume_run)
-        try loadResumeJson(allocator, io, resume_path, opts, corpus_hash, resolved_steps, effective_target_bpw, corpus.split.window_count, reports, layer_bpws)
+        try loadResumeJson(allocator, io, resume_path, opts, scratch_dir, corpus_hash, resolved_steps, effective_target_bpw, corpus.split.window_count, reports, layer_bpws)
     else
         null;
 
@@ -968,7 +1013,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         }
 
         if (bi + 1 < block_count) {
-            try writeResumeJson(allocator, io, resume_path, opts, corpus_hash, resolved_steps, effective_target_bpw, corpus.split.window_count, .{
+            try writeResumeJson(allocator, io, resume_path, opts, scratch_dir, corpus_hash, resolved_steps, effective_target_bpw, corpus.split.window_count, .{
                 .completed_blocks = bi + 1,
                 .expected_exports = expected_exports,
                 .updated_row_scales = exporter.updated_row_scales,
@@ -1710,7 +1755,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
         .steps = 2,
         .seq_len = 4,
         .eval_seqs = 1,
-    }, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
+    }, scratch_dir, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
         .completed_blocks = 1,
         .expected_exports = 2,
         .updated_row_scales = ex_res.updated_row_scales,
@@ -1720,6 +1765,39 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
     }, &.{ rep0, rep0 }, &.{ 4.0, 2.75 });
     ex_res.committed = true;
     ex_res.deinit();
+
+    // Atomic write must leave no stale .tmp file beside qad_resume.json.
+    {
+        const res_tmp_p = try std.fmt.allocPrint(alloc, "{s}.tmp", .{res_file_p});
+        defer alloc.free(res_tmp_p);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, res_tmp_p, .{}));
+    }
+
+    // Mismatched or omitted --scratch directory must reject cleanly before reading activations.
+    const other_scratch_dir = try std.fs.path.join(alloc, &.{ root, "scratch_other" });
+    defer alloc.free(other_scratch_dir);
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = other_scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = null,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
 
     // Alternate corpus producing the exact same window_count must be rejected cleanly.
     const alt_corpus_path = try std.fs.path.join(alloc, &.{ root, "corpus_alt.txt" });
@@ -1752,7 +1830,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
             .steps = 2,
             .seq_len = 4,
             .eval_seqs = 1,
-        }, corpus_res_hash ^ 1, 2, 2.625, corpus_res.split.window_count, &hash_reps, &hash_bpws));
+        }, scratch_dir, corpus_res_hash ^ 1, 2, 2.625, corpus_res.split.window_count, &hash_reps, &hash_bpws));
     }
 
     // Mismatched optimizer/eval settings must reject before honoring completed_blocks.
@@ -1802,7 +1880,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
             .steps = 2,
             .seq_len = 4,
             .eval_seqs = 2,
-        }, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, &eval_reps, &eval_bpws));
+        }, scratch_dir, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, &eval_reps, &eval_bpws));
     }
     try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
         .checkpoint_dir = ckpt_dir,
@@ -1853,7 +1931,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
             .seq_len = 4,
             .eval_seqs = 1,
             .lr_scale = 5e-4,
-        }, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
+        }, scratch_dir, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
             .completed_blocks = 1,
             .expected_exports = 999, // triggers verifyRowScaleCount failure after block 1
             .updated_row_scales = ex_f.updated_row_scales,
@@ -1985,7 +2063,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
             .steps = 2,
             .seq_len = 4,
             .eval_seqs = 1,
-        }, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
+        }, def_scratch_dir, corpus_res_hash, 2, 2.625, corpus_res.split.window_count, .{
             .completed_blocks = 1,
             .expected_exports = 2,
             .updated_row_scales = ex_def.updated_row_scales,
@@ -2052,5 +2130,5 @@ test "loadResumeJson fails closed when legacy resume file omits training hyperpa
         .steps = 2,
         .seq_len = 4,
         .eval_seqs = 1,
-    }, 0, 2, 2.625, 2, &reps, &bpws));
+    }, "scratch", 0, 2, 2.625, 2, &reps, &bpws));
 }
