@@ -1921,6 +1921,7 @@ pub const FrozenPrefixCache = struct {
     dim: usize,
     w2_sum: f64,
     w_fac: []f32,
+    ffn_in: ?[]f32 = null,
     down_out: []f32,
     route_ids: []u32,
     route_weights: []f32,
@@ -1944,6 +1945,11 @@ pub const FrozenPrefixCache = struct {
         errdefer alloc.free(w_fac);
         const w2_sum = layer.ffnWriteWeights(w_fac);
 
+        const ffn_in: ?[]f32 = if (!layer.sharedAllPlain8())
+            try alloc.alloc(f32, total_tokens * c.dim)
+        else
+            null;
+        errdefer if (ffn_in) |fi| alloc.free(fi);
         const down_out = try alloc.alloc(f32, total_tokens * c.expert_latent_dim);
         errdefer alloc.free(down_out);
         const route_ids = try alloc.alloc(u32, total_tokens * c.top_k);
@@ -1969,6 +1975,7 @@ pub const FrozenPrefixCache = struct {
             target_store: *CalibStore,
             w_fac: []const f32,
             w2_sum: f64,
+            ffn_in: ?[]f32,
             down_out: []f32,
             route_ids: []u32,
             route_weights: []f32,
@@ -2045,7 +2052,11 @@ pub const FrozenPrefixCache = struct {
                     const tok0 = start * T;
                     const n_tok = n * T;
                     _ = worker_arena.reset(.retain_capacity);
-                    st.layer.forwardFrozenPrefixBatch(
+                    const ffn_in_slice: ?[]f32 = if (st.ffn_in) |fi|
+                        fi[tok0 * lc.dim ..][0 .. n_tok * lc.dim]
+                    else
+                        null;
+                    st.layer.forwardFrozenPrefixBatchEx(
                         worker_alloc,
                         x_buf[0 .. n * st.seq_elems],
                         n,
@@ -2054,6 +2065,7 @@ pub const FrozenPrefixCache = struct {
                         st.route_ids[tok0 * lc.top_k ..][0 .. n_tok * lc.top_k],
                         st.route_weights[tok0 * lc.top_k ..][0 .. n_tok * lc.top_k],
                         base_buf[0 .. n * st.seq_elems],
+                        ffn_in_slice,
                     ) catch |err| {
                         st.recordErr(err);
                         return;
@@ -2096,6 +2108,7 @@ pub const FrozenPrefixCache = struct {
             .target_store = target_store,
             .w_fac = w_fac,
             .w2_sum = w2_sum,
+            .ffn_in = ffn_in,
             .down_out = down_out,
             .route_ids = route_ids,
             .route_weights = route_weights,
@@ -2130,6 +2143,7 @@ pub const FrozenPrefixCache = struct {
             .dim = c.dim,
             .w2_sum = w2_sum,
             .w_fac = w_fac,
+            .ffn_in = ffn_in,
             .down_out = down_out,
             .route_ids = route_ids,
             .route_weights = route_weights,
@@ -2144,6 +2158,7 @@ pub const FrozenPrefixCache = struct {
         self.allocator.free(self.route_weights);
         self.allocator.free(self.route_ids);
         self.allocator.free(self.down_out);
+        if (self.ffn_in) |fi| self.allocator.free(fi);
         self.allocator.free(self.w_fac);
         self.* = undefined;
     }
@@ -2221,8 +2236,13 @@ pub const FrozenPrefixCache = struct {
                     const tok0 = start * T_l;
                     const n_tok = n * T_l;
                     _ = arena.reset(.retain_capacity);
-                    const rf = st.layer.forwardRoutedOnlyBatch(
+                    const ffn_in_slice: ?[]const f32 = if (fc.ffn_in) |fi|
+                        fi[tok0 * fc.dim ..][0 .. n_tok * fc.dim]
+                    else
+                        null;
+                    var rf = st.layer.forwardFfnFrozenBatch(
                         wa,
+                        ffn_in_slice,
                         fc.down_out[tok0 * fc.latent_dim ..][0 .. n_tok * fc.latent_dim],
                         fc.route_ids[tok0 * fc.top_k ..][0 .. n_tok * fc.top_k],
                         fc.route_weights[tok0 * fc.top_k ..][0 .. n_tok * fc.top_k],
@@ -2232,6 +2252,7 @@ pub const FrozenPrefixCache = struct {
                         st.recordErr(err);
                         return;
                     };
+                    defer rf.deinit();
 
                     m5_layer.Layer.applyRoutedAddToBaseStreams(
                         base_buf[0 .. n * st.seq_elems],
@@ -2722,12 +2743,19 @@ pub const QadLayer = struct {
             const lat_tok = T * fc.latent_dim;
             const rk_tok = T * fc.top_k;
             const dim_tok = T * fc.dim;
+            const batch_ffn_in: ?[]f32 = if (fc.ffn_in != null)
+                try step_alloc.alloc(f32, seqs.len * dim_tok)
+            else
+                null;
             const batch_down = try step_alloc.alloc(f32, seqs.len * lat_tok);
             const batch_rids = try step_alloc.alloc(u32, seqs.len * rk_tok);
             const batch_rwts = try step_alloc.alloc(f32, seqs.len * rk_tok);
             const batch_ystar = try step_alloc.alloc(f32, seqs.len * dim_tok);
             var c_sum: f64 = 0.0;
             for (seqs, 0..) |seq_idx, bi| {
+                if (batch_ffn_in) |bfi| {
+                    @memcpy(bfi[bi * dim_tok ..][0..dim_tok], fc.ffn_in.?[seq_idx * dim_tok ..][0..dim_tok]);
+                }
                 @memcpy(batch_down[bi * lat_tok ..][0..lat_tok], fc.down_out[seq_idx * lat_tok ..][0..lat_tok]);
                 @memcpy(batch_rids[bi * rk_tok ..][0..rk_tok], fc.route_ids[seq_idx * rk_tok ..][0..rk_tok]);
                 @memcpy(batch_rwts[bi * rk_tok ..][0..rk_tok], fc.route_weights[seq_idx * rk_tok ..][0..rk_tok]);
@@ -2735,8 +2763,9 @@ pub const QadLayer = struct {
                 c_sum += fc.c_const[seq_idx];
             }
             const c_mean = c_sum / @as(f64, @floatFromInt(seqs.len));
-            const mse = try self.loader.layer.lossAndBackwardRoutedBatch(
+            const mse = try self.loader.layer.lossAndBackwardFfnFrozenBatch(
                 step_alloc,
+                batch_ffn_in,
                 batch_down,
                 batch_rids,
                 batch_rwts,
@@ -2786,8 +2815,13 @@ pub const QadLayer = struct {
             const lat_tok = T * fc.latent_dim;
             const rk_tok = T * fc.top_k;
             const dim_tok = T * fc.dim;
-            return self.loader.layer.evalMseRoutedSeq(
+            const ffn_slice: ?[]const f32 = if (fc.ffn_in) |fi|
+                fi[seq_idx * dim_tok ..][0..dim_tok]
+            else
+                null;
+            return self.loader.layer.evalMseFfnFrozenSeq(
                 step_alloc,
+                ffn_slice,
                 fc.down_out[seq_idx * lat_tok ..][0..lat_tok],
                 fc.route_ids[seq_idx * rk_tok ..][0..rk_tok],
                 fc.route_weights[seq_idx * rk_tok ..][0..rk_tok],
@@ -3334,23 +3368,53 @@ test "qad_mistral5_model Option C4 mixed cid=5/cid=9 + embed.hi2v5_row_i8 + outp
     try std.testing.expectEqual(@as(usize, 3 * 32), logits.len);
     for (logits) |v| try std.testing.expect(std.math.isFinite(v));
 
-    // Also run 1-step QAD & export verifying config.json preserves dynamic requires.
+    // Also run 2-step QAD with target_store (FrozenPrefixCache active for shared cid=9 + routed cid=5)
+    // and export verifying config.json preserves dynamic requires and next_store propagation works.
     const scratch_a = try std.fs.path.join(alloc, &.{ root, "sc_a.bf16" });
     defer alloc.free(scratch_a);
+    const scratch_next = try std.fs.path.join(alloc, &.{ root, "sc_next.bf16" });
+    defer alloc.free(scratch_next);
+    const scratch_tgt = try std.fs.path.join(alloc, &.{ root, "sc_tgt.bf16" });
+    defer alloc.free(scratch_tgt);
     var store_a = try CalibStore.initFile(alloc, io, scratch_a, 2, 4, shell.wideDim(), .bf16);
     defer store_a.deinit();
+    var store_next = try CalibStore.initFile(alloc, io, scratch_next, 2, 4, shell.wideDim(), .f32);
+    defer store_next.deinit();
+    var store_tgt = try CalibStore.initFile(alloc, io, scratch_tgt, 2, 4, shell.wideDim(), .bf16);
+    defer store_tgt.deinit();
     try shell.populateInitialStreams(alloc, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, 4, &store_a);
+    {
+        var teacher = try loader.layer.makeTeacher(alloc);
+        defer teacher.deinit();
+        try TeacherSource.propagateTeacherBlock(alloc, &teacher, &store_a, &store_tgt);
+    }
     var exporter = try CheckpointExporter.begin(alloc, io, &shell, out_dir);
     defer exporter.deinit();
-    var ql = try shell.qadLayerStreaming(alloc, &loader, &store_a, null, .{
-        .layerwise = .{ .steps = 1, .val = 1, .target_bpw = eff_bpw, .lr_scale = null },
+    var ql = try shell.qadLayerStreaming(alloc, &loader, &store_a, &store_next, .{
+        .layerwise = .{ .steps = 2, .val = 1, .target_bpw = eff_bpw, .lr_scale = null },
         .overlay = &overlay,
         .exporter = &exporter,
+        .target_store = &store_tgt,
     });
     defer ql.deinit();
-    _ = try ql.run();
+    try std.testing.expect(ql.frozen_cache != null);
+    try std.testing.expect(ql.frozen_cache.?.ffn_in != null);
+    const rep = try ql.run();
+    try std.testing.expect(rep.post_val_mse <= rep.base_val_mse + 1e-6);
     if (!ql.exported) try loader.commitPatch(&shell, &overlay, &exporter);
     _ = try exporter.finish();
+
+    const got_next0 = try alloc.alloc(f32, 4 * shell.wideDim());
+    defer alloc.free(got_next0);
+    const x0 = try alloc.alloc(f32, 4 * shell.wideDim());
+    defer alloc.free(x0);
+    try store_a.readSeqInto(0, x0);
+    try store_next.readSeqInto(0, got_next0);
+    const ref_next0 = try loader.layer.forwardNoGrad(alloc, x0, 4);
+    defer alloc.free(ref_next0);
+    for (ref_next0, got_next0) |r_v, g_v| {
+        try std.testing.expectApproxEqAbs(r_v, g_v, @max(@as(f32, 1e-4), @abs(r_v) * 1e-4));
+    }
 
     const out_cfg_p = try std.fs.path.join(alloc, &.{ out_dir, "config.json" });
     defer alloc.free(out_cfg_p);
