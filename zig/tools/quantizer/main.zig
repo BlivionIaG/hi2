@@ -3962,7 +3962,10 @@ const QuantModelBuildCtx = struct {
         var table = try port.v5.quantizeRowTableInt8(self.alloc, f32_data, rows, cols);
         defer table.deinit(self.alloc);
 
-        const base = stripWeightSuffix(name);
+        const base = if (!port.mistral5_config.isMtpTensor(name) and isEmbedWeightName(name))
+            "tok_embeddings"
+        else
+            stripWeightSuffix(name);
         const i8_name = try std.fmt.allocPrint(self.alloc, "{s}.hi2v5_row_i8", .{base});
         try self.owned_names.append(self.alloc, i8_name);
         const sc_name = try std.fmt.allocPrint(self.alloc, "{s}.hi2v5_row_scale", .{base});
@@ -4061,7 +4064,10 @@ const QuantModelBuildCtx = struct {
         }
         std.debug.assert(rt_cursor == n_rt_total);
 
-        const base = stripWeightSuffix(name);
+        const base = if (!port.mistral5_config.isMtpTensor(name) and isVocabHeadWeightName(name))
+            "output"
+        else
+            stripWeightSuffix(name);
         const n_kt: usize = cols / v6.TILE_W_V6;
         const n_tiles = n_rt_total * n_kt;
         const expanded_tids = try self.alloc.alloc(u8, n_tiles);
@@ -9222,4 +9228,71 @@ test "encodeMatrixBlkForCodec CPU fallback (batch=null) matches hi2_v62 native s
         try std.testing.expectEqualSlices(u32, enc_ref.codes, enc_cpu.codes);
         try std.testing.expectEqualSlices(f32, enc_ref.row_scale, enc_cpu.row_scale);
     }
+}
+
+test "mistral5 Option C4 normalizes model.embed_tokens and lm_head aliases to tok_embeddings and output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+
+    const src_dir = try std.fs.path.join(allocator, &.{ root, "src_alias" });
+    defer allocator.free(src_dir);
+    const out_dir = try std.fs.path.join(allocator, &.{ root, "out_alias" });
+    defer allocator.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const src_st = try std.fs.path.join(allocator, &.{ src_dir, "consolidated.safetensors" });
+    defer allocator.free(src_st);
+    const src_cfg = try std.fs.path.join(allocator, &.{ src_dir, "params.json" });
+    defer allocator.free(src_cfg);
+    const out_st = try std.fs.path.join(allocator, &.{ out_dir, "model.safetensors" });
+    defer allocator.free(out_st);
+    const out_cfg = try std.fs.path.join(allocator, &.{ out_dir, "config.json" });
+    defer allocator.free(out_cfg);
+
+    const params_json =
+        \\{"dim":128,"n_layers":2,"head_dim":128,"hidden_dim":128,"n_heads":4,"n_kv_heads":1,"vocab_size":64,"hybrid_layer_pattern":"M-","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":64,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_alias/params.json", .data = params_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_alias/tekken.json", .data = "{}" });
+
+    const vocab: usize = 64;
+    const cols: usize = 128;
+    const w_emb = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_emb);
+    const w_out = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_out);
+    for (0..vocab * cols) |i| {
+        w_emb[i] = @sin(@as(f32, @floatFromInt(i % 79)) * 0.1) * 0.4;
+        w_out[i] = @cos(@as(f32, @floatFromInt(i % 71)) * 0.1) * 0.4;
+    }
+    const w_norm: [cols]f32 = @splat(1.0);
+    const emb_shape = [_]usize{ vocab, cols };
+    const n_shape = [_]usize{cols};
+    try sw.write(allocator, io, src_st, &.{
+        .{ .name = "model.embed_tokens.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_emb) },
+        .{ .name = "lm_head.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_out) },
+        .{ .name = "norm.weight", .dtype = "F32", .shape = &n_shape, .data = std.mem.sliceAsBytes(&w_norm) },
+    });
+
+    var cli = try parseQuantCli(allocator, &.{ src_st, src_cfg, out_st, out_cfg, "--mistral5-c4", "--qad=false" });
+    defer cli.deinit(allocator);
+    var opts = try resolveQuantOptions(&cli, 4);
+    opts.allow_nonproduction = true;
+    try quantizeModelV62(allocator, io, src_st, src_cfg, out_st, out_cfg, &opts);
+
+    var out_sf = try sfp.SafetensorsFile.open(allocator, io, out_st);
+    defer out_sf.deinit();
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_i8") != null);
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_scale") != null);
+    try std.testing.expect(out_sf.get("model.embed_tokens.hi2v5_row_i8") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_codes") != null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") != null);
+    try std.testing.expect(out_sf.get("output.vocab_v6blob") != null);
+    try std.testing.expect(out_sf.get("lm_head.hi2v6_codes") == null);
 }

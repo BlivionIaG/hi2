@@ -314,16 +314,32 @@ fn readEmbedWeightF32(
     dim: usize,
 ) ![]f32 {
     const expected = try std.math.mul(usize, vocab_size, dim);
-    if (reader.getField("tok_embeddings.weight") != null) {
-        return readDenseF32(allocator, reader, "tok_embeddings.weight", expected);
+    const prefixes = [_][]const u8{ "tok_embeddings", "model.embed_tokens" };
+    var pbuf: [96]u8 = undefined;
+    for (prefixes) |prefix| {
+        const w_name = std.fmt.bufPrint(&pbuf, "{s}.weight", .{prefix}) catch unreachable;
+        if (reader.getField(w_name) != null) {
+            return readDenseF32(allocator, reader, w_name, expected);
+        }
     }
-    const i8_field = reader.getField("tok_embeddings.hi2v5_row_i8") orelse return error.MissingTensor;
+    var matched_prefix: ?[]const u8 = null;
+    var i8_field_opt: ?*const shards.SourceField = null;
+    for (prefixes) |prefix| {
+        const i8_name = std.fmt.bufPrint(&pbuf, "{s}.hi2v5_row_i8", .{prefix}) catch unreachable;
+        if (reader.getField(i8_name)) |f| {
+            matched_prefix = prefix;
+            i8_field_opt = f;
+            break;
+        }
+    }
+    const i8_field = i8_field_opt orelse return error.MissingTensor;
     if (!std.mem.eql(u8, i8_field.dtype, "I8")) return error.UnsupportedDType;
     const raw_i8 = try reader.readField(allocator, i8_field);
     defer allocator.free(raw_i8);
     if (raw_i8.len != expected) return error.InvalidTensorSize;
 
-    const scales = try readDenseF32(allocator, reader, "tok_embeddings.hi2v5_row_scale", vocab_size);
+    const sc_name = std.fmt.bufPrint(&pbuf, "{s}.hi2v5_row_scale", .{matched_prefix.?}) catch unreachable;
+    const scales = try readDenseF32(allocator, reader, sc_name, vocab_size);
     defer allocator.free(scales);
 
     const out = try allocator.alloc(f32, expected);
@@ -346,17 +362,33 @@ fn readOutputWeightF32(
     qmeta: QuantMeta,
 ) ![]f32 {
     const expected = try std.math.mul(usize, vocab_size, dim);
-    if (reader.getField("output.weight") != null) {
-        return readDenseF32(allocator, reader, "output.weight", expected);
+    const prefixes = [_][]const u8{ "output", "lm_head", "model.lm_head" };
+    var pbuf: [96]u8 = undefined;
+    for (prefixes) |prefix| {
+        const w_name = std.fmt.bufPrint(&pbuf, "{s}.weight", .{prefix}) catch unreachable;
+        if (reader.getField(w_name) != null) {
+            return readDenseF32(allocator, reader, w_name, expected);
+        }
     }
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const sa = scratch.allocator();
 
-    const codes_field = reader.getField("output.hi2v6_codes") orelse return error.MissingTensor;
-    const rs_field = reader.getField("output.hi2v6_row_scale") orelse return error.MissingHi2V6Tensor;
-    const tid_field = reader.getField("output.hi2v6_tile_code_id") orelse return error.MissingHi2V6Tensor;
+    var matched_prefix: ?[]const u8 = null;
+    var codes_field_opt: ?*const shards.SourceField = null;
+    for (prefixes) |prefix| {
+        const c_name = std.fmt.bufPrint(&pbuf, "{s}.hi2v6_codes", .{prefix}) catch unreachable;
+        if (reader.getField(c_name)) |f| {
+            matched_prefix = prefix;
+            codes_field_opt = f;
+            break;
+        }
+    }
+    const codes_field = codes_field_opt orelse return error.MissingTensor;
+    const prefix = matched_prefix.?;
+    const rs_field = reader.getField(std.fmt.bufPrint(&pbuf, "{s}.hi2v6_row_scale", .{prefix}) catch unreachable) orelse return error.MissingHi2V6Tensor;
+    const tid_field = reader.getField(std.fmt.bufPrint(&pbuf, "{s}.hi2v6_tile_code_id", .{prefix}) catch unreachable) orelse return error.MissingHi2V6Tensor;
 
     const codes_raw = try reader.readField(sa, codes_field);
     const rs_raw = try reader.readField(sa, rs_field);
@@ -427,7 +459,8 @@ fn readOutputWeightF32(
 
     const out = try allocator.alloc(f32, expected);
     errdefer allocator.free(out);
-    if (reader.getField("output.hi2v6_row_ids")) |row_ids_field| {
+    const rid_name = std.fmt.bufPrint(&pbuf, "{s}.hi2v6_row_ids", .{prefix}) catch unreachable;
+    if (reader.getField(rid_name)) |row_ids_field| {
         @memset(out, 0.0);
         const rid_raw = try reader.readField(sa, row_ids_field);
         if (rid_raw.len != r_total * 4) return error.InvalidTensorSize;
@@ -3548,4 +3581,84 @@ test "CheckpointExporter beginExisting preserves output dir on uncommitted deini
     const kept_st = try readFileLimited(io, alloc, out_st_p, 4 << 20);
     defer alloc.free(kept_st);
     try std.testing.expect(kept_st.len > 0);
+}
+
+test "qad_mistral5_model accepts model.embed_tokens and lm_head aliases" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const root = path_buf[0..root_len];
+    const ckpt_dir = try std.fs.path.join(alloc, &.{ root, "ckpt_alias" });
+    defer alloc.free(ckpt_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ckpt_dir);
+
+    const p_path = try std.fmt.allocPrint(alloc, "{s}/params.json", .{ckpt_dir});
+    defer alloc.free(p_path);
+    try writeBytesFile(io, p_path,
+        \\{"dim":128,"n_layers":2,"head_dim":128,"hidden_dim":128,"n_heads":4,"n_kv_heads":1,"vocab_size":16,"hybrid_layer_pattern":"M-","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":64,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    );
+    const c_path = try std.fmt.allocPrint(alloc, "{s}/config.json", .{ckpt_dir});
+    defer alloc.free(c_path);
+    try writeBytesFile(io, c_path,
+        \\{"model_type":"mistral5_nano","quantization_config":{"quant_method":"hi2","format_version":"6.2","rot_in":128,"rot_out":1,"outer_svh":true,"col_seed":305419896,"row_seed":2654435769,"embed_format":"hi2v5_row_i8","lm_head_format":"hix2vhb1"}}
+    );
+    var fields = std.ArrayList(safetensors_write.Field).empty;
+    defer {
+        for (fields.items) |f| {
+            alloc.free(f.name);
+            alloc.free(f.shape);
+            alloc.free(f.data);
+        }
+        fields.deinit(alloc);
+    }
+    const addT = struct {
+        fn call(a: Allocator, list: *std.ArrayList(safetensors_write.Field), name: []const u8, dtype: []const u8, shp: []const usize, data: []const u8) !void {
+            try list.append(a, .{
+                .name = try a.dupe(u8, name),
+                .dtype = dtype,
+                .shape = try a.dupe(usize, shp),
+                .data = try a.dupe(u8, data),
+            });
+        }
+    }.call;
+
+    const emb_i8 = try alloc.alloc(u8, 16 * 128);
+    defer alloc.free(emb_i8);
+    @memset(emb_i8, 3);
+    const emb_sc: [16]f16 = @splat(@as(f16, 0.05));
+    try addT(alloc, &fields, "model.embed_tokens.hi2v5_row_i8", "I8", &.{ 16, 128 }, emb_i8);
+    try addT(alloc, &fields, "model.embed_tokens.hi2v5_row_scale", "F16", &.{16}, std.mem.sliceAsBytes(&emb_sc));
+
+    const out_codes = try alloc.alloc(i32, 8 * 64);
+    defer alloc.free(out_codes);
+    @memset(out_codes, 0x04040404);
+    const out_tids: [1]u8 = .{23};
+    const out_rs: [16]f32 = @splat(0.02);
+    var out_rids: [16]u32 = undefined;
+    for (0..16) |r| out_rids[r] = @intCast(15 - r);
+    try addT(alloc, &fields, "lm_head.hi2v6_codes", "I32", &.{out_codes.len}, std.mem.sliceAsBytes(out_codes));
+    try addT(alloc, &fields, "lm_head.hi2v6_tile_code_id", "U8", &.{1}, &out_tids);
+    try addT(alloc, &fields, "lm_head.hi2v6_row_scale", "F32", &.{16}, std.mem.sliceAsBytes(&out_rs));
+    try addT(alloc, &fields, "lm_head.hi2v6_row_ids", "U32", &.{16}, std.mem.sliceAsBytes(&out_rids));
+    const norm_w: [128]f32 = @splat(1.0);
+    try addT(alloc, &fields, "norm.weight", "F32", &.{128}, std.mem.sliceAsBytes(&norm_w));
+
+    const st_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "model.safetensors" });
+    defer alloc.free(st_p);
+    try safetensors_write.write(alloc, io, st_p, fields.items);
+
+    var rdr = try shards.SourceReader.open(alloc, io, ckpt_dir, .{});
+    defer rdr.deinit();
+    const emb_loaded = try readEmbedWeightF32(alloc, &rdr, 16, 128);
+    defer alloc.free(emb_loaded);
+    try std.testing.expectEqual(@as(usize, 16 * 128), emb_loaded.len);
+    for (emb_loaded) |v| try std.testing.expectApproxEqAbs(@as(f32, 3.0 * @as(f32, @floatCast(@as(f16, 0.05)))), v, 1e-4);
+
+    const out_loaded = try readOutputWeightF32(alloc, &rdr, 16, 128, .{});
+    defer alloc.free(out_loaded);
+    try std.testing.expectEqual(@as(usize, 16 * 128), out_loaded.len);
+    for (out_loaded) |v| try std.testing.expect(std.math.isFinite(v));
 }
