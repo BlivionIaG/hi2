@@ -1493,6 +1493,61 @@ pub const LayerLoader = struct {
     }
 };
 
+fn hashDirSourceContent(
+    allocator: Allocator,
+    io: std.Io,
+    dir_path: ?[]const u8,
+    reader: *const shards.SourceReader,
+) !u64 {
+    var hasher = std.hash.Wyhash.init(0x51A7B17E);
+    const mixU64 = struct {
+        fn f(h: *std.hash.Wyhash, v: u64) void {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, v, .little);
+            h.update(&buf);
+        }
+    }.f;
+    if (dir_path) |dp| {
+        for ([_][]const u8{ "config.json", "params.json" }) |cfg_name| {
+            const cfg_p = try std.fs.path.join(allocator, &.{ dp, cfg_name });
+            defer allocator.free(cfg_p);
+            const cfg_bytes = readFileLimited(io, allocator, cfg_p, 8 << 20) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer allocator.free(cfg_bytes);
+            mixU64(&hasher, cfg_name.len);
+            hasher.update(cfg_name);
+            mixU64(&hasher, cfg_bytes.len);
+            hasher.update(cfg_bytes);
+        }
+    }
+    mixU64(&hasher, reader.shards.len);
+    mixU64(&hasher, reader.fields.len);
+    const chunk_buf = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(chunk_buf);
+    for (reader.shards) |shard| {
+        mixU64(&hasher, shard.name.len);
+        hasher.update(shard.name);
+        mixU64(&hasher, shard.file_size);
+        mixU64(&hasher, shard.payload_start);
+        const sf = shard.file orelse if (std.fs.path.isAbsolute(shard.path))
+            try std.Io.Dir.openFileAbsolute(io, shard.path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, shard.path, .{});
+        defer if (shard.file == null) sf.close(io);
+        var pos: usize = 0;
+        while (pos < shard.file_size) {
+            const n = @min(chunk_buf.len, shard.file_size - pos);
+            const got = try sf.readPositionalAll(io, chunk_buf[0..n], pos);
+            if (got != n) return error.UnexpectedEndOfFile;
+            hasher.update(chunk_buf[0..n]);
+            pos += n;
+        }
+    }
+    return hasher.final();
+}
+
 pub const ModelShell = struct {
     allocator: Allocator,
     io: std.Io,
@@ -1559,6 +1614,10 @@ pub const ModelShell = struct {
 
     pub fn totalSourceBytes(self: *const ModelShell) u64 {
         return self.reader.stats.source_total_bytes;
+    }
+
+    pub fn contentFingerprint(self: *const ModelShell) !u64 {
+        return hashDirSourceContent(self.allocator, self.io, self.checkpoint_dir, &self.reader);
     }
 
     pub fn estimateOutputPatchBytes(self: *const ModelShell) u64 {
@@ -2291,6 +2350,10 @@ pub const TeacherSource = struct {
         self.allocator.free(self.embed_weight);
         self.reader.deinit();
         self.* = undefined;
+    }
+
+    pub fn contentFingerprint(self: *const TeacherSource) !u64 {
+        return hashDirSourceContent(self.allocator, self.io, null, &self.reader);
     }
 
     pub fn populateInitialStreams(
