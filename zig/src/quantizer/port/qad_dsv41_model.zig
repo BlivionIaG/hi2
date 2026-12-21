@@ -3467,7 +3467,7 @@ pub const Model = struct {
         };
         if (FrozenPrefixCache.canUse(ql.layer, selection)) {
             errdefer ql.deinit();
-            ql.frozen_cache = try FrozenPrefixCache.init(allocator, &ql);
+            ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
     }
@@ -3967,16 +3967,37 @@ pub const QadLayerOptions = struct {
     shared_stores: ?*SharedAttnStores = null,
     overlay: ?*QadOverlay = null,
     exporter: ?*CheckpointExporter = null,
+    /// Maximum resident RAM retained by `FrozenPrefixCache` per layer.
+    frozen_cache_max_bytes: usize = FrozenPrefixCache.DEFAULT_MAX_BYTES,
 };
 
 pub const FrozenPrefixCache = struct {
+    /// Bound resident frozen-prefix cache memory so full-corpus calibration
+    /// never exhausts RAM upfront; larger corpora use an LRU window pool
+    /// backed by a temporary scratch file when streaming.
+    pub const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+    const Slot = struct {
+        seq_idx: usize = 0,
+        last_used: u64 = 0,
+        seq: ds_layer.Layer.FrozenPrefixSeq,
+    };
+
     allocator: Allocator,
     num_sequences: usize,
     tokens: usize,
     hidden: usize,
     top_k: usize,
     shared_frozen: bool,
-    seqs: []ds_layer.Layer.FrozenPrefixSeq,
+    slot_of_seq: []?usize,
+    slots: []Slot,
+    used_slots: usize = 0,
+    tick: u64 = 0,
+    eval_arena: std.heap.ArenaAllocator,
+    spill_io: ?std.Io = null,
+    spill_file: ?std.Io.File = null,
+    spill_path: ?[]u8 = null,
+    spilled: []bool = &.{},
 
     pub fn canUse(layer: *const ds_layer.Layer, selection: LayerParamSelection) bool {
         _ = layer;
@@ -3989,42 +4010,89 @@ pub const FrozenPrefixCache = struct {
             qadLinearAllPlain8(&layer.shared_down);
     }
 
+    pub fn bytesPerSeq(tokens: usize, hidden: usize, top_k: usize) usize {
+        const seq_elems = std.math.mul(usize, tokens, hidden) catch return std.math.maxInt(usize);
+        const rk_elems = std.math.mul(usize, tokens, top_k) catch return std.math.maxInt(usize);
+        const f32_elems = std.math.add(
+            usize,
+            std.math.mul(usize, 2, seq_elems) catch return std.math.maxInt(usize),
+            std.math.add(
+                usize,
+                tokens,
+                std.math.mul(usize, 2, rk_elems) catch return std.math.maxInt(usize),
+            ) catch return std.math.maxInt(usize),
+        ) catch return std.math.maxInt(usize);
+        return std.math.mul(usize, f32_elems, @sizeOf(f32)) catch std.math.maxInt(usize);
+    }
+
+    pub fn residentCount(self: *const FrozenPrefixCache) usize {
+        return self.used_slots;
+    }
+
     pub fn init(allocator: Allocator, ql: *QadLayer) !FrozenPrefixCache {
+        return initWithMaxBytes(allocator, ql, DEFAULT_MAX_BYTES);
+    }
+
+    pub fn initWithMaxBytes(allocator: Allocator, ql: *QadLayer, max_bytes: usize) !FrozenPrefixCache {
         const layer = ql.layer;
         const shared_frozen = sharedIsFrozen(layer);
         const n_seqs = ql.num_sequences;
         const T = ql.tokens;
         const H = ql.hidden;
-        const seq_elems = T * H;
         const top_k = layer.shape.top_k;
+        const per_seq = @max(@as(usize, 1), bytesPerSeq(T, H, top_k));
+        const max_slots: usize = if (n_seqs == 0)
+            0
+        else
+            @max(@as(usize, 1), @min(n_seqs, max_bytes / per_seq));
 
-        const seqs = try allocator.alloc(ds_layer.Layer.FrozenPrefixSeq, n_seqs);
-        var built: usize = 0;
+        const slot_of_seq = try allocator.alloc(?usize, n_seqs);
+        errdefer allocator.free(slot_of_seq);
+        @memset(slot_of_seq, null);
+
+        const slots = try allocator.alloc(Slot, max_slots);
+        errdefer allocator.free(slots);
+
+        var spill_io: ?std.Io = null;
+        var spill_file: ?std.Io.File = null;
+        var spill_path: ?[]u8 = null;
+        var spilled: []bool = &.{};
         errdefer {
-            for (0..built) |i| seqs[i].deinit(allocator);
-            allocator.free(seqs);
+            if (spill_file) |f| f.close(spill_io.?);
+            if (spill_path) |p| {
+                deleteFileIfExists(spill_io.?, p);
+                allocator.free(p);
+            }
+            if (spilled.len > 0) allocator.free(spilled);
         }
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-
-        for (0..n_seqs) |si| {
-            _ = arena.reset(.retain_capacity);
-            const x = try ql.loadInputSeq(si, seq_elems);
-            var tgt_owned: ?[]f32 = null;
-            const tgt = try ql.loadTargetSeq(x, seq_elems, si, &tgt_owned);
-            defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
-            const sin = try ql.loadSharedIn(si);
-            seqs[si] = try layer.evalFrozenPrefixSeq(
-                allocator,
-                arena.allocator(),
-                x,
-                T,
-                sin,
-                tgt,
-                shared_frozen,
-            );
-            built += 1;
+        if (n_seqs > max_slots) {
+            if (ql.store) |st| {
+                const sp_path = std.fmt.allocPrint(allocator, "{s}.fpc", .{st.path}) catch null;
+                if (sp_path) |p| {
+                    deleteFileIfExists(st.io, p);
+                    const file_res = if (std.fs.path.isAbsolute(p))
+                        std.Io.Dir.createFileAbsolute(st.io, p, .{ .read = true, .truncate = true })
+                    else
+                        std.Io.Dir.cwd().createFile(st.io, p, .{ .read = true, .truncate = true });
+                    if (file_res) |f| {
+                        const sp_flags = allocator.alloc(bool, n_seqs) catch null;
+                        if (sp_flags) |flags| {
+                            @memset(flags, false);
+                            spill_io = st.io;
+                            spill_file = f;
+                            spill_path = p;
+                            spilled = flags;
+                        } else {
+                            f.close(st.io);
+                            deleteFileIfExists(st.io, p);
+                            allocator.free(p);
+                        }
+                    } else |_| {
+                        allocator.free(p);
+                    }
+                }
+            }
         }
 
         return .{
@@ -4034,14 +4102,144 @@ pub const FrozenPrefixCache = struct {
             .hidden = H,
             .top_k = top_k,
             .shared_frozen = shared_frozen,
-            .seqs = seqs,
+            .slot_of_seq = slot_of_seq,
+            .slots = slots,
+            .eval_arena = std.heap.ArenaAllocator.init(allocator),
+            .spill_io = spill_io,
+            .spill_file = spill_file,
+            .spill_path = spill_path,
+            .spilled = spilled,
         };
     }
 
     pub fn deinit(self: *FrozenPrefixCache) void {
-        for (self.seqs) |*s| s.deinit(self.allocator);
-        self.allocator.free(self.seqs);
+        for (self.slots[0..self.used_slots]) |*slot| {
+            slot.seq.deinit(self.allocator);
+        }
+        self.allocator.free(self.slots);
+        self.allocator.free(self.slot_of_seq);
+        self.eval_arena.deinit();
+        if (self.spill_file) |f| f.close(self.spill_io.?);
+        if (self.spill_path) |p| {
+            deleteFileIfExists(self.spill_io.?, p);
+            self.allocator.free(p);
+        }
+        if (self.spilled.len > 0) self.allocator.free(self.spilled);
         self.* = undefined;
+    }
+
+    fn writeSpillSeq(self: *const FrozenPrefixCache, seq_idx: usize, fs: *const ds_layer.Layer.FrozenPrefixSeq) !void {
+        const f = self.spill_file orelse return;
+        const io_v = self.spill_io orelse return;
+        const rec_bytes: u64 = @intCast(bytesPerSeq(self.tokens, self.hidden, self.top_k));
+        var off: u64 = @as(u64, @intCast(seq_idx)) * rec_bytes;
+        const parts = [_][]const u8{
+            std.mem.sliceAsBytes(fs.moe_norm_out),
+            std.mem.sliceAsBytes(fs.base_minus_tgt),
+            std.mem.sliceAsBytes(fs.w_ffn),
+            std.mem.sliceAsBytes(fs.route_ids),
+            std.mem.sliceAsBytes(fs.route_weights),
+        };
+        for (parts) |bytes| {
+            try f.writePositionalAll(io_v, bytes, off);
+            off += @intCast(bytes.len);
+        }
+    }
+
+    fn readSpillSeqInto(self: *const FrozenPrefixCache, seq_idx: usize, fs: *ds_layer.Layer.FrozenPrefixSeq) !void {
+        const f = self.spill_file orelse return error.MissingSpillFile;
+        const io_v = self.spill_io orelse return error.MissingSpillFile;
+        const rec_bytes: u64 = @intCast(bytesPerSeq(self.tokens, self.hidden, self.top_k));
+        var off: u64 = @as(u64, @intCast(seq_idx)) * rec_bytes;
+        const parts = [_][]u8{
+            std.mem.sliceAsBytes(fs.moe_norm_out),
+            std.mem.sliceAsBytes(fs.base_minus_tgt),
+            std.mem.sliceAsBytes(fs.w_ffn),
+            std.mem.sliceAsBytes(fs.route_ids),
+            std.mem.sliceAsBytes(fs.route_weights),
+        };
+        for (parts) |bytes| {
+            const got = try f.readPositionalAll(io_v, bytes, off);
+            if (got != bytes.len) return error.UnexpectedEndOfFile;
+            off += @intCast(bytes.len);
+        }
+        fs.shared_frozen = self.shared_frozen;
+    }
+
+    pub fn getOrCompute(
+        self: *FrozenPrefixCache,
+        ql: *QadLayer,
+        seq_idx: usize,
+    ) !*const ds_layer.Layer.FrozenPrefixSeq {
+        if (seq_idx >= self.num_sequences or self.slots.len == 0) return error.InvalidSequenceIndex;
+        self.tick +%= 1;
+        if (self.slot_of_seq[seq_idx]) |slot_i| {
+            self.slots[slot_i].last_used = self.tick;
+            return &self.slots[slot_i].seq;
+        }
+
+        const reuse_evicted = (self.used_slots >= self.slots.len);
+        var slot_i: usize = undefined;
+        if (!reuse_evicted) {
+            slot_i = self.used_slots;
+        } else {
+            var best_i: usize = 0;
+            var best_tick = self.slots[0].last_used;
+            for (1..self.slots.len) |k| {
+                if (self.slots[k].last_used < best_tick) {
+                    best_tick = self.slots[k].last_used;
+                    best_i = k;
+                }
+            }
+            slot_i = best_i;
+            self.slot_of_seq[self.slots[slot_i].seq_idx] = null;
+        }
+
+        if (reuse_evicted and self.spill_file != null and self.spilled[seq_idx]) {
+            if (self.readSpillSeqInto(seq_idx, &self.slots[slot_i].seq)) {
+                self.slots[slot_i].seq_idx = seq_idx;
+                self.slots[slot_i].last_used = self.tick;
+                self.slot_of_seq[seq_idx] = slot_i;
+                return &self.slots[slot_i].seq;
+            } else |_| {
+                // Fall back to recomputing if spill read fails.
+                self.spilled[seq_idx] = false;
+            }
+        }
+
+        _ = self.eval_arena.reset(.retain_capacity);
+        const seq_elems = std.math.mul(usize, self.tokens, self.hidden) catch return error.InvalidShape;
+        const x = try ql.loadInputSeq(seq_idx, seq_elems);
+        var tgt_owned: ?[]f32 = null;
+        const tgt = try ql.loadTargetSeq(x, seq_elems, seq_idx, &tgt_owned);
+        defer if (tgt_owned) |tbuf| std.heap.page_allocator.free(tbuf);
+        const sin = try ql.loadSharedIn(seq_idx);
+        const new_seq = try ql.layer.evalFrozenPrefixSeq(
+            self.allocator,
+            self.eval_arena.allocator(),
+            x,
+            self.tokens,
+            sin,
+            tgt,
+            self.shared_frozen,
+        );
+        if (reuse_evicted) {
+            self.slots[slot_i].seq.deinit(self.allocator);
+        } else {
+            self.used_slots += 1;
+        }
+        self.slots[slot_i] = .{
+            .seq_idx = seq_idx,
+            .last_used = self.tick,
+            .seq = new_seq,
+        };
+        self.slot_of_seq[seq_idx] = slot_i;
+        if (self.spill_file != null and !self.spilled[seq_idx]) {
+            if (self.writeSpillSeq(seq_idx, &self.slots[slot_i].seq)) {
+                self.spilled[seq_idx] = true;
+            } else |_| {}
+        }
+        return &self.slots[slot_i].seq;
     }
 };
 
@@ -4200,8 +4398,7 @@ pub const QadLayer = struct {
         var loss_f64: f64 = 0.0;
         if (self.frozen_cache) |*fc| {
             for (seq_indices) |seq| {
-                if (seq >= self.num_sequences) return error.InvalidSequenceIndex;
-                const fs = &fc.seqs[seq];
+                const fs = try fc.getOrCompute(self, seq);
                 const mse = try layer.lossAndBackwardFfnFrozen(
                     sa,
                     fs.moe_norm_out,
@@ -4244,7 +4441,7 @@ pub const QadLayer = struct {
             _ = ar.reset(.retain_capacity);
         };
         if (self.frozen_cache) |*fc| {
-            const fs = &fc.seqs[seq_index];
+            const fs = try fc.getOrCompute(self, seq_index);
             return layer.evalMseFfnFrozen(
                 sa,
                 fs.moe_norm_out,
@@ -7117,7 +7314,7 @@ pub const ModelShell = struct {
         };
         if (FrozenPrefixCache.canUse(ql.layer, selection)) {
             errdefer ql.deinit();
-            ql.frozen_cache = try FrozenPrefixCache.init(allocator, &ql);
+            ql.frozen_cache = try FrozenPrefixCache.initWithMaxBytes(allocator, &ql, options.frozen_cache_max_bytes);
         }
         return ql;
     }
@@ -9982,7 +10179,7 @@ test "dsv41 FrozenPrefixCache matches un-cached evalMse and microbatch gradients
     }
 
     const seq_len: usize = 6;
-    const n_seqs: usize = 2;
+    const n_seqs: usize = 3;
     const H = shell.hiddenSize();
     const qk_dim = shell.cfg.qk_nope_head_dim + shell.cfg.qk_rope_head_dim;
     const total_elems = n_seqs * seq_len * H;
@@ -10008,15 +10205,16 @@ test "dsv41 FrozenPrefixCache matches un-cached evalMse and microbatch gradients
 
     var shared = try SharedAttnStores.init(allocator, io, root, "fc_sh", n_seqs, seq_len, qk_dim, shell.cfg.index_head_dim, shell.cfg.index_topk);
     defer shared.deinit();
-    // Populate shared stores if layer 0 produces/uses them via eval with shared_out or simply use layer 0 (which is index/kv source and needs no shared_in).
 
     var ql = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{ .target_store = &cal_tgt, .shared_stores = &shared });
     defer ql.deinit();
-    const fc = ql.frozen_cache orelse return error.MissingFrozenPrefixCache;
+    const fc = &(ql.frozen_cache orelse return error.MissingFrozenPrefixCache);
     try testing.expectEqual(n_seqs, fc.num_sequences);
+    try testing.expectEqual(@as(usize, 0), fc.residentCount());
 
     const hooks = ql.hooks();
     const eval_cached = try hooks.eval_mse(hooks.ctx, 0);
+    try testing.expectEqual(@as(usize, 1), fc.residentCount());
 
     // Compute exact uncached MSE and gradient via forwardGradShared + backward.
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -10047,23 +10245,45 @@ test "dsv41 FrozenPrefixCache matches un-cached evalMse and microbatch gradients
         try testing.expectApproxEqAbs(gr, gc, 1e-4);
     }
 
-    // Also verify shared_frozen=true path (production 2.75 bpw has plain8 shared_experts).
+    // Also verify shared_frozen=true path AND bounded 1-slot LRU + disk spill parity across eviction/reload.
     for (&[_]*qad.QadLinear{ &loader.layer.shared_gate, &loader.layer.shared_up, &loader.layer.shared_down }) |qm| {
         if (qm.tile_code_id.len > 0) @memset(qm.tile_code_id, hi2_v6.PLAIN8_CODE_ID);
     }
-    var ql_sf = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{ .target_store = &cal_tgt, .shared_stores = &shared });
-    defer ql_sf.deinit();
-    const fc_sf = ql_sf.frozen_cache orelse return error.MissingFrozenPrefixCache;
-    try testing.expect(fc_sf.seqs[0].shared_frozen);
-    const hooks_sf = ql_sf.hooks();
-    try testing.expectApproxEqAbs(eval_ref, try hooks_sf.eval_mse(hooks_sf.ctx, 0), 1e-4);
-    try hooks_sf.begin_step.?(hooks_sf.ctx, 0, n_seqs);
-    const mb_loss_sf = try hooks_sf.microbatch(hooks_sf.ctx, 0, 0, &seq_ids, 0.5);
-    try testing.expectApproxEqAbs(eval_ref * 0.5, mb_loss_sf, 1e-4);
-    for (grads_ref.expert_scale_mult_gu, ql_sf.grads.expert_scale_mult_gu) |gr, gc| {
-        try testing.expectApproxEqAbs(gr, gc, 1e-4);
+    const one_seq_bytes = FrozenPrefixCache.bytesPerSeq(seq_len, H, loader.layer.shape.top_k);
+    var ql_sf = try shell.qadLayerStreaming(allocator, &loader, &cal_in, seq_len, .{
+        .target_store = &cal_tgt,
+        .shared_stores = &shared,
+        .frozen_cache_max_bytes = one_seq_bytes,
+    });
+    const spill_path_check = try std.fmt.allocPrint(allocator, "{s}.fpc", .{in_path});
+    defer allocator.free(spill_path_check);
+    {
+        defer ql_sf.deinit();
+        const fc_sf = &(ql_sf.frozen_cache orelse return error.MissingFrozenPrefixCache);
+        try testing.expectEqual(@as(usize, 1), fc_sf.slots.len);
+        try testing.expect(fc_sf.spill_file != null);
+        const hooks_sf = ql_sf.hooks();
+
+        // Access seq 0, then evict with seq 1 and seq 2, then reload seq 0 from spill.
+        try testing.expectApproxEqAbs(eval_ref, try hooks_sf.eval_mse(hooks_sf.ctx, 0), 1e-4);
+        try testing.expect((try fc_sf.getOrCompute(&ql_sf, 0)).shared_frozen);
+        _ = try hooks_sf.eval_mse(hooks_sf.ctx, 1);
+        try testing.expectEqual(@as(usize, 1), fc_sf.residentCount());
+        try testing.expect(fc_sf.spilled[0]);
+        _ = try hooks_sf.eval_mse(hooks_sf.ctx, 2);
+        try testing.expectEqual(@as(usize, 1), fc_sf.residentCount());
+
+        // Seq 0 reloads from disk spill and matches both evalMse and microbatch gradients.
+        try testing.expectApproxEqAbs(eval_ref, try hooks_sf.eval_mse(hooks_sf.ctx, 0), 1e-4);
+        try hooks_sf.begin_step.?(hooks_sf.ctx, 0, n_seqs);
+        const mb_loss_sf = try hooks_sf.microbatch(hooks_sf.ctx, 0, 0, &seq_ids, 0.5);
+        try testing.expectApproxEqAbs(eval_ref * 0.5, mb_loss_sf, 1e-4);
+        for (grads_ref.expert_scale_mult_gu, ql_sf.grads.expert_scale_mult_gu) |gr, gc| {
+            try testing.expectApproxEqAbs(gr, gc, 1e-4);
+        }
+        for (grads_ref.expert_scale_mult_dn, ql_sf.grads.expert_scale_mult_dn) |gr, gc| {
+            try testing.expectApproxEqAbs(gr, gc, 1e-4);
+        }
     }
-    for (grads_ref.expert_scale_mult_dn, ql_sf.grads.expert_scale_mult_dn) |gr, gc| {
-        try testing.expectApproxEqAbs(gr, gc, 1e-4);
-    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, spill_path_check, .{}));
 }
