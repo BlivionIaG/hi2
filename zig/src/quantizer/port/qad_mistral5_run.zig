@@ -345,6 +345,7 @@ fn writeResumeJson(
     io: std.Io,
     path: []const u8,
     opts: Options,
+    resolved_steps: usize,
     effective_target_bpw: f64,
     window_count: usize,
     state: ResumeState,
@@ -362,7 +363,15 @@ fn writeResumeJson(
     try writeJsonString(w, opts.teacher_dir orelse "");
     try w.print(",\n  \"seq_len\": {d},\n", .{opts.seq_len});
     try w.print("  \"window_count\": {d},\n", .{window_count});
+    try w.print("  \"eval_seqs\": {d},\n", .{opts.eval_seqs});
     try w.print("  \"seed\": {d},\n", .{opts.seed});
+    try w.print("  \"steps\": {d},\n", .{resolved_steps});
+    if (opts.lr_scale) |lr| {
+        try w.print("  \"lr_scale\": {d},\n", .{lr});
+    } else {
+        try w.writeAll("  \"lr_scale\": null,\n");
+    }
+    try w.print("  \"lr_cb\": {d},\n", .{opts.lr_cb});
     try w.print("  \"target_bpw\": {d},\n", .{effective_target_bpw});
     try w.print("  \"completed_blocks\": {d},\n", .{state.completed_blocks});
     try w.print("  \"expected_exports\": {d},\n", .{state.expected_exports});
@@ -416,11 +425,24 @@ fn writeResumeJson(
     try writeBytesFile(io, path, out.written());
 }
 
+fn jsonNumberMatches(v: std.json.Value, expected: f64) !bool {
+    const got: f64 = switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => return error.CorruptResumeState,
+    };
+    if (!std.math.isFinite(got) or !std.math.isFinite(expected)) return error.CorruptResumeState;
+    const scale = @max(@as(f64, 1e-12), @max(@abs(got), @abs(expected)));
+    return @abs(got - expected) <= 1e-9 * scale;
+}
+
 fn loadResumeJson(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     opts: Options,
+    resolved_steps: usize,
+    effective_target_bpw: f64,
     window_count: usize,
     reports_out: []layerwise.LayerReport,
     layer_bpws_out: []f64,
@@ -456,13 +478,40 @@ fn loadResumeJson(
     const seq_v = obj.get("seq_len") orelse return error.CorruptResumeState;
     const win_v = obj.get("window_count") orelse return error.CorruptResumeState;
     const seed_v = obj.get("seed") orelse return error.CorruptResumeState;
-    if (seq_v != .integer or win_v != .integer or seed_v != .integer) return error.CorruptResumeState;
+    if (seq_v != .integer or win_v != .integer) return error.CorruptResumeState;
+    const seed_val: u64 = switch (seed_v) {
+        .integer => |i| if (i >= 0) @intCast(i) else return error.CorruptResumeState,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch return error.CorruptResumeState,
+        else => return error.CorruptResumeState,
+    };
     if (seq_v.integer != @as(i64, @intCast(opts.seq_len)) or
         win_v.integer != @as(i64, @intCast(window_count)) or
-        seed_v.integer != @as(i64, @intCast(opts.seed)))
+        seed_val != opts.seed)
     {
         return error.ResumeConfigMismatch;
     }
+
+    const eval_v = obj.get("eval_seqs") orelse return error.ResumeConfigMismatch;
+    if (eval_v != .integer or eval_v.integer < 0) return error.CorruptResumeState;
+    if (eval_v.integer != @as(i64, @intCast(opts.eval_seqs))) return error.ResumeConfigMismatch;
+
+    const steps_v = obj.get("steps") orelse return error.ResumeConfigMismatch;
+    if (steps_v != .integer or steps_v.integer <= 0) return error.CorruptResumeState;
+    if (steps_v.integer != @as(i64, @intCast(resolved_steps))) return error.ResumeConfigMismatch;
+
+    const lr_scale_v = obj.get("lr_scale") orelse return error.ResumeConfigMismatch;
+    if (opts.lr_scale) |expected_lr| {
+        if (lr_scale_v == .null) return error.ResumeConfigMismatch;
+        if (!(try jsonNumberMatches(lr_scale_v, expected_lr))) return error.ResumeConfigMismatch;
+    } else {
+        if (lr_scale_v != .null) return error.ResumeConfigMismatch;
+    }
+
+    const lr_cb_v = obj.get("lr_cb") orelse return error.ResumeConfigMismatch;
+    if (!(try jsonNumberMatches(lr_cb_v, opts.lr_cb))) return error.ResumeConfigMismatch;
+
+    const bpw_v = obj.get("target_bpw") orelse return error.ResumeConfigMismatch;
+    if (!(try jsonNumberMatches(bpw_v, effective_target_bpw))) return error.ResumeConfigMismatch;
 
     const cb_v = obj.get("completed_blocks") orelse return error.CorruptResumeState;
     const exp_ex_v = obj.get("expected_exports") orelse return error.CorruptResumeState;
@@ -495,6 +544,7 @@ fn loadResumeJson(
             const v = o.get(k) orelse return error.CorruptResumeState;
             return switch (v) {
                 .integer => |i| if (i >= 0) @intCast(i) else error.CorruptResumeState,
+                .number_string => |s| std.fmt.parseInt(u64, s, 10) catch error.CorruptResumeState,
                 else => error.CorruptResumeState,
             };
         }
@@ -682,6 +732,10 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         shell.quant.target_bpw orelse opts.target_bpw;
     const global_lr_override: ?f32 = if (opts.lr_scale) |lr| @floatCast(lr) else null;
     const report_lr_scale: f32 = global_lr_override orelse @floatCast(qad.defaultQadLrV6(effective_target_bpw));
+    const resolved_steps = if (opts.full_corpus)
+        try fullCorpusOptimizerSteps(corpus.split.train_windows, opts.epochs)
+    else
+        opts.steps;
 
     const out_base = std.mem.trimEnd(u8, opts.out_dir, "/");
     const default_scratch = if (opts.scratch_dir == null)
@@ -714,7 +768,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     defer allocator.free(layer_bpws);
 
     const resumed_state: ?ResumeState = if (opts.resume_run)
-        try loadResumeJson(allocator, io, resume_path, opts, corpus.split.window_count, reports, layer_bpws)
+        try loadResumeJson(allocator, io, resume_path, opts, resolved_steps, effective_target_bpw, corpus.split.window_count, reports, layer_bpws)
     else
         null;
 
@@ -807,10 +861,6 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     } else try m5_model.CheckpointExporter.begin(allocator, io, &shell, opts.out_dir);
     defer exporter.deinit();
 
-    const resolved_steps = if (opts.full_corpus)
-        try fullCorpusOptimizerSteps(corpus.split.train_windows, opts.epochs)
-    else
-        opts.steps;
     const lw_cfg = layerwise.Config{
         .steps = resolved_steps,
         .val = opts.eval_seqs,
@@ -897,7 +947,7 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         }
 
         if (opts.scratch_dir != null and bi + 1 < block_count) {
-            try writeResumeJson(allocator, io, resume_path, opts, effective_target_bpw, corpus.split.window_count, .{
+            try writeResumeJson(allocator, io, resume_path, opts, resolved_steps, effective_target_bpw, corpus.split.window_count, .{
                 .completed_blocks = bi + 1,
                 .expected_exports = expected_exports,
                 .updated_row_scales = exporter.updated_row_scales,
@@ -1635,7 +1685,7 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
         .steps = 2,
         .seq_len = 4,
         .eval_seqs = 1,
-    }, 2.625, corpus_res.split.window_count, .{
+    }, 2, 2.625, corpus_res.split.window_count, .{
         .completed_blocks = 1,
         .expected_exports = 2,
         .updated_row_scales = ex_res.updated_row_scales,
@@ -1645,6 +1695,181 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
     }, &.{ rep0, rep0 }, &.{ 4.0, 2.75 });
     ex_res.committed = true;
     ex_res.deinit();
+
+    // Mismatched optimizer/eval settings must reject before honoring completed_blocks.
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 4,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .lr_scale = 5e-4,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .lr_cb = 0.02,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
+    {
+        var eval_reps: [2]layerwise.LayerReport = undefined;
+        var eval_bpws: [2]f64 = undefined;
+        try testing.expectError(error.ResumeConfigMismatch, loadResumeJson(alloc, io, res_file_p, .{
+            .checkpoint_dir = ckpt_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = out_res_dir,
+            .scratch_dir = scratch_dir,
+            .steps = 2,
+            .seq_len = 4,
+            .eval_seqs = 2,
+        }, 2, 2.625, corpus_res.split.window_count, &eval_reps, &eval_bpws));
+    }
+    try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .target_bpw = 3.90,
+        .target_bpw_set = true,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    }));
+
+    // Simulated failure during resumed run (verifyRowScaleCount mismatch) must preserve out_dir & qad_resume.json.
+    const bad_res_dir = try std.fs.path.join(alloc, &.{ root, "out_c4_res_fail" });
+    defer alloc.free(bad_res_dir);
+    {
+        var sa_f = try m5_model.CalibStore.initFile(alloc, io, sa_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+        defer sa_f.deinit();
+        var sb_f = try m5_model.CalibStore.initFile(alloc, io, sb_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+        defer sb_f.deinit();
+        try shell_res.populateInitialStreams(alloc, corpus_res.tokens, 4, &sa_f);
+        var ov_f = m5_model.QadOverlay.init(alloc);
+        defer ov_f.deinit();
+        var ex_f = try m5_model.CheckpointExporter.begin(alloc, io, &shell_res, bad_res_dir);
+        var ex_f_active = true;
+        errdefer if (ex_f_active) ex_f.deinit();
+        var l0_f = try m5_model.LayerLoader.load(&shell_res, 0, &ov_f);
+        defer l0_f.deinit();
+        var ql0_f = try shell_res.qadLayerStreaming(alloc, &l0_f, &sa_f, &sb_f, .{
+            .layerwise = .{ .steps = 2, .val = 1, .target_bpw = 4.0, .lr_scale = 5e-4 },
+            .overlay = &ov_f,
+            .exporter = &ex_f,
+        });
+        defer ql0_f.deinit();
+        const rep0_f = try ql0_f.run();
+        if (!ql0_f.exported) try l0_f.commitPatch(&shell_res, &ov_f, &ex_f);
+        const bad_res_file = try std.fs.path.join(alloc, &.{ bad_res_dir, "qad_resume.json" });
+        defer alloc.free(bad_res_file);
+        try writeResumeJson(alloc, io, bad_res_file, .{
+            .checkpoint_dir = ckpt_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = bad_res_dir,
+            .scratch_dir = scratch_dir,
+            .steps = 2,
+            .seq_len = 4,
+            .eval_seqs = 1,
+            .lr_scale = 5e-4,
+        }, 2, 2.625, corpus_res.split.window_count, .{
+            .completed_blocks = 1,
+            .expected_exports = 999, // triggers verifyRowScaleCount failure after block 1
+            .updated_row_scales = ex_f.updated_row_scales,
+            .updated_cb3_fields = ex_f.updated_cb3_fields,
+            .curr_is_b = true,
+            .curr_t_is_b = false,
+        }, &.{ rep0_f, rep0_f }, &.{ 4.0, 2.75 });
+        ex_f.committed = true;
+        ex_f_active = false;
+        ex_f.deinit();
+
+        // Explicit non-null lr_scale mismatch also fails cleanly before touching out_dir.
+        try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+            .checkpoint_dir = ckpt_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = bad_res_dir,
+            .scratch_dir = scratch_dir,
+            .steps = 2,
+            .seq_len = 4,
+            .eval_seqs = 1,
+            .lr_scale = 1e-4,
+            .resume_run = true,
+            .enforce_min_tokens = false,
+        }));
+        try testing.expectError(error.ResumeConfigMismatch, runQadMistral5(alloc, io, .{
+            .checkpoint_dir = ckpt_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = bad_res_dir,
+            .scratch_dir = scratch_dir,
+            .steps = 2,
+            .seq_len = 4,
+            .eval_seqs = 1,
+            .lr_scale = null,
+            .resume_run = true,
+            .enforce_min_tokens = false,
+        }));
+
+        // Matching lr_scale enters resumed run and fails at verifyRowScaleCount, retaining bad_res_dir.
+        try testing.expectError(error.MissingHi2V6Tensor, runQadMistral5(alloc, io, .{
+            .checkpoint_dir = ckpt_dir,
+            .calibration_corpus = corpus_path,
+            .out_dir = bad_res_dir,
+            .scratch_dir = scratch_dir,
+            .steps = 2,
+            .seq_len = 4,
+            .eval_seqs = 1,
+            .lr_scale = 5e-4,
+            .resume_run = true,
+            .enforce_min_tokens = false,
+        }));
+        var preserved_dir = try std.Io.Dir.cwd().openDir(io, bad_res_dir, .{});
+        preserved_dir.close(io);
+        const preserved_res = try readFileLimited(io, alloc, bad_res_file, 1 << 20);
+        defer alloc.free(preserved_res);
+        try testing.expect(std.mem.indexOf(u8, preserved_res, "\"completed_blocks\": 1") != null);
+    }
+
+    // Re-populate sa/sb for valid matching resume into out_res_dir (since bad_res_dir test overwrote sa/sb streams).
+    {
+        var sa_ok = try m5_model.CalibStore.initFile(alloc, io, sa_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+        defer sa_ok.deinit();
+        var sb_ok = try m5_model.CalibStore.initFile(alloc, io, sb_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+        defer sb_ok.deinit();
+        try shell_res.populateInitialStreams(alloc, corpus_res.tokens, 4, &sa_ok);
+        var ov_ok = m5_model.QadOverlay.init(alloc);
+        defer ov_ok.deinit();
+        var l0_ok = try m5_model.LayerLoader.load(&shell_res, 0, &ov_ok);
+        defer l0_ok.deinit();
+        var ql0_ok = try shell_res.qadLayerStreaming(alloc, &l0_ok, &sa_ok, &sb_ok, .{
+            .layerwise = .{ .steps = 2, .val = 1, .target_bpw = 4.0, .lr_scale = null },
+            .overlay = &ov_ok,
+        });
+        defer ql0_ok.deinit();
+        _ = try ql0_ok.run();
+    }
 
     const res_summary = try runQadMistral5(alloc, io, .{
         .checkpoint_dir = ckpt_dir,
@@ -1659,4 +1884,46 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
     });
     try testing.expectEqual(@as(usize, 1), res_summary.resumed_from_block);
     try testing.expectEqual(summary.export_result.updated_row_scales, res_summary.export_result.updated_row_scales);
+}
+
+test "loadResumeJson fails closed when legacy resume file omits training hyperparameters" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(root);
+    const legacy_p = try std.fs.path.join(alloc, &.{ root, "qad_resume.json" });
+    defer alloc.free(legacy_p);
+
+    try writeBytesFile(io, legacy_p,
+        \\{
+        \\  "schema": "qad_mistral5_resume_v1",
+        \\  "checkpoint": "ckpt",
+        \\  "teacher_dir": "",
+        \\  "seq_len": 4,
+        \\  "window_count": 2,
+        \\  "seed": 0,
+        \\  "target_bpw": 2.625,
+        \\  "completed_blocks": 0,
+        \\  "expected_exports": 0,
+        \\  "updated_row_scales": 0,
+        \\  "updated_cb3_fields": 0,
+        \\  "curr_is_b": false,
+        \\  "curr_t_is_b": false,
+        \\  "layers": []
+        \\}
+    );
+
+    var reps: [1]layerwise.LayerReport = undefined;
+    var bpws: [1]f64 = undefined;
+    try testing.expectError(error.ResumeConfigMismatch, loadResumeJson(alloc, io, legacy_p, .{
+        .checkpoint_dir = "ckpt",
+        .calibration_corpus = "corp",
+        .out_dir = root,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+    }, 2, 2.625, 2, &reps, &bpws));
 }

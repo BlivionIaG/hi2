@@ -936,6 +936,7 @@ pub const CheckpointExporter = struct {
     updated_row_scales: usize,
     updated_cb3_fields: usize,
     committed: bool,
+    resumed: bool = false,
 
     pub fn beginExisting(allocator: Allocator, io: std.Io, shell: *const ModelShell, out_dir: []const u8) !CheckpointExporter {
         if (out_dir.len == 0) return error.InvalidOutputDirectory;
@@ -962,6 +963,7 @@ pub const CheckpointExporter = struct {
             .updated_row_scales = 0,
             .updated_cb3_fields = 0,
             .committed = false,
+            .resumed = true,
         };
     }
 
@@ -1016,13 +1018,14 @@ pub const CheckpointExporter = struct {
             .updated_row_scales = 0,
             .updated_cb3_fields = 0,
             .committed = false,
+            .resumed = false,
         };
     }
 
     pub fn deinit(self: *CheckpointExporter) void {
         self.closeShardFiles();
         self.allocator.free(self.shard_files);
-        if (!self.committed) {
+        if (!self.committed and !self.resumed) {
             std.Io.Dir.cwd().deleteTree(self.io, self.out_dir) catch {};
         }
         self.allocator.free(self.src_dir);
@@ -3293,4 +3296,96 @@ test "qad_mistral5_model Option C4 mixed cid=5/cid=9 + embed.hi2v5_row_i8 + outp
     try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"qad\": true") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"u24_tri_f1_k2p75_d4\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"embed_format\": \"hi2v5_row_i8\"") != null);
+}
+
+test "CheckpointExporter beginExisting preserves output dir on uncommitted deinit while begin cleans up" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", alloc);
+    defer alloc.free(root);
+
+    const ckpt_dir = try std.fs.path.join(alloc, &.{ root, "ckpt" });
+    defer alloc.free(ckpt_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ckpt_dir);
+
+    const cfg_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "config.json" });
+    defer alloc.free(cfg_p);
+    try writeBytesFile(io, cfg_p,
+        \\{
+        \\  "dim": 128, "n_layers": 1, "head_dim": 64, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1, "vocab_size": 32,
+        \\  "hybrid_layer_pattern": "M",
+        \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 64, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 128, "num_shared_experts": 1, "expert_latent_dim": 128},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": "6.2", "target_bpw": 2.625}
+        \\}
+    );
+    const tok_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "tokenizer.json" });
+    defer alloc.free(tok_p);
+    try writeBytesFile(io, tok_p, "{}");
+
+    var fields: std.ArrayList(safetensors_write.Field) = .empty;
+    defer {
+        for (fields.items) |f| alloc.free(f.data);
+        fields.deinit(alloc);
+    }
+    var emb_bytes: [32 * 128 * 2]u8 = undefined;
+    @memset(&emb_bytes, 0);
+    try fields.append(alloc, .{
+        .name = "tok_embeddings.weight",
+        .dtype = "F16",
+        .shape = &.{ 32, 128 },
+        .data = try alloc.dupe(u8, &emb_bytes),
+    });
+    const st_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "model.safetensors" });
+    defer alloc.free(st_p);
+    try safetensors_write.write(alloc, io, st_p, fields.items);
+
+    var shell = try ModelShell.init(alloc, io, ckpt_dir, .{});
+    defer shell.deinit();
+
+    // Fresh exporter dropped without finish() must clean up its newly created directory.
+    const abort_dir = try std.fs.path.join(alloc, &.{ root, "abort_fresh" });
+    defer alloc.free(abort_dir);
+    {
+        var fresh_abort = try CheckpointExporter.begin(alloc, io, &shell, abort_dir);
+        try std.testing.expect(!fresh_abort.resumed);
+        fresh_abort.deinit();
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(io, abort_dir, .{}));
+
+    // Resumed exporter failing before finish() must keep existing checkpoint and resume state.
+    const res_dir = try std.fs.path.join(alloc, &.{ root, "resumed_keep" });
+    defer alloc.free(res_dir);
+    {
+        var initial = try CheckpointExporter.begin(alloc, io, &shell, res_dir);
+        _ = try initial.finish();
+        initial.deinit();
+    }
+    const marker_p = try std.fs.path.join(alloc, &.{ res_dir, "qad_resume.json" });
+    defer alloc.free(marker_p);
+    try writeBytesFile(io, marker_p, "{\"completed_blocks\":1}\n");
+
+    const out_st_p = try std.fs.path.join(alloc, &.{ res_dir, "model.safetensors" });
+    defer alloc.free(out_st_p);
+    {
+        var resumed_ex = try CheckpointExporter.beginExisting(alloc, io, &shell, res_dir);
+        defer resumed_ex.deinit();
+        try std.testing.expect(resumed_ex.resumed);
+        try std.testing.expect(!resumed_ex.committed);
+        // Simulate failure during resumed export verification before finish().
+        try std.testing.expectError(error.MissingHi2V6Tensor, resumed_ex.verifyRowScaleCount(999));
+    }
+
+    var kept_dir = try std.Io.Dir.cwd().openDir(io, res_dir, .{});
+    kept_dir.close(io);
+    const kept_marker = try readFileLimited(io, alloc, marker_p, 4096);
+    defer alloc.free(kept_marker);
+    try std.testing.expectEqualStrings("{\"completed_blocks\":1}\n", kept_marker);
+    const kept_st = try readFileLimited(io, alloc, out_st_p, 4 << 20);
+    defer alloc.free(kept_st);
+    try std.testing.expect(kept_st.len > 0);
 }
