@@ -1753,6 +1753,35 @@ test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and suppo
     if (!ql0.exported) try l0.commitPatch(&shell_res, &ov_res, &ex_res);
     ql0.deinit();
     l0.deinit();
+
+    // Verify Option C4 MoE block (cid=5 routed experts + cid=9 shared_experts)
+    // assigns <= 1e-4 to shared_experts while keeping 5e-4 on routed experts.
+    {
+        var l1_chk = try m5_model.LayerLoader.load(&shell_res, 1, &ov_res);
+        defer l1_chk.deinit();
+        const bpw1 = try l1_chk.effectiveCodeBpw();
+        for ([_]?f32{ null, 5e-4 }) |explicit_lr| {
+            var ql1 = try shell_res.qadLayerStreaming(alloc, &l1_chk, &sb, null, .{
+                .layerwise = .{ .steps = 2, .val = 1, .target_bpw = bpw1, .lr_scale = explicit_lr },
+            });
+            defer ql1.deinit();
+            try testing.expectApproxEqAbs(@as(f32, 5e-4), ql1.layerwise_cfg.resolvedLrs().scale, 1e-9);
+            var n_shared: usize = 0;
+            var n_exp: usize = 0;
+            for (ql1.params) |p| {
+                if (std.mem.indexOf(u8, p.name, "shared_experts.") != null) {
+                    try testing.expect(p.lr_override != null and p.lr_override.? <= 1e-4 + 1e-9);
+                    try testing.expectApproxEqAbs(@as(f32, 1e-4), p.lr_override.?, 1e-9);
+                    n_shared += 1;
+                } else if (std.mem.indexOf(u8, p.name, ".experts.") != null) {
+                    try testing.expect(p.lr_override == null);
+                    n_exp += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, 2), n_shared);
+            try testing.expectEqual(@as(usize, 4), n_exp);
+        }
+    }
     sa.deinit();
     sb.deinit();
     const res_file_p = try std.fs.path.join(alloc, &.{ out_res_dir, "qad_resume.json" });

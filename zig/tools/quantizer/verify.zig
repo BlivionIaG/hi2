@@ -252,11 +252,25 @@ fn verifyTensor(
     var sumerr: f64 = 0.0;
     const row_bytes = cols * src_elem_size;
     const row_ids_bytes: ?[]const u8 = if (row_ids_meta) |rim| quant_sf.data(rim) else null;
+    if (row_ids_bytes) |rib| {
+        const seen = try allocator.alloc(bool, rows);
+        defer allocator.free(seen);
+        @memset(seen, false);
+        var seen_rows: usize = 0;
+        for (0..r_total) |r| {
+            const gid = std.mem.readInt(u32, rib[r * 4 ..][0..4], .little);
+            if (gid == ROW_SENTINEL) continue;
+            try expectShape(gid < rows, src_meta.name, "hi2v6_row_ids entry out of range");
+            try expectShape(!seen[gid], src_meta.name, "duplicate hi2v6_row_ids entry");
+            seen[gid] = true;
+            seen_rows += 1;
+        }
+        try expectShape(seen_rows == rows, src_meta.name, "hi2v6_row_ids missing source rows");
+    }
     for (0..r_total) |r| {
         const src_row: usize = if (row_ids_bytes) |rib| blk: {
             const gid = std.mem.readInt(u32, rib[r * 4 ..][0..4], .little);
             if (gid == ROW_SENTINEL) continue;
-            try expectShape(gid < rows, src_meta.name, "hi2v6_row_ids entry out of range");
             break :blk gid;
         } else r;
         const bytes = src_bytes[src_row * row_bytes ..][0..row_bytes];
@@ -540,4 +554,43 @@ test "verifyModel decodes plain8 and reports SQNR" {
     defer rid_rep.deinit(allocator);
     try std.testing.expectEqual(@as(usize, rows * cols), rid_rep.elems);
     try std.testing.expect(rid_rep.sqnr_db > 60.0);
+
+    // Duplicate ID leaving a source row unverified must fail.
+    var dup_row_ids = row_ids;
+    dup_row_ids[0] = dup_row_ids[1];
+    const dup_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_dup_rids.safetensors" });
+    defer allocator.free(dup_rids_path);
+    try sw.write(allocator, std.testing.io, dup_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&dup_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, dup_rids_path));
+
+    // Sentinel replacing a real source row (incomplete vocab coverage) must fail.
+    var miss_row_ids = row_ids;
+    miss_row_ids[0] = ROW_SENTINEL;
+    const miss_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_miss_rids.safetensors" });
+    defer allocator.free(miss_rids_path);
+    try sw.write(allocator, std.testing.io, miss_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&miss_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, miss_rids_path));
+
+    // Out-of-range ID must fail.
+    var oob_row_ids = row_ids;
+    oob_row_ids[0] = @intCast(rows);
+    const oob_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_oob_rids.safetensors" });
+    defer allocator.free(oob_rids_path);
+    try sw.write(allocator, std.testing.io, oob_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&oob_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, oob_rids_path));
 }

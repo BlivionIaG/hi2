@@ -74,6 +74,9 @@ pub const Param = struct {
     /// optimizer. Its length must equal `data.len`.
     grad: []f32,
     name: []const u8 = "",
+    /// Optional per-parameter base learning rate (overrides the group default
+    /// so mixed-codec blocks can keep high-codec projections at <= 1e-4).
+    lr_override: ?f32 = null,
     min_value: ?f32 = null,
     max_value: ?f32 = null,
     min_values: ?[]const f32 = null,
@@ -499,6 +502,9 @@ fn paramUpper(p: Param, idx: usize) f32 {
 fn validateParams(params: []const Param) !void {
     for (params) |p| {
         if (p.data.len != p.grad.len) return error.InvalidGradShape;
+        if (p.lr_override) |lr| {
+            if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidLearningRate;
+        }
         if (p.min_values) |bounds| {
             if (bounds.len != p.data.len) return error.InvalidBounds;
         }
@@ -655,7 +661,7 @@ pub fn runLayer(
                 .kind = groupKind(p.group),
                 .data = p.data,
                 .grad = p.grad,
-                .lr = switch (p.group) {
+                .lr = p.lr_override orelse switch (p.group) {
                     .scale => lrs.scale,
                     .lut => lrs.lut,
                     .norm => lrs.norm,
@@ -694,10 +700,17 @@ pub fn runLayer(
         for (0..cfg.steps) |st| {
             opt.setCosineLrs(st, t_max, eta_min);
             // A zero-LR group is excluded from the production optimizer (e.g.
-            // `qad_lr_cb <= 0`); keep it at zero instead of letting the shared
-            // eta_min lift it as the cosine factor decays.
+            // `qad_lr_cb <= 0`), and capped per-param overrides must not be
+            // lifted above `base_lr` by a higher block `eta_min`.
             for (opt.params) |*p| {
-                if (p.base_lr == 0.0) p.lr = 0.0;
+                if (p.base_lr == 0.0) {
+                    p.lr = 0.0;
+                } else if (p.lr > p.base_lr) {
+                    const p_eta: f64 = @floatCast(p.base_lr * cfg.eta_min_frac);
+                    const phase = std.math.pi * @as(f64, @floatFromInt(st)) / @as(f64, @floatFromInt(t_max));
+                    const factor: f64 = (1.0 + @cos(phase)) * 0.5;
+                    p.lr = @floatCast(p_eta + (@as(f64, p.base_lr) - p_eta) * factor);
+                }
             }
 
             while (order_len < total_per_step) {
@@ -1641,4 +1654,50 @@ test "zero LUT lr stays frozen and custom checksum hook is used" {
     try testing.expect(scale[0] < 0.0);
     try testing.expectEqual(@as(f32, 0.0), lut[0]);
     try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(lut[0])));
+}
+
+test "Param lr_override caps individual param LR below group eta_min" {
+    const allocator = testing.allocator;
+    var low_codec = [_]f32{1.0};
+    var low_grad = [_]f32{0.0};
+    var high_codec = [_]f32{1.0};
+    var high_grad = [_]f32{0.0};
+    const OverrideCtx = struct {
+        low_g: []f32,
+        high_g: []f32,
+        fn microbatch(raw: ?*anyopaque, _: usize, _: usize, seqs: []const usize, loss_scale: f32) !f32 {
+            _ = seqs;
+            _ = loss_scale;
+            const st: *@This() = @ptrCast(@alignCast(raw.?));
+            st.low_g[0] = 1.0;
+            st.high_g[0] = 1.0;
+            return 1.0;
+        }
+        fn evalMse(_: ?*anyopaque, _: usize) !f32 {
+            return 0.0;
+        }
+    };
+    var state = OverrideCtx{
+        .low_g = low_grad[0..],
+        .high_g = high_grad[0..],
+    };
+    var params = [_]Param{
+        .{ .group = .scale, .name = "experts.0.w1.scale_mult", .data = low_codec[0..], .grad = low_grad[0..] },
+        .{ .group = .scale, .name = "shared_experts.w1.scale_mult", .data = high_codec[0..], .grad = high_grad[0..], .lr_override = 1e-4 },
+    };
+    const cfg = Config{
+        .steps = 1,
+        .batch = 1,
+        .accum = 1,
+        .val = 0,
+        .lr_scale = 5e-3, // eta_min = 5e-4 > 1e-4 override -> must stay capped at 1e-4
+    };
+    const rep = try runLayer(allocator, cfg, &params, 1, .{
+        .ctx = @ptrCast(&state),
+        .microbatch = OverrideCtx.microbatch,
+        .eval_mse = OverrideCtx.evalMse,
+    });
+    try testing.expectEqual(@as(usize, 1), rep.optimizer_steps);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 - 5e-3), low_codec[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 - 1e-4), high_codec[0], 1e-6);
 }

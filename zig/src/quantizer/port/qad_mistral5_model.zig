@@ -1444,6 +1444,16 @@ pub const LayerLoader = struct {
         return self.exports.len;
     }
 
+    pub fn qadLinearCodeBpw(qm: *const qad.QadLinear) !f64 {
+        if (qm.tile_code_id.len == 0) return error.MissingHi2V6Tensor;
+        var w_sum: f64 = 0.0;
+        for (qm.tile_code_id) |cid| {
+            const spec = try hi2_v6.codeSpec(cid);
+            w_sum += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
+        }
+        return w_sum / @as(f64, @floatFromInt(qm.tile_code_id.len));
+    }
+
     pub fn effectiveCodeBpw(self: *const LayerLoader) !f64 {
         self.rebindConstCheck();
         var has_experts = false;
@@ -1462,12 +1472,7 @@ pub const LayerLoader = struct {
             }
             const qm = ex.qm;
             const n_elems: f64 = @floatFromInt(qm.rows * qm.cols);
-            var w_sum: f64 = 0.0;
-            for (qm.tile_code_id) |cid| {
-                const spec = try hi2_v6.codeSpec(cid);
-                w_sum += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
-            }
-            const avg_bpw = w_sum / @as(f64, @floatFromInt(@max(qm.tile_code_id.len, 1)));
+            const avg_bpw = try qadLinearCodeBpw(qm);
             weighted += avg_bpw * n_elems;
             elems_total += n_elems;
         }
@@ -1874,7 +1879,10 @@ pub const ModelShell = struct {
         grads.* = try loader.layer.makeGrads(allocator);
         errdefer grads.deinit();
 
-        const params = try buildQadParams(allocator, &loader.layer, loader.exports, grads);
+        var lw_cfg = options.layerwise;
+        lw_cfg.layer_index = loader.block_index;
+
+        const params = try buildQadParams(allocator, &loader.layer, loader.exports, grads, lw_cfg);
         errdefer {
             for (params) |p| allocator.free(p.name);
             allocator.free(params);
@@ -1885,9 +1893,6 @@ pub const ModelShell = struct {
         errdefer allocator.free(x_buf);
         const grad_out = try allocator.alloc(f32, seq_elems);
         errdefer allocator.free(grad_out);
-
-        var lw_cfg = options.layerwise;
-        lw_cfg.layer_index = loader.block_index;
 
         return QadLayer{
             .allocator = allocator,
@@ -2539,6 +2544,7 @@ fn buildQadParams(
     layer: *m5_layer.Layer,
     exports: []const ExportEntry,
     grads: *m5_layer.LayerGrads,
+    lw_cfg: layerwise.Config,
 ) ![]layerwise.Param {
     var list = std.ArrayList(layerwise.Param).empty;
     errdefer {
@@ -2546,6 +2552,7 @@ fn buildQadParams(
         list.deinit(allocator);
     }
     var ex_hint: usize = 0;
+    const block_scale_lr = lw_cfg.resolvedLrs().scale;
 
     const appendQm = struct {
         fn call(
@@ -2556,14 +2563,22 @@ fn buildQadParams(
             prefix: []const u8,
             qm: *qad.QadLinear,
             gbuf: *m5_layer.LinearGradBuf,
+            blk_lr: f32,
+            cap_high_codec: bool,
         ) !void {
             const allow_cb3 = hasCb3Export(exp_list, hint, prefix);
             if (qm.isAllPlain8()) return;
+            const scale_lr_override: ?f32 = if (cap_high_codec) blk: {
+                const qm_bpw = try LayerLoader.qadLinearCodeBpw(qm);
+                const codec_lr: f32 = @floatCast(qad.defaultQadLrV6(qm_bpw));
+                break :blk if (codec_lr < blk_lr) codec_lr else null;
+            } else null;
             try out.append(alloc, .{
                 .group = .scale,
                 .data = qm.scale_mult,
                 .grad = gbuf.scale_mult,
                 .name = try std.fmt.allocPrint(alloc, "{s}.scale_mult", .{prefix}),
+                .lr_override = scale_lr_override,
                 .min_value = qad.QAD_SCALE_MIN,
                 .max_value = qad.QAD_SCALE_MAX,
             });
@@ -2594,35 +2609,35 @@ fn buildQadParams(
     const L = layer.cfg.src_layer_index;
     switch (layer.cfg.attn_kind) {
         .gdp => {
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), &layer.gdp_wq.?, &grads.gdp_wq.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), &layer.gdp_wk.?, &grads.gdp_wk.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), &layer.gdp_wv.?, &grads.gdp_wv.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo_gate", .{L}), &layer.gdp_wo_gate.?, &grads.gdp_wo_gate.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), &layer.gdp_wo.?, &grads.gdp_wo.?);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), &layer.gdp_wq.?, &grads.gdp_wq.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), &layer.gdp_wk.?, &grads.gdp_wk.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), &layer.gdp_wv.?, &grads.gdp_wv.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo_gate", .{L}), &layer.gdp_wo_gate.?, &grads.gdp_wo_gate.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), &layer.gdp_wo.?, &grads.gdp_wo.?, block_scale_lr, true);
         },
         .dsa => {
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), &layer.dsa_wq.?, &grads.dsa_wq.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), &layer.dsa_wk.?, &grads.dsa_wk.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), &layer.dsa_wv.?, &grads.dsa_wv.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), &layer.dsa_wo.?, &grads.dsa_wo.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wq_b", .{L}), &layer.dsa_idx_wq_b.?, &grads.dsa_idx_wq_b.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wk", .{L}), &layer.dsa_idx_wk.?, &grads.dsa_idx_wk.?);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wq", .{L}), &layer.dsa_wq.?, &grads.dsa_wq.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wk", .{L}), &layer.dsa_wk.?, &grads.dsa_wk.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wv", .{L}), &layer.dsa_wv.?, &grads.dsa_wv.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.wo", .{L}), &layer.dsa_wo.?, &grads.dsa_wo.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wq_b", .{L}), &layer.dsa_idx_wq_b.?, &grads.dsa_idx_wq_b.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.attention.indexer.wk", .{L}), &layer.dsa_idx_wk.?, &grads.dsa_idx_wk.?, block_scale_lr, true);
         },
         .none => {},
     }
     switch (layer.cfg.ffn_kind) {
         .dense => {
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w1", .{L}), &layer.dense_w1.?, &grads.dense_w1.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w2", .{L}), &layer.dense_w2.?, &grads.dense_w2.?);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w1", .{L}), &layer.dense_w1.?, &grads.dense_w1.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.ffn.ffn.w2", .{L}), &layer.dense_w2.?, &grads.dense_w2.?, block_scale_lr, true);
         },
         .shortcut_moe => {
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_down_proj", .{L}), &layer.routed_down_proj.?, &grads.routed_down.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_up_proj", .{L}), &layer.routed_up_proj.?, &grads.routed_up.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w1", .{L}), &layer.shared_w1.?, &grads.shared_w1.?);
-            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w2", .{L}), &layer.shared_w2.?, &grads.shared_w2.?);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_down_proj", .{L}), &layer.routed_down_proj.?, &grads.routed_down.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.routed_expert_up_proj", .{L}), &layer.routed_up_proj.?, &grads.routed_up.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w1", .{L}), &layer.shared_w1.?, &grads.shared_w1.?, block_scale_lr, true);
+            try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.shared_experts.w2", .{L}), &layer.shared_w2.?, &grads.shared_w2.?, block_scale_lr, true);
             for (0..layer.experts_w1.len) |e| {
-                try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w1", .{ L, e }), &layer.experts_w1[e], &grads.experts[e].w1);
-                try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w2", .{ L, e }), &layer.experts_w2[e], &grads.experts[e].w2);
+                try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w1", .{ L, e }), &layer.experts_w1[e], &grads.experts[e].w1, block_scale_lr, false);
+                try appendQm.call(allocator, &list, exports, &ex_hint, try std.fmt.bufPrint(&nbuf, "layers.{d}.experts.{d}.w2", .{ L, e }), &layer.experts_w2[e], &grads.experts[e].w2, block_scale_lr, false);
             }
         },
         .none => {},
@@ -3399,6 +3414,24 @@ test "qad_mistral5_model Option C4 mixed cid=5/cid=9 + embed.hi2v5_row_i8 + outp
     defer ql.deinit();
     try std.testing.expect(ql.frozen_cache != null);
     try std.testing.expect(ql.frozen_cache.?.ffn_in != null);
+    // Mixed Option C4 block: routed experts (cid=5) get block 5e-4 rate,
+    // while cid=9 (4.00 bpw) shared_experts keep the <= 1e-4 high-codec heal rate.
+    try std.testing.expectApproxEqAbs(@as(f32, 5e-4), ql.layerwise_cfg.resolvedLrs().scale, 1e-9);
+    var shared_param_count: usize = 0;
+    var expert_param_count: usize = 0;
+    for (ql.params) |p| {
+        if (std.mem.indexOf(u8, p.name, "shared_experts.") != null) {
+            try std.testing.expect(p.lr_override != null);
+            try std.testing.expect(p.lr_override.? <= 1e-4 + 1e-9);
+            try std.testing.expectApproxEqAbs(@as(f32, 1e-4), p.lr_override.?, 1e-9);
+            shared_param_count += 1;
+        } else if (std.mem.indexOf(u8, p.name, ".experts.") != null) {
+            try std.testing.expect(p.lr_override == null);
+            expert_param_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), shared_param_count);
+    try std.testing.expectEqual(@as(usize, 4), expert_param_count);
     const rep = try ql.run();
     try std.testing.expect(rep.post_val_mse <= rep.base_val_mse + 1e-6);
     if (!ql.exported) try loader.commitPatch(&shell, &overlay, &exporter);
