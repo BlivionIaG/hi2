@@ -60,6 +60,7 @@ pub const QuantMeta = struct {
     col_off: u32 = 0,
     row_off: u32 = 0,
     blk_k: u32 = 0,
+    target_bpw: ?f64 = null,
 };
 
 pub const ExportResult = struct {
@@ -190,6 +191,15 @@ fn qObjString(obj: std.json.ObjectMap, key: []const u8) !?[]const u8 {
     };
 }
 
+fn qObjFloat(obj: std.json.ObjectMap, key: []const u8) !?f64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| if (std.math.isFinite(f)) f else error.InvalidQuantConfig,
+        .integer => |i| @as(f64, @floatFromInt(i)),
+        else => error.InvalidQuantConfig,
+    };
+}
+
 fn parseQuantMeta(allocator: Allocator, config_bytes: []const u8) !QuantMeta {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_bytes, .{});
     defer parsed.deinit();
@@ -227,6 +237,7 @@ fn parseQuantMeta(allocator: Allocator, config_bytes: []const u8) !QuantMeta {
     const row_off_i = (try qObjInt(qobj, "row_off")) orelse 0;
     const blk_k_i = (try qObjInt(qobj, "blk_k")) orelse 0;
     if (col_off_i < 0 or row_off_i < 0 or blk_k_i < 0) return error.InvalidQuantConfig;
+    const target_bpw = (try qObjFloat(qobj, "target_bpw")) orelse (try qObjFloat(qobj, "actual_encoded_bpw"));
     return .{
         .outer_svh = outer_svh,
         .rot_in = rot_in,
@@ -236,6 +247,7 @@ fn parseQuantMeta(allocator: Allocator, config_bytes: []const u8) !QuantMeta {
         .col_off = @intCast(col_off_i),
         .row_off = @intCast(row_off_i),
         .blk_k = @intCast(blk_k_i),
+        .target_bpw = target_bpw,
     };
 }
 
@@ -291,6 +303,150 @@ fn readDenseF32(
         }
     } else {
         return error.UnsupportedDType;
+    }
+    return out;
+}
+
+fn readEmbedWeightF32(
+    allocator: Allocator,
+    reader: *shards.SourceReader,
+    vocab_size: usize,
+    dim: usize,
+) ![]f32 {
+    const expected = try std.math.mul(usize, vocab_size, dim);
+    if (reader.getField("tok_embeddings.weight") != null) {
+        return readDenseF32(allocator, reader, "tok_embeddings.weight", expected);
+    }
+    const i8_field = reader.getField("tok_embeddings.hi2v5_row_i8") orelse return error.MissingTensor;
+    if (!std.mem.eql(u8, i8_field.dtype, "I8")) return error.UnsupportedDType;
+    const raw_i8 = try reader.readField(allocator, i8_field);
+    defer allocator.free(raw_i8);
+    if (raw_i8.len != expected) return error.InvalidTensorSize;
+
+    const scales = try readDenseF32(allocator, reader, "tok_embeddings.hi2v5_row_scale", vocab_size);
+    defer allocator.free(scales);
+
+    const out = try allocator.alloc(f32, expected);
+    for (0..vocab_size) |r| {
+        const sc = scales[r];
+        const row_off = r * dim;
+        for (0..dim) |c| {
+            const qv: i8 = @bitCast(raw_i8[row_off + c]);
+            out[row_off + c] = @as(f32, @floatFromInt(qv)) * sc;
+        }
+    }
+    return out;
+}
+
+fn readOutputWeightF32(
+    allocator: Allocator,
+    reader: *shards.SourceReader,
+    vocab_size: usize,
+    dim: usize,
+    qmeta: QuantMeta,
+) ![]f32 {
+    const expected = try std.math.mul(usize, vocab_size, dim);
+    if (reader.getField("output.weight") != null) {
+        return readDenseF32(allocator, reader, "output.weight", expected);
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
+    const codes_field = reader.getField("output.hi2v6_codes") orelse return error.MissingTensor;
+    const rs_field = reader.getField("output.hi2v6_row_scale") orelse return error.MissingHi2V6Tensor;
+    const tid_field = reader.getField("output.hi2v6_tile_code_id") orelse return error.MissingHi2V6Tensor;
+
+    const codes_raw = try reader.readField(sa, codes_field);
+    const rs_raw = try reader.readField(sa, rs_field);
+    const tid_raw = try reader.readField(sa, tid_field);
+    if (codes_raw.len % 4 != 0 or rs_raw.len % 4 != 0) return error.InvalidTensorSize;
+
+    const r_total = rs_raw.len / 4;
+    if (r_total == 0 or r_total % hi2_v6.TILE_H_V6 != 0) return error.InvalidHi2V6Shape;
+    const n_rt = r_total / hi2_v6.TILE_H_V6;
+
+    const codes = try sa.alloc(u32, codes_raw.len / 4);
+    for (codes, 0..) |*dst, idx| {
+        dst.* = std.mem.readInt(u32, codes_raw[idx * 4 ..][0..4], .little);
+    }
+    const row_scale = try sa.alloc(f32, r_total);
+    for (row_scale, 0..) |*dst, idx| {
+        dst.* = @bitCast(std.mem.readInt(u32, rs_raw[idx * 4 ..][0..4], .little));
+    }
+
+    const ids_len = tid_raw.len;
+    if (ids_len < n_rt) return error.InvalidHi2V6Shape;
+    const n_kt: usize = if (ids_len == n_rt) blk: {
+        var words_per_k: usize = 0;
+        for (tid_raw) |cid| {
+            const spec = try hi2_v6.codeSpec(cid);
+            words_per_k += spec.n_words;
+        }
+        if (words_per_k == 0 or codes.len % words_per_k != 0) return error.InvalidHi2V6Shape;
+        break :blk codes.len / words_per_k;
+    } else blk: {
+        if (ids_len % n_rt != 0) return error.InvalidHi2V6Shape;
+        break :blk ids_len / n_rt;
+    };
+    const cols = n_kt * hi2_v6.TILE_W_V6;
+    if (cols != dim) return error.UnexpectedTensorShape;
+    const n_tiles = n_rt * n_kt;
+
+    const tile_code_id = try sa.alloc(u8, n_tiles);
+    if (ids_len == n_rt) {
+        for (0..n_rt) |rt| @memset(tile_code_id[rt * n_kt ..][0..n_kt], tid_raw[rt]);
+    } else {
+        @memcpy(tile_code_id, tid_raw);
+    }
+
+    const tile_off = try sa.alloc(u32, n_tiles + 1);
+    tile_off[0] = 0;
+    for (0..n_tiles) |tid| {
+        const spec = try hi2_v6.codeSpec(tile_code_id[tid]);
+        tile_off[tid + 1] = tile_off[tid] + spec.n_words;
+    }
+
+    const w_f64 = try hi2_v6.dequantizeLinearV6F64(
+        allocator,
+        codes,
+        tile_off,
+        tile_code_id,
+        row_scale,
+        @intCast(r_total),
+        @intCast(cols),
+        .{
+            .rot_in = @intCast(qmeta.rot_in),
+            .outer_svh = qmeta.outer_svh,
+            .col_seed = qmeta.col_seed,
+            .row_seed = qmeta.row_seed,
+        },
+    );
+    defer allocator.free(w_f64);
+
+    const out = try allocator.alloc(f32, expected);
+    errdefer allocator.free(out);
+    if (reader.getField("output.hi2v6_row_ids")) |row_ids_field| {
+        @memset(out, 0.0);
+        const rid_raw = try reader.readField(sa, row_ids_field);
+        if (rid_raw.len != r_total * 4) return error.InvalidTensorSize;
+        for (0..r_total) |r| {
+            const gid: u32 = if (std.mem.eql(u8, row_ids_field.dtype, "I32")) blk: {
+                const v = std.mem.readInt(i32, rid_raw[r * 4 ..][0..4], .little);
+                break :blk if (v < 0) 0xFFFF_FFFF else @intCast(v);
+            } else std.mem.readInt(u32, rid_raw[r * 4 ..][0..4], .little);
+            if (gid == 0xFFFF_FFFF) continue;
+            if (gid >= vocab_size) return error.UnexpectedTensorShape;
+            const src_off = r * dim;
+            const dst_off = @as(usize, gid) * dim;
+            for (0..dim) |c| {
+                out[dst_off + c] = @floatCast(w_f64[src_off + c]);
+            }
+        }
+    } else {
+        if (r_total != vocab_size) return error.UnexpectedTensorShape;
+        for (0..expected) |i| out[i] = @floatCast(w_f64[i]);
     }
     return out;
 }
@@ -490,6 +646,38 @@ pub const CalibStore = struct {
 
         const file = try createFileAny(io, path);
         errdefer file.close(io);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .file = file,
+            .num_sequences = num_sequences,
+            .seq_len = seq_len,
+            .width = width,
+            .dtype = dtype,
+            .seq_bytes = seq_bytes,
+        };
+    }
+
+    pub fn openFileExisting(
+        allocator: Allocator,
+        io: std.Io,
+        path: []const u8,
+        num_sequences: usize,
+        seq_len: usize,
+        width: usize,
+        dtype: CalibDtype,
+    ) !CalibStore {
+        if (num_sequences == 0 or seq_len == 0 or width == 0) return error.InvalidShape;
+        const elem_b: usize = if (dtype == .bf16) 2 else 4;
+        const seq_elems = try std.math.mul(usize, seq_len, width);
+        const seq_bytes = try std.math.mul(usize, seq_elems, elem_b);
+        const min_total = try std.math.mul(u64, @intCast(num_sequences), @intCast(seq_bytes));
+
+        const file = try openFileAny(io, path, .{ .mode = .read_write });
+        errdefer file.close(io);
+        const file_len = try file.length(io);
+        if (file_len < min_total) return error.CorruptResumeCalibStore;
+
         return .{
             .allocator = allocator,
             .io = io,
@@ -748,6 +936,34 @@ pub const CheckpointExporter = struct {
     updated_row_scales: usize,
     updated_cb3_fields: usize,
     committed: bool,
+
+    pub fn beginExisting(allocator: Allocator, io: std.Io, shell: *const ModelShell, out_dir: []const u8) !CheckpointExporter {
+        if (out_dir.len == 0) return error.InvalidOutputDirectory;
+        var existing = openDirFlex(io, out_dir, false) catch return error.MissingResumeOutputDirectory;
+        existing.close(io);
+        try patchQadConfig(allocator, io, &shell.cfg, out_dir);
+
+        const shard_files = try allocator.alloc(?std.Io.File, shell.reader.shards.len);
+        errdefer allocator.free(shard_files);
+        @memset(shard_files, null);
+
+        const src_dup = try allocator.dupe(u8, shell.checkpoint_dir);
+        errdefer allocator.free(src_dup);
+        const out_dup = try allocator.dupe(u8, out_dir);
+        errdefer allocator.free(out_dup);
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .src_dir = src_dup,
+            .out_dir = out_dup,
+            .shard_files = shard_files,
+            .tensor_count = shell.reader.count(),
+            .updated_row_scales = 0,
+            .updated_cb3_fields = 0,
+            .committed = false,
+        };
+    }
 
     pub fn begin(allocator: Allocator, io: std.Io, shell: *const ModelShell, out_dir: []const u8) !CheckpointExporter {
         if (out_dir.len == 0) return error.InvalidOutputDirectory;
@@ -1227,9 +1443,20 @@ pub const LayerLoader = struct {
 
     pub fn effectiveCodeBpw(self: *const LayerLoader) !f64 {
         self.rebindConstCheck();
+        var has_experts = false;
+        var has_trainable = false;
+        for (self.exports) |ex| {
+            if (std.mem.indexOf(u8, ex.base, ".experts.") != null) has_experts = true;
+            if (!ex.qm.isAllPlain8()) has_trainable = true;
+        }
         var weighted: f64 = 0.0;
         var elems_total: f64 = 0.0;
         for (self.exports) |ex| {
+            if (has_experts) {
+                if (std.mem.indexOf(u8, ex.base, ".experts.") == null) continue;
+            } else if (has_trainable) {
+                if (ex.qm.isAllPlain8()) continue;
+            }
             const qm = ex.qm;
             const n_elems: f64 = @floatFromInt(qm.rows * qm.cols);
             var w_sum: f64 = 0.0;
@@ -1296,7 +1523,7 @@ pub const ModelShell = struct {
         var reader = try shards.SourceReader.open(allocator, io, checkpoint_dir, .{});
         errdefer reader.deinit();
 
-        const embed_weight = try readDenseF32(allocator, &reader, "tok_embeddings.weight", cfg.vocab_size * cfg.dim);
+        const embed_weight = try readEmbedWeightF32(allocator, &reader, cfg.vocab_size, cfg.dim);
         errdefer allocator.free(embed_weight);
 
         return .{
@@ -1527,7 +1754,7 @@ pub const ModelShell = struct {
         defer allocator.free(read_logit);
         const norm_w = try readDenseF32(allocator, &self.reader, "norm.weight", D);
         defer allocator.free(norm_w);
-        const lm_head_w = try readDenseF32(allocator, &self.reader, "output.weight", self.cfg.vocab_size * D);
+        const lm_head_w = try readOutputWeightF32(allocator, &self.reader, self.cfg.vocab_size, D, self.quant);
         defer allocator.free(lm_head_w);
 
         var ro = try ops.wideResidualReadForward(allocator, streams, read_logit, T, S, D);
@@ -2044,7 +2271,7 @@ pub const TeacherSource = struct {
         var reader = try shards.SourceReader.open(allocator, io, teacher_dir, .{});
         errdefer reader.deinit();
 
-        const embed_weight = try readDenseF32(allocator, &reader, "tok_embeddings.weight", cfg.vocab_size * cfg.dim);
+        const embed_weight = try readEmbedWeightF32(allocator, &reader, cfg.vocab_size, cfg.dim);
         errdefer allocator.free(embed_weight);
 
         return .{
@@ -2854,4 +3081,216 @@ test "qad_mistral5_model loads synthetic 4-block HI2 v6.2 checkpoint, runs strea
     const out_cfg_bytes = try readFileLimited(io, alloc, out_cfg_path, 4 << 20);
     defer alloc.free(out_cfg_bytes);
     try testing.expect(std.mem.indexOf(u8, out_cfg_bytes, "\"qad\": true") != null);
+}
+
+test "qad_mistral5_model Option C4 mixed cid=5/cid=9 + embed.hi2v5_row_i8 + output.hi2v6_row_ids + effectiveCodeBpw" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const ckpt_dir = try std.fs.path.join(alloc, &.{ root, "ckpt_c4" });
+    defer alloc.free(ckpt_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out_c4" });
+    defer alloc.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ckpt_dir);
+
+    const cfg_json =
+        \\{
+        \\  "dim": 128, "n_layers": 2, "head_dim": 64, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1, "vocab_size": 32,
+        \\  "hybrid_layer_pattern": "ME",
+        \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 64, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 128, "num_shared_experts": 1, "expert_latent_dim": 128},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "6.2",
+        \\    "requires": ["u24_tri_k2p5", "u24_tri_f1_k2p75_d4", "u24_tri_f2_k4_d2", "plain8"],
+        \\    "target_bpw": 2.625,
+        \\    "rot_in": 128,
+        \\    "rot_out": 1,
+        \\    "outer_svh": true,
+        \\    "embed_format": "hi2v5_row_i8",
+        \\    "lm_head_format": "hix2vhb1",
+        \\    "qad": false
+        \\  }
+        \\}
+    ;
+    const cfg_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "config.json" });
+    defer alloc.free(cfg_p);
+    try writeBytesFile(io, cfg_p, cfg_json);
+
+    var fields = std.ArrayList(safetensors_write.Field).empty;
+    defer {
+        for (fields.items) |f| {
+            alloc.free(f.name);
+            alloc.free(f.shape);
+            alloc.free(f.data);
+        }
+        fields.deinit(alloc);
+    }
+
+    const addF = struct {
+        fn add(a: Allocator, list: *std.ArrayList(safetensors_write.Field), name: []const u8, dtype: []const u8, shape: []const usize, bytes: []const u8) !void {
+            const nm = try a.dupe(u8, name);
+            const sh = try a.dupe(usize, shape);
+            const dt = try a.dupe(u8, bytes);
+            try list.append(a, .{ .name = nm, .dtype = dtype, .shape = sh, .data = dt });
+        }
+    }.add;
+
+    // tok_embeddings.hi2v5_row_i8 [32, 128] + hi2v5_row_scale [32]
+    const emb_i8 = try alloc.alloc(i8, 32 * 128);
+    defer alloc.free(emb_i8);
+    for (emb_i8, 0..) |*v, i| v.* = @intCast(@as(i32, @intCast(i % 21)) - 10);
+    const emb_sc = try alloc.alloc(f16, 32);
+    defer alloc.free(emb_sc);
+    @memset(emb_sc, @as(f16, @floatCast(@as(f32, 0.05))));
+    try addF(alloc, &fields, "tok_embeddings.hi2v5_row_i8", "I8", &.{ 32, 128 }, std.mem.sliceAsBytes(emb_i8));
+    try addF(alloc, &fields, "tok_embeddings.hi2v5_row_scale", "F16", &.{32}, std.mem.sliceAsBytes(emb_sc));
+
+    // Reversed row_ids HIX2VHB1-style output [32, 128] plain8 (cid=23)
+    const spec_p8 = try hi2_v6.codeSpec(23);
+    const out_n_tiles: usize = (32 / 16) * (128 / 16);
+    const out_codes = try alloc.alloc(u32, out_n_tiles * spec_p8.n_words);
+    defer alloc.free(out_codes);
+    @memset(out_codes, 0x01020304);
+    const out_tids = [_]u8{ 23, 23 };
+    const out_rs: [32]f32 = @splat(0.02);
+    var out_row_ids: [32]u32 = undefined;
+    for (&out_row_ids, 0..) |*id, i| id.* = @intCast(31 - i);
+    try addF(alloc, &fields, "output.hi2v6_codes", "I32", &.{out_codes.len}, std.mem.sliceAsBytes(out_codes));
+    try addF(alloc, &fields, "output.hi2v6_tile_code_id", "U8", &.{out_tids.len}, &out_tids);
+    try addF(alloc, &fields, "output.hi2v6_row_scale", "F32", &.{out_rs.len}, std.mem.sliceAsBytes(&out_rs));
+    try addF(alloc, &fields, "output.hi2v6_row_ids", "U32", &.{out_row_ids.len}, std.mem.sliceAsBytes(&out_row_ids));
+
+    const addV6 = struct {
+        fn push(a: Allocator, list: *std.ArrayList(safetensors_write.Field), base: []const u8, rows: usize, cols: usize, cid: u8) !void {
+            const sp = try hi2_v6.codeSpec(cid);
+            const n_rt = rows / 16;
+            const n_kt = cols / 16;
+            const n_tiles = n_rt * n_kt;
+            const codes = try a.alloc(u32, n_tiles * sp.n_words);
+            defer a.free(codes);
+            @memset(codes, 0);
+            const tids = try a.alloc(u8, n_rt);
+            defer a.free(tids);
+            @memset(tids, cid);
+            const rs = try a.alloc(f32, rows);
+            defer a.free(rs);
+            @memset(rs, 0.01);
+
+            const n0 = try std.fmt.allocPrint(a, "{s}.hi2v6_codes", .{base});
+            defer a.free(n0);
+            const n1 = try std.fmt.allocPrint(a, "{s}.hi2v6_tile_code_id", .{base});
+            defer a.free(n1);
+            const n2 = try std.fmt.allocPrint(a, "{s}.hi2v6_row_scale", .{base});
+            defer a.free(n2);
+            try addF(a, list, n0, "I32", &.{codes.len}, std.mem.sliceAsBytes(codes));
+            try addF(a, list, n1, "U8", &.{tids.len}, tids);
+            try addF(a, list, n2, "F32", &.{rs.len}, std.mem.sliceAsBytes(rs));
+        }
+    }.push;
+
+    const addZeroF32 = struct {
+        fn push(a: Allocator, list: *std.ArrayList(safetensors_write.Field), name: []const u8, shape: []const usize, val: f32) !void {
+            var numel: usize = 1;
+            for (shape) |d| numel *= d;
+            const buf = try a.alloc(f32, numel);
+            defer a.free(buf);
+            @memset(buf, val);
+            try addF(a, list, name, "F32", shape, std.mem.sliceAsBytes(buf));
+        }
+    }.push;
+
+    try addZeroF32(alloc, &fields, "wide_residual_readout.read_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "norm.weight", &.{128}, 1.0);
+    // Block 0 (layers.0): attention plain8 (23), shared cid=9, routed_proj plain8 (23), experts cid=5 (2.75 bpw)
+    try addZeroF32(alloc, &fields, "layers.0.attention_norm.weight", &.{128}, 1.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention.o_norm.weight", &.{128}, 1.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention.q_conv1d.weight", &.{ 128, 1, 4 }, 0.1);
+    try addZeroF32(alloc, &fields, "layers.0.attention.k_conv1d.weight", &.{ 384, 1, 4 }, 0.1);
+    try addZeroF32(alloc, &fields, "layers.0.attention.v_conv1d.weight", &.{ 384, 1, 4 }, 0.1);
+    try addZeroF32(alloc, &fields, "layers.0.attention.w_beta.weight", &.{ 6, 128 }, 0.01);
+    try addZeroF32(alloc, &fields, "layers.0.attention.w_decay.weight", &.{ 2, 128 }, 0.01);
+    try addZeroF32(alloc, &fields, "layers.0.attention.decay.A_log", &.{2}, -1.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention.decay.dt_bias", &.{2}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention_connection.reader.read_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention_connection.writer.write_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.attention_connection.writer.discount.retention_logit", &.{3}, -2.0);
+    try addZeroF32(alloc, &fields, "layers.0.ffn_norm.weight", &.{128}, 1.0);
+    try addZeroF32(alloc, &fields, "layers.0.shortcut_moe_pre_norm.weight", &.{128}, 1.0);
+    try addZeroF32(alloc, &fields, "layers.0.shortcut_moe_reader.read_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.routed_expert_norm.weight", &.{128}, 1.0);
+    try addZeroF32(alloc, &fields, "layers.0.gate.weight", &.{ 2, 128 }, 0.01);
+    try addZeroF32(alloc, &fields, "layers.0.router_biases", &.{2}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.ffn_connection.reader.read_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.ffn_connection.writer.write_logit", &.{3}, 0.0);
+    try addZeroF32(alloc, &fields, "layers.0.ffn_connection.writer.discount.retention_logit", &.{3}, -2.0);
+
+    try addV6(alloc, &fields, "layers.0.attention.wq", 128, 128, 23);
+    try addV6(alloc, &fields, "layers.0.attention.wk", 384, 128, 23);
+    try addV6(alloc, &fields, "layers.0.attention.wv", 384, 128, 23);
+    try addV6(alloc, &fields, "layers.0.attention.wo_gate", 128, 128, 23);
+    try addV6(alloc, &fields, "layers.0.attention.wo", 128, 128, 23);
+    try addV6(alloc, &fields, "layers.0.routed_expert_down_proj", 128, 128, 23);
+    try addV6(alloc, &fields, "layers.0.routed_expert_up_proj", 128, 128, 23);
+    try addV6(alloc, &fields, "layers.0.shared_experts.w1", 128, 128, 9);
+    try addV6(alloc, &fields, "layers.0.shared_experts.w2", 128, 128, 9);
+    try addV6(alloc, &fields, "layers.0.experts.0.w1", 128, 128, 5);
+    try addV6(alloc, &fields, "layers.0.experts.0.w2", 128, 128, 5);
+    try addV6(alloc, &fields, "layers.0.experts.1.w1", 128, 128, 5);
+    try addV6(alloc, &fields, "layers.0.experts.1.w2", 128, 128, 5);
+
+    const st_p = try std.fs.path.join(alloc, &.{ ckpt_dir, "model.safetensors" });
+    defer alloc.free(st_p);
+    try safetensors_write.write(alloc, io, st_p, fields.items);
+
+    var shell = try ModelShell.init(alloc, io, ckpt_dir, .{});
+    defer shell.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 2.625), shell.quant.target_bpw.?, 1e-9);
+
+    var overlay = QadOverlay.init(alloc);
+    defer overlay.deinit();
+    var loader = try LayerLoader.load(&shell, 0, &overlay);
+    defer loader.deinit();
+
+    // effectiveCodeBpw isolates routed experts -> exact 2.75 bpw -> defaultQadLrV6 == 5e-4!
+    const eff_bpw = try loader.effectiveCodeBpw();
+    try std.testing.expectApproxEqAbs(@as(f64, 2.75), eff_bpw, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 5e-4), qad.defaultQadLrV6(eff_bpw), 1e-9);
+
+    // forwardLogits reads tok_embeddings.hi2v5_row_i8 + output.hi2v6_row_ids cleanly.
+    const logits = try shell.forwardLogits(alloc, &.{ 0, 5, 31 }, &overlay);
+    defer alloc.free(logits);
+    try std.testing.expectEqual(@as(usize, 3 * 32), logits.len);
+    for (logits) |v| try std.testing.expect(std.math.isFinite(v));
+
+    // Also run 1-step QAD & export verifying config.json preserves dynamic requires.
+    const scratch_a = try std.fs.path.join(alloc, &.{ root, "sc_a.bf16" });
+    defer alloc.free(scratch_a);
+    var store_a = try CalibStore.initFile(alloc, io, scratch_a, 2, 4, shell.wideDim(), .bf16);
+    defer store_a.deinit();
+    try shell.populateInitialStreams(alloc, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, 4, &store_a);
+    var exporter = try CheckpointExporter.begin(alloc, io, &shell, out_dir);
+    defer exporter.deinit();
+    var ql = try shell.qadLayerStreaming(alloc, &loader, &store_a, null, .{
+        .layerwise = .{ .steps = 1, .val = 1, .target_bpw = eff_bpw, .lr_scale = null },
+        .overlay = &overlay,
+        .exporter = &exporter,
+    });
+    defer ql.deinit();
+    _ = try ql.run();
+    if (!ql.exported) try loader.commitPatch(&shell, &overlay, &exporter);
+    _ = try exporter.finish();
+
+    const out_cfg_p = try std.fs.path.join(alloc, &.{ out_dir, "config.json" });
+    defer alloc.free(out_cfg_p);
+    const out_cfg_b = try readFileLimited(io, alloc, out_cfg_p, 4 << 20);
+    defer alloc.free(out_cfg_b);
+    try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"qad\": true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"u24_tri_f1_k2p75_d4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_cfg_b, "\"embed_format\": \"hi2v5_row_i8\"") != null);
 }

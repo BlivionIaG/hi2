@@ -43,6 +43,7 @@ pub const usage =
     \\  --lr-cb F          LUT learning rate (default: 0.01)
     \\  --teacher DIR      unquantized source checkpoint for clean QAD targets
     \\  --scratch DIR      disk-backed bf16 calibration scratch directory
+    \\  --resume           resume interrupted run from <out_dir>/qad_resume.json
     \\  --report PATH      optional JSON report path
     \\  --help             show this help
     \\
@@ -58,12 +59,14 @@ pub const Options = struct {
     seq_len: usize = 1024,
     eval_seqs: usize = 8,
     target_bpw: f64 = 3.90,
+    target_bpw_set: bool = false,
     max_tokens: usize = 0,
     seed: u64 = 0,
     lr_scale: ?f64 = null,
     lr_cb: f64 = 0.01,
     teacher_dir: ?[]const u8 = null,
     scratch_dir: ?[]const u8 = null,
+    resume_run: bool = false,
     report_path: ?[]const u8 = null,
     enforce_min_tokens: bool = true,
 };
@@ -150,6 +153,7 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "target-bpw") or std.mem.eql(u8, name, "target_bpw")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.target_bpw = std.fmt.parseFloat(f64, v) catch return error.InvalidTargetBpw;
+            opts.target_bpw_set = true;
         } else if (std.mem.eql(u8, name, "max-tokens") or std.mem.eql(u8, name, "max_tokens")) {
             const v = try optionValue(raw_args, &i, inline_value);
             opts.max_tokens = std.fmt.parseInt(usize, v, 10) catch return error.InvalidMaxTokens;
@@ -174,6 +178,8 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             std.mem.eql(u8, name, "scratch_dir"))
         {
             opts.scratch_dir = try optionValue(raw_args, &i, inline_value);
+        } else if (std.mem.eql(u8, name, "resume")) {
+            opts.resume_run = true;
         } else {
             return error.UnknownQadMistral5Option;
         }
@@ -300,6 +306,17 @@ pub const RunSummary = struct {
     eval_windows: usize,
     export_result: m5_model.ExportResult,
     lr_scale: f32,
+    effective_target_bpw: f64,
+    resumed_from_block: usize = 0,
+};
+
+const ResumeState = struct {
+    completed_blocks: usize = 0,
+    expected_exports: usize = 0,
+    updated_row_scales: usize = 0,
+    updated_cb3_fields: usize = 0,
+    curr_is_b: bool = false,
+    curr_t_is_b: bool = false,
 };
 
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
@@ -323,15 +340,227 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
+fn writeResumeJson(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    opts: Options,
+    effective_target_bpw: f64,
+    window_count: usize,
+    state: ResumeState,
+    reports: []const layerwise.LayerReport,
+    layer_bpws: []const f64,
+) !void {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\n");
+    try w.writeAll("  \"schema\": \"qad_mistral5_resume_v1\",\n");
+    try w.writeAll("  \"checkpoint\": ");
+    try writeJsonString(w, opts.checkpoint_dir);
+    try w.writeAll(",\n  \"teacher_dir\": ");
+    try writeJsonString(w, opts.teacher_dir orelse "");
+    try w.print(",\n  \"seq_len\": {d},\n", .{opts.seq_len});
+    try w.print("  \"window_count\": {d},\n", .{window_count});
+    try w.print("  \"seed\": {d},\n", .{opts.seed});
+    try w.print("  \"target_bpw\": {d},\n", .{effective_target_bpw});
+    try w.print("  \"completed_blocks\": {d},\n", .{state.completed_blocks});
+    try w.print("  \"expected_exports\": {d},\n", .{state.expected_exports});
+    try w.print("  \"updated_row_scales\": {d},\n", .{state.updated_row_scales});
+    try w.print("  \"updated_cb3_fields\": {d},\n", .{state.updated_cb3_fields});
+    try w.print("  \"curr_is_b\": {},\n", .{state.curr_is_b});
+    try w.print("  \"curr_t_is_b\": {},\n", .{state.curr_t_is_b});
+    try w.writeAll("  \"layers\": [\n");
+    for (0..state.completed_blocks) |idx| {
+        const r = reports[idx];
+        try w.print(
+            "    {{\"block_index\": {d}, \"base_val_mse\": {d}, \"post_val_mse\": {d}, " ++
+                "\"accepted\": {}, \"skipped_steps\": {d}, \"skipped_loss_steps\": {d}, " ++
+                "\"skipped_grad_steps\": {d}, \"rolled_back_steps\": {d}, \"steps\": {d}, " ++
+                "\"optimizer_steps\": {d}, \"has_val\": {}, \"num_sequences\": {d}, " ++
+                "\"train_sequences\": {d}, \"val_sequences\": {d}, \"checksum\": {d}, " ++
+                "\"initial_checksum\": {d}, \"param_checksum\": {d}, \"exported\": {}, " ++
+                "\"propagated\": {}, \"effective_bpw\": {d}, \"lr_scale\": {d}, " ++
+                "\"lr_lut\": {d}, \"lr_norm\": {d}, \"eta_min\": {d}}}",
+            .{
+                r.layer_index,
+                r.base_val_mse,
+                r.post_val_mse,
+                r.accepted,
+                r.skipped_steps,
+                r.skipped_loss_steps,
+                r.skipped_grad_steps,
+                r.rolled_back_steps,
+                r.steps,
+                r.optimizer_steps,
+                r.has_val,
+                r.num_sequences,
+                r.train_sequences,
+                r.val_sequences,
+                r.checksum,
+                r.initial_checksum,
+                r.param_checksum,
+                r.exported,
+                r.propagated,
+                layer_bpws[idx],
+                r.lr_scale,
+                r.lr_lut,
+                r.lr_norm,
+                r.eta_min,
+            },
+        );
+        if (idx + 1 < state.completed_blocks) try w.writeByte(',');
+        try w.writeByte('\n');
+    }
+    try w.writeAll("  ]\n}\n");
+    try writeBytesFile(io, path, out.written());
+}
+
+fn loadResumeJson(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    opts: Options,
+    window_count: usize,
+    reports_out: []layerwise.LayerReport,
+    layer_bpws_out: []f64,
+) !?ResumeState {
+    const file = (if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{})) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+
+    var fr = file.reader(io, &.{});
+    const bytes = fr.interface.allocRemaining(allocator, .limited(8 << 20)) catch |err| switch (err) {
+        error.ReadFailed => return fr.err.?,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena_state.allocator(), bytes, .{});
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.CorruptResumeState,
+    };
+
+    const ckpt_v = obj.get("checkpoint") orelse return error.CorruptResumeState;
+    if (ckpt_v != .string or !std.mem.eql(u8, ckpt_v.string, opts.checkpoint_dir)) return error.ResumeConfigMismatch;
+    const tchr_v = obj.get("teacher_dir") orelse return error.CorruptResumeState;
+    if (tchr_v != .string or !std.mem.eql(u8, tchr_v.string, opts.teacher_dir orelse "")) return error.ResumeConfigMismatch;
+    const seq_v = obj.get("seq_len") orelse return error.CorruptResumeState;
+    const win_v = obj.get("window_count") orelse return error.CorruptResumeState;
+    const seed_v = obj.get("seed") orelse return error.CorruptResumeState;
+    if (seq_v != .integer or win_v != .integer or seed_v != .integer) return error.CorruptResumeState;
+    if (seq_v.integer != @as(i64, @intCast(opts.seq_len)) or
+        win_v.integer != @as(i64, @intCast(window_count)) or
+        seed_v.integer != @as(i64, @intCast(opts.seed)))
+    {
+        return error.ResumeConfigMismatch;
+    }
+
+    const cb_v = obj.get("completed_blocks") orelse return error.CorruptResumeState;
+    const exp_ex_v = obj.get("expected_exports") orelse return error.CorruptResumeState;
+    const upd_rs_v = obj.get("updated_row_scales") orelse return error.CorruptResumeState;
+    const upd_cb3_v = obj.get("updated_cb3_fields") orelse return error.CorruptResumeState;
+    const curr_b_v = obj.get("curr_is_b") orelse return error.CorruptResumeState;
+    const curr_tb_v = obj.get("curr_t_is_b") orelse return error.CorruptResumeState;
+    const layers_v = obj.get("layers") orelse return error.CorruptResumeState;
+    if (cb_v != .integer or exp_ex_v != .integer or upd_rs_v != .integer or
+        upd_cb3_v != .integer or curr_b_v != .bool or curr_tb_v != .bool or layers_v != .array)
+    {
+        return error.CorruptResumeState;
+    }
+    if (cb_v.integer < 0 or @as(usize, @intCast(cb_v.integer)) > reports_out.len) return error.CorruptResumeState;
+    const completed_blocks: usize = @intCast(cb_v.integer);
+    if (layers_v.array.items.len != completed_blocks) return error.CorruptResumeState;
+
+    const getF = struct {
+        fn val(o: std.json.ObjectMap, k: []const u8) !f64 {
+            const v = o.get(k) orelse return error.CorruptResumeState;
+            return switch (v) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                else => error.CorruptResumeState,
+            };
+        }
+    }.val;
+    const getU = struct {
+        fn val(o: std.json.ObjectMap, k: []const u8) !u64 {
+            const v = o.get(k) orelse return error.CorruptResumeState;
+            return switch (v) {
+                .integer => |i| if (i >= 0) @intCast(i) else error.CorruptResumeState,
+                else => error.CorruptResumeState,
+            };
+        }
+    }.val;
+    const getB = struct {
+        fn val(o: std.json.ObjectMap, k: []const u8) !bool {
+            const v = o.get(k) orelse return error.CorruptResumeState;
+            return switch (v) {
+                .bool => |b| b,
+                else => error.CorruptResumeState,
+            };
+        }
+    }.val;
+
+    for (layers_v.array.items, 0..) |item, idx| {
+        if (item != .object) return error.CorruptResumeState;
+        const lo = item.object;
+        reports_out[idx] = .{
+            .layer_index = @intCast(try getU(lo, "block_index")),
+            .base_val_mse = @floatCast(try getF(lo, "base_val_mse")),
+            .post_val_mse = @floatCast(try getF(lo, "post_val_mse")),
+            .accepted = try getB(lo, "accepted"),
+            .skipped_steps = @intCast(try getU(lo, "skipped_steps")),
+            .skipped_loss_steps = @intCast(getU(lo, "skipped_loss_steps") catch 0),
+            .skipped_grad_steps = @intCast(getU(lo, "skipped_grad_steps") catch 0),
+            .rolled_back_steps = @intCast(getU(lo, "rolled_back_steps") catch 0),
+            .steps = @intCast(try getU(lo, "steps")),
+            .optimizer_steps = @intCast(try getU(lo, "optimizer_steps")),
+            .has_val = try getB(lo, "has_val"),
+            .num_sequences = @intCast(try getU(lo, "num_sequences")),
+            .train_sequences = @intCast(try getU(lo, "train_sequences")),
+            .val_sequences = @intCast(try getU(lo, "val_sequences")),
+            .checksum = try getU(lo, "checksum"),
+            .initial_checksum = try getU(lo, "initial_checksum"),
+            .param_checksum = try getU(lo, "param_checksum"),
+            .lr_scale = @floatCast(try getF(lo, "lr_scale")),
+            .lr_lut = @floatCast(getF(lo, "lr_lut") catch opts.lr_cb),
+            .lr_norm = @floatCast(getF(lo, "lr_norm") catch 0.0),
+            .eta_min = @floatCast(getF(lo, "eta_min") catch 0.0),
+            .exported = try getB(lo, "exported"),
+            .propagated = try getB(lo, "propagated"),
+        };
+        layer_bpws_out[idx] = try getF(lo, "effective_bpw");
+    }
+
+    return .{
+        .completed_blocks = completed_blocks,
+        .expected_exports = @intCast(exp_ex_v.integer),
+        .updated_row_scales = @intCast(upd_rs_v.integer),
+        .updated_cb3_fields = @intCast(upd_cb3_v.integer),
+        .curr_is_b = curr_b_v.bool,
+        .curr_t_is_b = curr_tb_v.bool,
+    };
+}
+
 fn writeReportJson(
     allocator: Allocator,
     io: std.Io,
     path: []const u8,
     opts: Options,
+    effective_target_bpw: f64,
     lr_scale: f32,
     split: WindowSplit,
     token_count: usize,
     reports: []const layerwise.LayerReport,
+    layer_bpws: []const f64,
     exp: m5_model.ExportResult,
 ) !void {
     var out = std.Io.Writer.Allocating.init(allocator);
@@ -354,7 +583,8 @@ fn writeReportJson(
     try w.print("  \"seq_len\": {d},\n", .{opts.seq_len});
     try w.print("  \"eval_seqs\": {d},\n", .{opts.eval_seqs});
     try w.print("  \"seed\": {d},\n", .{opts.seed});
-    try w.print("  \"target_bpw\": {d},\n", .{opts.target_bpw});
+    try w.print("  \"resume\": {},\n", .{opts.resume_run});
+    try w.print("  \"target_bpw\": {d},\n", .{effective_target_bpw});
     try w.print("  \"lr_scale\": {d},\n", .{lr_scale});
     try w.print("  \"lr_cb\": {d},\n", .{opts.lr_cb});
     try w.print("  \"calibration_tokens\": {d},\n", .{token_count});
@@ -370,16 +600,22 @@ fn writeReportJson(
     for (reports, 0..) |r, idx| {
         try w.print(
             "    {{\"block_index\": {d}, \"base_val_mse\": {d}, \"post_val_mse\": {d}, " ++
-                "\"accepted\": {}, \"skipped_steps\": {d}, \"steps\": {d}, \"optimizer_steps\": {d}, " ++
-                "\"has_val\": {}, \"num_sequences\": {d}, \"train_sequences\": {d}, \"val_sequences\": {d}, " ++
-                "\"checksum\": {d}, \"initial_checksum\": {d}, \"param_checksum\": {d}, " ++
-                "\"exported\": {}, \"propagated\": {}}}",
+                "\"accepted\": {}, \"skipped_steps\": {d}, \"skipped_loss_steps\": {d}, " ++
+                "\"skipped_grad_steps\": {d}, \"rolled_back_steps\": {d}, \"steps\": {d}, " ++
+                "\"optimizer_steps\": {d}, \"has_val\": {}, \"num_sequences\": {d}, " ++
+                "\"train_sequences\": {d}, \"val_sequences\": {d}, \"checksum\": {d}, " ++
+                "\"initial_checksum\": {d}, \"param_checksum\": {d}, \"exported\": {}, " ++
+                "\"propagated\": {}, \"effective_bpw\": {d}, \"lr_scale\": {d}, " ++
+                "\"lr_lut\": {d}, \"lr_norm\": {d}, \"eta_min\": {d}}}",
             .{
                 r.layer_index,
                 r.base_val_mse,
                 r.post_val_mse,
                 r.accepted,
                 r.skipped_steps,
+                r.skipped_loss_steps,
+                r.skipped_grad_steps,
+                r.rolled_back_steps,
                 r.steps,
                 r.optimizer_steps,
                 r.has_val,
@@ -391,6 +627,11 @@ fn writeReportJson(
                 r.param_checksum,
                 r.exported,
                 r.propagated,
+                layer_bpws[idx],
+                r.lr_scale,
+                r.lr_lut,
+                r.lr_norm,
+                r.eta_min,
             },
         );
         if (idx + 1 < reports.len) try w.writeByte(',');
@@ -415,10 +656,6 @@ fn tuneLinuxAllocator() void {
 pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSummary {
     tuneLinuxAllocator();
     try validateOptions(opts);
-    const lr_scale: f32 = if (opts.lr_scale) |lr|
-        @floatCast(lr)
-    else
-        @floatCast(qad.defaultQadLrV6(opts.target_bpw));
 
     const min_tokens: usize = if (opts.enforce_min_tokens) MIN_QAD_CALIB_TOKENS_MOE else 0;
     var corpus = try tokenizeCorpusWindows(
@@ -438,6 +675,13 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     defer shell.deinit();
     const block_count = shell.blockCount();
     if (block_count == 0) return error.NoDecoderLayers;
+
+    const effective_target_bpw: f64 = if (opts.target_bpw_set)
+        opts.target_bpw
+    else
+        shell.quant.target_bpw orelse opts.target_bpw;
+    const global_lr_override: ?f32 = if (opts.lr_scale) |lr| @floatCast(lr) else null;
+    const report_lr_scale: f32 = global_lr_override orelse @floatCast(qad.defaultQadLrV6(effective_target_bpw));
 
     const out_base = std.mem.trimEnd(u8, opts.out_dir, "/");
     const default_scratch = if (opts.scratch_dir == null)
@@ -462,6 +706,18 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         null;
     defer if (scratch_tb) |p| allocator.free(p);
 
+    const resume_path = try std.fs.path.join(allocator, &.{ opts.out_dir, "qad_resume.json" });
+    defer allocator.free(resume_path);
+    const reports = try allocator.alloc(layerwise.LayerReport, block_count);
+    defer allocator.free(reports);
+    const layer_bpws = try allocator.alloc(f64, block_count);
+    defer allocator.free(layer_bpws);
+
+    const resumed_state: ?ResumeState = if (opts.resume_run)
+        try loadResumeJson(allocator, io, resume_path, opts, corpus.split.window_count, reports, layer_bpws)
+    else
+        null;
+
     const store_bytes = try m5_model.CalibStore.totalBytesFor(
         corpus.split.window_count,
         opts.seq_len,
@@ -470,32 +726,46 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     );
     const patch_est = shell.estimateOutputPatchBytes();
     const out_probe = if (std.fs.path.dirname(opts.out_dir)) |p| p else ".";
-    const out_free = try m5_model.freeSpaceAtNearestExisting(allocator, out_probe);
-    const out_need = std.math.add(u64, patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
-        return error.DiskSpaceOverflow;
-    if (out_free < out_need) return error.InsufficientOutputSpace;
+    if (resumed_state == null) {
+        const out_free = try m5_model.freeSpaceAtNearestExisting(allocator, out_probe);
+        const out_need = std.math.add(u64, patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
+            return error.DiskSpaceOverflow;
+        if (out_free < out_need) return error.InsufficientOutputSpace;
+    }
 
     const n_stores: u64 = if (opts.teacher_dir != null) 4 else 2;
-    const scratch_free = try m5_model.freeSpaceAtNearestExisting(allocator, scratch_a);
-    const scratch_need = std.math.add(u64, store_bytes * n_stores + patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
-        return error.DiskSpaceOverflow;
-    if (scratch_free < scratch_need) return error.InsufficientScratchSpace;
+    if (resumed_state == null) {
+        const scratch_free = try m5_model.freeSpaceAtNearestExisting(allocator, scratch_a);
+        const scratch_need = std.math.add(u64, store_bytes * n_stores + patch_est, m5_model.MIN_DISK_SAFETY_BYTES) catch
+            return error.DiskSpaceOverflow;
+        if (scratch_free < scratch_need) return error.InsufficientScratchSpace;
+    }
 
     const scratch_owned = opts.scratch_dir == null;
     try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
     defer if (scratch_owned) {
         std.Io.Dir.cwd().deleteDir(io, scratch_dir) catch {};
     };
-    defer std.Io.Dir.cwd().deleteFile(io, scratch_a) catch {};
-    defer std.Io.Dir.cwd().deleteFile(io, scratch_b) catch {};
-    defer if (scratch_ta) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
-    defer if (scratch_tb) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    defer if (scratch_owned) {
+        std.Io.Dir.cwd().deleteFile(io, scratch_a) catch {};
+        std.Io.Dir.cwd().deleteFile(io, scratch_b) catch {};
+        if (scratch_ta) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        if (scratch_tb) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    };
 
-    var store_a = try m5_model.CalibStore.initFile(allocator, io, scratch_a, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
+    var store_a = if (resumed_state != null)
+        try m5_model.CalibStore.openFileExisting(allocator, io, scratch_a, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+    else
+        try m5_model.CalibStore.initFile(allocator, io, scratch_a, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
     defer store_a.deinit();
-    var store_b = try m5_model.CalibStore.initFile(allocator, io, scratch_b, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
+    var store_b = if (resumed_state != null)
+        try m5_model.CalibStore.openFileExisting(allocator, io, scratch_b, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+    else
+        try m5_model.CalibStore.initFile(allocator, io, scratch_b, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16);
     defer store_b.deinit();
-    try shell.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_a);
+    if (resumed_state == null) {
+        try shell.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_a);
+    }
 
     var teacher_src_opt: ?m5_model.TeacherSource = if (opts.teacher_dir) |tdir|
         try m5_model.TeacherSource.init(allocator, io, tdir, &shell.cfg, shell.quant)
@@ -504,24 +774,37 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     defer if (teacher_src_opt) |*ts| ts.deinit();
 
     var store_ta_opt: ?m5_model.CalibStore = if (scratch_ta) |p|
-        try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+        (if (resumed_state != null)
+            try m5_model.CalibStore.openFileExisting(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+        else
+            try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16))
     else
         null;
     defer if (store_ta_opt) |*s| s.deinit();
 
     var store_tb_opt: ?m5_model.CalibStore = if (scratch_tb) |p|
-        try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+        (if (resumed_state != null)
+            try m5_model.CalibStore.openFileExisting(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16)
+        else
+            try m5_model.CalibStore.initFile(allocator, io, p, corpus.split.window_count, opts.seq_len, shell.wideDim(), .bf16))
     else
         null;
     defer if (store_tb_opt) |*s| s.deinit();
 
-    if (teacher_src_opt) |*ts| {
-        try ts.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_ta_opt.?);
+    if (resumed_state == null) {
+        if (teacher_src_opt) |*ts| {
+            try ts.populateInitialStreams(allocator, corpus.tokens, opts.seq_len, &store_ta_opt.?);
+        }
     }
 
     var overlay = m5_model.QadOverlay.init(allocator);
     defer overlay.deinit();
-    var exporter = try m5_model.CheckpointExporter.begin(allocator, io, &shell, opts.out_dir);
+    var exporter = if (resumed_state) |rs| blk: {
+        var ex = try m5_model.CheckpointExporter.beginExisting(allocator, io, &shell, opts.out_dir);
+        ex.updated_row_scales = rs.updated_row_scales;
+        ex.updated_cb3_fields = rs.updated_cb3_fields;
+        break :blk ex;
+    } else try m5_model.CheckpointExporter.begin(allocator, io, &shell, opts.out_dir);
     defer exporter.deinit();
 
     const resolved_steps = if (opts.full_corpus)
@@ -531,23 +814,27 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
     const lw_cfg = layerwise.Config{
         .steps = resolved_steps,
         .val = opts.eval_seqs,
-        .target_bpw = opts.target_bpw,
-        .lr_scale = lr_scale,
+        .target_bpw = effective_target_bpw,
+        .lr_scale = global_lr_override,
         .lr_lut = @floatCast(opts.lr_cb),
         .seed = layerwise.RNG_SEED_BASE +% opts.seed,
     };
     try lw_cfg.validate();
 
-    const reports = try allocator.alloc(layerwise.LayerReport, block_count);
-    defer allocator.free(reports);
+    const start_block: usize = if (resumed_state) |rs| rs.completed_blocks else 0;
+    var curr_ptr: *m5_model.CalibStore = if (resumed_state != null and resumed_state.?.curr_is_b) &store_b else &store_a;
+    var next_ptr: *m5_model.CalibStore = if (curr_ptr == &store_a) &store_b else &store_a;
+    var curr_t_ptr: ?*m5_model.CalibStore = if (store_ta_opt) |*sa|
+        (if (resumed_state != null and resumed_state.?.curr_t_is_b) &store_tb_opt.? else sa)
+    else
+        null;
+    var next_t_ptr: ?*m5_model.CalibStore = if (curr_t_ptr) |ct|
+        (if (ct == &store_ta_opt.?) &store_tb_opt.? else &store_ta_opt.?)
+    else
+        null;
+    var expected_exports: usize = if (resumed_state) |rs| rs.expected_exports else 0;
 
-    var curr_ptr: *m5_model.CalibStore = &store_a;
-    var next_ptr: *m5_model.CalibStore = &store_b;
-    var curr_t_ptr: ?*m5_model.CalibStore = if (store_ta_opt) |*s| s else null;
-    var next_t_ptr: ?*m5_model.CalibStore = if (store_tb_opt) |*s| s else null;
-    var expected_exports: usize = 0;
-
-    for (0..block_count) |bi| {
+    for (start_block..block_count) |bi| {
         const block_t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
         var teacher_ns: i128 = 0;
         var target_store: ?*m5_model.CalibStore = null;
@@ -565,7 +852,9 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         expected_exports += loader.exportEntryCount();
 
         var layer_lw_cfg = lw_cfg;
-        layer_lw_cfg.target_bpw = loader.effectiveCodeBpw() catch opts.target_bpw;
+        layer_lw_cfg.target_bpw = loader.effectiveCodeBpw() catch effective_target_bpw;
+        layer_bpws[bi] = layer_lw_cfg.target_bpw;
+        const block_lr = layer_lw_cfg.resolvedLrs().scale;
         const next_opt: ?*m5_model.CalibStore = if (bi + 1 < block_count) next_ptr else null;
 
         var ql = try shell.qadLayerStreaming(allocator, &loader, curr_ptr, next_opt, .{
@@ -588,13 +877,13 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         const prop_s = @as(f64, @floatFromInt(ql.prop_ns)) / 1_000_000_000.0;
         if (opts.teacher_dir != null) {
             std.debug.print(
-                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} teacher={d:.1}s eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
-                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, teacher_s, eval_s, train_s, prop_s, block_elapsed_s },
+                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} lr={e:.1} teacher={d:.1}s eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
+                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, block_lr, teacher_s, eval_s, train_s, prop_s, block_elapsed_s },
             );
         } else {
             std.debug.print(
-                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
-                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, eval_s, train_s, prop_s, block_elapsed_s },
+                "qad-mistral5: block {d}/{d} base_mse={e:.4} post_mse={e:.4} accepted={} skipped={d} lr={e:.1} eval={d:.1}s train={d:.1}s prop={d:.1}s total={d:.1}s\n",
+                .{ bi + 1, block_count, reports[bi].base_val_mse, reports[bi].post_val_mse, reports[bi].accepted, reports[bi].skipped_steps, block_lr, eval_s, train_s, prop_s, block_elapsed_s },
             );
         }
 
@@ -606,17 +895,35 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
             curr_t_ptr = next_t_ptr;
             next_t_ptr = tmp_t;
         }
+
+        if (opts.scratch_dir != null and bi + 1 < block_count) {
+            try writeResumeJson(allocator, io, resume_path, opts, effective_target_bpw, corpus.split.window_count, .{
+                .completed_blocks = bi + 1,
+                .expected_exports = expected_exports,
+                .updated_row_scales = exporter.updated_row_scales,
+                .updated_cb3_fields = exporter.updated_cb3_fields,
+                .curr_is_b = (curr_ptr == &store_b),
+                .curr_t_is_b = if (curr_t_ptr) |ct| (ct == &store_tb_opt.?) else false,
+            }, reports, layer_bpws);
+        }
     }
 
     try exporter.verifyRowScaleCount(expected_exports);
     const exp = try exporter.finish();
+    std.Io.Dir.cwd().deleteFile(io, resume_path) catch {};
+    if (!scratch_owned) {
+        std.Io.Dir.cwd().deleteFile(io, scratch_a) catch {};
+        std.Io.Dir.cwd().deleteFile(io, scratch_b) catch {};
+        if (scratch_ta) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        if (scratch_tb) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    }
 
     const default_report = try std.fs.path.join(allocator, &.{ opts.out_dir, "qad.json" });
     defer allocator.free(default_report);
-    try writeReportJson(allocator, io, default_report, opts, lr_scale, corpus.split, token_count, reports, exp);
+    try writeReportJson(allocator, io, default_report, opts, effective_target_bpw, report_lr_scale, corpus.split, token_count, reports, layer_bpws, exp);
     if (opts.report_path) |report_path| {
         if (!std.mem.eql(u8, report_path, default_report)) {
-            try writeReportJson(allocator, io, report_path, opts, lr_scale, corpus.split, token_count, reports, exp);
+            try writeReportJson(allocator, io, report_path, opts, effective_target_bpw, report_lr_scale, corpus.split, token_count, reports, layer_bpws, exp);
         }
     }
 
@@ -632,7 +939,9 @@ pub fn runQadMistral5(allocator: Allocator, io: std.Io, opts: Options) !RunSumma
         .train_windows = corpus.split.train_windows,
         .eval_windows = corpus.split.eval_windows,
         .export_result = exp,
-        .lr_scale = lr_scale,
+        .lr_scale = report_lr_scale,
+        .effective_target_bpw = effective_target_bpw,
+        .resumed_from_block = start_block,
     };
 }
 
@@ -1113,4 +1422,241 @@ test "qad_mistral5_run --teacher with unquantized BF16 + MXFP4 source reduces MS
     defer alloc.free(rep_bytes);
     try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"teacher_dir\"") != null);
     try testing.expect(std.mem.indexOf(u8, rep_bytes, "\"accepted\": true") != null);
+}
+
+test "qad_mistral5_run auto-selects 5e-4 LR for Option C4 mixed blocks and supports --resume" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const shards = @import("safetensors_shards");
+    const sw = @import("safetensors_write");
+    const hi2_v6 = @import("hi2_v6");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const ckpt_dir = try std.fs.path.join(alloc, &.{ root, "ckpt_c4" });
+    defer alloc.free(ckpt_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out_c4" });
+    defer alloc.free(out_dir);
+    const scratch_dir = try std.fs.path.join(alloc, &.{ root, "scratch_c4" });
+    defer alloc.free(scratch_dir);
+    const corpus_path = try std.fs.path.join(alloc, &.{ root, "corpus.txt" });
+    defer alloc.free(corpus_path);
+    try std.Io.Dir.cwd().createDirPath(io, ckpt_dir);
+
+    const parsed_cli = try parseArgs(&.{ "--resume", "--steps=2", "--seq-len=4", "--eval-seqs=1", ckpt_dir, corpus_path, out_dir });
+    try testing.expect(parsed_cli.options.?.resume_run);
+
+    var tk_buf = std.ArrayList(u8).empty;
+    defer tk_buf.deinit(alloc);
+    try tk_buf.appendSlice(alloc, "{\"config\":{\"num_vocab_tokens\":266,\"default_vocab_size\":266,\"default_num_special_tokens\":10,\"version\":\"v15\"},\"special_tokens\":[{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true}],\"vocab\":[");
+    const enc = std.base64.standard.Encoder;
+    for (0..256) |b| {
+        const raw = [_]u8{@intCast(b)};
+        var b64: [8]u8 = undefined;
+        const e_str = enc.encode(&b64, &raw);
+        if (b > 0) try tk_buf.append(alloc, ',');
+        const it = try std.fmt.allocPrint(alloc, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, e_str });
+        defer alloc.free(it);
+        try tk_buf.appendSlice(alloc, it);
+    }
+    try tk_buf.appendSlice(alloc, "]}");
+    const tk_path = try std.fs.path.join(alloc, &.{ ckpt_dir, "tekken.json" });
+    defer alloc.free(tk_path);
+    try writeBytesFile(io, tk_path, tk_buf.items);
+
+    // 2 blocks: block 0 = "-" (dense cid=9 @ 4.0 bpw -> 1e-4), block 1 = "ME" (MoE cid=5 @ 2.75 bpw -> 5e-4).
+    const cfg_json =
+        \\{
+        \\  "dim": 128, "n_layers": 3, "head_dim": 64, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1, "vocab_size": 266,
+        \\  "hybrid_layer_pattern": "-ME",
+        \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 64, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 128, "num_shared_experts": 1, "expert_latent_dim": 128},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": "6.2", "target_bpw": 2.625, "rot_in": 128, "rot_out": 1, "outer_svh": true, "embed_format": "hi2v5_row_i8", "qad": false}
+        \\}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ ckpt_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try writeBytesFile(io, cfg_path, cfg_json);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var fields = std.ArrayList(sw.Field).empty;
+    var prng = std.Random.DefaultPrng.init(17);
+    const rng = prng.random();
+
+    const addF32 = struct {
+        fn push(a: Allocator, l: *std.ArrayList(sw.Field), name: []const u8, sh: []const usize, val: f32) !void {
+            var n: usize = 1;
+            for (sh) |d| n *= d;
+            const buf = try a.alloc(f32, n);
+            @memset(buf, val);
+            try l.append(a, .{ .name = name, .dtype = "F32", .shape = try a.dupe(usize, sh), .data = std.mem.sliceAsBytes(buf) });
+        }
+    }.push;
+    const addV6 = struct {
+        fn push(a: Allocator, r: std.Random, l: *std.ArrayList(sw.Field), base: []const u8, rows: usize, cols: usize, cid: u8) !void {
+            const sp = try hi2_v6.codeSpec(cid);
+            const n_rt = rows / 16;
+            const n_kt = cols / 16;
+            const codes = try a.alloc(u32, n_rt * n_kt * sp.n_words);
+            for (codes) |*c| c.* = if (cid == 23) 0x0102_0304 else (r.int(u32) & 0x0FFF_FFFF);
+            const tids = try a.alloc(u8, n_rt);
+            @memset(tids, cid);
+            const rs = try a.alloc(f32, rows);
+            @memset(rs, 0.02);
+            try l.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_codes", .{base}), .dtype = "I32", .shape = try a.dupe(usize, &.{codes.len}), .data = std.mem.sliceAsBytes(codes) });
+            try l.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_tile_code_id", .{base}), .dtype = "U8", .shape = try a.dupe(usize, &.{tids.len}), .data = tids });
+            try l.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hi2v6_row_scale", .{base}), .dtype = "F32", .shape = try a.dupe(usize, &.{rs.len}), .data = std.mem.sliceAsBytes(rs) });
+        }
+    }.push;
+
+    const emb_i8 = try aa.alloc(i8, 266 * 128);
+    for (emb_i8, 0..) |*e, idx| e.* = @intCast(@as(i32, @intCast(idx % 15)) - 7);
+    const emb_sc = try aa.alloc(f16, 266);
+    @memset(emb_sc, @as(f16, @floatCast(@as(f32, 0.05))));
+    try fields.append(aa, .{ .name = "tok_embeddings.hi2v5_row_i8", .dtype = "I8", .shape = &.{ 266, 128 }, .data = std.mem.sliceAsBytes(emb_i8) });
+    try fields.append(aa, .{ .name = "tok_embeddings.hi2v5_row_scale", .dtype = "F16", .shape = &.{266}, .data = std.mem.sliceAsBytes(emb_sc) });
+
+    // Block 0: dense (layers.0) @ cid=9 (4.00 bpw)
+    try addF32(aa, &fields, "layers.0.ffn_norm.weight", &.{128}, 1.0);
+    try addF32(aa, &fields, "layers.0.ffn_connection.reader.read_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.0.ffn_connection.writer.write_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.0.ffn_connection.writer.discount.retention_logit", &.{3}, 2.0);
+    try addV6(aa, rng, &fields, "layers.0.ffn.ffn.w1", 128, 128, 9);
+    try addV6(aa, rng, &fields, "layers.0.ffn.ffn.w2", 128, 128, 9);
+
+    // Block 1: ME (layers.1) -> experts @ cid=5 (2.75 bpw), shared @ cid=9 (4.00), attn/proj @ cid=23 (plain8)
+    try addF32(aa, &fields, "layers.1.attention_norm.weight", &.{128}, 1.0);
+    try addF32(aa, &fields, "layers.1.attention.q_conv1d.weight", &.{ 128, 1, 4 }, 0.1);
+    try addF32(aa, &fields, "layers.1.attention.k_conv1d.weight", &.{ 384, 1, 4 }, 0.1);
+    try addF32(aa, &fields, "layers.1.attention.v_conv1d.weight", &.{ 384, 1, 4 }, 0.1);
+    try addF32(aa, &fields, "layers.1.attention.w_beta.weight", &.{ 6, 128 }, 0.02);
+    try addF32(aa, &fields, "layers.1.attention.w_decay.weight", &.{ 2, 128 }, 0.02);
+    try addF32(aa, &fields, "layers.1.attention.decay.A_log", &.{2}, -1.0);
+    try addF32(aa, &fields, "layers.1.attention.decay.dt_bias", &.{2}, 0.0);
+    try addF32(aa, &fields, "layers.1.attention_connection.reader.read_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.1.attention_connection.writer.write_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.1.attention_connection.writer.discount.retention_logit", &.{3}, 2.0);
+    try addF32(aa, &fields, "layers.1.attention.o_norm.weight", &.{128}, 1.0);
+    try addF32(aa, &fields, "layers.1.ffn_norm.weight", &.{128}, 1.0);
+    try addF32(aa, &fields, "layers.1.ffn_connection.reader.read_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.1.ffn_connection.writer.write_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.1.ffn_connection.writer.discount.retention_logit", &.{3}, 2.0);
+    try addF32(aa, &fields, "layers.1.shortcut_moe_pre_norm.weight", &.{128}, 1.0);
+    try addF32(aa, &fields, "layers.1.shortcut_moe_reader.read_logit", &.{3}, 0.0);
+    try addF32(aa, &fields, "layers.1.gate.weight", &.{ 2, 128 }, 0.03);
+    try addF32(aa, &fields, "layers.1.router_biases", &.{2}, 0.0);
+    try addF32(aa, &fields, "layers.1.routed_expert_norm.weight", &.{128}, 1.0);
+    try addV6(aa, rng, &fields, "layers.1.attention.wq", 128, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.attention.wk", 384, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.attention.wv", 384, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.attention.wo_gate", 128, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.attention.wo", 128, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.routed_expert_down_proj", 128, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.routed_expert_up_proj", 128, 128, 23);
+    try addV6(aa, rng, &fields, "layers.1.shared_experts.w1", 128, 128, 9);
+    try addV6(aa, rng, &fields, "layers.1.shared_experts.w2", 128, 128, 9);
+    try addV6(aa, rng, &fields, "layers.1.experts.0.w1", 128, 128, 5);
+    try addV6(aa, rng, &fields, "layers.1.experts.0.w2", 128, 128, 5);
+    try addV6(aa, rng, &fields, "layers.1.experts.1.w1", 128, 128, 5);
+    try addV6(aa, rng, &fields, "layers.1.experts.1.w2", 128, 128, 5);
+
+    var sp = try shards.writeShards(alloc, io, ckpt_dir, fields.items, 64 * 1024 * 1024);
+    sp.deinit();
+
+    try writeBytesFile(io, corpus_path, "The quick brown fox jumps over the lazy dog 1234567890!");
+
+    // Run without --lr-scale so defaultQadLrV6 activates per block (1e-4 for dense cid=9, 5e-4 for MoE cid=5).
+    const summary = try runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .enforce_min_tokens = false,
+    });
+    try testing.expectApproxEqAbs(@as(f64, 2.625), summary.effective_target_bpw, 1e-9);
+    try testing.expectApproxEqAbs(@as(f32, 5e-4), summary.lr_scale, 1e-8);
+
+    const qad_json_path = try std.fs.path.join(alloc, &.{ out_dir, "qad.json" });
+    defer alloc.free(qad_json_path);
+    const qad_json = try readFileLimited(io, alloc, qad_json_path, 1 << 20);
+    defer alloc.free(qad_json);
+    try testing.expect(std.mem.indexOf(u8, qad_json, "\"effective_bpw\": 4") != null);
+    try testing.expect(std.mem.indexOf(u8, qad_json, "\"effective_bpw\": 2.75") != null);
+    try testing.expect(std.mem.indexOf(u8, qad_json, "\"lr_scale\": 0.0005") != null);
+    try testing.expect(std.mem.indexOf(u8, qad_json, "\"lr_scale\": 0.0001") != null);
+
+    // Verify resume mechanics: simulate partial run at block 1 and resume block 2 cleanly.
+    const out_res_dir = try std.fs.path.join(alloc, &.{ root, "out_c4_res" });
+    defer alloc.free(out_res_dir);
+    try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
+    var shell_res = try m5_model.ModelShell.init(alloc, io, ckpt_dir, .{});
+    defer shell_res.deinit();
+    var corpus_res = try tokenizeCorpusWindows(alloc, io, ckpt_dir, corpus_path, 4, 1, 0, 0);
+    defer corpus_res.deinit();
+
+    const sa_p = try std.fs.path.join(alloc, &.{ scratch_dir, "qad-mistral5-calib-a.bf16" });
+    defer alloc.free(sa_p);
+    const sb_p = try std.fs.path.join(alloc, &.{ scratch_dir, "qad-mistral5-calib-b.bf16" });
+    defer alloc.free(sb_p);
+    var sa = try m5_model.CalibStore.initFile(alloc, io, sa_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+    var sb = try m5_model.CalibStore.initFile(alloc, io, sb_p, corpus_res.split.window_count, 4, shell_res.wideDim(), .bf16);
+    try shell_res.populateInitialStreams(alloc, corpus_res.tokens, 4, &sa);
+    // Run block 0 manually into sb + out_res_dir and write qad_resume.json.
+    var ov_res = m5_model.QadOverlay.init(alloc);
+    defer ov_res.deinit();
+    var ex_res = try m5_model.CheckpointExporter.begin(alloc, io, &shell_res, out_res_dir);
+    var l0 = try m5_model.LayerLoader.load(&shell_res, 0, &ov_res);
+    var ql0 = try shell_res.qadLayerStreaming(alloc, &l0, &sa, &sb, .{
+        .layerwise = .{ .steps = 2, .val = 1, .target_bpw = 4.0, .lr_scale = null },
+        .overlay = &ov_res,
+        .exporter = &ex_res,
+    });
+    const rep0 = try ql0.run();
+    if (!ql0.exported) try l0.commitPatch(&shell_res, &ov_res, &ex_res);
+    ql0.deinit();
+    l0.deinit();
+    sa.deinit();
+    sb.deinit();
+    const res_file_p = try std.fs.path.join(alloc, &.{ out_res_dir, "qad_resume.json" });
+    defer alloc.free(res_file_p);
+    try writeResumeJson(alloc, io, res_file_p, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+    }, 2.625, corpus_res.split.window_count, .{
+        .completed_blocks = 1,
+        .expected_exports = 2,
+        .updated_row_scales = ex_res.updated_row_scales,
+        .updated_cb3_fields = ex_res.updated_cb3_fields,
+        .curr_is_b = true,
+        .curr_t_is_b = false,
+    }, &.{ rep0, rep0 }, &.{ 4.0, 2.75 });
+    ex_res.committed = true;
+    ex_res.deinit();
+
+    const res_summary = try runQadMistral5(alloc, io, .{
+        .checkpoint_dir = ckpt_dir,
+        .calibration_corpus = corpus_path,
+        .out_dir = out_res_dir,
+        .scratch_dir = scratch_dir,
+        .steps = 2,
+        .seq_len = 4,
+        .eval_seqs = 1,
+        .resume_run = true,
+        .enforce_min_tokens = false,
+    });
+    try testing.expectEqual(@as(usize, 1), res_summary.resumed_from_block);
+    try testing.expectEqual(summary.export_result.updated_row_scales, res_summary.export_result.updated_row_scales);
 }

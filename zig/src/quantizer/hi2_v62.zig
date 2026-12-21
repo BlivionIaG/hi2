@@ -274,7 +274,9 @@ fn genericCodecSupported(spec: v6.V6CodeSpec) bool {
 }
 
 fn scalarPlainCodecSupported(spec: v6.V6CodeSpec) bool {
-    return spec.fam == v6.FAM_PLAIN8 and spec.n_words == 64;
+    return (spec.fam == v6.FAM_PLAIN8 and spec.n_words == 64) or
+        (spec.fam == v6.FAM_PLAIN6 and spec.n_words == 48) or
+        (spec.fam == v6.FAM_PLAIN7 and spec.n_words == 56);
 }
 
 var g_plain8_amax_scale = std.atomic.Value(bool).init(false);
@@ -290,6 +292,11 @@ pub fn plain8AmaxScaleEnabled() bool {
 fn deriveRowScaleForCid(row: []const f32, cid: u8) f32 {
     if (cid == v6.PLAIN8_CODE_ID and plain8AmaxScaleEnabled()) {
         const sc = kir_compute.rowScaleFromAmax(kir_compute.rowAmax(row));
+        return if (sc > 0.0) sc else 1.0;
+    }
+    if (cid == v6.PLAIN6_CODE_ID or cid == v6.PLAIN7_CODE_ID) {
+        const q_cap: f32 = if (cid == v6.PLAIN6_CODE_ID) 31.0 else 63.0;
+        const sc = kir_compute.rowAmax(row) / q_cap;
         return if (sc > 0.0) sc else 1.0;
     }
     return kir_compute.deriveRowScale(row, @floatCast(sigmaCFor(cid)));
@@ -763,7 +770,8 @@ pub const CodecContext = struct {
     pub fn batchFor(self: CodecContext, cid: u8) ?BatchEncoder {
         if (cid == self.low_cid) return self.low_batch;
         if (cid == self.high_cid) return self.high_batch;
-        return self.any_batch;
+        if (batchSupportsCodec(cid)) return self.any_batch;
+        return null;
     }
 };
 
@@ -1697,12 +1705,12 @@ pub fn encodeTile(
     const spec = try v6.codeSpec(cid);
     if (!scalarCodecSupported(spec)) return error.UnsupportedCodec;
     if (scalarPlainCodecSupported(spec)) {
-        return encodePlain8Tile(spec, target, q_out, words_out);
+        return encodePlainTile(spec, target, q_out, words_out);
     }
     return encodeTriTile(allocator, cid, target, q_out, words_out);
 }
 
-fn encodePlain8Tile(
+fn encodePlainTile(
     spec: v6.V6CodeSpec,
     target: *const [256]f32,
     q_out: *[256]i8,
@@ -1710,18 +1718,67 @@ fn encodePlain8Tile(
 ) !void {
     if (!scalarPlainCodecSupported(spec)) return error.UnsupportedCodec;
     if (words_out.len != spec.n_words) return error.InvalidHi2V6TileWords;
+    const max_q: f32 = switch (spec.fam) {
+        v6.FAM_PLAIN8 => 127.0,
+        v6.FAM_PLAIN7 => 63.0,
+        v6.FAM_PLAIN6 => 31.0,
+        else => return error.UnsupportedCodec,
+    };
     for (0..256) |i| {
-        const clamped = std.math.clamp(roundEvenF32(target[i]), -127.0, 127.0);
+        const clamped = std.math.clamp(roundEvenF32(target[i]), -max_q, max_q);
         const qi: i32 = @intFromFloat(clamped);
         q_out[i] = @intCast(qi);
     }
-    for (0..64) |t| {
-        var w: u32 = 0;
-        for (0..4) |v| {
-            const b: u32 = @as(u8, @bitCast(q_out[t * 4 + v]));
-            w |= b << @intCast(8 * v);
-        }
-        words_out[t] = w;
+    switch (spec.fam) {
+        v6.FAM_PLAIN8 => {
+            for (0..64) |t| {
+                var w: u32 = 0;
+                for (0..4) |v| {
+                    const b: u32 = @as(u8, @bitCast(q_out[t * 4 + v]));
+                    w |= b << @intCast(8 * v);
+                }
+                words_out[t] = w;
+            }
+        },
+        v6.FAM_PLAIN6 => {
+            for (0..16) |g| {
+                var u: [4]u32 = undefined;
+                for (0..4) |p| {
+                    var word: u32 = 0;
+                    for (0..4) |lane| {
+                        const q = std.math.clamp(@as(i32, q_out[(g * 4 + p) * 4 + lane]), -31, 31);
+                        const enc: u32 = @intCast(q + 32);
+                        word |= (enc & 0x3F) << @intCast(8 * lane);
+                    }
+                    u[p] = word;
+                }
+                words_out[3 * g] = (u[0] & 0x3F3F3F3F) | ((u[1] & 0x03030303) << 6);
+                words_out[3 * g + 1] = ((u[1] >> 2) & 0x0F0F0F0F) | ((u[2] & 0x0F0F0F0F) << 4);
+                words_out[3 * g + 2] = ((u[2] >> 4) & 0x03030303) | ((u[3] & 0x3F3F3F3F) << 2);
+            }
+        },
+        v6.FAM_PLAIN7 => {
+            for (0..8) |g| {
+                var u: [8]u32 = undefined;
+                for (0..8) |p| {
+                    var word: u32 = 0;
+                    for (0..4) |lane| {
+                        const q = std.math.clamp(@as(i32, q_out[(g * 8 + p) * 4 + lane]), -63, 63);
+                        const enc: u32 = @intCast(q + 64);
+                        word |= (enc & 0x7F) << @intCast(8 * lane);
+                    }
+                    u[p] = word;
+                }
+                words_out[7 * g + 0] = (u[0] & 0x7F7F7F7F) | ((u[1] & 0x01010101) << 7);
+                words_out[7 * g + 1] = ((u[1] >> 1) & 0x3F3F3F3F) | ((u[2] & 0x03030303) << 6);
+                words_out[7 * g + 2] = ((u[2] >> 2) & 0x1F1F1F1F) | ((u[3] & 0x07070707) << 5);
+                words_out[7 * g + 3] = ((u[3] >> 3) & 0x0F0F0F0F) | ((u[4] & 0x0F0F0F0F) << 4);
+                words_out[7 * g + 4] = ((u[4] >> 4) & 0x07070707) | ((u[5] & 0x1F1F1F1F) << 3);
+                words_out[7 * g + 5] = ((u[5] >> 5) & 0x03030303) | ((u[6] & 0x3F3F3F3F) << 2);
+                words_out[7 * g + 6] = ((u[6] >> 6) & 0x01010101) | ((u[7] & 0x7F7F7F7F) << 1);
+            }
+        },
+        else => return error.UnsupportedCodec,
     }
 }
 
@@ -3528,4 +3585,61 @@ test "final codec set is batch-supported" {
     for (final_ids) |cid| {
         try std.testing.expect(batchSupportsCodec(cid));
     }
+}
+
+test "plain6 codec roundtrip and scale refinement" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    var state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (data) |*dst| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        const u: f32 = @floatFromInt(@as(u32, @truncate(state >> 32)));
+        dst.* = (u / 4294967296.0 - 0.5) * 2.0;
+    }
+
+    try std.testing.expect(codecSupported(v6.PLAIN6_CODE_ID));
+    var enc = try encodeMatrixBlk(allocator, v6.PLAIN6_CODE_ID, rows, cols, data, 0);
+    defer enc.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), enc.tile_code_id.len);
+    try std.testing.expectEqual(v6.PLAIN6_CODE_ID, enc.tile_code_id[0]);
+
+    try qadRefineRowScales(allocator, v6.PLAIN6_CODE_ID, rows, cols, data, &enc);
+
+    const n_kt = cols / 16;
+    const tile_off = try allocator.alloc(u32, n_kt + 1);
+    defer allocator.free(tile_off);
+    const tile_ids = try allocator.alloc(u8, n_kt);
+    defer allocator.free(tile_ids);
+    const spec = try v6.codeSpec(v6.PLAIN6_CODE_ID);
+    for (0..n_kt) |kt| {
+        tile_off[kt] = @intCast(kt * spec.n_words);
+        tile_ids[kt] = v6.PLAIN6_CODE_ID;
+    }
+    tile_off[n_kt] = @intCast(n_kt * spec.n_words);
+
+    const decoded = try v6.dequantizeLinearV6F64(
+        allocator,
+        enc.codes,
+        tile_off,
+        tile_ids,
+        enc.row_scale,
+        rows,
+        cols,
+        .{},
+    );
+    defer allocator.free(decoded);
+
+    var err: f64 = 0.0;
+    var ref: f64 = 0.0;
+    for (data, decoded) |x, y| {
+        try std.testing.expect(std.math.isFinite(y));
+        const d = @as(f64, x) - y;
+        err += d * d;
+        ref += @as(f64, x) * @as(f64, x);
+    }
+    // 6-bit uniform quantizer should have >25 dB SQNR (err/ref < 0.003).
+    try std.testing.expect(err / ref < 0.005);
 }

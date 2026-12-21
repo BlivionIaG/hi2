@@ -66,6 +66,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     v6_profiles.addImport("hi2_v6", v6);
+    const vocab_head_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/vocab_head.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vocab_head_mod.addImport("hi2_v6", v6);
     const hess = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/hi2_hessian.zig"),
         .target = target,
@@ -119,6 +125,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = is_macos,
     });
     verify_mod.addImport("hi2_v6", v6);
+    verify_mod.addImport("vocab_head", vocab_head_mod);
     verify_mod.addImport("safetensors_portable", sfp);
     verify_mod.addImport("safetensors_write", sfw);
     const dequant_mod = b.createModule(.{
@@ -283,6 +290,7 @@ pub fn build(b: *std.Build) void {
             builder: *std.Build,
             kfd_mod: ?*std.Build.Module,
             v6_mod: *std.Build.Module,
+            vh_mod: *std.Build.Module,
             kir_mod: *std.Build.Module,
             sfw_mod: *std.Build.Module,
             sfs_mod: *std.Build.Module,
@@ -291,6 +299,7 @@ pub fn build(b: *std.Build) void {
         ) void {
             if (kfd_mod) |kh| mod.addImport("kfd_aql", kh);
             mod.addImport("hi2_v6", v6_mod);
+            mod.addImport("vocab_head", vh_mod);
             mod.addImport("kir_compute", kir_mod);
             mod.addImport("safetensors_write", sfw_mod);
             mod.addImport("safetensors_shards", sfs_mod);
@@ -314,14 +323,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_layer, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_layer, b, kfd_hal, v6, vocab_head_mod, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     const port_qad_mistral5_model = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_model.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_model, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_model, b, kfd_hal, v6, vocab_head_mod, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     const port_qad_layerwise = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_layerwise.zig"),
         .target = target,
@@ -344,7 +353,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    configureMistral5TestMod(port_qad_mistral5_run, b, kfd_hal, v6, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
+    configureMistral5TestMod(port_qad_mistral5_run, b, kfd_hal, v6, vocab_head_mod, kir_compute, sfw, sf_shards, port_mx_source_decode, is_macos);
     port_qad_mistral5_run.addImport("tokenizer", tokenizer_mod);
     const port_qad_dsv41_run = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_dsv41_run.zig"),
@@ -423,6 +432,7 @@ pub fn build(b: *std.Build) void {
     if (kfd_hal) |kh| port_mod.addImport("kfd_aql", kh);
     port_mod.addImport("hi2_v5", hi2_v5);
     port_mod.addImport("hi2_v6", v6);
+    port_mod.addImport("vocab_head", vocab_head_mod);
     port_mod.addImport("safetensors_write", sfw);
     port_mod.addImport("safetensors_shards", sf_shards);
     port_mod.addImport("lfm3_activation_feed", lfm3_feed);
@@ -453,6 +463,7 @@ pub fn build(b: *std.Build) void {
     });
     if (kfd_hal) |kh| root.addImport("kfd_aql", kh);
     root.addImport("hi2_v6", v6);
+    root.addImport("vocab_head", vocab_head_mod);
     root.addImport("hi2_v6_profiles", v6_profiles);
     root.addImport("hi2_v62", quant);
     root.addImport("hi2_hessian", hess);
@@ -577,6 +588,10 @@ pub fn build(b: *std.Build) void {
     const profile_tests = b.addTest(.{ .root_module = v6_profiles });
     const run_profile_tests = b.addRunArtifact(profile_tests);
     test_step.dependOn(&run_profile_tests.step);
+
+    const vocab_head_tests = b.addTest(.{ .root_module = vocab_head_mod });
+    const run_vocab_head_tests = b.addRunArtifact(vocab_head_tests);
+    test_step.dependOn(&run_vocab_head_tests.step);
 
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
