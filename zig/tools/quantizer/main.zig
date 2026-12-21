@@ -4024,20 +4024,36 @@ const QuantModelBuildCtx = struct {
                 @memcpy(class_f32[r * cols ..][0..cols], f32_data[vid * cols ..][0..cols]);
             }
 
-            var enc = try q.encodeMatrixBlk(self.alloc, pc.code_id, r_pad, cols, class_f32, 0);
-            defer enc.deinit(self.alloc);
-            if (self.do_qad) {
-                try q.qadRefineRowScales(self.alloc, pc.code_id, r_pad, cols, class_f32, &enc);
-            }
+            const max_chunk_rows: usize = 4096;
+            const batch = self.codec_ctx.batchFor(pc.code_id);
             self.used_cids[pc.code_id] = true;
+            var row_off: usize = 0;
+            while (row_off < r_pad) {
+                const r_chunk = @min(max_chunk_rows, r_pad - row_off);
+                const chunk_data = class_f32[row_off * cols ..][0 .. r_chunk * cols];
+                var enc = try encodeMatrixBlkForCodec(
+                    self.alloc,
+                    pc.code_id,
+                    r_chunk,
+                    cols,
+                    chunk_data,
+                    0,
+                    batch,
+                );
+                defer enc.deinit(self.alloc);
+                if (self.do_qad) {
+                    try qadRefineRowScalesForCodec(self.alloc, pc.code_id, r_chunk, cols, chunk_data, &enc);
+                }
 
-            try codes_all.appendSlice(self.alloc, enc.codes);
-            const class_rt = r_pad / 16;
-            @memcpy(tile_ids_all[rt_cursor .. rt_cursor + class_rt], enc.tile_code_id);
-            rt_cursor += class_rt;
-            for (0..r_pad) |r| {
-                const sc = enc.row_scale[r];
-                row_scale_all[pc.stage_off + r] = if (sc > 0.0 and std.math.isFinite(sc)) sc else 1.0;
+                try codes_all.appendSlice(self.alloc, enc.codes);
+                const chunk_rt = r_chunk / 16;
+                @memcpy(tile_ids_all[rt_cursor .. rt_cursor + chunk_rt], enc.tile_code_id);
+                rt_cursor += chunk_rt;
+                for (0..r_chunk) |r| {
+                    const sc = enc.row_scale[r];
+                    row_scale_all[pc.stage_off + row_off + r] = if (sc > 0.0 and std.math.isFinite(sc)) sc else 1.0;
+                }
+                row_off += r_chunk;
             }
         }
         std.debug.assert(rt_cursor == n_rt_total);
