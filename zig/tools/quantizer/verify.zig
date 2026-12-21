@@ -9,8 +9,10 @@ const sfp = @import("safetensors_portable");
 const CODES_SUFFIX = ".hi2v6_codes";
 const TILE_ID_SUFFIX = ".hi2v6_tile_code_id";
 const ROW_SCALE_SUFFIX = ".hi2v6_row_scale";
+const ROW_IDS_SUFFIX = ".hi2v6_row_ids";
 const BLK_SCALE_SUFFIX = ".hi2v6_blk_scale";
 const WEIGHT_SUFFIX = ".weight";
+const ROW_SENTINEL: u32 = 0xFFFF_FFFF;
 
 /// 1D FWHT-128 with the column signs used by HI2 v6.2 (`rot_1d`).
 /// Copied verbatim from the encoder in `src/quantizer/hi2_v62.zig`.
@@ -103,6 +105,9 @@ fn verifyTensor(
         std.debug.print("verify-model: {s}: missing tensor {s}\n", .{ src_meta.name, scale_name });
         return error.MissingHi2V6Tensor;
     };
+    const row_ids_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, ROW_IDS_SUFFIX });
+    defer allocator.free(row_ids_name);
+    const row_ids_meta = quant_sf.get(row_ids_name);
 
     try expectDType(codes_meta.name, codes_meta, .i32);
     try expectDType(ids_meta.name, ids_meta, .u8);
@@ -123,25 +128,43 @@ fn verifyTensor(
     const rows = src_meta.shape[0];
     const cols = src_meta.shape[1];
     try expectShape(
-        rows > 0 and cols > 0 and rows % 16 == 0 and cols % 128 == 0,
+        rows > 0 and cols > 0 and cols % 128 == 0 and (row_ids_meta != null or rows % 16 == 0),
         src_meta.name,
         "source tensor requires rows % 16 == 0 and cols % 128 == 0",
     );
+    var r_total: usize = rows;
+    if (row_ids_meta) |rim| {
+        if (rim.dtype != .u32 and rim.dtype != .i32) {
+            std.debug.print(
+                "verify-model: {s}: expected dtype U32 or I32, got {s}\n",
+                .{ rim.name, rim.dtype.name() },
+            );
+            return error.DTypeMismatch;
+        }
+        try expectShape(rim.ndim == 1, src_meta.name, "hi2v6_row_ids must be 1D");
+        r_total = rim.numel();
+        try expectShape(
+            r_total >= rows and r_total % 16 == 0,
+            src_meta.name,
+            "hi2v6_row_ids length must be >= rows and a multiple of 16",
+        );
+        try expectShape(quant_sf.data(rim).len == r_total * 4, src_meta.name, "hi2v6_row_ids byte length mismatch");
+    }
     try expectShape(
         codes_meta.ndim == 1 and ids_meta.ndim == 1 and scale_meta.ndim == 1,
         src_meta.name,
         "hi2v6 fields must be 1D",
     );
 
-    const n_rt = rows / 16;
+    const n_rt = r_total / 16;
     const n_kt = cols / 16;
     const n_tiles = n_rt * n_kt;
     const codes_bytes = quant_sf.data(codes_meta);
     const ids_bytes = quant_sf.data(ids_meta);
     const scale_bytes = quant_sf.data(scale_meta);
 
-    try expectShape(scale_meta.numel() == rows, src_meta.name, "row_scale length must equal rows");
-    try expectShape(scale_bytes.len == rows * 4, src_meta.name, "row_scale byte length mismatch");
+    try expectShape(scale_meta.numel() == r_total, src_meta.name, "row_scale length must equal rows");
+    try expectShape(scale_bytes.len == r_total * 4, src_meta.name, "row_scale byte length mismatch");
     try expectShape(ids_bytes.len == ids_meta.numel(), src_meta.name, "tile_code_id byte length mismatch");
     try expectShape(
         ids_meta.numel() == n_rt or ids_meta.numel() == n_tiles,
@@ -183,7 +206,7 @@ fn verifyTensor(
         "codes length does not match tiles and codec word counts",
     );
     try expectShape(codes_bytes.len == total_words * 4, src_meta.name, "codes byte length mismatch");
-    try expectShape(rows <= std.math.maxInt(u32) and cols <= std.math.maxInt(u32), src_meta.name, "tensor dimensions exceed u32");
+    try expectShape(r_total <= std.math.maxInt(u32) and cols <= std.math.maxInt(u32), src_meta.name, "tensor dimensions exceed u32");
 
     var uniform_cid: ?u8 = tile_ids[0];
     for (tile_ids[1..]) |cid| {
@@ -206,7 +229,7 @@ fn verifyTensor(
         codes,
         tile_off,
         tile_ids,
-        @intCast(rows),
+        @intCast(r_total),
         @intCast(cols),
         null,
         null,
@@ -228,8 +251,29 @@ fn verifyTensor(
     var sumsq: f64 = 0.0;
     var sumerr: f64 = 0.0;
     const row_bytes = cols * src_elem_size;
-    for (0..rows) |r| {
-        const bytes = src_bytes[r * row_bytes ..][0..row_bytes];
+    const row_ids_bytes: ?[]const u8 = if (row_ids_meta) |rim| quant_sf.data(rim) else null;
+    if (row_ids_bytes) |rib| {
+        const seen = try allocator.alloc(bool, rows);
+        defer allocator.free(seen);
+        @memset(seen, false);
+        var seen_rows: usize = 0;
+        for (0..r_total) |r| {
+            const gid = std.mem.readInt(u32, rib[r * 4 ..][0..4], .little);
+            if (gid == ROW_SENTINEL) continue;
+            try expectShape(gid < rows, src_meta.name, "hi2v6_row_ids entry out of range");
+            try expectShape(!seen[gid], src_meta.name, "duplicate hi2v6_row_ids entry");
+            seen[gid] = true;
+            seen_rows += 1;
+        }
+        try expectShape(seen_rows == rows, src_meta.name, "hi2v6_row_ids missing source rows");
+    }
+    for (0..r_total) |r| {
+        const src_row: usize = if (row_ids_bytes) |rib| blk: {
+            const gid = std.mem.readInt(u32, rib[r * 4 ..][0..4], .little);
+            if (gid == ROW_SENTINEL) continue;
+            break :blk gid;
+        } else r;
+        const bytes = src_bytes[src_row * row_bytes ..][0..row_bytes];
         switch (src_meta.dtype) {
             .f32 => {
                 for (0..cols) |c| {
@@ -474,4 +518,79 @@ test "verifyModel decodes plain8 and reports SQNR" {
         error.UnsupportedHi2V6BlkScale,
         verifyModel(allocator, std.testing.io, src_path, blk_path),
     );
+
+    // Also verify row_ids permutation/padding support (HIX2VHB1-style vocab head).
+    const rids_path = try std.fmt.allocPrint(allocator, "{s}/quant_rids.safetensors", .{path_buf[0..dir_len]});
+    defer allocator.free(rids_path);
+    const padded_rows: usize = 32;
+    var pad_scales: [padded_rows]f32 = @splat(scale);
+    var pad_words: [(padded_rows / 16) * (cols / 16) * 64]u32 = @splat(0);
+    var row_ids: [padded_rows]u32 = @splat(ROW_SENTINEL);
+    // Reverse order rows 15..0 in the first strip, padded with ROW_SENTINEL in the second strip.
+    for (0..rows) |pr| {
+        const gid = rows - 1 - pr;
+        row_ids[pr] = @intCast(gid);
+        for (0..n_kt) |kt| {
+            for (0..16) |cc| {
+                const qv = q[gid * cols + kt * 16 + cc];
+                const lin = pr * 16 + cc;
+                const w_idx = kt * 64 + (lin >> 2);
+                const sh: u5 = @intCast((lin & 3) * 8);
+                pad_words[w_idx] |= @as(u32, @as(u8, @bitCast(qv))) << sh;
+            }
+        }
+    }
+    const pad_codes_shape = [_]usize{pad_words.len};
+    const pad_ids_shape = [_]usize{padded_rows / 16};
+    const pad_scales_shape = [_]usize{padded_rows};
+    const pad_ids = [_]u8{ cid, cid };
+    try sw.write(allocator, std.testing.io, rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&row_ids) },
+    });
+    var rid_rep = try verifyModel(allocator, std.testing.io, src_path, rids_path);
+    defer rid_rep.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, rows * cols), rid_rep.elems);
+    try std.testing.expect(rid_rep.sqnr_db > 60.0);
+
+    // Duplicate ID leaving a source row unverified must fail.
+    var dup_row_ids = row_ids;
+    dup_row_ids[0] = dup_row_ids[1];
+    const dup_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_dup_rids.safetensors" });
+    defer allocator.free(dup_rids_path);
+    try sw.write(allocator, std.testing.io, dup_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&dup_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, dup_rids_path));
+
+    // Sentinel replacing a real source row (incomplete vocab coverage) must fail.
+    var miss_row_ids = row_ids;
+    miss_row_ids[0] = ROW_SENTINEL;
+    const miss_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_miss_rids.safetensors" });
+    defer allocator.free(miss_rids_path);
+    try sw.write(allocator, std.testing.io, miss_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&miss_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, miss_rids_path));
+
+    // Out-of-range ID must fail.
+    var oob_row_ids = row_ids;
+    oob_row_ids[0] = @intCast(rows);
+    const oob_rids_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "quant_oob_rids.safetensors" });
+    defer allocator.free(oob_rids_path);
+    try sw.write(allocator, std.testing.io, oob_rids_path, &.{
+        .{ .name = "layer.hi2v6_codes", .dtype = "I32", .shape = &pad_codes_shape, .data = std.mem.sliceAsBytes(&pad_words) },
+        .{ .name = "layer.hi2v6_tile_code_id", .dtype = "U8", .shape = &pad_ids_shape, .data = &pad_ids },
+        .{ .name = "layer.hi2v6_row_scale", .dtype = "F32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&pad_scales) },
+        .{ .name = "layer.hi2v6_row_ids", .dtype = "U32", .shape = &pad_scales_shape, .data = std.mem.sliceAsBytes(&oob_row_ids) },
+    });
+    try std.testing.expectError(error.ShapeMismatch, verifyModel(allocator, std.testing.io, src_path, oob_rids_path));
 }

@@ -9,6 +9,7 @@ const shards = @import("safetensors_shards");
 const mx_decode = @import("mx_source_decode");
 const v6 = @import("hi2_v6");
 const profiles = @import("hi2_v6_profiles");
+const vocab_head = @import("vocab_head");
 const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const dequant = @import("dequant");
@@ -653,7 +654,7 @@ fn kfdEncodeWithCodec(
     words: []u32,
 ) anyerror!void {
     const self: *KfdEncoderCtx = @ptrCast(@alignCast(ctx orelse return error.MissingKfdContext));
-    self.runtime.codec_id = self.cid;
+    self.runtime.codec_id = cid;
     return self.base.encode_fn(self.base.ctx, cid, targets, q_tiles, words);
 }
 
@@ -869,6 +870,14 @@ const QuantCli = struct {
     exact_beam_set: bool = false,
     exact_beam: bool = false,
     plain8_amax_scale: bool = false,
+    mistral5_profile: ?port.mistral5_config.PlanProfile = null,
+    embed_row_i8_set: bool = false,
+    embed_row_i8: bool = false,
+    vocab_head_set: bool = false,
+    vocab_head: bool = false,
+    vocab_freq_path: ?[]const u8 = null,
+    quant_mtp_set: bool = false,
+    quant_mtp: bool = false,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -985,7 +994,32 @@ const QuantOptions = struct {
     exact_beam_set: bool = false,
     exact_beam: bool = false,
     plain8_amax_scale: bool = false,
+    mistral5_profile: ?port.mistral5_config.PlanProfile = null,
+    embed_row_i8: bool = false,
+    vocab_head: bool = false,
+    vocab_freq_path: ?[]const u8 = null,
+    quant_mtp: bool = false,
 };
+
+fn parseMistral5ProfileToken(s: []const u8) !port.mistral5_config.PlanProfile {
+    if (std.ascii.eqlIgnoreCase(s, "c4") or
+        std.ascii.eqlIgnoreCase(s, "option_c4") or
+        std.ascii.eqlIgnoreCase(s, "option-c4") or
+        std.ascii.eqlIgnoreCase(s, "mistral5-c4") or
+        std.ascii.eqlIgnoreCase(s, "mistral5_c4"))
+    {
+        return .option_c4;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "3.90") or
+        std.ascii.eqlIgnoreCase(s, "v390") or
+        std.ascii.eqlIgnoreCase(s, "v390_baseline") or
+        std.ascii.eqlIgnoreCase(s, "mistral5-390") or
+        std.ascii.eqlIgnoreCase(s, "baseline"))
+    {
+        return .v390_baseline;
+    }
+    return error.InvalidValueForMistral5ProfileOption;
+}
 
 fn parseBeamToken(s: []const u8) !u32 {
     const v = std.fmt.parseInt(u32, s, 10) catch return error.InvalidBeamWidthOption;
@@ -1248,6 +1282,71 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
         {
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.plain8_amax_scale = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--mistral5-c4") or
+            std.mem.eql(u8, a, "--mistral5_c4"))
+        {
+            cli.mistral5_profile = .option_c4;
+        } else if (std.mem.eql(u8, a, "--mistral5-profile") or
+            std.mem.eql(u8, a, "--mistral5_profile") or
+            std.mem.eql(u8, a, "--preset"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForMistral5ProfileOption;
+            i += 1;
+            cli.mistral5_profile = try parseMistral5ProfileToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--mistral5-profile=") or
+            std.mem.startsWith(u8, a, "--mistral5_profile=") or
+            std.mem.startsWith(u8, a, "--preset="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.mistral5_profile = try parseMistral5ProfileToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--embed-row-i8") or
+            std.mem.eql(u8, a, "--embed_row_i8"))
+        {
+            cli.embed_row_i8_set = true;
+            cli.embed_row_i8 = true;
+        } else if (std.mem.startsWith(u8, a, "--embed-row-i8=") or
+            std.mem.startsWith(u8, a, "--embed_row_i8="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.embed_row_i8_set = true;
+            cli.embed_row_i8 = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--vocab-head") or
+            std.mem.eql(u8, a, "--vocab_head") or
+            std.mem.eql(u8, a, "--lm-head-vocab") or
+            std.mem.eql(u8, a, "--lm_head_vocab"))
+        {
+            cli.vocab_head_set = true;
+            cli.vocab_head = true;
+        } else if (std.mem.startsWith(u8, a, "--vocab-head=") or
+            std.mem.startsWith(u8, a, "--vocab_head=") or
+            std.mem.startsWith(u8, a, "--lm-head-vocab=") or
+            std.mem.startsWith(u8, a, "--lm_head_vocab="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.vocab_head_set = true;
+            cli.vocab_head = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--vocab-freq") or
+            std.mem.eql(u8, a, "--vocab_freq"))
+        {
+            if (i + 1 >= raw.len) return error.MissingValueForVocabFreqOption;
+            i += 1;
+            cli.vocab_freq_path = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--vocab-freq=") or
+            std.mem.startsWith(u8, a, "--vocab_freq="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.vocab_freq_path = a[eq + 1 ..];
+        } else if (std.mem.eql(u8, a, "--quant-mtp") or
+            std.mem.eql(u8, a, "--quant_mtp"))
+        {
+            cli.quant_mtp_set = true;
+            cli.quant_mtp = true;
+        } else if (std.mem.startsWith(u8, a, "--quant-mtp=") or
+            std.mem.startsWith(u8, a, "--quant_mtp="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.quant_mtp_set = true;
+            cli.quant_mtp = try parseQadToken(a[eq + 1 ..]);
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -1285,6 +1384,11 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .exact_beam_set = cli.exact_beam_set,
         .exact_beam = cli.exact_beam,
         .plain8_amax_scale = cli.plain8_amax_scale,
+        .mistral5_profile = cli.mistral5_profile,
+        .embed_row_i8 = if (cli.embed_row_i8_set) cli.embed_row_i8 else (cli.mistral5_profile == .option_c4),
+        .vocab_head = if (cli.vocab_head_set) cli.vocab_head else (cli.mistral5_profile == .option_c4),
+        .vocab_freq_path = cli.vocab_freq_path,
+        .quant_mtp = if (cli.quant_mtp_set) cli.quant_mtp else (cli.mistral5_profile == .option_c4),
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -1314,6 +1418,9 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
     if (cli.target_bpw_set) {
         opts.target_bpw = cli.target_bpw;
         opts.target_bpw_text = cli.target_bpw_text;
+    } else if (optional.len <= 3 and cli.mistral5_profile == .option_c4) {
+        opts.target_bpw = 2.625;
+        opts.target_bpw_text = "2.625";
     }
     if (opts.format == .v6_2) {
         const plan = try selectModelCodecPlan(opts.target_bpw);
@@ -1728,6 +1835,9 @@ fn encodeMatrixBlkForCodec(
             return encodeMatrixBlkMetalSession(allocator, cid, rows, cols, data, blk_k, batch.?);
         }
         return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch);
+    }
+    if (q.codecSupported(cid)) {
+        return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, null);
     }
     if (extraCodecFor(cid)) |codec| {
         return encodeMatrixBlkExtra(allocator, codec, rows, cols, data, blk_k);
@@ -3242,6 +3352,7 @@ const V62ConfigInfo = struct {
     actual_encoded_bpw: f64,
     encoded_high_fraction: f64,
     bpw_map: ?[]const u8 = null,
+    extra_requires: []const []const u8 = &.{},
     quantized_tensors: usize,
     total_weights: u64,
     qad: bool,
@@ -3303,6 +3414,16 @@ fn buildV62QuantConfig(a: std.mem.Allocator, info: V62ConfigInfo) !std.json.Valu
                 if (!seen) try req_names.append(a, req_name);
             }
         }
+    }
+    for (info.extra_requires) |req_name| {
+        var seen = false;
+        for (req_names.items) |existing| {
+            if (std.mem.eql(u8, existing, req_name)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) try req_names.append(a, req_name);
     }
     var req_arr = std.json.Array.init(a);
     for (req_names.items) |req_name| try req_arr.append(.{ .string = req_name });
@@ -3546,6 +3667,98 @@ fn encodeMatrixWithPlan(
     return enc;
 }
 
+fn isFloatSourceDType(dtype_name: []const u8) bool {
+    return std.mem.eql(u8, dtype_name, "F32") or
+        std.mem.eql(u8, dtype_name, "F16") or
+        std.mem.eql(u8, dtype_name, "BF16");
+}
+
+fn isEmbedWeightName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "tok_embeddings.weight") or
+        std.mem.eql(u8, name, "model.embed_tokens.weight") or
+        std.mem.endsWith(u8, name, ".embed_tokens.weight");
+}
+
+fn isVocabHeadWeightName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "output.weight") or
+        std.mem.eql(u8, name, "lm_head.weight") or
+        std.mem.endsWith(u8, name, ".lm_head.weight");
+}
+
+fn stripWeightSuffix(name: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, name, ".weight")) return name[0 .. name.len - ".weight".len];
+    return name;
+}
+
+fn loadOrDefaultVocabScores(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    freq_path_opt: ?[]const u8,
+    vocab_size: usize,
+) ![]f32 {
+    const scores = try allocator.alloc(f32, vocab_size);
+    errdefer allocator.free(scores);
+
+    if (freq_path_opt) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+        if (bytes.len == vocab_size * 4) {
+            for (0..vocab_size) |vid| {
+                const bits = std.mem.readInt(u32, bytes[vid * 4 ..][0..4], .little);
+                scores[vid] = @bitCast(bits);
+            }
+            return scores;
+        }
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len > 0 and trimmed[0] == '[') {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), trimmed, .{}) catch
+                return error.InvalidVocabFreqFile;
+            if (parsed != .array or parsed.array.items.len != vocab_size) return error.InvalidVocabFreqFile;
+            for (parsed.array.items, 0..) |item, vid| {
+                scores[vid] = switch (item) {
+                    .float => |v| @floatCast(v),
+                    .integer => |v| @floatFromInt(v),
+                    else => return error.InvalidVocabFreqFile,
+                };
+            }
+            return scores;
+        }
+        @memset(scores, 0.0);
+        var line_idx: usize = 0;
+        var lines = std.mem.splitScalar(u8, trimmed, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            var toks = std.mem.tokenizeAny(u8, line, " \t,");
+            const first = toks.next() orelse continue;
+            if (toks.next()) |second| {
+                const vid = std.fmt.parseInt(usize, first, 10) catch return error.InvalidVocabFreqFile;
+                const sc = std.fmt.parseFloat(f32, second) catch return error.InvalidVocabFreqFile;
+                if (vid >= vocab_size) return error.InvalidVocabFreqFile;
+                scores[vid] = sc;
+            } else {
+                if (line_idx >= vocab_size) return error.InvalidVocabFreqFile;
+                scores[line_idx] = std.fmt.parseFloat(f32, first) catch return error.InvalidVocabFreqFile;
+                line_idx += 1;
+            }
+        }
+        return scores;
+    }
+
+    // Tekken / BPE fallback: special tokens (< 1000) stay in top plain8 bucket,
+    // remaining token IDs ordered monotonically by descending priority (lower ID = higher rank).
+    for (0..vocab_size) |vid| {
+        if (vocab_size > 2000 and vid < 1000) {
+            scores[vid] = @as(f32, @floatFromInt(vocab_size)) + @as(f32, @floatFromInt(1000 - vid));
+        } else {
+            scores[vid] = @as(f32, @floatFromInt(vocab_size - vid));
+        }
+    }
+    return scores;
+}
+
 const QuantModelBuildCtx = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -3556,6 +3769,13 @@ const QuantModelBuildCtx = struct {
     bpw_plan_map: ?*const std.StringHashMap(MapCodecPlan) = null,
     eight_cid: ?u8 = null,
     eight_bit_roles: bool = false,
+    m5_cfg: ?*const port.mistral5_config.Config = null,
+    m5_profile: port.mistral5_config.PlanProfile = .v390_baseline,
+    embed_row_i8: bool = false,
+    vocab_head: bool = false,
+    vocab_freq_path: ?[]const u8 = null,
+    quant_mtp: bool = false,
+    used_cids: [256]bool = @splat(false),
     codec_ctx: q.CodecContext,
     blk_k: u32,
     do_qad: bool,
@@ -3576,18 +3796,46 @@ const QuantModelBuildCtx = struct {
     nq: usize = 0,
     ncopy: usize = 0,
 
+    fn isSpecialExportWeight(self: *const QuantModelBuildCtx, name: []const u8) bool {
+        return (self.embed_row_i8 and isEmbedWeightName(name)) or
+            (self.vocab_head and isVocabHeadWeightName(name));
+    }
+
+    fn shouldQuantizeMtpWeight(self: *const QuantModelBuildCtx, name: []const u8) bool {
+        return self.quant_mtp and port.mistral5_config.codecForMtpTensor(name, true) != null;
+    }
+
+    fn shouldSkipMatrixName(self: *const QuantModelBuildCtx, name: []const u8) bool {
+        if (self.isSpecialExportWeight(name)) return true;
+        if (self.shouldQuantizeMtpWeight(name)) return false;
+        return cliMXSkipName(name);
+    }
+
     fn planMatrixEncode(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize) !MatrixEncodePlan {
         const n_rt = rows / 16;
-        const role_cid: ?u8 = if (self.eight_bit_roles and isEightBitRole(name)) self.eight_cid else null;
-        const mapped_plan: ?MapCodecPlan = if (role_cid == null)
-            (if (self.bpw_plan_map) |m| m.get(name) else null)
+        const mapped_plan: ?MapCodecPlan = if (self.bpw_plan_map) |m| m.get(name) else null;
+        const m5_mtp_cid: ?u8 = if (mapped_plan == null and self.quant_mtp)
+            port.mistral5_config.codecForMtpTensor(name, true)
         else
             null;
-        const plan_low_cid: u8 = if (mapped_plan) |p| p.low_id else self.low_cid;
-        const plan_high_cid: u8 = if (mapped_plan) |p| p.high_id else self.high_cid;
+        const m5_role_cid: ?u8 = if (mapped_plan == null and m5_mtp_cid == null and self.m5_profile == .option_c4) blk: {
+            if (self.m5_cfg) |cfg| {
+                break :blk port.mistral5_config.codecForTensorWithConfig(cfg, name, .option_c4);
+            }
+            break :blk null;
+        } else null;
+        const role_cid: ?u8 = if (mapped_plan == null and m5_mtp_cid == null and m5_role_cid == null and
+            self.eight_bit_roles and isEightBitRole(name))
+            self.eight_cid
+        else
+            null;
+        const fixed_cid: ?u8 = m5_mtp_cid orelse m5_role_cid orelse role_cid;
+        const plan_low_cid: u8 = if (mapped_plan) |p| p.low_id else if (fixed_cid) |fc| fc else self.low_cid;
+        const plan_high_cid: u8 = if (mapped_plan) |p| p.high_id else if (fixed_cid) |fc| fc else self.high_cid;
         const map_mixed = mapped_plan != null and mapped_plan.?.low_id != mapped_plan.?.high_id and
             mapped_plan.?.high_frac > 0.0 and mapped_plan.?.high_frac < 1.0;
-        const global_mixed = role_cid == null and mapped_plan == null and
+        const allow_global_mixed = !(self.m5_cfg != null and self.m5_profile == .option_c4);
+        const global_mixed = allow_global_mixed and fixed_cid == null and mapped_plan == null and
             self.low_cid != self.high_cid and self.high_frac > 0.0 and self.high_frac < 1.0;
 
         var strip_ids: ?[]u8 = null;
@@ -3632,7 +3880,7 @@ const QuantModelBuildCtx = struct {
             }
             if (uniform) single_cid = ids[0];
         } else {
-            single_cid = if (mapped_plan) |p| p.low_id else role_cid orelse
+            single_cid = if (mapped_plan) |p| p.low_id else fixed_cid orelse
                 if (self.high_frac >= 1.0) self.high_cid else self.low_cid;
         }
         if (single_cid != null and strip_ids != null) {
@@ -3661,6 +3909,7 @@ const QuantModelBuildCtx = struct {
 
         self.total_quant_weights += @intCast(rows * cols);
         self.total_code_words += @intCast(enc.codes.len);
+        for (enc.tile_code_id) |cid| self.used_cids[cid] = true;
         if (self.low_cid != self.high_cid) {
             const strip_w: u64 = @intCast(16 * cols);
             for (enc.tile_code_id) |cid| {
@@ -3669,8 +3918,7 @@ const QuantModelBuildCtx = struct {
         }
         try self.encoded.append(self.alloc, enc);
         enc_owned = false;
-        var base: []const u8 = name;
-        if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
+        const base = stripWeightSuffix(name);
         const names = [3][]u8{
             try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_codes", .{base}),
             try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_tile_code_id", .{base}),
@@ -3680,16 +3928,17 @@ const QuantModelBuildCtx = struct {
         const dims = try self.alloc.create([3]usize);
         dims.* = .{ enc.codes.len, enc.tile_code_id.len, enc.row_scale.len };
         try self.shape_ptrs.append(self.alloc, dims);
-        try self.fields.append(self.alloc, .{ .name = names[0], .dtype = "I32", .shape = dims[0..1], .data = std.mem.sliceAsBytes(enc.codes) });
-        try self.fields.append(self.alloc, .{ .name = names[1], .dtype = "U8", .shape = dims[1..2], .data = enc.tile_code_id });
-        try self.fields.append(self.alloc, .{ .name = names[2], .dtype = "F32", .shape = dims[2..3], .data = std.mem.sliceAsBytes(enc.row_scale) });
+        const target_fields = if (port.mistral5_config.isMtpTensor(name)) self.mtp_fields else self.fields;
+        try target_fields.append(self.alloc, .{ .name = names[0], .dtype = "I32", .shape = dims[0..1], .data = std.mem.sliceAsBytes(enc.codes) });
+        try target_fields.append(self.alloc, .{ .name = names[1], .dtype = "U8", .shape = dims[1..2], .data = enc.tile_code_id });
+        try target_fields.append(self.alloc, .{ .name = names[2], .dtype = "F32", .shape = dims[2..3], .data = std.mem.sliceAsBytes(enc.row_scale) });
         if (enc.blk_scale) |bs| {
             const bn = try std.fmt.allocPrint(self.alloc, "{s}.hi2v6_blk_scale", .{base});
             try self.owned_names.append(self.alloc, bn);
             const bshape = try self.alloc.create([3]usize);
             bshape.* = .{ rows, bs.len / rows, 0 };
             try self.shape_ptrs.append(self.alloc, bshape);
-            try self.fields.append(self.alloc, .{ .name = bn, .dtype = "F16", .shape = bshape[0..2], .data = std.mem.sliceAsBytes(bs) });
+            try target_fields.append(self.alloc, .{ .name = bn, .dtype = "F16", .shape = bshape[0..2], .data = std.mem.sliceAsBytes(bs) });
         }
         self.nq += 1;
         std.debug.print("quantized {s} [{d},{d}]\n", .{ name, rows, cols });
@@ -3697,6 +3946,175 @@ const QuantModelBuildCtx = struct {
             const elapsed_ns = std.Io.Timestamp.now(self.io, .awake).nanoseconds - profile_t0;
             std.debug.print("ptq-profile encode {s} ns={d} rows={d} cols={d}\n", .{ name, elapsed_ns, rows, cols });
         }
+    }
+
+    fn exportEmbedRowI8(
+        self: *QuantModelBuildCtx,
+        name: []const u8,
+        field: *const shards.SourceField,
+        weight_bytes: []const u8,
+    ) !void {
+        const rows = field.shape[0];
+        const cols = field.shape[1];
+        const f32_data = try sourceFieldToF32(self.alloc, field, weight_bytes);
+        defer self.alloc.free(f32_data);
+
+        var table = try port.v5.quantizeRowTableInt8(self.alloc, f32_data, rows, cols);
+        defer table.deinit(self.alloc);
+
+        const base = if (!port.mistral5_config.isMtpTensor(name) and isEmbedWeightName(name))
+            "tok_embeddings"
+        else
+            stripWeightSuffix(name);
+        const i8_name = try std.fmt.allocPrint(self.alloc, "{s}.hi2v5_row_i8", .{base});
+        try self.owned_names.append(self.alloc, i8_name);
+        const sc_name = try std.fmt.allocPrint(self.alloc, "{s}.hi2v5_row_scale", .{base});
+        try self.owned_names.append(self.alloc, sc_name);
+
+        const i8_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(table.row_i8.?));
+        try self.owned_raw_data.append(self.alloc, i8_bytes);
+        const sc_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(table.row_scale_f16.?));
+        try self.owned_raw_data.append(self.alloc, sc_bytes);
+
+        const dims = try self.alloc.create([3]usize);
+        dims.* = .{ rows, cols, rows };
+        try self.shape_ptrs.append(self.alloc, dims);
+
+        const target_fields = if (port.mistral5_config.isMtpTensor(name)) self.mtp_fields else self.fields;
+        try target_fields.append(self.alloc, .{ .name = i8_name, .dtype = "I8", .shape = dims[0..2], .data = i8_bytes });
+        try target_fields.append(self.alloc, .{ .name = sc_name, .dtype = "F16", .shape = dims[2..3], .data = sc_bytes });
+        if (!port.mistral5_config.isMtpTensor(name)) self.ncopy += 2;
+        std.debug.print("quantized {s} [{d},{d}] (hi2v5_row_i8)\n", .{ name, rows, cols });
+    }
+
+    fn exportVocabHead(
+        self: *QuantModelBuildCtx,
+        name: []const u8,
+        field: *const shards.SourceField,
+        weight_bytes: []const u8,
+    ) !void {
+        const rows = field.shape[0];
+        const cols = field.shape[1];
+        if (rows == 0 or cols == 0 or cols % 128 != 0) return error.InvalidMatrixShape;
+        const vocab_u32 = std.math.cast(u32, rows) orelse return error.InvalidMatrixShape;
+
+        const f32_data = try sourceFieldToF32(self.alloc, field, weight_bytes);
+        defer self.alloc.free(f32_data);
+
+        const scores = try loadOrDefaultVocabScores(self.alloc, self.io, self.vocab_freq_path, rows);
+        defer self.alloc.free(scores);
+
+        const buckets = vocab_head.defaultVocabBuckets();
+        var part = try vocab_head.partitionVocabByFrequency(self.alloc, vocab_u32, scores, &buckets);
+        defer part.deinit();
+
+        const r_total: usize = part.total_padded;
+        const n_rt_total: usize = r_total / 16;
+
+        var codes_all = std.ArrayList(u32).empty;
+        defer codes_all.deinit(self.alloc);
+        const tile_ids_all = try self.alloc.alloc(u8, n_rt_total);
+        defer self.alloc.free(tile_ids_all);
+        const row_scale_all = try self.alloc.alloc(f32, r_total);
+        defer self.alloc.free(row_scale_all);
+        var rt_cursor: usize = 0;
+
+        for (part.classes) |pc| {
+            const r_pad: usize = pc.n_rows_padded;
+            const r_valid: usize = pc.n_rows_valid;
+            const class_f32 = try self.alloc.alloc(f32, r_pad * cols);
+            defer self.alloc.free(class_f32);
+            @memset(class_f32, 0.0);
+            for (0..r_valid) |r| {
+                const vid: usize = part.row_ids[pc.stage_off + r];
+                @memcpy(class_f32[r * cols ..][0..cols], f32_data[vid * cols ..][0..cols]);
+            }
+
+            const max_chunk_rows: usize = 4096;
+            const batch = self.codec_ctx.batchFor(pc.code_id);
+            self.used_cids[pc.code_id] = true;
+            var row_off: usize = 0;
+            while (row_off < r_pad) {
+                const r_chunk = @min(max_chunk_rows, r_pad - row_off);
+                const chunk_data = class_f32[row_off * cols ..][0 .. r_chunk * cols];
+                var enc = try encodeMatrixBlkForCodec(
+                    self.alloc,
+                    pc.code_id,
+                    r_chunk,
+                    cols,
+                    chunk_data,
+                    0,
+                    batch,
+                );
+                defer enc.deinit(self.alloc);
+                if (self.do_qad) {
+                    try qadRefineRowScalesForCodec(self.alloc, pc.code_id, r_chunk, cols, chunk_data, &enc);
+                }
+
+                try codes_all.appendSlice(self.alloc, enc.codes);
+                const chunk_rt = r_chunk / 16;
+                @memcpy(tile_ids_all[rt_cursor .. rt_cursor + chunk_rt], enc.tile_code_id);
+                rt_cursor += chunk_rt;
+                for (0..r_chunk) |r| {
+                    const sc = enc.row_scale[r];
+                    row_scale_all[pc.stage_off + row_off + r] = if (sc > 0.0 and std.math.isFinite(sc)) sc else 1.0;
+                }
+                row_off += r_chunk;
+            }
+        }
+        std.debug.assert(rt_cursor == n_rt_total);
+
+        const base = if (!port.mistral5_config.isMtpTensor(name) and isVocabHeadWeightName(name))
+            "output"
+        else
+            stripWeightSuffix(name);
+        const n_kt: usize = cols / v6.TILE_W_V6;
+        const n_tiles = n_rt_total * n_kt;
+        const expanded_tids = try self.alloc.alloc(u8, n_tiles);
+        defer self.alloc.free(expanded_tids);
+        const tile_off = try self.alloc.alloc(u32, n_tiles + 1);
+        defer self.alloc.free(tile_off);
+        tile_off[0] = 0;
+        for (0..n_rt_total) |rt| {
+            const cid_rt = tile_ids_all[rt];
+            const sp_rt = try v6.codeSpec(cid_rt);
+            for (0..n_kt) |kt| {
+                const tid = rt * n_kt + kt;
+                expanded_tids[tid] = cid_rt;
+                tile_off[tid + 1] = tile_off[tid] + sp_rt.n_words;
+            }
+        }
+        const vhb_blob_aligned = try vocab_head.packVocabHeadFromHi2V6(
+            self.alloc,
+            @intCast(r_total),
+            @intCast(cols),
+            codes_all.items,
+            tile_off,
+            expanded_tids,
+            row_scale_all,
+            null,
+            0,
+            part.row_ids,
+            128,
+        );
+        defer self.alloc.free(vhb_blob_aligned);
+        try self.owned_raw_data.ensureUnusedCapacity(self.alloc, 1);
+        const vhb_blob_bytes = try self.alloc.dupe(u8, vhb_blob_aligned);
+        self.owned_raw_data.appendAssumeCapacity(vhb_blob_bytes);
+
+        const blob_name = try std.fmt.allocPrint(self.alloc, "{s}.vocab_v6blob", .{base});
+        try self.owned_names.append(self.alloc, blob_name);
+
+        const blob_dims = try self.alloc.create([3]usize);
+        blob_dims.* = .{ vhb_blob_bytes.len, 0, 0 };
+        try self.shape_ptrs.append(self.alloc, blob_dims);
+
+        try self.fields.append(self.alloc, .{ .name = blob_name, .dtype = "U8", .shape = blob_dims[0..1], .data = vhb_blob_bytes });
+
+        self.total_quant_weights += @intCast(rows * cols);
+        self.total_code_words += @intCast(codes_all.items.len);
+        self.nq += 1;
+        std.debug.print("quantized {s} [{d},{d}] (hix2vhb1 rows_padded={d}, blob={d}B)\n", .{ name, rows, cols, r_total, vhb_blob_bytes.len });
     }
 
     fn encodeMatrix(self: *QuantModelBuildCtx, name: []const u8, rows: usize, cols: usize, data: []const f32) !void {
@@ -3763,7 +4181,7 @@ fn quantizeModelV62FromSourcePacked(ctx: *QuantModelBuildCtx, reader: *shards.So
         const field = reader.getField(name) orelse continue;
         const weight_suffix = std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
         if (weight_suffix and sourceFieldPacked(field)) {
-            const skip = cliMXSkipName(name) or std.mem.endsWith(u8, name, "_weight");
+            const skip = ctx.shouldSkipMatrixName(name) or std.mem.endsWith(u8, name, "_weight");
             if (skip) continue;
             var matches: usize = 0;
             const scale_name_opt = try findSourceScaleCompanion(reader, name, &matches);
@@ -3794,12 +4212,20 @@ fn quantizeModelV62FromSourcePacked(ctx: *QuantModelBuildCtx, reader: *shards.So
             continue;
         }
         if (weight_suffix and std.mem.eql(u8, field.dtype, "F8_E8M0")) return error.UnsupportedSourceDType;
-        if (weight_suffix and
-            (std.mem.eql(u8, field.dtype, "F32") or
-                std.mem.eql(u8, field.dtype, "F16") or
-                std.mem.eql(u8, field.dtype, "BF16")))
-        {
-            if (std.mem.endsWith(u8, name, ".weight") and !cliMXSkipName(name) and
+        if (weight_suffix and isFloatSourceDType(field.dtype)) {
+            if (ctx.embed_row_i8 and isEmbedWeightName(name) and field.shape.len == 2) {
+                const weight_data = try reader.readField(ctx.alloc, field);
+                defer ctx.alloc.free(weight_data);
+                try ctx.exportEmbedRowI8(name, field, weight_data);
+                try consumed.put(name, {});
+            } else if (ctx.vocab_head and isVocabHeadWeightName(name) and field.shape.len == 2 and
+                field.shape[0] > 0 and field.shape[1] > 0 and field.shape[1] % 128 == 0)
+            {
+                const weight_data = try reader.readField(ctx.alloc, field);
+                defer ctx.alloc.free(weight_data);
+                try ctx.exportVocabHead(name, field, weight_data);
+                try consumed.put(name, {});
+            } else if (std.mem.endsWith(u8, name, ".weight") and !ctx.shouldSkipMatrixName(name) and
                 field.shape.len == 2 and
                 field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0)
             {
@@ -3827,13 +4253,24 @@ fn quantizeModelV62FromSourcePlain(ctx: *QuantModelBuildCtx, reader: *shards.Sou
     for (reader.fields) |*field| {
         const name = field.name;
         const data = try reader.readField(ctx.alloc, field);
+        if (ctx.embed_row_i8 and isEmbedWeightName(name) and field.shape.len == 2 and isFloatSourceDType(field.dtype)) {
+            defer ctx.alloc.free(data);
+            try ctx.exportEmbedRowI8(name, field, data);
+            continue;
+        }
+        if (ctx.vocab_head and isVocabHeadWeightName(name) and field.shape.len == 2 and
+            field.shape[0] > 0 and field.shape[1] > 0 and field.shape[1] % 128 == 0 and
+            isFloatSourceDType(field.dtype))
+        {
+            defer ctx.alloc.free(data);
+            try ctx.exportVocabHead(name, field, data);
+            continue;
+        }
         const is_weight = std.mem.endsWith(u8, name, ".weight");
-        const skip = cliMXSkipName(name);
+        const skip = ctx.shouldSkipMatrixName(name);
         const can = is_weight and !skip and field.shape.len == 2 and
             field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
-            (std.mem.eql(u8, field.dtype, "F32") or
-                std.mem.eql(u8, field.dtype, "F16") or
-                std.mem.eql(u8, field.dtype, "BF16"));
+            isFloatSourceDType(field.dtype);
         if (!can) {
             if (std.mem.eql(u8, field.dtype, "F8_E5M2")) return error.UnsupportedSourceDType;
             try ctx.copyRaw(name, field.dtype, field.shape, data);
@@ -3946,7 +4383,7 @@ fn quantizeModelV62Parallel(
             const field = reader.getField(name) orelse continue;
             const weight_suffix = std.mem.endsWith(u8, name, ".weight") or std.mem.endsWith(u8, name, "_weight");
             if (weight_suffix and sourceFieldPacked(field)) {
-                const skip = cliMXSkipName(name) or std.mem.endsWith(u8, name, "_weight");
+                const skip = ctx.shouldSkipMatrixName(name) or std.mem.endsWith(u8, name, "_weight");
                 if (skip) continue;
                 var matches: usize = 0;
                 const scale_name_opt = try findSourceScaleCompanion(reader, name, &matches);
@@ -3975,12 +4412,20 @@ fn quantizeModelV62Parallel(
                 continue;
             }
             if (weight_suffix and std.mem.eql(u8, field.dtype, "F8_E8M0")) return error.UnsupportedSourceDType;
-            if (weight_suffix and
-                (std.mem.eql(u8, field.dtype, "F32") or
-                    std.mem.eql(u8, field.dtype, "F16") or
-                    std.mem.eql(u8, field.dtype, "BF16")))
-            {
-                if (std.mem.endsWith(u8, name, ".weight") and !cliMXSkipName(name) and
+            if (weight_suffix and isFloatSourceDType(field.dtype)) {
+                if (ctx.embed_row_i8 and isEmbedWeightName(name) and field.shape.len == 2) {
+                    const weight_data = try reader.readField(ctx.alloc, field);
+                    defer ctx.alloc.free(weight_data);
+                    try ctx.exportEmbedRowI8(name, field, weight_data);
+                    try consumed.put(name, {});
+                } else if (ctx.vocab_head and isVocabHeadWeightName(name) and field.shape.len == 2 and
+                    field.shape[0] > 0 and field.shape[1] > 0 and field.shape[1] % 128 == 0)
+                {
+                    const weight_data = try reader.readField(ctx.alloc, field);
+                    defer ctx.alloc.free(weight_data);
+                    try ctx.exportVocabHead(name, field, weight_data);
+                    try consumed.put(name, {});
+                } else if (std.mem.endsWith(u8, name, ".weight") and !ctx.shouldSkipMatrixName(name) and
                     field.shape.len == 2 and
                     field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0)
                 {
@@ -4005,13 +4450,28 @@ fn quantizeModelV62Parallel(
         @memset(fji, null);
         for (reader.fields, 0..) |*field, fi| {
             const name = field.name;
+            if (ctx.embed_row_i8 and isEmbedWeightName(name) and field.shape.len == 2 and isFloatSourceDType(field.dtype)) {
+                const weight_data = try reader.readField(ctx.alloc, field);
+                defer ctx.alloc.free(weight_data);
+                try ctx.exportEmbedRowI8(name, field, weight_data);
+                try consumed.put(name, {});
+                continue;
+            }
+            if (ctx.vocab_head and isVocabHeadWeightName(name) and field.shape.len == 2 and
+                field.shape[0] > 0 and field.shape[1] > 0 and field.shape[1] % 128 == 0 and
+                isFloatSourceDType(field.dtype))
+            {
+                const weight_data = try reader.readField(ctx.alloc, field);
+                defer ctx.alloc.free(weight_data);
+                try ctx.exportVocabHead(name, field, weight_data);
+                try consumed.put(name, {});
+                continue;
+            }
             const is_weight = std.mem.endsWith(u8, name, ".weight");
-            const skip = cliMXSkipName(name);
+            const skip = ctx.shouldSkipMatrixName(name);
             const can = is_weight and !skip and field.shape.len == 2 and
                 field.shape[0] % 16 == 0 and field.shape[1] % 128 == 0 and
-                (std.mem.eql(u8, field.dtype, "F32") or
-                    std.mem.eql(u8, field.dtype, "F16") or
-                    std.mem.eql(u8, field.dtype, "BF16"));
+                isFloatSourceDType(field.dtype);
             if (!can) {
                 if (std.mem.eql(u8, field.dtype, "F8_E5M2")) return error.UnsupportedSourceDType;
                 continue;
@@ -4198,7 +4658,7 @@ fn quantizeModelV62Parallel(
                 const enc = results[idx] orelse return error.MissingEncodedResult;
                 results[idx] = null;
                 try ctx.commitEncodedMatrix(job.name, job.rows, job.cols, enc, start_times[idx]);
-            } else {
+            } else if (!consumed.contains(field.name)) {
                 const data = try reader.readField(ctx.alloc, field);
                 try ctx.copyRaw(field.name, field.dtype, field.shape, data);
             }
@@ -4259,7 +4719,18 @@ fn quantizeModelV62(
         return error.InvalidCodecPlan;
     const low_spec = try profiles.codecById(low_id);
     const high_spec = try profiles.codecById(high_id);
-    const mixed_plan = low_id != high_id and high_frac > 0.0 and high_frac < 1.0;
+    const cfg_data = try std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(cfg_data);
+    const is_mistral_params = std.mem.indexOf(u8, cfg_data, "\"hybrid_layer_pattern\"") != null;
+    var m5_cfg_opt: ?port.mistral5_config.Config = if (is_mistral_params)
+        port.mistral5_config.parse(allocator, cfg_data) catch null
+    else
+        null;
+    defer if (m5_cfg_opt) |*c| c.deinit();
+    const active_m5_profile: port.mistral5_config.PlanProfile = opts.mistral5_profile orelse .v390_baseline;
+
+    const mixed_plan = low_id != high_id and high_frac > 0.0 and high_frac < 1.0 and
+        !(m5_cfg_opt != null and active_m5_profile == .option_c4);
     const blk_k = opts.blk_k;
     const do_qad = opts.qad;
     const hess_path = opts.hessian;
@@ -4340,6 +4811,12 @@ fn quantizeModelV62(
         .bpw_plan_map = if (bpw_plan_map) |*m| m else null,
         .eight_cid = eight_spec.code_id,
         .eight_bit_roles = opts.eight_bit_roles,
+        .m5_cfg = if (m5_cfg_opt) |*c| c else null,
+        .m5_profile = active_m5_profile,
+        .embed_row_i8 = opts.embed_row_i8,
+        .vocab_head = opts.vocab_head,
+        .vocab_freq_path = opts.vocab_freq_path,
+        .quant_mtp = opts.quant_mtp,
         .codec_ctx = batches.codecContext(low_id, high_id),
         .blk_k = blk_k,
         .do_qad = do_qad,
@@ -4372,7 +4849,10 @@ fn quantizeModelV62(
         }
     }
     const total_plan_weights = try measureModelQuantWeights(&reader, use_source_packed);
-    ctx.remaining_high_weight = high_frac * @as(f64, @floatFromInt(total_plan_weights));
+    ctx.remaining_high_weight = if (ctx.m5_cfg != null and ctx.m5_profile == .option_c4)
+        0.0
+    else
+        high_frac * @as(f64, @floatFromInt(total_plan_weights));
     if (batches.kfd_pool != null) {
         const pw = computeMaxKfdPrewarmFromReader(&reader, use_source_packed, blk_k);
         try batches.prewarmKfd(pw.max_tiles, pw.max_rows, 64, pw.max_blk_elems);
@@ -4412,10 +4892,15 @@ fn quantizeModelV62(
         try sw.write(allocator, io, mtp_path, mtp_fields.items);
     }
 
-    const cfg_data = try std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(4 * 1024 * 1024));
-    defer allocator.free(cfg_data);
     var out_cfg_data = std.ArrayList(u8).empty;
     defer out_cfg_data.deinit(allocator);
+    var used_reqs = std.ArrayList([]const u8).empty;
+    defer used_reqs.deinit(allocator);
+    for (v6.CODES_V6, 0..) |spec, cid| {
+        if (ctx.used_cids[cid]) {
+            try used_reqs.append(allocator, spec.name);
+        }
+    }
     const actual_encoded_bpw: f64 = if (ctx.total_quant_weights > 0)
         @as(f64, @floatFromInt(ctx.total_code_words)) * 32.0 / @as(f64, @floatFromInt(ctx.total_quant_weights))
     else
@@ -4433,24 +4918,28 @@ fn quantizeModelV62(
         .actual_encoded_bpw = actual_encoded_bpw,
         .encoded_high_fraction = encoded_high_fraction,
         .bpw_map = if (bpw_map_data) |m| m else null,
+        .extra_requires = if (opts.vocab_head or opts.quant_mtp or opts.mistral5_profile == .option_c4) used_reqs.items else &.{},
         .quantized_tensors = ctx.nq,
         .total_weights = ctx.total_quant_weights,
         .qad = do_qad,
         .blk_k = blk_k,
     };
-    const is_mistral_params = std.mem.indexOf(u8, cfg_data, "\"hybrid_layer_pattern\"") != null;
-    var m5_cfg_opt: ?port.mistral5_config.Config = if (is_mistral_params)
-        port.mistral5_config.parse(allocator, cfg_data) catch null
-    else
-        null;
-    defer if (m5_cfg_opt) |*c| c.deinit();
     if (m5_cfg_opt) |*m5_cfg| {
+        const use_dynamic = opts.mistral5_profile == .option_c4 or opts.vocab_head or opts.quant_mtp;
         const synth = try port.mistral5_config.synthesizeHfConfigJson(allocator, m5_cfg, .{
             .qad = do_qad,
             .actual_bpw = actual_encoded_bpw,
             .quantized_tensors = ctx.nq,
             .total_weights = ctx.total_quant_weights,
             .text_only = drop_filter.text_only,
+            .profile = active_m5_profile,
+            .target_bpw = if (opts.mistral5_profile == .option_c4) opts.target_bpw else null,
+            .low_code = if (opts.mistral5_profile == .option_c4) low_spec.name else null,
+            .high_code = if (opts.mistral5_profile == .option_c4) high_spec.name else null,
+            .requires = if (use_dynamic and used_reqs.items.len > 0) used_reqs.items else &.{},
+            .embed_format = if (opts.embed_row_i8) "hi2v5_row_i8" else null,
+            .lm_head_format = if (opts.vocab_head) "hix2vhb1" else null,
+            .mtp_quant = if (opts.quant_mtp) "u24_tri_k2p5" else null,
         });
         defer allocator.free(synth);
         try out_cfg_data.appendSlice(allocator, synth);
@@ -8394,4 +8883,372 @@ test "mistral5 skip, 8-bit role, qscale drop, mtp split, and params synthesis" {
     defer allocator.free(bad_out);
     try tmp.dir.deleteFile(io, "src/tekken.json");
     try std.testing.expectError(error.FileNotFound, copyMistralSupportFiles(allocator, io, src_cfg, bad_out));
+}
+
+test "parseQuantCli handles mistral5-c4 preset and embed/vocab/mtp flags cleanly" {
+    const allocator = std.testing.allocator;
+    var cli_c4 = try parseQuantCli(allocator, &.{
+        "src", "cfg.json", "out", "out.json", "--mistral5-c4", "--vocab-freq=/tmp/freq.bin",
+    });
+    defer cli_c4.deinit(allocator);
+    const opts_c4 = try resolveQuantOptions(&cli_c4, 4);
+    try std.testing.expectEqual(@as(?port.mistral5_config.PlanProfile, .option_c4), opts_c4.mistral5_profile);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.625), opts_c4.target_bpw, 1e-9);
+    try std.testing.expectEqual(@as(u32, 0), opts_c4.blk_k);
+    try std.testing.expect(opts_c4.embed_row_i8);
+    try std.testing.expect(opts_c4.vocab_head);
+    try std.testing.expectEqualStrings("/tmp/freq.bin", opts_c4.vocab_freq_path.?);
+    try std.testing.expect(opts_c4.quant_mtp);
+
+    // Explicit disable overrides preset defaults.
+    var cli_override = try parseQuantCli(allocator, &.{
+        "src", "cfg.json", "out", "out.json", "--preset=mistral5-c4", "--quant-mtp=false", "--embed-row-i8=0",
+    });
+    defer cli_override.deinit(allocator);
+    const opts_ov = try resolveQuantOptions(&cli_override, 4);
+    try std.testing.expect(!opts_ov.embed_row_i8);
+    try std.testing.expect(opts_ov.vocab_head);
+    try std.testing.expect(!opts_ov.quant_mtp);
+
+    // Baseline defaults remain disabled when preset is omitted.
+    var cli_base = try parseQuantCli(allocator, &.{ "src", "cfg.json", "out", "out.json" });
+    defer cli_base.deinit(allocator);
+    const opts_base = try resolveQuantOptions(&cli_base, 4);
+    try std.testing.expectEqual(@as(?port.mistral5_config.PlanProfile, null), opts_base.mistral5_profile);
+    try std.testing.expect(!opts_base.embed_row_i8);
+    try std.testing.expect(!opts_base.vocab_head);
+    try std.testing.expect(!opts_base.quant_mtp);
+}
+
+test "mistral5 Option C4 end-to-end PTQ emits mixed cid=5/2/9/23, embed_row_i8, HIX2VHB1 output, cid=2 mtp, and dynamic requires" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..dir_len];
+    const src_dir = try std.fs.path.join(allocator, &.{ dir_path, "src" });
+    defer allocator.free(src_dir);
+    const out_dir = try std.fs.path.join(allocator, &.{ dir_path, "out" });
+    defer allocator.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const src_st = try std.fs.path.join(allocator, &.{ src_dir, "consolidated.safetensors" });
+    defer allocator.free(src_st);
+    const src_cfg = try std.fs.path.join(allocator, &.{ src_dir, "params.json" });
+    defer allocator.free(src_cfg);
+    const out_st = try std.fs.path.join(allocator, &.{ out_dir, "model.safetensors" });
+    defer allocator.free(out_st);
+    const out_cfg = try std.fs.path.join(allocator, &.{ out_dir, "config.json" });
+    defer allocator.free(out_cfg);
+
+    // Build pattern matching block indices 5 (*E high sens) and 6 (ME trunk).
+    // M(0) -(1) M(2) -(3) M(4) *E(5..6) ME(7..8) -> 7 blocks, blocks 5 and 6 are MoE!
+    const params_json =
+        \\{"dim":128,"n_layers":9,"head_dim":128,"hidden_dim":256,"n_heads":4,"n_kv_heads":1,"vocab_size":320,"hybrid_layer_pattern":"M-M-M*EME","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":64,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"dsa":{"topk":16,"n_heads":2,"head_dim":64},"moe":{"num_experts":2,"num_experts_per_tok":1,"routed_scale":3.16,"expert_hidden_dim":128,"expert_latent_dim":128,"num_shared_experts":1},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/params.json", .data = params_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tekken.json", .data = "{}" });
+
+    // Synthetic deterministic F32 tensors.
+    const vocab: usize = 320;
+    const cols: usize = 128;
+    const w_emb = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_emb);
+    const w_out = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_out);
+    for (0..vocab * cols) |i| {
+        const r = i / cols;
+        const c = i % cols;
+        const s1: f32 = @sin(@as(f32, @floatFromInt((r * 7 + c * 13) % 97)) * 0.1) * 0.4;
+        const s2: f32 = @cos(@as(f32, @floatFromInt((r * 11 + c * 5) % 89)) * 0.1) * 0.4;
+        w_emb[i] = s1;
+        w_out[i] = s2;
+    }
+
+    const w_mat = try allocator.alloc(f32, 16 * cols);
+    defer allocator.free(w_mat);
+    for (w_mat, 0..) |*v, idx| {
+        v.* = @sin(@as(f32, @floatFromInt(idx % 61)) * 0.13) * 0.5;
+    }
+    // MXFP4 U8 packed expert (`[16, 64]`) + F8_E8M0 scale (`[16, 4]`) for layers.5 (blk 5 -> cid=5) and layers.7 (blk 6 -> cid=2).
+    const mxfp4_w: [16 * 64]u8 = @splat(0x22);
+    const mxfp4_sc: [16 * 4]u8 = @splat(127); // 2^(127-127) = 1.0
+    const mtp_lin: [16]u16 = @splat(0x3c00); // F16 1.0
+
+    const emb_shape = [_]usize{ vocab, cols };
+    const mat_shape = [_]usize{ 16, cols };
+    const mx_w_shape = [_]usize{ 16, 64 };
+    const mx_sc_shape = [_]usize{ 16, 4 };
+    const mtp_l_shape = [_]usize{ 4, 4 };
+    try sw.write(allocator, io, src_st, &.{
+        .{ .name = "tok_embeddings.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_emb) },
+        .{ .name = "output.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_out) },
+        .{ .name = "layers.0.attention.wq.weight", .dtype = "F32", .shape = &mat_shape, .data = std.mem.sliceAsBytes(w_mat) },
+        .{ .name = "layers.1.ffn.ffn.w1.weight", .dtype = "F32", .shape = &mat_shape, .data = std.mem.sliceAsBytes(w_mat) },
+        .{ .name = "layers.7.shared_experts.w1.weight", .dtype = "F32", .shape = &mat_shape, .data = std.mem.sliceAsBytes(w_mat) },
+        .{ .name = "layers.7.routed_expert_down_proj.weight", .dtype = "F32", .shape = &mat_shape, .data = std.mem.sliceAsBytes(w_mat) },
+        .{ .name = "layers.5.experts.0.w1.weight", .dtype = "U8", .shape = &mx_w_shape, .data = &mxfp4_w },
+        .{ .name = "layers.5.experts.0.w1.weight_scale", .dtype = "F8_E8M0", .shape = &mx_sc_shape, .data = &mxfp4_sc },
+        .{ .name = "layers.7.experts.0.w1.weight", .dtype = "U8", .shape = &mx_w_shape, .data = &mxfp4_w },
+        .{ .name = "layers.7.experts.0.w1.weight_scale", .dtype = "F8_E8M0", .shape = &mx_sc_shape, .data = &mxfp4_sc },
+        .{ .name = "mtp_layers.0.experts.0.w1.weight", .dtype = "U8", .shape = &mx_w_shape, .data = &mxfp4_w },
+        .{ .name = "mtp_layers.0.experts.0.w1.weight_scale", .dtype = "F8_E8M0", .shape = &mx_sc_shape, .data = &mxfp4_sc },
+        .{ .name = "mtp_linear.weight", .dtype = "F16", .shape = &mtp_l_shape, .data = std.mem.sliceAsBytes(&mtp_lin) },
+    });
+
+    var cli = try parseQuantCli(allocator, &.{ src_st, src_cfg, out_st, out_cfg, "--mistral5-c4", "--qad=false" });
+    defer cli.deinit(allocator);
+    var opts = try resolveQuantOptions(&cli, 4);
+    opts.allow_nonproduction = true;
+    try quantizeModelV62(allocator, io, src_st, src_cfg, out_st, out_cfg, &opts);
+
+    var out_sf = try sfp.SafetensorsFile.open(allocator, io, out_st);
+    defer out_sf.deinit();
+
+    // Verify per-role & per-layer codec assignments (`tile_code_id`).
+    try std.testing.expectEqual(@as(u8, 23), out_sf.data(out_sf.get("layers.0.attention.wq.hi2v6_tile_code_id").?)[0]);
+    try std.testing.expectEqual(@as(u8, 23), out_sf.data(out_sf.get("layers.7.routed_expert_down_proj.hi2v6_tile_code_id").?)[0]);
+    try std.testing.expectEqual(@as(u8, 9), out_sf.data(out_sf.get("layers.1.ffn.ffn.w1.hi2v6_tile_code_id").?)[0]);
+    try std.testing.expectEqual(@as(u8, 9), out_sf.data(out_sf.get("layers.7.shared_experts.w1.hi2v6_tile_code_id").?)[0]);
+    try std.testing.expectEqual(@as(u8, 5), out_sf.data(out_sf.get("layers.5.experts.0.w1.hi2v6_tile_code_id").?)[0]);
+    try std.testing.expectEqual(@as(u8, 2), out_sf.data(out_sf.get("layers.7.experts.0.w1.hi2v6_tile_code_id").?)[0]);
+
+    // Verify tok_embeddings.hi2v5_row_i8 / row_scale replaced raw weight.
+    try std.testing.expect(out_sf.get("tok_embeddings.weight") == null);
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_i8") != null);
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_scale") != null);
+
+    // Verify output.vocab_v6blob (HIX2VHB1 single-blob representation) & logit accuracy.
+    try std.testing.expect(out_sf.get("output.weight") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_codes") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_tile_code_id") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_scale") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") == null);
+
+    const emitted_vhb_m = out_sf.get("output.vocab_v6blob").?;
+    const emitted_vhb = out_sf.data(emitted_vhb_m);
+    const emitted_vhb_aligned = try allocator.alignedAlloc(u8, .@"64", emitted_vhb.len);
+    defer allocator.free(emitted_vhb_aligned);
+    @memcpy(emitted_vhb_aligned, emitted_vhb);
+    const parsed_vhb = try vocab_head.parseVocabHeadHeader(emitted_vhb_aligned);
+    try std.testing.expectEqual(@as(u32, vocab), parsed_vhb.header.vocab_total);
+    try std.testing.expectEqual(@as(u32, cols), parsed_vhb.header.k_cols);
+    try std.testing.expectEqual(@as(u32, 4), parsed_vhb.header.n_classes);
+    try std.testing.expectEqual(@as(u8, 23), parsed_vhb.classes[0].code_id);
+    try std.testing.expectEqual(@as(u8, 22), parsed_vhb.classes[1].code_id);
+    try std.testing.expectEqual(@as(u8, 9), parsed_vhb.classes[2].code_id);
+    try std.testing.expectEqual(@as(u8, 6), parsed_vhb.classes[3].code_id);
+
+    // Verify HIX2VHB1 forward logits parity against dense output.weight.
+    var x_in: [cols]f32 = undefined;
+    for (&x_in, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.23) * 0.5;
+    const logits_vhb = try allocator.alloc(f64, vocab);
+    defer allocator.free(logits_vhb);
+    try vocab_head.evalVocabHeadA16F64(allocator, emitted_vhb_aligned, &x_in, 1, logits_vhb);
+    var ref_sq: f64 = 0.0;
+    var err_sq: f64 = 0.0;
+    for (0..vocab) |r| {
+        var acc: f64 = 0.0;
+        for (0..cols) |c| acc += @as(f64, w_out[r * cols + c]) * @as(f64, x_in[c]);
+        const d = logits_vhb[r] - acc;
+        ref_sq += acc * acc;
+        err_sq += d * d;
+    }
+    try std.testing.expect(ref_sq > 0.0);
+
+    var w_ref_sq: f64 = 0.0;
+    var w_err_sq: f64 = 0.0;
+    var dot_deq_err: f64 = 0.0;
+    var seen_rows: [vocab]bool = @splat(false);
+    const n_kt = cols / 16;
+    for (parsed_vhb.classes, 0..) |ch, ci| {
+        const r_c: usize = ch.n_rows_padded;
+        const n_tiles_c = (r_c / 16) * n_kt;
+        const cid_c: u8 = @intCast(ch.code_id);
+        const sp_c = try v6.codeSpec(cid_c);
+        const tile_code_id_c = try allocator.alloc(u8, n_tiles_c);
+        defer allocator.free(tile_code_id_c);
+        @memset(tile_code_id_c, cid_c);
+        const tile_off_c = try allocator.alloc(u32, n_tiles_c + 1);
+        defer allocator.free(tile_off_c);
+        tile_off_c[0] = 0;
+        for (0..n_tiles_c) |tid| tile_off_c[tid + 1] = tile_off_c[tid] + sp_c.n_words;
+
+        const deq_f64 = try v6.dequantizeLinearV6F64(
+            allocator,
+            parsed_vhb.classCodes(ci),
+            tile_off_c,
+            tile_code_id_c,
+            parsed_vhb.classScales(ci),
+            @intCast(r_c),
+            @intCast(cols),
+            .{
+                .rot_in = parsed_vhb.header.rot_in,
+                .rot_out = parsed_vhb.header.rot_out,
+                .col_seed = parsed_vhb.header.col_seed,
+                .row_seed = parsed_vhb.header.row_seed,
+            },
+        );
+        defer allocator.free(deq_f64);
+        for (0..r_c) |r| {
+            const gid = parsed_vhb.row_ids[ch.stage_off + r];
+            if (gid == vocab_head.ROW_SENTINEL) continue;
+            try std.testing.expect(gid < vocab and !seen_rows[gid]);
+            seen_rows[gid] = true;
+            var acc_ref: f64 = 0.0;
+            var acc_deq: f64 = 0.0;
+            for (0..cols) |c| {
+                const rw: f64 = w_out[@as(usize, gid) * cols + c];
+                const dw: f64 = deq_f64[r * cols + c];
+                w_ref_sq += rw * rw;
+                w_err_sq += (dw - rw) * (dw - rw);
+                acc_ref += rw * @as(f64, x_in[c]);
+                acc_deq += dw * @as(f64, x_in[c]);
+            }
+            dot_deq_err += (acc_deq - acc_ref) * (acc_deq - acc_ref);
+        }
+    }
+    for (seen_rows) |ok| try std.testing.expect(ok);
+    try std.testing.expect(w_ref_sq > 0.0 and w_err_sq / w_ref_sq < 0.025);
+    try std.testing.expect(err_sq / ref_sq < 0.05);
+    try std.testing.expect(@abs((err_sq / ref_sq) - (dot_deq_err / ref_sq)) < 0.001);
+
+    // Verify tok_embeddings.hi2v5_row_i8 / row_scale parity against dense tok_embeddings.weight.
+    const emb_i8_bytes = out_sf.data(out_sf.get("tok_embeddings.hi2v5_row_i8").?);
+    const emb_sc_bytes = out_sf.data(out_sf.get("tok_embeddings.hi2v5_row_scale").?);
+    var emb_ref_sq: f64 = 0.0;
+    var emb_err_sq: f64 = 0.0;
+    for (0..vocab) |r| {
+        const sc_bits = std.mem.readInt(u16, emb_sc_bytes[r * 2 ..][0..2], .little);
+        const sc: f64 = @floatCast(@as(f16, @bitCast(sc_bits)));
+        for (0..cols) |c| {
+            const qi: i8 = @bitCast(emb_i8_bytes[r * cols + c]);
+            const recon = @as(f64, @floatFromInt(qi)) * sc;
+            const ref: f64 = w_emb[r * cols + c];
+            const d = recon - ref;
+            emb_ref_sq += ref * ref;
+            emb_err_sq += d * d;
+        }
+    }
+    try std.testing.expect(emb_ref_sq > 0.0);
+    try std.testing.expect(emb_err_sq / emb_ref_sq < 0.001);
+
+    // Verify mtp.safetensors quantized experts at cid=2 while keeping mtp_linear F16 and dropping weight_scale.
+    const mtp_path = try std.fs.path.join(allocator, &.{ out_dir, "mtp.safetensors" });
+    defer allocator.free(mtp_path);
+    var mtp_sf = try sfp.SafetensorsFile.open(allocator, io, mtp_path);
+    defer mtp_sf.deinit();
+    try std.testing.expect(mtp_sf.get("mtp_linear.weight") != null);
+    try std.testing.expect(mtp_sf.get("mtp_layers.0.experts.0.w1.weight") == null);
+    try std.testing.expect(mtp_sf.get("mtp_layers.0.experts.0.w1.weight_scale") == null);
+    try std.testing.expectEqual(@as(u8, 2), mtp_sf.data(mtp_sf.get("mtp_layers.0.experts.0.w1.hi2v6_tile_code_id").?)[0]);
+
+    // Verify dynamic requires & metadata in config.json.
+    const cfg_written = try std.Io.Dir.cwd().readFileAlloc(io, out_cfg, allocator, .limited(1 << 20));
+    defer allocator.free(cfg_written);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"u24_p3sum_k3p75\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"u24_tri_k2p5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"u24_tri_f1_k2p75_d4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"u24_tri_f2_k4_d2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"u24_tri_f1_k3_d3\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"plain6\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"plain8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"embed_format\": \"hi2v5_row_i8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"lm_head_format\": \"hix2vhb1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"mtp_quant\": \"u24_tri_k2p5\"") != null);
+}
+
+test "encodeMatrixBlkForCodec CPU fallback (batch=null) matches hi2_v62 native scaling on plain6 and cid=9" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 32;
+    const cols: usize = 128;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const base = @sin(@as(f32, @floatFromInt((r + 1) * (c + 3))) * 0.13) * 0.5;
+            // Include an outlier spike per row to catch rms/17.9 clipping on plain6.
+            data[r * cols + c] = if (c == (r * 3) % cols) 2.5 else base;
+        }
+    }
+    for ([_]u8{ 22, 9 }) |cid| {
+        var enc_cpu = try encodeMatrixBlkForCodec(allocator, cid, rows, cols, data, 0, null);
+        defer enc_cpu.deinit(allocator);
+        var enc_ref = try q.encodeMatrixBlk(allocator, cid, rows, cols, data, 0);
+        defer enc_ref.deinit(allocator);
+        try std.testing.expectEqualSlices(u32, enc_ref.codes, enc_cpu.codes);
+        try std.testing.expectEqualSlices(f32, enc_ref.row_scale, enc_cpu.row_scale);
+    }
+}
+
+test "mistral5 Option C4 normalizes model.embed_tokens and lm_head aliases to tok_embeddings and output" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+
+    const src_dir = try std.fs.path.join(allocator, &.{ root, "src_alias" });
+    defer allocator.free(src_dir);
+    const out_dir = try std.fs.path.join(allocator, &.{ root, "out_alias" });
+    defer allocator.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const src_st = try std.fs.path.join(allocator, &.{ src_dir, "consolidated.safetensors" });
+    defer allocator.free(src_st);
+    const src_cfg = try std.fs.path.join(allocator, &.{ src_dir, "params.json" });
+    defer allocator.free(src_cfg);
+    const out_st = try std.fs.path.join(allocator, &.{ out_dir, "model.safetensors" });
+    defer allocator.free(out_st);
+    const out_cfg = try std.fs.path.join(allocator, &.{ out_dir, "config.json" });
+    defer allocator.free(out_cfg);
+
+    const params_json =
+        \\{"dim":128,"n_layers":2,"head_dim":128,"hidden_dim":128,"n_heads":4,"n_kv_heads":1,"vocab_size":64,"hybrid_layer_pattern":"M-","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":64,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_alias/params.json", .data = params_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_alias/tekken.json", .data = "{}" });
+
+    const vocab: usize = 64;
+    const cols: usize = 128;
+    const w_emb = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_emb);
+    const w_out = try allocator.alloc(f32, vocab * cols);
+    defer allocator.free(w_out);
+    for (0..vocab * cols) |i| {
+        w_emb[i] = @sin(@as(f32, @floatFromInt(i % 79)) * 0.1) * 0.4;
+        w_out[i] = @cos(@as(f32, @floatFromInt(i % 71)) * 0.1) * 0.4;
+    }
+    const w_norm: [cols]f32 = @splat(1.0);
+    const emb_shape = [_]usize{ vocab, cols };
+    const n_shape = [_]usize{cols};
+    try sw.write(allocator, io, src_st, &.{
+        .{ .name = "model.embed_tokens.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_emb) },
+        .{ .name = "lm_head.weight", .dtype = "F32", .shape = &emb_shape, .data = std.mem.sliceAsBytes(w_out) },
+        .{ .name = "norm.weight", .dtype = "F32", .shape = &n_shape, .data = std.mem.sliceAsBytes(&w_norm) },
+    });
+
+    var cli = try parseQuantCli(allocator, &.{ src_st, src_cfg, out_st, out_cfg, "--mistral5-c4", "--qad=false" });
+    defer cli.deinit(allocator);
+    var opts = try resolveQuantOptions(&cli, 4);
+    opts.allow_nonproduction = true;
+    try quantizeModelV62(allocator, io, src_st, src_cfg, out_st, out_cfg, &opts);
+
+    var out_sf = try sfp.SafetensorsFile.open(allocator, io, out_st);
+    defer out_sf.deinit();
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_i8") != null);
+    try std.testing.expect(out_sf.get("tok_embeddings.hi2v5_row_scale") != null);
+    try std.testing.expect(out_sf.get("model.embed_tokens.hi2v5_row_i8") == null);
+    try std.testing.expect(out_sf.get("output.vocab_v6blob") != null);
+    try std.testing.expect(out_sf.get("output.hi2v6_codes") == null);
+    try std.testing.expect(out_sf.get("output.hi2v6_row_ids") == null);
+    try std.testing.expect(out_sf.get("lm_head.vocab_v6blob") == null);
+    try std.testing.expect(out_sf.get("lm_head.hi2v6_codes") == null);
 }

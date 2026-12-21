@@ -740,8 +740,14 @@ pub const RoutedStepCache = struct {
     slot_outputs: []f32,
     latent_norm_res: ops.RmsNormForward,
     up_res: qad.QadForwardResult,
+    shared_w1_res: ?qad.QadForwardResult = null,
+    shared_act_res: ?ops.ClampedRelu2Forward = null,
+    shared_w2_res: ?qad.QadForwardResult = null,
 
     pub fn deinit(self: *RoutedStepCache) void {
+        if (self.shared_w1_res) |*x| x.deinit();
+        if (self.shared_act_res) |*x| x.deinit();
+        if (self.shared_w2_res) |*x| x.deinit();
         self.routing.deinit();
         for (self.expert_caches) |*ec| ec.deinit();
         if (self.expert_caches.len > 0) self.allocator.free(self.expert_caches);
@@ -756,10 +762,14 @@ pub const RoutedStepCache = struct {
 pub const RoutedForwardResult = struct {
     allocator: Allocator,
     out: []f32,
+    owns_out: bool = false,
     cache: ?RoutedStepCache = null,
 
     pub fn deinit(self: *RoutedForwardResult) void {
         if (self.cache) |*c| {
+            if (self.owns_out and self.out.len > 0) {
+                self.allocator.free(self.out);
+            }
             c.deinit();
         } else if (self.out.len > 0) {
             self.allocator.free(self.out);
@@ -976,6 +986,10 @@ pub const Layer = struct {
     }
 
     pub fn initSynthetic(allocator: Allocator, cfg: LayerConfig, seed: u32) !Layer {
+        return initSyntheticWithSharedCid(allocator, cfg, seed, CID_PLAIN8);
+    }
+
+    pub fn initSyntheticWithSharedCid(allocator: Allocator, cfg: LayerConfig, seed: u32, shared_cid: u8) !Layer {
         try cfg.validate();
         var self = Layer{ .allocator = allocator, .cfg = cfg };
         errdefer self.deinit();
@@ -1106,8 +1120,8 @@ pub const Layer = struct {
                 self.routed_down_proj = try initVec.qadSynth(allocator, rng, cfg.expert_latent_dim, cfg.dim, cfg, CID_PLAIN8);
                 self.routed_expert_norm_w = try initVec.ones(allocator, cfg.expert_latent_dim, 1.0);
                 self.routed_up_proj = try initVec.qadSynth(allocator, rng, cfg.dim, cfg.expert_latent_dim, cfg, CID_PLAIN8);
-                self.shared_w1 = try initVec.qadSynth(allocator, rng, cfg.shared_hidden_dim, cfg.dim, cfg, CID_PLAIN8);
-                self.shared_w2 = try initVec.qadSynth(allocator, rng, cfg.dim, cfg.shared_hidden_dim, cfg, CID_PLAIN8);
+                self.shared_w1 = try initVec.qadSynth(allocator, rng, cfg.shared_hidden_dim, cfg.dim, cfg, shared_cid);
+                self.shared_w2 = try initVec.qadSynth(allocator, rng, cfg.dim, cfg.shared_hidden_dim, cfg, shared_cid);
 
                 self.experts_w1 = try allocator.alloc(qad.QadLinear, cfg.num_experts);
                 self.experts_w2 = try allocator.alloc(qad.QadLinear, cfg.num_experts);
@@ -2154,10 +2168,14 @@ pub const Layer = struct {
         return teacher.forward(allocator, streams, tokens);
     }
 
+    pub fn sharedAllPlain8(self: *const Layer) bool {
+        if (self.cfg.ffn_kind != .shortcut_moe) return false;
+        return self.shared_w1.?.isAllPlain8() and self.shared_w2.?.isAllPlain8();
+    }
+
     pub fn canUseFrozenPrefixMoe(self: *const Layer) bool {
         if (self.cfg.ffn_kind != .shortcut_moe) return false;
         if (!self.attnAllPlain8()) return false;
-        if (!self.shared_w1.?.isAllPlain8() or !self.shared_w2.?.isAllPlain8()) return false;
         if (!self.routed_down_proj.?.isAllPlain8() or !self.routed_up_proj.?.isAllPlain8()) return false;
         return true;
     }
@@ -2402,6 +2420,35 @@ pub const Layer = struct {
         route_weights_dst: []f32,
         base_streams_dst: ?[]f32,
     ) !void {
+        return self.forwardFrozenPrefixBatchEx(
+            allocator,
+            streams_in,
+            batch_seqs,
+            seq_len,
+            down_out_dst,
+            route_ids_dst,
+            route_weights_dst,
+            base_streams_dst,
+            null,
+        );
+    }
+
+    /// Computes the frozen pre-FFN prefix once per calibration window. When `ffn_in_dst` is
+    /// provided (trainable `shared_experts`), `ffn_in_dst` stores `rmsNorm(wideResidualRead(post_attn))`
+    /// and `base_streams_dst` stores `wideResidualWrite(post_attn, 0)` so `shared_out + routed_out`
+    /// can both be trained and collapsed via the exact same affine `w_fac` target identity.
+    pub fn forwardFrozenPrefixBatchEx(
+        self: *const Layer,
+        allocator: Allocator,
+        streams_in: []const f32,
+        batch_seqs: usize,
+        seq_len: usize,
+        down_out_dst: []f32,
+        route_ids_dst: []u32,
+        route_weights_dst: []f32,
+        base_streams_dst: ?[]f32,
+        ffn_in_dst: ?[]f32,
+    ) !void {
         const c = self.cfg;
         if (c.ffn_kind != .shortcut_moe) return error.InvalidConfig;
         const tokens = batch_seqs * seq_len;
@@ -2414,6 +2461,9 @@ pub const Layer = struct {
         }
         if (base_streams_dst) |bsd| {
             if (bsd.len != tokens * c.wideDim()) return error.InvalidShape;
+        }
+        if (ffn_in_dst) |fid| {
+            if (fid.len != tokens * c.dim) return error.InvalidShape;
         }
 
         // 1. Pre-mixer shortcut read (from initial streams_in!)
@@ -2431,33 +2481,55 @@ pub const Layer = struct {
         defer allocator.free(post_attn);
         try self.forwardAttnPhaseNoGrad(allocator, &post_attn, batch_seqs, seq_len);
 
-        // 3. Frozen shared branch + base_streams (post_attn written with shared_out)
-        if (base_streams_dst) |bsd| {
+        // 3. Frozen FFN norm + optional frozen shared branch -> ffn_in / base_streams
+        if (base_streams_dst != null or ffn_in_dst != null) {
             const fr_out = try ops.wideResidualReadForwardNoGrad(allocator, post_attn, self.ffn_read_logit, tokens, c.num_residuals, c.dim);
             defer allocator.free(fr_out);
             var fn_res = try ops.rmsNormForward(allocator, fr_out, self.ffn_norm_w, tokens, c.dim, c.norm_eps);
             defer fn_res.deinit();
 
-            const sw1_f = try forwardQad(&self.shared_w1.?, allocator, fn_res.out, tokens, c.dim, false);
-            defer allocator.free(sw1_f.out);
-            const sact_out = try ops.clampedRelu2ForwardNoGrad(allocator, sw1_f.out, c.clamp_scale);
-            defer allocator.free(sact_out);
-            const sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_out, tokens, c.shared_hidden_dim, false);
-            defer allocator.free(sw2_f.out);
+            if (ffn_in_dst) |fid| {
+                @memcpy(fid, fn_res.out);
+                if (base_streams_dst) |bsd| {
+                    const ffn_zeros = try allocator.alloc(f32, tokens * c.dim);
+                    defer allocator.free(ffn_zeros);
+                    @memset(ffn_zeros, 0.0);
+                    const next_streams = try ops.wideResidualWriteForwardNoGrad(
+                        allocator,
+                        post_attn,
+                        ffn_zeros,
+                        self.ffn_write_logit,
+                        self.ffn_retention_logit,
+                        tokens,
+                        c.num_residuals,
+                        c.dim,
+                        c.max_forget,
+                    );
+                    defer allocator.free(next_streams);
+                    @memcpy(bsd, next_streams);
+                }
+            } else if (base_streams_dst) |bsd| {
+                const sw1_f = try forwardQad(&self.shared_w1.?, allocator, fn_res.out, tokens, c.dim, false);
+                defer allocator.free(sw1_f.out);
+                const sact_out = try ops.clampedRelu2ForwardNoGrad(allocator, sw1_f.out, c.clamp_scale);
+                defer allocator.free(sact_out);
+                const sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_out, tokens, c.shared_hidden_dim, false);
+                defer allocator.free(sw2_f.out);
 
-            const next_streams = try ops.wideResidualWriteForwardNoGrad(
-                allocator,
-                post_attn,
-                sw2_f.out,
-                self.ffn_write_logit,
-                self.ffn_retention_logit,
-                tokens,
-                c.num_residuals,
-                c.dim,
-                c.max_forget,
-            );
-            defer allocator.free(next_streams);
-            @memcpy(bsd, next_streams);
+                const next_streams = try ops.wideResidualWriteForwardNoGrad(
+                    allocator,
+                    post_attn,
+                    sw2_f.out,
+                    self.ffn_write_logit,
+                    self.ffn_retention_logit,
+                    tokens,
+                    c.num_residuals,
+                    c.dim,
+                    c.max_forget,
+                );
+                defer allocator.free(next_streams);
+                @memcpy(bsd, next_streams);
+            }
         }
 
         // 4. Frozen router -> route_ids, route_weights
@@ -2816,6 +2888,19 @@ pub const Layer = struct {
         tokens: usize,
         want_grad: bool,
     ) !RoutedForwardResult {
+        return self.forwardFfnFrozenBatch(allocator, null, down_out, route_ids, route_weights, tokens, want_grad);
+    }
+
+    pub fn forwardFfnFrozenBatch(
+        self: *const Layer,
+        allocator: Allocator,
+        ffn_in: ?[]const f32,
+        down_out: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        tokens: usize,
+        want_grad: bool,
+    ) !RoutedForwardResult {
         const c = self.cfg;
         if (c.ffn_kind != .shortcut_moe or tokens == 0) return error.InvalidShape;
         const latent_dim = c.expert_latent_dim;
@@ -2824,6 +2909,9 @@ pub const Layer = struct {
             route_weights.len != tokens * c.top_k)
         {
             return error.InvalidShape;
+        }
+        if (ffn_in) |fi| {
+            if (fi.len != tokens * c.dim) return error.InvalidShape;
         }
 
         var routing = try GroupedRouting.build(allocator, route_ids, tokens, c.top_k);
@@ -2860,6 +2948,51 @@ pub const Layer = struct {
         errdefer lnorm.deinit();
         var up_f = try forwardQad(&self.routed_up_proj.?, allocator, lnorm.out, tokens, latent_dim, want_grad);
         errdefer if (up_f.res) |*r| r.deinit() else allocator.free(up_f.out);
+
+        if (ffn_in) |fi| {
+            var sw1_f = try forwardQad(&self.shared_w1.?, allocator, fi, tokens, c.dim, want_grad);
+            errdefer if (sw1_f.res) |*r| r.deinit() else allocator.free(sw1_f.out);
+            if (want_grad) {
+                var sact_res = try ops.clampedRelu2Forward(allocator, sw1_f.out, c.clamp_scale);
+                errdefer sact_res.deinit();
+                var sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_res.out, tokens, c.shared_hidden_dim, true);
+                errdefer if (sw2_f.res) |*r| r.deinit() else allocator.free(sw2_f.out);
+                const total_out = try allocator.alloc(f32, tokens * c.dim);
+                for (up_f.res.?.out, sw2_f.res.?.out, 0..) |u, s, i| total_out[i] = u + s;
+                return .{
+                    .allocator = allocator,
+                    .out = total_out,
+                    .owns_out = true,
+                    .cache = .{
+                        .allocator = allocator,
+                        .routing = routing,
+                        .expert_caches = exp_caches orelse &.{},
+                        .gpu_state = gpu_state,
+                        .slot_outputs = slot_outputs,
+                        .latent_norm_res = lnorm,
+                        .up_res = up_f.res.?,
+                        .shared_w1_res = sw1_f.res,
+                        .shared_act_res = sact_res,
+                        .shared_w2_res = sw2_f.res,
+                    },
+                };
+            } else {
+                defer allocator.free(sw1_f.out);
+                const sact_ng = try ops.clampedRelu2ForwardNoGrad(allocator, sw1_f.out, c.clamp_scale);
+                defer allocator.free(sact_ng);
+                const sw2_f = try forwardQad(&self.shared_w2.?, allocator, sact_ng, tokens, c.shared_hidden_dim, false);
+                defer allocator.free(sw2_f.out);
+                for (up_f.out, sw2_f.out) |*u, s| u.* += s;
+                lnorm.deinit();
+                allocator.free(slot_outputs);
+                routing.deinit();
+                return .{
+                    .allocator = allocator,
+                    .out = up_f.out,
+                    .cache = null,
+                };
+            }
+        }
 
         if (want_grad) {
             return .{
@@ -2898,8 +3031,23 @@ pub const Layer = struct {
         w2_sum: f64,
         seq_len: usize,
     ) !f32 {
+        return self.evalMseFfnFrozenSeq(allocator, null, down_out, route_ids, route_weights, y_star, c_const, w2_sum, seq_len);
+    }
+
+    pub fn evalMseFfnFrozenSeq(
+        self: *const Layer,
+        allocator: Allocator,
+        ffn_in: ?[]const f32,
+        down_out: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        y_star: []const f32,
+        c_const: f64,
+        w2_sum: f64,
+        seq_len: usize,
+    ) !f32 {
         const c = self.cfg;
-        var rf = try self.forwardRoutedOnlyBatch(allocator, down_out, route_ids, route_weights, seq_len, false);
+        var rf = try self.forwardFfnFrozenBatch(allocator, ffn_in, down_out, route_ids, route_weights, seq_len, false);
         defer rf.deinit();
         if (y_star.len != seq_len * c.dim or rf.out.len != y_star.len) return error.InvalidShape;
         var diff_sq: f64 = 0.0;
@@ -2925,12 +3073,43 @@ pub const Layer = struct {
         loss_scale: f32,
         grads: *LayerGrads,
     ) !f32 {
+        return self.lossAndBackwardFfnFrozenBatch(
+            allocator,
+            null,
+            down_out,
+            route_ids,
+            route_weights,
+            y_star,
+            c_const_mean,
+            w2_sum,
+            batch_seqs,
+            seq_len,
+            loss_scale,
+            grads,
+        );
+    }
+
+    pub fn lossAndBackwardFfnFrozenBatch(
+        self: *const Layer,
+        allocator: Allocator,
+        ffn_in: ?[]const f32,
+        down_out: []const f32,
+        route_ids: []const u32,
+        route_weights: []const f32,
+        y_star: []const f32,
+        c_const_mean: f64,
+        w2_sum: f64,
+        batch_seqs: usize,
+        seq_len: usize,
+        loss_scale: f32,
+        grads: *LayerGrads,
+    ) !f32 {
         const c = self.cfg;
         const tokens = batch_seqs * seq_len;
         const lat_d = c.expert_latent_dim;
         if (y_star.len != tokens * c.dim) return error.InvalidShape;
 
-        var rf = try self.forwardRoutedOnlyBatch(allocator, down_out, route_ids, route_weights, tokens, true);
+        var rf = try self.forwardFfnFrozenBatch(allocator, ffn_in, down_out, route_ids, route_weights, tokens, true);
         defer rf.deinit();
         const rc = &rf.cache.?;
 
@@ -2947,6 +3126,15 @@ pub const Layer = struct {
             g_ffn_out[i] = @floatCast(g_fac * d);
         }
         const mse: f32 = @floatCast(c_const_mean + (w2_sum / denom) * diff_sq);
+
+        if (rc.shared_w1_res != null) {
+            const g_sact = try allocator.alloc(f32, tokens * c.shared_hidden_dim);
+            defer allocator.free(g_sact);
+            try backwardQad(&self.shared_w2.?, allocator, &rc.shared_w2_res.?, g_ffn_out, &grads.shared_w2.?, c.shared_hidden_dim, g_sact);
+            const g_sw1 = try ops.clampedRelu2Backward(allocator, &rc.shared_act_res.?.cache, g_sact);
+            defer allocator.free(g_sw1);
+            try backwardQad(&self.shared_w1.?, allocator, &rc.shared_w1_res.?, g_sw1, &grads.shared_w1.?, c.dim, null);
+        }
 
         // Up-proj backward (plain8 -> grad wrt lnorm.out only; skip scale_mult grad accumulation since frozen)
         const g_lnorm = try allocator.alloc(f32, tokens * lat_d);
@@ -4730,4 +4918,161 @@ test "qad_mistral5_layer GPU MoE batch forward and backward matches CPU referenc
         }
         try testing.expect(@sqrt(grad_diff / @max(grad_ref, 1e-18)) <= 1e-4);
     }
+}
+
+test "qad_mistral5_layer Option C4 frozen-attention prefix cache matches full forward/backward MSE, shared+expert grads, and prop" {
+    const alloc = testing.allocator;
+    const lc = LayerConfig{
+        .block_index = 0,
+        .src_layer_index = 5,
+        .attn_kind = .dsa,
+        .ffn_kind = .shortcut_moe,
+        .dim = 128,
+        .num_residuals = 3,
+        .dsa_n_heads = 2,
+        .dsa_n_kv_heads = 1,
+        .dsa_head_dim = 64,
+        .dsa_idx_n_heads = 2,
+        .dsa_idx_head_dim = 64,
+        .dsa_idx_topk = 16,
+        .num_experts = 4,
+        .top_k = 2,
+        .expert_hidden_dim = 128,
+        .shared_hidden_dim = 128,
+        .expert_latent_dim = 128,
+    };
+
+    // cid=9 = u24_tri_f2_k4_d2 (Option C4 shared_experts)
+    var layer = try Layer.initSyntheticWithSharedCid(alloc, lc, 0xCA99, 9);
+    defer layer.deinit();
+    try testing.expect(!layer.sharedAllPlain8());
+    try testing.expect(layer.canUseFrozenPrefixMoe());
+    for (layer.shared_w1.?.scale_mult) |*s| s.* = 1.09;
+    for (layer.shared_w2.?.scale_mult) |*s| s.* = 0.91;
+    for (layer.experts_w1) |*m| {
+        for (m.scale_mult) |*s| s.* = 1.14;
+    }
+    for (layer.experts_w2) |*m| {
+        for (m.scale_mult) |*s| s.* = 0.86;
+    }
+
+    var teacher = try layer.makeTeacher(alloc);
+    defer teacher.deinit();
+
+    const batch_seqs: usize = 2;
+    const seq_len: usize = 4;
+    const tokens = batch_seqs * seq_len;
+    const seq_elems = seq_len * lc.wideDim();
+    const streams = try alloc.alloc(f32, batch_seqs * seq_elems);
+    defer alloc.free(streams);
+    for (streams, 0..) |*v, i| v.* = 0.16 * @cos(@as(f32, @floatFromInt(i + 3)) * 0.21);
+
+    const tgt = try teacher.forwardBatch(alloc, streams, batch_seqs, seq_len);
+    defer alloc.free(tgt);
+
+    const ffn_in = try alloc.alloc(f32, tokens * lc.dim);
+    defer alloc.free(ffn_in);
+    const down_out = try alloc.alloc(f32, tokens * lc.expert_latent_dim);
+    defer alloc.free(down_out);
+    const route_ids = try alloc.alloc(u32, tokens * lc.top_k);
+    defer alloc.free(route_ids);
+    const route_weights = try alloc.alloc(f32, tokens * lc.top_k);
+    defer alloc.free(route_weights);
+    const base_streams = try alloc.alloc(f32, tokens * lc.wideDim());
+    defer alloc.free(base_streams);
+
+    try layer.forwardFrozenPrefixBatchEx(alloc, streams, batch_seqs, seq_len, down_out, route_ids, route_weights, base_streams, ffn_in);
+
+    var w_fac_buf: [16]f32 = undefined;
+    const w_fac = w_fac_buf[0..lc.num_residuals];
+    const w2_sum = layer.ffnWriteWeights(w_fac);
+
+    const y_star = try alloc.alloc(f32, tokens * lc.dim);
+    defer alloc.free(y_star);
+    var c_consts: [batch_seqs]f64 = undefined;
+    var c_mean: f64 = 0.0;
+    for (0..batch_seqs) |b| {
+        c_consts[b] = Layer.computeCollapsedTargets(
+            base_streams[b * seq_elems ..][0..seq_elems],
+            tgt[b * seq_elems ..][0..seq_elems],
+            w_fac,
+            w2_sum,
+            y_star[b * seq_len * lc.dim ..][0 .. seq_len * lc.dim],
+            seq_len,
+            lc.num_residuals,
+            lc.dim,
+        );
+        c_mean += c_consts[b];
+    }
+    c_mean /= @floatFromInt(batch_seqs);
+
+    // 1. Verify evalMseFfnFrozenSeq matches full forwardNoGrad MSE
+    for (0..batch_seqs) |b| {
+        const s_out = try layer.forwardNoGrad(alloc, streams[b * seq_elems ..][0..seq_elems], seq_len);
+        defer alloc.free(s_out);
+        const ref_mse = try qad.mseLoss(s_out, tgt[b * seq_elems ..][0..seq_elems]);
+        const got_mse = try layer.evalMseFfnFrozenSeq(
+            alloc,
+            ffn_in[b * seq_len * lc.dim ..][0 .. seq_len * lc.dim],
+            down_out[b * seq_len * lc.expert_latent_dim ..][0 .. seq_len * lc.expert_latent_dim],
+            route_ids[b * seq_len * lc.top_k ..][0 .. seq_len * lc.top_k],
+            route_weights[b * seq_len * lc.top_k ..][0 .. seq_len * lc.top_k],
+            y_star[b * seq_len * lc.dim ..][0 .. seq_len * lc.dim],
+            c_consts[b],
+            w2_sum,
+            seq_len,
+        );
+        try testing.expectApproxEqAbs(ref_mse, got_mse, @max(@as(f32, 1e-5), @abs(ref_mse) * 1e-5));
+    }
+
+    // 2. Verify forwardFfnFrozenBatch + applyRoutedAddToBaseStreams reproduces forwardNoGradBatch output
+    const full_out = try layer.forwardNoGradBatch(alloc, streams, batch_seqs, seq_len);
+    defer alloc.free(full_out);
+    var rf = try layer.forwardFfnFrozenBatch(alloc, ffn_in, down_out, route_ids, route_weights, tokens, false);
+    defer rf.deinit();
+    const recon = try alloc.dupe(f32, base_streams);
+    defer alloc.free(recon);
+    Layer.applyRoutedAddToBaseStreams(recon, rf.out, w_fac, tokens, lc.num_residuals, lc.dim);
+    for (full_out, recon) |a, bb| {
+        try testing.expectApproxEqAbs(a, bb, @max(@as(f32, 1e-5), @abs(a) * 1e-5));
+    }
+
+    // 3. Verify lossAndBackwardFfnFrozenBatch matches full lossAndBackwardBatch MSE and shared + expert gradients
+    var grads_full = try layer.makeGrads(alloc);
+    defer grads_full.deinit();
+    grads_full.zero();
+    const mse_full = try layer.lossAndBackwardBatch(alloc, streams, tgt, batch_seqs, seq_len, 1.0, &grads_full);
+
+    var grads_col = try layer.makeGrads(alloc);
+    defer grads_col.deinit();
+    grads_col.zero();
+    const mse_col = try layer.lossAndBackwardFfnFrozenBatch(alloc, ffn_in, down_out, route_ids, route_weights, y_star, c_mean, w2_sum, batch_seqs, seq_len, 1.0, &grads_col);
+    try testing.expectApproxEqAbs(mse_full, mse_col, @max(@as(f32, 1e-5), @abs(mse_full) * 1e-5));
+
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (grads_full.shared_w1.?.scale_mult, grads_col.shared_w1.?.scale_mult) |a, bb| {
+        const d: f64 = @as(f64, a) - @as(f64, bb);
+        diff_sq += d * d;
+        ref_sq += @as(f64, a) * @as(f64, a);
+    }
+    for (grads_full.shared_w2.?.scale_mult, grads_col.shared_w2.?.scale_mult) |a, bb| {
+        const d: f64 = @as(f64, a) - @as(f64, bb);
+        diff_sq += d * d;
+        ref_sq += @as(f64, a) * @as(f64, a);
+    }
+    for (0..lc.num_experts) |e| {
+        for (grads_full.experts[e].w1.scale_mult, grads_col.experts[e].w1.scale_mult) |a, bb| {
+            const d: f64 = @as(f64, a) - @as(f64, bb);
+            diff_sq += d * d;
+            ref_sq += @as(f64, a) * @as(f64, a);
+        }
+        for (grads_full.experts[e].w2.scale_mult, grads_col.experts[e].w2.scale_mult) |a, bb| {
+            const d: f64 = @as(f64, a) - @as(f64, bb);
+            diff_sq += d * d;
+            ref_sq += @as(f64, a) * @as(f64, a);
+        }
+    }
+    try testing.expect(ref_sq > 0.0);
+    try testing.expect(@sqrt(diff_sq / @max(ref_sq, 1e-18)) <= 1e-5);
 }

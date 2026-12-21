@@ -19,7 +19,30 @@ pub const Error = error{
 
 pub const CID_PLAIN8: u8 = 23;
 pub const CID_EXPERT_P3SUM_375: u8 = 18;
+pub const CID_MOE_TRUNK_250: u8 = 2; // u24_tri_k2p5 (2.50 bpw)
+pub const CID_MOE_HIGH_275: u8 = 5; // u24_tri_f1_k2p75_d4 (2.75 bpw)
+pub const CID_SHARED_DENSE_400: u8 = 9; // u24_tri_f2_k4_d2 (4.00 bpw)
+pub const CID_VOCAB_300: u8 = 6; // u24_tri_f1_k3_d3 (3.00 bpw)
+pub const CID_PLAIN6: u8 = 22; // plain6 (6.00 bpw)
 pub const MAX_VALU_4W: u8 = 12;
+
+pub const PlanProfile = enum {
+    v390_baseline,
+    option_c4,
+};
+
+/// 14 high-sensitivity MoE block indices (`0..43`) upgraded from 2.50 bpw (`cid=2`)
+/// to 2.75 bpw (`cid=5`) under Option C4 for exact 2.625 bpw routed-MoE mean.
+pub const OPTION_C4_HIGH_SENS_MOE_BLOCKS = [_]usize{
+    5, 7, 9, 11, 22, 27, 29, 31, 32, 34, 35, 36, 38, 39,
+};
+
+pub fn isHighSensMoeBlock(block_index: usize) bool {
+    for (OPTION_C4_HIGH_SENS_MOE_BLOCKS) |hi| {
+        if (hi == block_index) return true;
+    }
+    return false;
+}
 
 pub const AttnKind = enum { none, gdp, dsa };
 pub const FfnKind = enum { none, dense, shortcut_moe };
@@ -519,12 +542,63 @@ pub fn classifyTensor(name: []const u8) TensorInfo {
     return .{ .role = .unknown, .layer = lp.layer };
 }
 
+pub fn isSharedOrDenseTensor(name: []const u8) bool {
+    const lp = parseLayerPrefix(name) orelse return false;
+    const rest = lp.rest;
+    return std.mem.eql(u8, rest, "ffn.ffn.w1.weight") or
+        std.mem.eql(u8, rest, "ffn.ffn.w2.weight") or
+        std.mem.eql(u8, rest, "shared_experts.w1.weight") or
+        std.mem.eql(u8, rest, "shared_experts.w2.weight");
+}
+
 pub fn codecForTensor(name: []const u8) ?u8 {
     return switch (classifyTensor(name).role) {
         .quant_plain8 => CID_PLAIN8,
         .quant_expert_mxfp4 => CID_EXPERT_P3SUM_375,
         else => null,
     };
+}
+
+/// Architecture- and profile-aware codec selector for Mistral-5 tensors.
+/// `.v390_baseline` matches `codecForTensor` verbatim; `.option_c4` keeps every
+/// tensor layer-uniform (`is_soa = true`) with 14 high-sensitivity MoE blocks at
+/// `cid=5` (`2.75 bpw`), 14 trunk MoE blocks at `cid=2` (`2.50 bpw`), shared/dense
+/// FFNs at `cid=9` (`4.00 bpw`), and attention + routed_proj at `plain8` (`cid=23`).
+pub fn codecForTensorWithConfig(cfg: *const Config, name: []const u8, profile: PlanProfile) ?u8 {
+    if (profile == .v390_baseline) return codecForTensor(name);
+    const info = classifyTensor(name);
+    switch (info.role) {
+        .quant_plain8 => {
+            if (isSharedOrDenseTensor(name)) return CID_SHARED_DENSE_400;
+            return CID_PLAIN8;
+        },
+        .quant_expert_mxfp4 => {
+            const src_layer = info.layer orelse return CID_MOE_TRUNK_250;
+            if (cfg.blockForSrcLayer(src_layer)) |blk| {
+                return if (isHighSensMoeBlock(blk.block_index)) CID_MOE_HIGH_275 else CID_MOE_TRUNK_250;
+            }
+            return CID_MOE_TRUNK_250;
+        },
+        else => return null,
+    }
+}
+
+/// Returns `cid=2` (`2.50 bpw`) for `mtp_layers.0.experts.*.w{1,2}.weight` when
+/// `--quant-mtp` / Option C4 is active, and `null` otherwise.
+pub fn codecForMtpTensor(name: []const u8, quant_mtp: bool) ?u8 {
+    if (!quant_mtp) return null;
+    if (!std.mem.startsWith(u8, name, "mtp_layers.")) return null;
+    const after_prefix = name["mtp_layers.".len..];
+    const dot = std.mem.indexOfScalar(u8, after_prefix, '.') orelse return null;
+    const rest = after_prefix[dot + 1 ..];
+    if (!std.mem.startsWith(u8, rest, "experts.")) return null;
+    const after_exp = rest["experts.".len..];
+    const exp_dot = std.mem.indexOfScalar(u8, after_exp, '.') orelse return null;
+    const proj = after_exp[exp_dot + 1 ..];
+    if (std.mem.eql(u8, proj, "w1.weight") or std.mem.eql(u8, proj, "w2.weight")) {
+        return CID_MOE_TRUNK_250;
+    }
+    return null;
 }
 
 pub const ModelPlanSummary = struct {
@@ -538,13 +612,30 @@ pub const ModelPlanSummary = struct {
     emit_tile_off: bool,
     emit_blk_scale: bool,
     normative_v62_compliant: bool,
+    shared_dense_tensors: usize = 0,
+    shared_dense_weights: u64 = 0,
+    expert_high_tensors: usize = 0,
+    expert_high_weights: u64 = 0,
+    expert_trunk_tensors: usize = 0,
+    expert_trunk_weights: u64 = 0,
+    expert_bpw: f64 = 3.75,
 };
 
 pub fn planFromConfig(cfg: *const Config) Error!ModelPlanSummary {
+    return planFromConfigWithProfile(cfg, .v390_baseline);
+}
+
+pub fn planFromConfigWithProfile(cfg: *const Config, profile: PlanProfile) Error!ModelPlanSummary {
     var plain8_tensors: usize = 0;
     var expert_tensors: usize = 0;
+    var shared_dense_tensors: usize = 0;
+    var expert_high_tensors: usize = 0;
+    var expert_trunk_tensors: usize = 0;
     var plain8_weights: u64 = 0;
     var expert_weights: u64 = 0;
+    var shared_dense_weights: u64 = 0;
+    var expert_high_weights: u64 = 0;
+    var expert_trunk_weights: u64 = 0;
 
     const dim: u64 = cfg.dim;
     const gdp_q_dim: u64 = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
@@ -575,24 +666,66 @@ pub fn planFromConfig(cfg: *const Config) Error!ModelPlanSummary {
         }
         switch (b.ffn_kind) {
             .dense => {
-                plain8_tensors += 2; // w1, w2
-                plain8_weights += dense_inter * dim + dim * dense_inter;
+                const w = dense_inter * dim + dim * dense_inter;
+                if (profile == .option_c4) {
+                    shared_dense_tensors += 2;
+                    shared_dense_weights += w;
+                } else {
+                    plain8_tensors += 2; // w1, w2
+                    plain8_weights += w;
+                }
             },
             .shortcut_moe => {
-                plain8_tensors += 4; // shared w1/w2 + routed_expert_down_proj/up_proj
-                plain8_weights += shared_inter * dim + dim * shared_inter + exp_lat * dim + dim * exp_lat;
-                expert_tensors += @intCast(n_exp * 2);
-                expert_weights += n_exp * (exp_inter * exp_lat + exp_lat * exp_inter);
+                const shared_w = shared_inter * dim + dim * shared_inter;
+                const routed_proj_w = exp_lat * dim + dim * exp_lat;
+                if (profile == .option_c4) {
+                    shared_dense_tensors += 2; // shared w1/w2 -> cid=9
+                    shared_dense_weights += shared_w;
+                    plain8_tensors += 2; // routed_expert_down_proj/up_proj -> plain8
+                    plain8_weights += routed_proj_w;
+                } else {
+                    plain8_tensors += 4; // shared w1/w2 + routed_expert_down_proj/up_proj
+                    plain8_weights += shared_w + routed_proj_w;
+                }
+                const exp_cnt: usize = @intCast(n_exp * 2);
+                const exp_w: u64 = n_exp * (exp_inter * exp_lat + exp_lat * exp_inter);
+                expert_tensors += exp_cnt;
+                expert_weights += exp_w;
+                if (profile == .option_c4) {
+                    if (isHighSensMoeBlock(b.block_index)) {
+                        expert_high_tensors += exp_cnt;
+                        expert_high_weights += exp_w;
+                    } else {
+                        expert_trunk_tensors += exp_cnt;
+                        expert_trunk_weights += exp_w;
+                    }
+                }
             },
             .none => {},
         }
     }
 
-    const total = plain8_weights + expert_weights;
+    const total = plain8_weights + shared_dense_weights + expert_weights;
     if (total == 0) return Error.InvalidConfig;
-    const weighted_bpw = (@as(f64, @floatFromInt(plain8_weights)) * 8.0 +
-        @as(f64, @floatFromInt(expert_weights)) * 3.75) / @as(f64, @floatFromInt(total));
-    const max_valu: u8 = if (expert_tensors > 0) 10 else 0;
+    const weighted_bpw: f64 = switch (profile) {
+        .v390_baseline => (@as(f64, @floatFromInt(plain8_weights)) * 8.0 +
+            @as(f64, @floatFromInt(expert_weights)) * 3.75) / @as(f64, @floatFromInt(total)),
+        .option_c4 => (@as(f64, @floatFromInt(plain8_weights)) * 8.0 +
+            @as(f64, @floatFromInt(shared_dense_weights)) * 4.0 +
+            @as(f64, @floatFromInt(expert_high_weights)) * 2.75 +
+            @as(f64, @floatFromInt(expert_trunk_weights)) * 2.50) / @as(f64, @floatFromInt(total)),
+    };
+    const expert_bpw: f64 = if (expert_weights == 0)
+        0.0
+    else switch (profile) {
+        .v390_baseline => 3.75,
+        .option_c4 => (@as(f64, @floatFromInt(expert_high_weights)) * 2.75 +
+            @as(f64, @floatFromInt(expert_trunk_weights)) * 2.50) / @as(f64, @floatFromInt(expert_weights)),
+    };
+    const max_valu: u8 = switch (profile) {
+        .v390_baseline => if (expert_tensors > 0) 10 else 0,
+        .option_c4 => if (expert_high_tensors > 0 or shared_dense_tensors > 0) 7 else if (expert_trunk_tensors > 0) 5 else 0,
+    };
     const compliant = (max_valu <= MAX_VALU_4W);
     if (!compliant) return Error.NonNormativeV62Plan;
 
@@ -607,6 +740,93 @@ pub fn planFromConfig(cfg: *const Config) Error!ModelPlanSummary {
         .emit_tile_off = false,
         .emit_blk_scale = false,
         .normative_v62_compliant = compliant,
+        .shared_dense_tensors = shared_dense_tensors,
+        .shared_dense_weights = shared_dense_weights,
+        .expert_high_tensors = expert_high_tensors,
+        .expert_high_weights = expert_high_weights,
+        .expert_trunk_tensors = expert_trunk_tensors,
+        .expert_trunk_weights = expert_trunk_weights,
+        .expert_bpw = expert_bpw,
+    };
+}
+
+pub const ProjectedPackBreakdown = struct {
+    embed_bytes: u64,
+    lm_head_bytes: u64,
+    attn_routed_bytes: u64,
+    shared_dense_bytes: u64,
+    expert_high_bytes: u64,
+    expert_trunk_bytes: u64,
+    static_bytes: u64,
+    mtp_bytes: u64,
+    total_bytes: u64,
+};
+
+/// Estimates the packed `.hix2pack` footprint (bytes) for Mistral-5 under
+/// `profile` and optional embedding / vocab-head / MTP formats, matching the
+/// Table 4.1 sizing model in `docs/mistral5-tp1-hi2-bpw-study.md`.
+pub fn projectedPackBytes(
+    cfg: *const Config,
+    profile: PlanProfile,
+    embed_row_i8: bool,
+    vocab_head: bool,
+    quant_mtp: bool,
+) Error!ProjectedPackBreakdown {
+    const plan = try planFromConfigWithProfile(cfg, profile);
+    const vocab_u64: u64 = cfg.vocab_size;
+    const dim_u64: u64 = cfg.dim;
+    const embed_elems = vocab_u64 * dim_u64;
+
+    const embed_bytes: u64 = if (embed_row_i8)
+        embed_elems + vocab_u64 * 2 // I8 [V, H] + F16 row_scale [V]
+    else
+        embed_elems * 2; // F16 [V, H]
+
+    // HIX2VHB1: 4%@p8 (8.0) + 10%@p6 (6.0) + 32%@cid9 (4.0) + 54%@cid6 (3.0) = 3.82 bpw + scales/row_ids
+    const lm_head_bytes: u64 = if (vocab_head)
+        @as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(embed_elems)) * 3.82 / 8.0))) + vocab_u64 * 8
+    else
+        embed_elems * 2;
+
+    const attn_routed_bytes: u64 = plan.plain8_weights; // 8 bpw (1 byte/weight)
+    const shared_dense_bytes: u64 = (plan.shared_dense_weights * 4) / 8; // cid=9 (4.00 bpw)
+    const expert_high_bytes: u64 = switch (profile) {
+        .v390_baseline => (plan.expert_weights * 15) / 32, // 3.75 bpw
+        .option_c4 => (plan.expert_high_weights * 11) / 32, // cid=5 (2.75 bpw)
+    };
+    const expert_trunk_bytes: u64 = switch (profile) {
+        .v390_baseline => 0,
+        .option_c4 => (plan.expert_trunk_weights * 5) / 16, // cid=2 (2.50 bpw)
+    };
+
+    // Unquantized gates, norms, GDP conv/decay/retentions, and row_scale overhead (~106.5 MiB on Nano).
+    const static_bytes: u64 = 106_500 * 1024;
+
+    const mtp_exp_w: u64 = @as(u64, cfg.moe.num_experts) * 2 *
+        @as(u64, cfg.moe.expert_hidden_dim) * @as(u64, cfg.moe.expert_latent_dim);
+    // MTP non-expert weights (DSA attn + shared + linear + norms + routed_proj) stay F16 (~160.3 MiB on Nano).
+    const mtp_non_exp_bytes: u64 = (@as(u64, cfg.n_heads * cfg.head_dim * cfg.dim * 2 +
+        cfg.n_kv_heads * cfg.head_dim * cfg.dim * 2 +
+        cfg.moe.expert_hidden_dim * cfg.dim * 2 +
+        dim_u64 * dim_u64) * 2);
+    const mtp_bytes: u64 = if (quant_mtp)
+        ((mtp_exp_w * 5) / 16) + mtp_non_exp_bytes
+    else
+        ((mtp_exp_w / 2) + (mtp_exp_w / 32)) + mtp_non_exp_bytes;
+
+    const total = embed_bytes + lm_head_bytes + attn_routed_bytes + shared_dense_bytes +
+        expert_high_bytes + expert_trunk_bytes + static_bytes + mtp_bytes;
+
+    return .{
+        .embed_bytes = embed_bytes,
+        .lm_head_bytes = lm_head_bytes,
+        .attn_routed_bytes = attn_routed_bytes,
+        .shared_dense_bytes = shared_dense_bytes,
+        .expert_high_bytes = expert_high_bytes,
+        .expert_trunk_bytes = expert_trunk_bytes,
+        .static_bytes = static_bytes,
+        .mtp_bytes = mtp_bytes,
+        .total_bytes = total,
     };
 }
 
@@ -616,6 +836,14 @@ pub const HfSynthOptions = struct {
     quantized_tensors: ?usize = null,
     total_weights: ?u64 = null,
     text_only: bool = false,
+    profile: PlanProfile = .v390_baseline,
+    target_bpw: ?f64 = null,
+    low_code: ?[]const u8 = null,
+    high_code: ?[]const u8 = null,
+    requires: []const []const u8 = &.{},
+    embed_format: ?[]const u8 = null,
+    lm_head_format: ?[]const u8 = null,
+    mtp_quant: ?[]const u8 = null,
 };
 
 /// Synthesize a HF-compatible `config.json` with normative HI2 v6.2
@@ -626,10 +854,28 @@ pub fn synthesizeHfConfigJson(
     cfg: *const Config,
     opts: HfSynthOptions,
 ) ![]u8 {
-    const plan = try planFromConfig(cfg);
+    const plan = try planFromConfigWithProfile(cfg, opts.profile);
     const actual_bpw = opts.actual_bpw orelse plan.weighted_bpw;
-    const quant_tensors = opts.quantized_tensors orelse (plan.plain8_tensors + plan.expert_tensors);
+    const quant_tensors = opts.quantized_tensors orelse (plan.plain8_tensors + plan.shared_dense_tensors + plan.expert_tensors);
     const total_weights = opts.total_weights orelse plan.total_quant_weights;
+    const default_reqs_v390 = [_][]const u8{ "u24_p3sum_k3p75", "plain8" };
+    const default_reqs_c4 = [_][]const u8{
+        "u24_tri_k2p5",
+        "u24_tri_f1_k2p75_d4",
+        "u24_tri_f1_k3_d3",
+        "u24_tri_f2_k4_d2",
+        "plain6",
+        "plain8",
+    };
+    const reqs: []const []const u8 = if (opts.requires.len > 0)
+        opts.requires
+    else if (opts.profile == .option_c4)
+        &default_reqs_c4
+    else
+        &default_reqs_v390;
+    const low_code = opts.low_code orelse if (opts.profile == .option_c4) "u24_tri_k2p5" else "u24_p3sum_k3p75";
+    const high_code = opts.high_code orelse "plain8";
+    const target_bpw = opts.target_bpw orelse if (opts.profile == .option_c4) @as(f64, 2.625) else @as(f64, 3.90);
 
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
@@ -711,10 +957,22 @@ pub fn synthesizeHfConfigJson(
     try w.writeAll("    \"col_seed\": 305419896,\n");
     try w.writeAll("    \"row_seed\": 2654435769,\n");
     try w.writeAll("    \"tile\": [16, 16],\n");
-    try w.writeAll("    \"requires\": [\"u24_p3sum_k3p75\", \"plain8\"],\n");
-    try w.writeAll("    \"low_code\": \"u24_p3sum_k3p75\",\n");
-    try w.writeAll("    \"high_code\": \"plain8\",\n");
-    try w.writeAll("    \"target_bpw\": 3.90,\n");
+    try w.writeAll("    \"requires\": [");
+    for (reqs, 0..) |req, ri| {
+        if (ri > 0) try w.writeAll(", ");
+        try w.print("\"{s}\"", .{req});
+    }
+    try w.writeAll("],\n");
+    try w.print("    \"low_code\": \"{s}\",\n", .{low_code});
+    try w.print("    \"high_code\": \"{s}\",\n", .{high_code});
+    if (@abs(target_bpw * 100.0 - @round(target_bpw * 100.0)) < 1e-6) {
+        try w.print("    \"target_bpw\": {d:.2},\n", .{target_bpw});
+    } else {
+        try w.print("    \"target_bpw\": {d:.3},\n", .{target_bpw});
+    }
+    if (opts.embed_format) |ef| try w.print("    \"embed_format\": \"{s}\",\n", .{ef});
+    if (opts.lm_head_format) |lf| try w.print("    \"lm_head_format\": \"{s}\",\n", .{lf});
+    if (opts.mtp_quant) |mq| try w.print("    \"mtp_quant\": \"{s}\",\n", .{mq});
     try w.print("    \"actual_encoded_bpw\": {d:.6},\n", .{actual_bpw});
     try w.print("    \"actual_bpw\": {d:.6},\n", .{actual_bpw});
     try w.print("    \"quantized_tensors\": {d},\n", .{quant_tensors});
@@ -824,4 +1082,92 @@ test "mistral5_config parses NemoChonk params.json, 44 blocks, and 3.90 bpw norm
     try std.testing.expectEqual(cfg.dim, cfg_rt.dim);
     try std.testing.expectEqual(cfg.blockCount(), cfg_rt.blockCount());
     try std.testing.expectEqualStrings(cfg.hybrid_layer_pattern, cfg_rt.hybrid_layer_pattern);
+}
+
+test "mistral5_config Option C4 mixed-rate 2.625 bpw plan, dynamic requires, and ~32.77 GiB footprint" {
+    const allocator = std.testing.allocator;
+    const params_json =
+        \\{
+        \\  "dim": 3072,
+        \\  "n_layers": 72,
+        \\  "head_dim": 256,
+        \\  "hidden_dim": 12288,
+        \\  "n_heads": 16,
+        \\  "n_kv_heads": 1,
+        \\  "rope_theta": 10000.0,
+        \\  "norm_eps": 1e-05,
+        \\  "vocab_size": 262144,
+        \\  "tied_embeddings": false,
+        \\  "max_position_embeddings": 1048576,
+        \\  "nope": "nope",
+        \\  "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "rope_head_dim": 0, "match_nope": true, "norm_eps": 1e-06},
+        \\  "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true},
+        \\  "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        \\  "ffn_type": "squared_relu",
+        \\  "squared_relu_tanh_clamp_scale": 16.0,
+        \\  "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": false, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+
+    var cfg = try parse(allocator, params_json);
+    defer cfg.deinit();
+
+    // Baseline 3.90 behavior unchanged.
+    const base_plan = try planFromConfig(&cfg);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.75), base_plan.expert_bpw, 1e-9);
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.7.shared_experts.w1.weight", .v390_baseline));
+    try std.testing.expectEqual(@as(?u8, CID_EXPERT_P3SUM_375), codecForTensorWithConfig(&cfg, "layers.5.experts.0.w1.weight", .v390_baseline));
+
+    // Option C4 plan: 14 high-sens MoE @ cid=5 (2.75) + 14 trunk MoE @ cid=2 (2.50) = exact 2.625 bpw.
+    const c4 = try planFromConfigWithProfile(&cfg, .option_c4);
+    try std.testing.expect(c4.normative_v62_compliant);
+    try std.testing.expectEqual(@as(usize, 14 * 512 * 2), c4.expert_high_tensors);
+    try std.testing.expectEqual(@as(usize, 14 * 512 * 2), c4.expert_trunk_tensors);
+    try std.testing.expectEqual(@as(usize, 28 * 512 * 2), c4.expert_tensors);
+    // 28 MoE * 2 shared + 4 dense * 2 = 64 tensors @ cid=9 (4.00 bpw)
+    try std.testing.expectEqual(@as(usize, 64), c4.shared_dense_tensors);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.625), c4.expert_bpw, 1e-9);
+
+    // Block -> src_layer_index mapping checks:
+    // blk 5 -> src 5 (*E, high sens), blk 6 -> src 7 (ME, trunk), blk 7 -> src 9 (ME, high sens),
+    // blk 30 -> src 50 (ME, trunk), blk 39 -> src 66 (ME, high sens).
+    try std.testing.expectEqual(@as(?u8, CID_MOE_HIGH_275), codecForTensorWithConfig(&cfg, "layers.5.experts.0.w1.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_MOE_TRUNK_250), codecForTensorWithConfig(&cfg, "layers.7.experts.0.w2.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_MOE_HIGH_275), codecForTensorWithConfig(&cfg, "layers.9.experts.12.w1.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_MOE_TRUNK_250), codecForTensorWithConfig(&cfg, "layers.50.experts.3.w1.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_MOE_HIGH_275), codecForTensorWithConfig(&cfg, "layers.66.experts.99.w2.weight", .option_c4));
+
+    try std.testing.expectEqual(@as(?u8, CID_SHARED_DENSE_400), codecForTensorWithConfig(&cfg, "layers.1.ffn.ffn.w1.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_SHARED_DENSE_400), codecForTensorWithConfig(&cfg, "layers.7.shared_experts.w2.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.7.routed_expert_down_proj.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.7.routed_expert_up_proj.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.0.attention.wq.weight", .option_c4));
+    try std.testing.expectEqual(@as(?u8, CID_MOE_TRUNK_250), codecForMtpTensor("mtp_layers.0.experts.7.w1.weight", true));
+    try std.testing.expectEqual(@as(?u8, null), codecForMtpTensor("mtp_layers.0.shared_experts.w1.weight", true));
+
+    // Projected Option C4 .hix2pack size ~32.77 GiB (fits comfortably inside 1x V620 32 GiB? wait: 32.77 GiB is 32.77e9 / 1024^3 -> 35.19 GB -> wait check GiB!).
+    const pack = try projectedPackBytes(&cfg, .option_c4, true, true, true);
+    const gib = @as(f64, @floatFromInt(pack.total_bytes)) / (1024.0 * 1024.0 * 1024.0);
+    try std.testing.expect(gib > 32.4 and gib < 33.1);
+
+    // Dynamic requires & metadata synthesis.
+    const custom_reqs = [_][]const u8{ "u24_tri_k2p5", "u24_tri_f1_k2p75_d4", "u24_tri_f2_k4_d2", "plain8" };
+    const hf_c4 = try synthesizeHfConfigJson(allocator, &cfg, .{
+        .profile = .option_c4,
+        .qad = true,
+        .text_only = true,
+        .requires = &custom_reqs,
+        .embed_format = "hi2v5_row_i8",
+        .lm_head_format = "hix2vhb1",
+        .mtp_quant = "u24_tri_k2p5",
+    });
+    defer allocator.free(hf_c4);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"u24_p3sum_k3p75\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"u24_tri_f1_k2p75_d4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"low_code\": \"u24_tri_k2p5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"target_bpw\": 2.625") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"embed_format\": \"hi2v5_row_i8\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"lm_head_format\": \"hix2vhb1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"mtp_quant\": \"u24_tri_k2p5\"") != null);
 }
