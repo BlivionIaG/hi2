@@ -1836,6 +1836,9 @@ fn encodeMatrixBlkForCodec(
         }
         return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, batch);
     }
+    if (q.codecSupported(cid)) {
+        return q.encodeMatrixBlkWith(allocator, cid, rows, cols, data, blk_k, null);
+    }
     if (extraCodecFor(cid)) |codec| {
         return encodeMatrixBlkExtra(allocator, codec, rows, cols, data, blk_k);
     }
@@ -9152,4 +9155,27 @@ test "mistral5 Option C4 end-to-end PTQ emits mixed cid=5/2/9/23, embed_row_i8, 
     try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"embed_format\": \"hi2v5_row_i8\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"lm_head_format\": \"hix2vhb1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_written, "\"mtp_quant\": \"u24_tri_k2p5\"") != null);
+}
+
+test "encodeMatrixBlkForCodec CPU fallback (batch=null) matches hi2_v62 native scaling on plain6 and cid=9" {
+    const allocator = std.testing.allocator;
+    const rows: usize = 32;
+    const cols: usize = 128;
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const base = @sin(@as(f32, @floatFromInt((r + 1) * (c + 3))) * 0.13) * 0.5;
+            // Include an outlier spike per row to catch rms/17.9 clipping on plain6.
+            data[r * cols + c] = if (c == (r * 3) % cols) 2.5 else base;
+        }
+    }
+    for ([_]u8{ 22, 9 }) |cid| {
+        var enc_cpu = try encodeMatrixBlkForCodec(allocator, cid, rows, cols, data, 0, null);
+        defer enc_cpu.deinit(allocator);
+        var enc_ref = try q.encodeMatrixBlk(allocator, cid, rows, cols, data, 0);
+        defer enc_ref.deinit(allocator);
+        try std.testing.expectEqualSlices(u32, enc_ref.codes, enc_cpu.codes);
+        try std.testing.expectEqualSlices(f32, enc_ref.row_scale, enc_cpu.row_scale);
+    }
 }
