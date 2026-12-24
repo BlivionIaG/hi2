@@ -593,6 +593,30 @@ pub fn build(b: *std.Build) void {
     const run_vocab_head_tests = b.addRunArtifact(vocab_head_tests);
     test_step.dependOn(&run_vocab_head_tests.step);
 
+    const hess_tests = b.addTest(.{ .root_module = hess });
+    test_step.dependOn(&b.addRunArtifact(hess_tests).step);
+
+    const v7_loader = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/hi2_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    v7_loader.addImport("hi2_v6", v6);
+    const v7_loader_tests = b.addTest(.{ .root_module = v7_loader });
+    test_step.dependOn(&b.addRunArtifact(v7_loader_tests).step);
+
+    const v7_quant = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/hi2_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    v7_quant.addImport("hi2_v6", v6);
+    v7_quant.addImport("hi2_v7", v7_loader);
+    v7_quant.addImport("hi2_v62", quant);
+    v7_quant.addImport("hi2_hessian", hess);
+    const v7_quant_tests = b.addTest(.{ .root_module = v7_quant });
+    test_step.dependOn(&b.addRunArtifact(v7_quant_tests).step);
+
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
         .target = target,

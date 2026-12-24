@@ -156,6 +156,85 @@ pub fn updateRemainingColumns(
     }
 }
 
+pub const LdlFactor = struct {
+    k: usize,
+    /// Lower unit-triangular factor L (`[k, k]` row-major) such that
+    /// `H + damp*mean(diag(H))*I = L * diag(d) * L^T`.
+    l: []f64,
+    /// Strictly positive diagonal D (`[k]`).
+    d: []f64,
+
+    pub fn deinit(self: *LdlFactor, allocator: std.mem.Allocator) void {
+        allocator.free(self.l);
+        allocator.free(self.d);
+    }
+};
+
+/// Damped lower unit-triangular LDL^T factor for right-to-left Block-LDLQ:
+/// `H_d = L * diag(d) * L^T`, where `W_eff[:, b] = W[:, b] + sum_{j>b} (W[:, j] - W_q[:, j]) * L[j, b]`.
+pub fn blockLdlFactor(
+    allocator: std.mem.Allocator,
+    h: []const f64,
+    k: usize,
+    damp: f64,
+) !LdlFactor {
+    if (h.len != k * k or k == 0) return error.InvalidHessianShape;
+    const a = try allocator.alloc(f64, k * k);
+    defer allocator.free(a);
+    var diag_sum: f64 = 0.0;
+    for (0..k) |i| diag_sum += h[i * k + i];
+    const mean_d = @max(diag_sum / @as(f64, @floatFromInt(k)), 1e-12);
+
+    var attempt: u32 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        @memcpy(a, h);
+        const d_add = damp * mean_d * std.math.pow(f64, 10, @floatFromInt(attempt));
+        for (0..k) |i| a[i * k + i] += d_add;
+        if (choleskyLower(a, k)) {
+            const l = try allocator.alloc(f64, k * k);
+            errdefer allocator.free(l);
+            const d = try allocator.alloc(f64, k);
+            errdefer allocator.free(d);
+            @memset(l, 0.0);
+            for (0..k) |j| {
+                const ljj = a[j * k + j];
+                d[j] = ljj * ljj;
+                l[j * k + j] = 1.0;
+                for (j + 1..k) |i| {
+                    l[i * k + j] = a[i * k + j] / ljj;
+                }
+            }
+            return .{ .k = k, .l = l, .d = d };
+        }
+    }
+    return error.HessianNotFactorisable;
+}
+
+test "blockLdlFactor obeys L * diag(d) * L^T = H + damp*mean(diag)*I" {
+    const allocator = std.testing.allocator;
+    const h = [_]f64{
+        4.0, 1.5, 0.5,
+        1.5, 3.0, 1.0,
+        0.5, 1.0, 2.0,
+    };
+    var f = try blockLdlFactor(allocator, &h, 3, 0.01);
+    defer f.deinit(allocator);
+    const mean_d = (4.0 + 3.0 + 2.0) / 3.0;
+    for (0..3) |i| {
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), f.l[i * 3 + i], 1e-12);
+        try std.testing.expect(f.d[i] > 0.0);
+        for (i + 1..3) |j| try std.testing.expectEqual(@as(f64, 0.0), f.l[i * 3 + j]);
+    }
+    for (0..3) |i| {
+        for (0..3) |j| {
+            var s: f64 = 0.0;
+            for (0..3) |t| s += f.l[i * 3 + t] * f.d[t] * f.l[j * 3 + t];
+            const expected = h[i * 3 + j] + (if (i == j) 0.01 * mean_d else @as(f64, 0.0));
+            try std.testing.expectApproxEqAbs(expected, s, 1e-9);
+        }
+    }
+}
+
 test "hessian accumulates x x^T" {
     const allocator = std.testing.allocator;
     var hs = try Hessian.init(allocator, 2);

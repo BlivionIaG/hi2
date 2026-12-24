@@ -1,8 +1,10 @@
-# How hi2 works (HI2 v6.2 + Hi4)
+# How hi2 works (HI2 v6.2 + HI2 v7 draft + Hi4)
 
 `hi2` converts an eligible Hugging Face checkpoint (`K % 128 == 0` on target
-linear layers) into a compact checkpoint (`quant_method: "hi2"`). The repository
-has one HI2 format, **HI2 v6.2**, plus the companion **Hi4** W4A4 format.
+linear layers) into a compact checkpoint (`quant_method: "hi2"`). Production
+remains **HI2 v6.2**, alongside the **HI2 v7.0** specification/reference
+implementation ([specs/hi2-v7.md](specs/hi2-v7.md)) and the companion **Hi4**
+W4A4 format.
 
 ## HI2 v6.2 production path
 
@@ -55,6 +57,8 @@ rules; see [specs/hi4-v0.md](specs/hi4-v0.md) and
 | `zig/tools/quantizer/main.zig` | CLI: `quantize-model`, `expert-plan`, `qad-dsv41`, `qad-mistral5`, `verify-model` |
 | `zig/src/loader/hi2_v6.zig` | v6.2 codec table and checkpoint validation |
 | `zig/src/loader/hi2_v6_profiles.zig` | v6.2 codec set and version parsing |
+| `zig/src/loader/hi2_v7.zig` | v7.0 (`HI2BLOB7`) codec registry (`CODES_V7`, drops `plain5/6/7`), `input_major` indexing, `OutlierStrip`, `MicroExpU4`, `QadDeltaOverlay`, and reference tile codecs |
+| `zig/src/quantizer/hi2_v7.zig` | v7.0 outlier-channel stripper, `u4` micro-exponents, act-order Hessian ranking, and SQNR-verified `quantizeMatrixV7`/`dequantizeMatrixV7` |
 
 ## Boundaries
 

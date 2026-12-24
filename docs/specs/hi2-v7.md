@@ -1,0 +1,261 @@
+# HI2 v7 (`hi2v7`) — Normative Specification
+
+Status: **normative draft** (implemented in `zig/src/loader/hi2_v7.zig` and `zig/src/quantizer/hi2_v7.zig`).
+Format: **HI2 v7.0** (`format_version: "7.0"`, `HI2_V7_BLOB_MAGIC = "HI2BLOB7"`).
+Predecessor: [HI2 v6.2](rdna2-v62-production.md) (kept intact for existing checkpoints).
+
+---
+
+## 1. Objective & Design Rules
+
+HI2 v7 keeps v6.2's strict **`<= 12 VALU/4w`** RDNA2 decode ceiling while adding
+three-tier outlier protection, FITQ 2.0 `input_major` streaming tile order,
+and three new codec families (4 codec IDs) while completely dropping `plain5`,
+`plain6`, and `plain7`.
+
+Normative invariants:
+
+1. `format_version: "7.0"` and blob magic `"HI2BLOB7"` (8 bytes, 128-byte header).
+2. **Strict decode ceiling:** every codec in `CODES_V7` has `valu_per_4w <= 12`.
+   Any codec above `12 VALU/4w` is rejected.
+3. **Slim uniform-codec-per-tensor layout:** exactly one codec ID per tensor
+   (`uniform_cid`); intra-tensor CID mixing is forbidden. `hi2v7_tile_off` is
+   absent.
+4. **Removed plain codecs:** `plain5`, `plain6` (v6 cid `22`), and `plain7`
+   (v6 cid `32`) are completely removed from `CODES_V7` and rejected by both
+   ID and name. Only `plain8` (`8.00 bpw`, `0 VALU/4w`) remains among plain
+   codecs.
+5. **Mandatory real-text QAD:** production checkpoints still require layer-wise
+   QAD over real tokenized text (`>= 524,288` MoE tokens / `>= 262,144` dense
+   tokens). No PTQ-only production exception exists.
+
+---
+
+## 2. Tile Order: `input_major`
+
+HI2 v7 adopts `tile_order: "input_major"` (from FITQ 2.0) for contiguous
+K-streaming into `hix2-kir` `NON_TEMPORAL` (`buffer_load_dword ... slc`) loads.
+
+For a matrix `[R, K]` partitioned into `n_rt = R / 16` output-row tiles and
+`n_kt = K / 16` input-column (`K`) tiles (`16 x 16` tiles, `n_words` `u32`
+words per tile):
+
+- **AoS tile index:** `tid = kt * n_rt + rt` (`[n_kt, n_rt, n_words]`).
+- **Uniform SoA word offset:** `off = (kt * n_words + w) * n_rt + rt`
+  (`[n_kt, n_words, n_rt]`).
+
+At every K-loop step `kt`, all output-row tiles `rt` sit contiguously in HBM
+with zero stride jumps across `K` chunks. Legacy `row_major` (`rt * n_kt + kt`)
+is not emitted by HI2 v7 writers.
+
+---
+
+## 3. Three-Tier Outlier Defense
+
+### Tier 1 — Sparse Pre-FWHT Outlier-Channel Strip (`K_out in {0, 4, 8, 16}`)
+
+Massive-activation spikes in a handful of input columns pollute an entire
+FWHT block when rotated naively. HI2 v7 extracts the top `K_out` high-energy
+input columns (ranked by column L2 energy, optionally weighted by diagonal
+Hessian) **before** applying sign-flipped orthonormal `FWHT`
+(`rot_in in {128, 256, 512}`, preserving Knuth Rademacher `SEED_COL = 0x12345678`
+and `SEED_ROW_V6 = 0x9E3779B9`):
+
+| Tensor | Shape | Dtype | Constraints |
+| --- | --- | --- | --- |
+| `hi2v7_out_idx` | `[K_out]` | `u16` | Strictly ascending, unique, all `< K` |
+| `hi2v7_out_w` | `[R, K_out]` | `i8` | Symmetric signed `[-127, 127]` (`-128` forbidden) |
+| `hi2v7_out_scale` | `[R]` | `f16` | Positive finite (`amax / 127.0`, or `1.0` if row strip is zero) |
+
+Those `K_out` columns are zeroed in the main weight buffer prior to FWHT and
+added back during dequantization / GEMM (`W[:, out_idx[j]] += out_w[:, j] * out_scale[:]`).
+At `R = 4096, K = 4096, K_out = 8`, total overhead is
+`(16 + 32768 + 8192) * 8 / (4096 * 4096) = 0.0195 bpw` (`< 0.02 bpw`).
+
+### Tier 2 — Packed `u4` Relative Power-of-2 Micro-Exponents (`blk_k in {0, 32, 64}`)
+
+Inspired by TrellisMX Mk2's `UE8M0` micro-block exponents, HI2 v7 stores flat
+nibble-packed relative exponents in the post-FWHT domain:
+
+| Tensor | Shape | Dtype | Overhead |
+| --- | --- | --- | --- |
+| `hi2v7_exp_u4` | `[R, (K / blk_k) / 2]` | `u8` | `0` bpw (`blk_k=0`), `0.0625` bpw (`blk_k=64`), `0.125` bpw (`blk_k=32`) |
+
+- When `blk_k > 0`, `K % (2 * blk_k) == 0` and `rot_in % blk_k == 0`.
+- Little-endian nibble packing: block `2*i` in low nibble `byte & 0x0F`, block
+  `2*i + 1` in high nibble `(byte >> 4) & 0x0F`.
+- Each nibble encodes `delta in 0..15` (90 dB dynamic range per row):
+  `eff_scale[r, b] = row_scale[r] * 2^(-delta)`.
+- Encoder chooses `row_scale[r]` from `max_b(block_rms[b]) / sigma_c` (or
+  `max_b(block_amax[b]) / 127.0` for `plain8`) and
+  `delta = clamp(floor(-log2(val[b] / max_b)), 0, 15)`.
+- Decode requires a single exponent shift (`ldexp` / fp32 exponent subtract)
+  with zero inner-loop entropy decoding.
+- `v7_draft_u2` uses its own group-128 asymmetric `scale + zero_point` and
+  requires `blk_k == 0`.
+
+### Tier 3 — Act-Order Diagonal-Hessian Ranking & Per-Expert Uniform Promotion
+
+- **Act-order column ranking** (`actOrderPermFromDiagHessian`, from IQR-V4
+  `tcq_order=1`): ranks input columns by descending diagonal Hessian `diag_h[c]`
+  (stable ascending tie-break) so high-sensitivity columns are prioritized
+  during quantization and outlier selection.
+- **Per-expert uniform codec promotion:** top 1–2% outlier MoE experts are
+  promoted **uniformly** to `plain8` (`8.00 bpw`, `0 VALU/4w`). Every kernel
+  stays 100% pure `sdot4` / `WMMA_i8` with zero `bf16` fallback kernels and
+  zero intra-tensor CID mixing.
+
+---
+
+## 4. Normative Codec Table (`CODES_V7`)
+
+`CODES_V7` contains **20 codecs**: the **16 proven v6.2 production codecs**
+(keeping their original `code_id` values so `22` and `32` remain unambiguously
+rejected) plus **4 new HI2 v7 codec IDs** (`40..43`).
+
+| `code_id` | Name | bpw | `n_words` | `VALU/4w` | Origin / Family |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | `u24_tri_k2` | 2.00 | 16 | 7 | v6.2 `u24_tri` |
+| 33 | `u24_tri_k2p25` | 2.25 | 18 | 7 | v6.2 `u24_tri` |
+| 2 | `u24_tri_k2p5` | 2.50 | 20 | 7 | v6.2 `u24_tri` |
+| 5 | `u24_tri_f1_k2p75_d4` | 2.75 | 22 | 10 | v6.2 `u24_tri` |
+| 6 | `u24_tri_f1_k3_d3` | 3.00 | 24 | 10 | v6.2 `u24_tri` |
+| 17 | `u24_p3sum_k3p25` | 3.25 | 26 | 12 | v6.2 `u24_p3sum` |
+| 38 | `u24_p3sum_k3p5` | 3.50 | 28 | 10 | v6.2 `u24_p3sum` |
+| 18 | `u24_p3sum_k3p75` | 3.75 | 30 | 10 | v6.2 `u24_p3sum` |
+| 9 | `u24_tri_f2_k4_d2` | 4.00 | 32 | 10 | v6.2 `u24_tri` |
+| 10 | `u24_tri_f2_k4p25_d2` | 4.25 | 34 | 10 | v6.2 `u24_tri` |
+| 34 | `u24_tri_f2_k4p5_d2` | 4.50 | 36 | 10 | v6.2 `u24_tri` |
+| 35 | `u24_tri_f2_k4p75_d2` | 4.75 | 38 | 10 | v6.2 `u24_tri` |
+| 24 | `u24_p3sum_f3` | 5.00 | 40 | 12 | v6.2 `u24_p3sum` |
+| 26 | `u24_p3sum_f3_k5p25` | 5.25 | 42 | 12 | v6.2 `u24_p3sum` |
+| 28 | `u24_p3sum_f4` | 6.00 | 48 | 12 | v6.2 `u24_p3sum` |
+| 23 | `plain8` | 8.00 | 64 | 0 | v6.2 `plain8` |
+| **40** | **`v7_w4nl_perm`** | **4.00** | **32** | **6** | **v7 `w4nl_perm` (`FAM=8`)** |
+| **41** | **`v7_mxfp_e2m1_k2`** | **2.00** | **16** | **9** | **v7 `mxfp_e2m1` (`FAM=9`)** |
+| **42** | **`v7_mxfp_e2m1_k3`** | **3.00** | **24** | **9** | **v7 `mxfp_e2m1` (`FAM=9`)** |
+| **43** | **`v7_draft_u2`** | **2.00** | **16** | **4** | **v7 `draft_u2` (`FAM=10`)** |
+
+Explicitly rejected:
+
+- `plain5`, `plain6` (v6 cid `22`), `plain7` (v6 cid `32`);
+- any codec outside `CODES_V7` (including legacy 17-VALU `u24_p4sum` and
+  `u24_ih4s` codecs);
+- any codec with `valu_per_4w > 12`.
+
+### 4.1 `v7_w4nl_perm` (`code_id = 40`, `4.00 bpw`, `6 VALU/4w`)
+
+4-bit nonlinear Gaussian LUT (16 signed `int8` entries, inspired by IQR-V4
+`w4nl64` + HI2 v5), decoded purely in-register via `v_perm_b32` (zero LDS/L1),
+suited for ALU-bound `down_proj` prefill paired with `blk_k = 32/64`
+micro-exponents.
+
+- Default symmetric sign-magnitude magnitudes (16-level Lloyd-Max `N(0,1)`
+  scaled by `40`): `pos = {5, 16, 26, 38, 50, 65, 83, 109}`:
+  - `idx in 0..7` -> `+pos[idx]`
+  - `idx in 8..15` -> `-pos[idx - 8]`
+- Word packing: 8 little-endian 4-bit nibbles per `u32` (32 words per 16x16
+  tile).
+- Borrow-free dual-`v_perm_b32` RDNA2 decode for 4 byte-lane indices `idx`:
+  ```text
+  pos = v_perm_b32(pos_hi, pos_lo, idx)            // 0 on idx>=8 (MSB=0)
+  neg = v_perm_b32(pos_hi, pos_lo, idx ^ 0x08080808)
+  q   = ((pos | 0x80808080) - neg) ^ 0x80808080    // exact in [-127,127], 6 VALU/4w
+  ```
+
+### 4.2 `v7_mxfp_e2m1_k2` & `v7_mxfp_e2m1_k3` (`41`, `42`, `2.00`/`3.00 bpw`, `<= 12 VALU/4w`)
+
+TrellisMX-inspired cyclic ring-3 (`L = 24` circular MSB-first state window)
+trellis decoded via one `__umul24` NPK MCG multiply (`U24_K0[t & 3]`) plus the
+same borrow-free dual-`v_perm_b32` lookup strictly onto **`2 x OCP E2M1`**:
+
+```text
+OCP_E2M1_X2_POS = {0, 1, 2, 3, 4, 6, 8, 12}
+OCP_E2M1_X2_LUT = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+```
+
+- `v7_mxfp_e2m1_k2`: `ks_c = 8`, `n_words = 16` (`2.00 bpw`).
+- `v7_mxfp_e2m1_k3`: `ks_c = 12`, `n_words = 24` (`3.00 bpw`).
+- Every decoded `i8` is guaranteed strictly in `{0, +/-1, +/-2, +/-3, +/-4, +/-6, +/-8, +/-12}`
+  so a single checkpoint feeds **native FP4 on Apple Metal 4 NAX** and
+  **full-speed `sdot4` on RDNA2**.
+
+### 4.3 `v7_draft_u2` (`code_id = 43`, `2.00 bpw` codes + `0.25 bpw` g128 params, `<= 4 VALU/4w`)
+
+Asymmetric 2-bit group-128 (`scale: f16`, `zp: f16`) codec for MTP/DSpark
+draft `lm_head` (from `radiance#73`).
+
+- 16 little-endian 2-bit unsigned codes `q in {0, 1, 2, 3}` per `u32` (16 words
+  per 16x16 tile).
+- Dequantization: `w = zp + q * scale` per 128-column group.
+- Requires `blk_k == 0`.
+
+---
+
+## 5. Binary Container Header (`Hi2V7BlobHeader`, 128 bytes)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `magic` | `[8]u8` | `"HI2BLOB7"` |
+| `num_slices`, `r_slice`, `k_pad` | `u32` x 3 | Tensor shape (`r_slice % 16 == 0`, `k_pad % rot_in == 0`) |
+| `uniform_cid` | `u8` | Single codec ID from `CODES_V7` (no mixing) |
+| `tile_order` | `u8` | `0` = `input_major` (required) |
+| `rot_in`, `rot_out` | `u16` x 2 | `rot_in in {128, 256, 512}` |
+| `n_words` | `u32` | Words per 16x16 tile for `uniform_cid` |
+| `k_out` | `u16` | Sparse outlier strip width (`{0, 4, 8, 16}`) |
+| `blk_k` | `u32` | Micro-exponent block size (`{0, 32, 64}`) |
+| `flags` | `u32` | `SOA`, `HAS_CB3`, `OUTER_SVH`, `HAS_MICRO_EXP_U4`, `HAS_OUTLIER_STRIP`, `HAS_W4NL_LUT` |
+| `codes_off`, `row_scale_off`, `exp_u4_off`, `out_idx_off`, `out_w_off`, `out_scale_off`, `cb3_words_off`, `w4nl_lut_off` | `u64` x 8 | 64-byte aligned section offsets (`hi2v7_tile_off` absent) |
+| `total_words` | `u64` | Total `u32` code words |
+| `col_seed`, `row_seed` | `u32` x 2 | `SEED_COL`, `SEED_ROW_V6` |
+
+---
+
+## 6. TrellisMX Mk2 / QTIP Quantizer Stack (`zig/src/quantizer/hi2_v7.zig`)
+
+Unlike HI2 v6.2's unweighted per-tile MSE Viterbi (`B = 128`, no cross-tile
+feedback), HI2 v7 integrates the full Hessian-aware encoder stack (zero decode
+overhead):
+
+1. **Right-to-Left Block-LDLQ Error Feedback (`blockLdlFactor`):** factors the
+   rotated damped Hessian `H_d = L * diag(d) * L^T` (`L` lower unit-triangular,
+   `hi2_hessian.zig`). Before encoding 16-column tile block `kt` (`n_kt - 1`
+   down to `0`), adds `sum_{j >= (kt+1)*16} (W[:, j] - W_q[:, j]) * L[j, c]`
+   so `tr(E H_d E^T) = sum_c D[c] * (w_eff[c] - w_q[c])^2`.
+2. **Hessian-Diagonal-Weighted Viterbi (`B = 256`, up to `512`):** minimizes
+   `sum_c D[c] * eff_scale[r, c]^2 * (q[r, c] - target[r, c])^2` with 2-pass
+   tail-biting closure across `u24_tri`, `u24_p3sum`, and
+   `v7_mxfp_e2m1_k2`/`v7_mxfp_e2m1_k3`.
+3. **Alternating Closed-Form Hessian-Optimal Scale Refinement + Grid Init:**
+   replaces static `rms / sigma_c` with a Hessian-weighted scale-grid search
+   followed by `1–2` alternating closed-form updates
+   `s* = (sum D[c] w_eff[c] q[c] m[c]) / (sum D[c] (q[c] m[c])^2)` and
+   re-encoding.
+4. **Activation-Outlier Smoothing (`computeSmoothScales`):** SmoothQuant/AWQ
+   pre-scaling `s_act = amax_act^alpha / amax_w^(1 - alpha)` (`alpha in [0, 1]`,
+   folded into preceding RMSNorm/LayerNorm and `W` with zero runtime cost),
+   paired with Tier-1 pre-FWHT outlier-channel stripping (`K_out in {0,4,8,16}`).
+5. **Probe-Gated `u4` Micro-Exponents (`probeMicroExpGain`):** enables
+   `blk_k = 64` (`+0.0625 bpw`) or `blk_k = 32` (`+0.125 bpw`) **only** when
+   measured Hessian proxy-SQNR gain beats the trellis-state opportunity cost
+   (`~5.4 dB / bpw`, i.e., `>= 0.34 dB` for `blk_k = 64`, `>= 0.68 dB` for
+   `blk_k = 32` per `docs/research/v62-lowbit-2p35bpw-2026-12-13.md` §2/§2.75).
+   Clean Gaussian matrices stay at `blk_k = 0`.
+6. **Lagrangian Marginal-Gain Knapsack Rate Allocator (`allocateRatesKnapsack`):**
+   assigns per-expert uniform `CODES_V7` codecs by maximizing `-delta_E_H / delta_bits`
+   subject to both mean bpw target and separate routing-weighted bpw cap, while
+   promoting the top 1–2% outlier experts uniformly to `plain8`.
+
+---
+
+## 7. QAD Delta Overlay (`hi2v7_qad_delta.safetensors`)
+
+To preserve fast iteration and reproducible norm/router/Engram updates without
+rewriting frozen trellis code words, HI2 v7 defines a first-class companion
+overlay file `hi2v7_qad_delta.safetensors` carrying:
+
+- `format_version: "7.0"` metadata,
+- norm, router, Engram, `row_scale`, `scale_mult`, and codebook LUT delta
+  tensors only (no raw unquantized body weights or trellis word mutations),
+- provenance metadata enforcing `real_text_calib == true` and the mandatory
+  calibration floor (`>= 524,288` tokens for MoE, `>= 262,144` for dense).
