@@ -462,6 +462,35 @@ pub fn build(b: *std.Build) void {
         .link_libc = is_macos or is_linux,
     });
     if (kfd_hal) |kh| root.addImport("kfd_aql", kh);
+    const v7_loader_exe = b.createModule(.{
+        .root_source_file = b.path("../../src/loader/hi2_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    v7_loader_exe.addImport("hi2_v6", v6);
+    const v7_quant_exe = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/hi2_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    v7_quant_exe.addImport("hi2_v6", v6);
+    v7_quant_exe.addImport("hi2_v7", v7_loader_exe);
+    v7_quant_exe.addImport("hi2_v62", quant);
+    v7_quant_exe.addImport("hi2_hessian", hess);
+    const eval_v7_mod = b.createModule(.{
+        .root_source_file = b.path("eval_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    eval_v7_mod.addImport("hi2_v6", v6);
+    eval_v7_mod.addImport("hi2_v7", v7_loader_exe);
+    eval_v7_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    eval_v7_mod.addImport("hi2_hessian", hess);
+    eval_v7_mod.addImport("safetensors_portable", sfp);
+    eval_v7_mod.addImport("tokenizer", tokenizer_mod);
+    eval_v7_mod.addImport("port_mod", port_mod);
+    root.addImport("eval_v7", eval_v7_mod);
     root.addImport("hi2_v6", v6);
     root.addImport("vocab_head", vocab_head_mod);
     root.addImport("hi2_v6_profiles", v6_profiles);

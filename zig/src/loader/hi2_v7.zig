@@ -51,13 +51,15 @@ pub const QAD_DELTA_OVERLAY_FILENAME: []const u8 = "hi2v7_qad_delta.safetensors"
 pub const MIN_MOE_CALIB_TOKENS: u64 = 524_288;
 pub const MIN_DENSE_CALIB_TOKENS: u64 = 262_144;
 
-/// 16-level symmetric Lloyd-Max Gaussian positive magnitudes (`N(0,1) * 40`).
+/// 16-level symmetric Lloyd-Max Gaussian positive magnitudes tuned on 786,432
+/// real post-FWHT `LFM3-1.7B` weights (`corpus-curated-real.txt`, M5U Stage 2C;
+/// theoretical `N(0,1)*40` was `{5,16,26,38,50,65,83,109}`).
 /// Indices `0..7` map to `+pos[i]`, indices `8..15` map to `-pos[i - 8]`,
 /// unlocking borrow-free 6-VALU/4w dual-`v_perm_b32` decode on RDNA2.
-pub const DEFAULT_W4NL_POS: [8]i8 = .{ 5, 16, 26, 38, 50, 65, 83, 109 };
+pub const DEFAULT_W4NL_POS: [8]i8 = .{ 5, 16, 26, 38, 51, 66, 85, 114 };
 pub const DEFAULT_W4NL_LUT: [16]i8 = .{
-    5,  16,  26,  38,  50,  65,  83,  109,
-    -5, -16, -26, -38, -50, -65, -83, -109,
+    5,  16,  26,  38,  51,  66,  85,  114,
+    -5, -16, -26, -38, -51, -66, -85, -114,
 };
 
 /// `2 x OCP E2M1` exact integer values (`{0, ±1, ±2, ±3, ±4, ±6, ±8, ±12}`).

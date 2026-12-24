@@ -150,8 +150,10 @@ Explicitly rejected:
 suited for ALU-bound `down_proj` prefill paired with `blk_k = 32/64`
 micro-exponents.
 
-- Default symmetric sign-magnitude magnitudes (16-level Lloyd-Max `N(0,1)`
-  scaled by `40`): `pos = {5, 16, 26, 38, 50, 65, 83, 109}`:
+- Default symmetric sign-magnitude magnitudes (16-level Lloyd-Max tuned on
+  `786,432` real post-FWHT `LFM3-1.7B` weights from `corpus-curated-real.txt`;
+  theoretical `N(0,1)*40` was `{5, 16, 26, 38, 50, 65, 83, 109}`):
+  `pos = {5, 16, 26, 38, 51, 66, 85, 114}`:
   - `idx in 0..7` -> `+pos[idx]`
   - `idx in 8..15` -> `-pos[idx - 8]`
 - Word packing: 8 little-endian 4-bit nibbles per `u32` (32 words per 16x16
@@ -215,32 +217,44 @@ draft `lm_head` (from `radiance#73`).
 
 Unlike HI2 v6.2's unweighted per-tile MSE Viterbi (`B = 128`, no cross-tile
 feedback), HI2 v7 integrates the full Hessian-aware encoder stack (zero decode
-overhead):
+overhead), with defaults empirically locked on M5 Ultra against real
+`LFM3-1.7B` BF16 weights and real stratified disjoint splits of
+`corpus-curated-real.txt` (`zig/tools/quantizer/eval_v7.zig`):
 
 1. **Right-to-Left Block-LDLQ Error Feedback (`blockLdlFactor`):** factors the
    rotated damped Hessian `H_d = L * diag(d) * L^T` (`L` lower unit-triangular,
-   `hi2_hessian.zig`). Before encoding 16-column tile block `kt` (`n_kt - 1`
-   down to `0`), adds `sum_{j >= (kt+1)*16} (W[:, j] - W_q[:, j]) * L[j, c]`
-   so `tr(E H_d E^T) = sum_c D[c] * (w_eff[c] - w_q[c])^2`.
-2. **Hessian-Diagonal-Weighted Viterbi (`B = 256`, up to `512`):** minimizes
-   `sum_c D[c] * eff_scale[r, c]^2 * (q[r, c] - target[r, c])^2` with 2-pass
-   tail-biting closure across `u24_tri`, `u24_p3sum`, and
-   `v7_mxfp_e2m1_k2`/`v7_mxfp_e2m1_k3`.
-3. **Alternating Closed-Form Hessian-Optimal Scale Refinement + Grid Init:**
-   replaces static `rms / sigma_c` with a Hessian-weighted scale-grid search
-   followed by `1–2` alternating closed-form updates
+   `hi2_hessian.zig`, **`DEFAULT_DAMP = 0.05`** — beat `0.01` by `+0.67..+0.84 dB`
+   on heavy-tail `L22.w2` and beat `0.001` everywhere). Before encoding
+   16-column tile block `kt` (`n_kt - 1` down to `0`), adds
+   `sum_{j >= (kt+1)*16} (W[:, j] - W_q[:, j]) * L[j, c]` using true
+   quantization error `W - W_q` so `tr(E H_d E^T) = sum_c D[c] * (w_eff[c] - w_q[c])^2`.
+   Parallelizes cleanly across independent 16-row strips (up to 32 threads).
+2. **Hessian-Diagonal-Weighted Viterbi (`DEFAULT_BEAM_WIDTH = 256`, up to `512`):**
+   minimizes `sum_c D[c] * eff_scale[r, c]^2 * (q[r, c] - target[r, c])^2` with
+   2-pass tail-biting closure across `u24_tri`, `u24_p3sum`, and
+   `v7_mxfp_e2m1_k2`/`v7_mxfp_e2m1_k3`. `B = 256` captured the Pareto knee
+   (`+0.06..+0.27 dB` over `128`, vs `~+0.02 dB` for `512` at ~2x cost).
+3. **Alternating Closed-Form Hessian-Optimal Scale Refinement + Grid Init
+   (`DEFAULT_SCALE_ITERS = 1`):** replaces static `rms / sigma_c` with a
+   Hessian-weighted scale-grid search followed by `1` closed-form update
    `s* = (sum D[c] w_eff[c] q[c] m[c]) / (sum D[c] (q[c] m[c])^2)` and
-   re-encoding.
-4. **Activation-Outlier Smoothing (`computeSmoothScales`):** SmoothQuant/AWQ
-   pre-scaling `s_act = amax_act^alpha / amax_w^(1 - alpha)` (`alpha in [0, 1]`,
-   folded into preceding RMSNorm/LayerNorm and `W` with zero runtime cost),
-   paired with Tier-1 pre-FWHT outlier-channel stripping (`K_out in {0,4,8,16}`).
+   re-encoding (`iters = 2, 3` produced `+0.00 dB` across all 6 measured real
+   layers).
+4. **Activation-Outlier Smoothing (`computeSmoothScales`, `DEFAULT_SMOOTH_ALPHA = 0.0`):**
+   SmoothQuant/AWQ pre-scaling `s_act = amax_act^alpha / amax_w^(1 - alpha)`
+   (foldable into preceding RMSNorm/LayerNorm and `W` with zero runtime cost).
+   Default is `0.0` because smoothing degraded weight-only Hessian proxy SQNR
+   when `x_max_kurt <= 330`; auto-enables `AUTO_SMOOTH_ALPHA = 0.25` paired
+   with `AUTO_STRIP_K_OUT = 8` on extreme activation-outlier layers
+   (`x_max_kurt >= 500.0`, measured **`+1.96 dB`** on `LFM3-1.7B` `L22.w2`,
+   `x_max_kurt = 1440.55`).
 5. **Probe-Gated `u4` Micro-Exponents (`probeMicroExpGain`):** enables
    `blk_k = 64` (`+0.0625 bpw`) or `blk_k = 32` (`+0.125 bpw`) **only** when
    measured Hessian proxy-SQNR gain beats the trellis-state opportunity cost
-   (`~5.4 dB / bpw`, i.e., `>= 0.34 dB` for `blk_k = 64`, `>= 0.68 dB` for
+   (`~5.4 dB / bpw`, i.e., `>= 0.3375 dB` for `blk_k = 64`, `>= 0.6750 dB` for
    `blk_k = 32` per `docs/research/v62-lowbit-2p35bpw-2026-12-13.md` §2/§2.75).
-   Clean Gaussian matrices stay at `blk_k = 0`.
+   Verified to keep `blk_k = 0` on every measured real `LFM3-1.7B` layer
+   (`-0.01..+0.28 dB` at `blk_k = 64`).
 6. **Lagrangian Marginal-Gain Knapsack Rate Allocator (`allocateRatesKnapsack`):**
    assigns per-expert uniform `CODES_V7` codecs by maximizing `-delta_E_H / delta_bits`
    subject to both mean bpw target and separate routing-weighted bpw cap, while
@@ -248,7 +262,43 @@ overhead):
 
 ---
 
-## 7. QAD Delta Overlay (`hi2v7_qad_delta.safetensors`)
+## 7. M5U Real-Model & Real-Corpus Validation Summary
+
+All measurements used **real tokenized text** from
+`/Users/kletorch/models/dsv41-calib/corpus-curated-real.txt` (`67,171,655`
+bytes, stratified disjoint train vs held-out splits; `manifest.json`) passed
+through real `LFM3-1.7B` BF16 weights (`zero` synthetic data). Intact
+`DeepSeek-V4.1-Flash-1214` `HI2-2.8-M5U-qad` shard 2 `plain8` tensors confirmed
+low column kurtosis (`wo_b`: `max_col_kurt=5.45`, `top16=0.29%`;
+`shared_experts.w2`: `4.68`, `1.61%`).
+
+- **Real layer algorithm ladder (`128x2048`, exact matched bpw, `u24_tri`):**
+  - `L12.o_proj`: `2.00` `10.58 -> 26.78 dB (+16.20)`, `2.25` `11.51 -> 28.31 (+16.79)`,
+    `2.50` `12.10 -> 29.95 (+17.85)`, `2.75` `11.84 -> 31.37 (+19.53 dB)`.
+  - `L12.w2`: `2.00` `10.86 -> 16.25 (+5.39)`, `2.25` `12.36 -> 17.91 (+5.55)`,
+    `2.50` `13.80 -> 19.46 (+5.66)`, `2.75` `15.37 -> 20.97 (+5.60 dB)`.
+  - `L22.w2` (`x_max_kurt=1440.55`): `2.00` `9.48 -> 15.19 (+5.71, damp=0.05)`,
+    `2.25` `10.76 -> 16.22 (+5.46)`, `2.50` `12.44 -> 18.21 (+5.77, damp=0.05)`,
+    `2.75` `13.99 -> 18.95 (+4.96 dB)`.
+- **New v7 codecs on real layers:**
+  - `v7_mxfp_e2m1_k2` (`2.00 bpw`, strict `2 x OCP E2M1`): `L22.o_proj` `23.96`
+    vs `u24_tri_k2` `24.05 dB` (`-0.09 dB`); `L12.w2` `15.74` vs `16.16 dB`.
+  - `v7_w4nl_perm` (`4.00 bpw`, `6 VALU/4w`, tuned real-data LUT):
+    `L12.o_proj` `35.89 dB`, `L12.w2` `25.77 dB`, `L22.w2` `23.72 dB` (`+0.10`
+    vs theoretical LUT).
+  - `v7_draft_u2` on real `LFM3-1.7B` `lm_head` (`[128000, 2048]`, 64 held-out
+    tokens): **`top1=62.50%`, `top5=95.31%`, `mean_kl=0.3255`**, `70.3 MiB` vs
+    `500.0 MiB` BF16 (**`7.11x` smaller, `2.25 bpw`**).
+- **Full 24-layer `LFM3-1.7B` real-text E2E + QAD (`v7_w4nl_perm`, `512` disjoint held-out tokens):**
+  - `bf16_ref`: `PPL=33.75`, `NLL=3.5190`
+  - `v6.2_ptq` (`4.0127 bpw`): `PPL=42.35`, `KL=0.25113`, `Top1=73.44%`, `Top5=95.90%`
+  - `v6.2_qad` (`4.0127 bpw`): `PPL=38.14`, `KL=0.22503`, `Top1=76.37%`, `Top5=97.07%`
+  - `v7_ptq` (`4.0161 bpw`): `PPL=37.61` (`-4.74` vs `v6.2_ptq`), `KL=0.22791`, `Top1=74.61%`, `Top5=96.68%`
+  - `v7_qad` (`4.0161 bpw`): `PPL=36.60` (`-1.54` vs `v6.2_qad`, `-66.9%` gap vs BF16), `KL=0.22333`, `Top1=73.24%`, `Top5=96.09%`
+
+---
+
+## 8. QAD Delta Overlay (`hi2v7_qad_delta.safetensors`)
 
 To preserve fast iteration and reproducible norm/router/Engram updates without
 rewriting frozen trellis code words, HI2 v7 defines a first-class companion

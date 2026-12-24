@@ -20,6 +20,14 @@ const hess = @import("hi2_hessian");
 pub const DEFAULT_BEAM_WIDTH: u16 = 256;
 pub const MAX_BEAM_WIDTH: u16 = 512;
 pub const MIN_BEAM_WIDTH: u16 = 16;
+/// M5U real-layer empirically tuned defaults (`corpus-curated-real.txt` on `LFM3-1.7B`).
+pub const DEFAULT_DAMP: f64 = 0.05;
+pub const DEFAULT_SCALE_ITERS: u8 = 1;
+pub const DEFAULT_SMOOTH_ALPHA: f64 = 0.0;
+pub const EXTREME_ACT_KURT_THRESHOLD: f64 = 500.0;
+pub const AUTO_SMOOTH_ALPHA: f64 = 0.25;
+pub const AUTO_STRIP_K_OUT: u16 = 8;
+pub const AUTO_STRIP_TOP16_PCT: f64 = 5.0;
 
 /// Empirical trellis-state opportunity cost from
 /// `docs/research/v62-lowbit-2p35bpw-2026-12-13.md` §2 (~1.35 dB per 0.25 bpw).
@@ -34,13 +42,13 @@ pub const QuantizeOptionsV7 = struct {
     hessian: ?[]const f64 = null,
     /// Optional `[cols]` activation abs-max for SmoothQuant/AWQ pre-scaling.
     act_amax: ?[]const f32 = null,
-    smooth_alpha: f64 = 0.5,
+    smooth_alpha: f64 = DEFAULT_SMOOTH_ALPHA,
     use_ldlq: bool = true,
     hessian_weighted: bool = true,
     beam_width: u16 = DEFAULT_BEAM_WIDTH,
     scale_grid_init: bool = true,
-    scale_iters: u8 = 2,
-    damp: f64 = 0.01,
+    scale_iters: u8 = DEFAULT_SCALE_ITERS,
+    damp: f64 = DEFAULT_DAMP,
     w4nl_lut: ?[16]i8 = null,
 };
 
@@ -871,6 +879,7 @@ fn encodePlain8TileF32(
 }
 
 /// Runs one right-to-left 16-column Block-LDLQ (or independent) encoding pass.
+/// Parallelizes across independent 16-row strips (`rt`) for bit-exact multi-core scaling.
 fn runEncodePass(
     allocator: std.mem.Allocator,
     spec: v7.V7CodeSpec,
@@ -891,113 +900,195 @@ fn runEncodePass(
     const n_kt: usize = cols / v7.TILE_W_V7;
     const n_words: usize = spec.n_words;
     const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
-
-    const w_eff = try allocator.alloc(f64, @as(usize, rows) * cols);
-    defer allocator.free(w_eff);
-    @memcpy(w_eff, work_orig);
-
-    const err_mat = try allocator.alloc(f64, @as(usize, rows) * cols);
-    defer allocator.free(err_mat);
-    @memset(err_mat, 0.0);
-
     const is_trellis = (spec.fam == v6.FAM_U24_TRI or
         spec.fam == v6.FAM_U24_P3SUM or
         spec.fam == v7.FAM_V7_MXFP_E2M1);
-    var scratch: ?TrellisScratch = if (is_trellis)
-        try TrellisScratch.init(allocator, beam_width)
-    else
-        null;
-    defer if (scratch) |*sc| sc.deinit(allocator);
 
-    var tile_target: [v7.TILE_ELEMS_V7]f32 = undefined;
-    var tile_weights: [v7.TILE_ELEMS_V7]f32 = undefined;
-    var tile_q: [v7.TILE_ELEMS_V7]i8 = undefined;
+    const StripErr = try allocator.alloc(f64, n_rt);
+    defer allocator.free(StripErr);
+    @memset(StripErr, 0.0);
 
-    // Right-to-left 16-column blocks: `kt = n_kt - 1` down to `0`.
-    var kt: usize = n_kt;
-    while (kt > 0) {
-        kt -= 1;
-        const c0 = kt * v7.TILE_W_V7;
-        const c1 = c0 + v7.TILE_W_V7;
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        spec: v7.V7CodeSpec,
+        work_orig: []const f64,
+        cols: usize,
+        n_rt: usize,
+        n_kt: usize,
+        n_words: usize,
+        n_blk: usize,
+        blk_k: u32,
+        exp_u4: []const u8,
+        row_scale: []const f32,
+        diag_w: []const f64,
+        ldl_opt: ?*const hess.LdlFactor,
+        beam_width: u16,
+        is_trellis: bool,
+        w4nl_lut: [16]i8,
+        codes_out: []u32,
+        q_mat_out: []i8,
+        strip_err: []f64,
 
-        // Exact Block-LDLQ Schur feedback from already-quantized columns `j >= c1`.
-        if (ldl_opt) |ldl| {
-            if (c1 < cols) {
-                for (0..rows) |r| {
-                    const we_row = w_eff[r * cols ..][0..cols];
-                    const er_row = err_mat[r * cols ..][0..cols];
-                    for (c0..c1) |c| {
-                        var corr: f64 = 0.0;
-                        for (c1..cols) |j| {
-                            corr += er_row[j] * ldl.l[j * ldl.k + c];
+        fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
+            const strip_elems = v7.TILE_H_V7 * c.cols;
+            const w_eff = try c.alloc.alloc(f64, strip_elems);
+            defer c.alloc.free(w_eff);
+            const err_strip = try c.alloc.alloc(f64, strip_elems);
+            defer c.alloc.free(err_strip);
+            var scratch: ?TrellisScratch = if (c.is_trellis)
+                try TrellisScratch.init(c.alloc, c.beam_width)
+            else
+                null;
+            defer if (scratch) |*sc| sc.deinit(c.alloc);
+
+            var tile_target: [v7.TILE_ELEMS_V7]f32 = undefined;
+            var tile_weights: [v7.TILE_ELEMS_V7]f32 = undefined;
+            var tile_q: [v7.TILE_ELEMS_V7]i8 = undefined;
+
+            while (true) {
+                const rt = cursor.fetchAdd(1, .monotonic);
+                if (rt >= c.n_rt) break;
+                const r_base = rt * v7.TILE_H_V7;
+                @memcpy(w_eff, c.work_orig[r_base * c.cols ..][0..strip_elems]);
+                @memset(err_strip, 0.0);
+
+                // Right-to-left 16-column blocks: `kt = n_kt - 1` down to `0`.
+                var kt: usize = c.n_kt;
+                while (kt > 0) {
+                    kt -= 1;
+                    const c0 = kt * v7.TILE_W_V7;
+                    const c1 = c0 + v7.TILE_W_V7;
+
+                    // Exact Block-LDLQ Schur feedback from already-quantized columns `j >= c1`.
+                    if (c.ldl_opt) |ldl| {
+                        if (c1 < c.cols) {
+                            for (0..v7.TILE_H_V7) |tr| {
+                                const we_row = w_eff[tr * c.cols ..][0..c.cols];
+                                const er_row = err_strip[tr * c.cols ..][0..c.cols];
+                                for (c0..c1) |col| {
+                                    var corr: f64 = 0.0;
+                                    for (c1..c.cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
+                                    we_row[col] += corr;
+                                }
+                            }
                         }
-                        we_row[c] += corr;
+                    }
+
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        const rs: f64 = c.row_scale[r];
+                        const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
+                            else
+                                rs;
+                            const idx = tr * v7.TILE_W_V7 + tc;
+                            tile_target[idx] = if (eff > 0.0) @floatCast(w_eff[tr * c.cols + col] / eff) else 0.0;
+                            tile_weights[idx] = @floatCast(c.diag_w[col] * eff * eff);
+                        }
+                    }
+
+                    const tid = v7.inputMajorTileIndex(rt, kt, c.n_rt, c.n_kt);
+                    const dst_words = c.codes_out[tid * c.n_words ..][0..c.n_words];
+                    switch (c.spec.fam) {
+                        v7.FAM_V7_W4NL_PERM => try v7.encodeW4nlPermTileF32(&tile_target, c.w4nl_lut, &tile_q, dst_words),
+                        v6.FAM_PLAIN8 => encodePlain8TileF32(&tile_target, &tile_q, dst_words),
+                        else => try encodeWeightedTrellisTileWithScratch(&scratch.?, c.spec, &tile_target, &tile_weights, &tile_q, dst_words),
+                    }
+
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        const rs: f64 = c.row_scale[r];
+                        const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
+                            else
+                                rs;
+                            const q = tile_q[tr * v7.TILE_W_V7 + tc];
+                            c.q_mat_out[r * c.cols + col] = q;
+                            // Store TRUE quantization error `w_orig - w_q` so `sum_{j>=c1} err[j] * L[j, c]`
+                            // equals the exact `(E * L)[:, c]` LDLQ compensation without compounding.
+                            err_strip[tr * c.cols + col] = c.work_orig[r * c.cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                        }
                     }
                 }
+
+                var err_acc: f64 = 0.0;
+                for (0..v7.TILE_H_V7) |tr| {
+                    const r = r_base + tr;
+                    const we_row = w_eff[tr * c.cols ..][0..c.cols];
+                    const q_row = c.q_mat_out[r * c.cols ..][0..c.cols];
+                    const rs: f64 = c.row_scale[r];
+                    const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
+                    for (0..c.cols) |col| {
+                        const eff: f64 = if (row_exp) |eb|
+                            v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
+                        else
+                            rs;
+                        const e = we_row[col] - @as(f64, @floatFromInt(q_row[col])) * eff;
+                        err_acc += c.diag_w[col] * e * e;
+                    }
+                }
+                c.strip_err[rt] = err_acc;
             }
         }
+    };
 
-        for (0..n_rt) |rt| {
-            for (0..v7.TILE_H_V7) |tr| {
-                const r = rt * v7.TILE_H_V7 + tr;
-                const rs: f64 = row_scale[r];
-                const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-                for (0..v7.TILE_W_V7) |tc| {
-                    const c = c0 + tc;
-                    const eff: f64 = if (row_exp) |eb|
-                        v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, c / blk_k))
-                    else
-                        rs;
-                    const idx = tr * v7.TILE_W_V7 + tc;
-                    tile_target[idx] = if (eff > 0.0) @floatCast(w_eff[r * cols + c] / eff) else 0.0;
-                    tile_weights[idx] = @floatCast(diag_w[c] * eff * eff);
-                }
-            }
+    const ctx = Ctx{
+        .alloc = allocator,
+        .spec = spec,
+        .work_orig = work_orig,
+        .cols = cols,
+        .n_rt = n_rt,
+        .n_kt = n_kt,
+        .n_words = n_words,
+        .n_blk = n_blk,
+        .blk_k = blk_k,
+        .exp_u4 = exp_u4,
+        .row_scale = row_scale,
+        .diag_w = diag_w,
+        .ldl_opt = ldl_opt,
+        .beam_width = beam_width,
+        .is_trellis = is_trellis,
+        .w4nl_lut = w4nl_lut,
+        .codes_out = codes_out,
+        .q_mat_out = q_mat_out,
+        .strip_err = StripErr,
+    };
 
-            const tid = v7.inputMajorTileIndex(rt, kt, n_rt, n_kt);
-            const dst_words = codes_out[tid * n_words ..][0..n_words];
-            switch (spec.fam) {
-                v7.FAM_V7_W4NL_PERM => try v7.encodeW4nlPermTileF32(&tile_target, w4nl_lut, &tile_q, dst_words),
-                v6.FAM_PLAIN8 => encodePlain8TileF32(&tile_target, &tile_q, dst_words),
-                else => try encodeWeightedTrellisTileWithScratch(&scratch.?, spec, &tile_target, &tile_weights, &tile_q, dst_words),
+    var cursor = std.atomic.Value(usize).init(0);
+    const n_workers: usize = if (n_rt < 2) 1 else @min(n_rt, @min(@as(usize, 32), std.Thread.getCpuCount() catch 1));
+    if (n_workers <= 1) {
+        try Ctx.work(ctx, &cursor);
+    } else {
+        const ThreadEntry = struct {
+            fn run(c: Ctx, cur: *std.atomic.Value(usize), err_out: *?anyerror) void {
+                Ctx.work(c, cur) catch |err| {
+                    err_out.* = err;
+                };
             }
-
-            for (0..v7.TILE_H_V7) |tr| {
-                const r = rt * v7.TILE_H_V7 + tr;
-                const rs: f64 = row_scale[r];
-                const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-                for (0..v7.TILE_W_V7) |tc| {
-                    const c = c0 + tc;
-                    const eff: f64 = if (row_exp) |eb|
-                        v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, c / blk_k))
-                    else
-                        rs;
-                    const q = tile_q[tr * v7.TILE_W_V7 + tc];
-                    q_mat_out[r * cols + c] = q;
-                    // Store TRUE quantization error `w_orig - w_q` so `sum_{j>=c1} err[j] * L[j, c]`
-                    // equals the exact `(E * L)[:, c]` LDLQ compensation without compounding.
-                    err_mat[r * cols + c] = work_orig[r * cols + c] - @as(f64, @floatFromInt(q)) * eff;
-                }
-            }
+        };
+        var threads: [31]std.Thread = undefined;
+        var errs: [31]?anyerror = @splat(null);
+        var spawned: usize = 0;
+        while (spawned < n_workers - 1) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, ThreadEntry.run, .{ ctx, &cursor, &errs[spawned] }) catch break;
+        }
+        const main_res = Ctx.work(ctx, &cursor);
+        for (0..spawned) |i| threads[i].join();
+        try main_res;
+        for (0..spawned) |i| {
+            if (errs[i]) |e| return e;
         }
     }
 
-    var diag_proxy_err: f64 = 0.0;
-    for (0..rows) |r| {
-        const we_row = w_eff[r * cols ..][0..cols];
-        const q_row = q_mat_out[r * cols ..][0..cols];
-        const rs: f64 = row_scale[r];
-        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-        for (0..cols) |c| {
-            const eff: f64 = if (row_exp) |eb|
-                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, c / blk_k))
-            else
-                rs;
-            const e = we_row[c] - @as(f64, @floatFromInt(q_row[c])) * eff;
-            diag_proxy_err += diag_w[c] * e * e;
-        }
-    }
-    return diag_proxy_err;
+    var total: f64 = 0.0;
+    for (StripErr) |se| total += se;
+    return total;
 }
 
 /// Closed-form Hessian-optimal per-row scale update for fixed integer codes.
@@ -1552,6 +1643,9 @@ pub fn allocateRatesKnapsack(
     };
 }
 
+// NOTE: Unit tests below use deterministic PRNG fixtures strictly for math/codec
+// parity verification (NOT for QAD, calibration, or parameter tuning). Real-model,
+// real-corpus measurements live in `zig/tools/quantizer/eval_v7.zig`.
 fn nextGaussian(prng: *std.Random.DefaultPrng) f32 {
     const r = prng.random();
     const u1_v = @max(r.float(f64), 1e-12);
@@ -1676,6 +1770,7 @@ test "TrellisMX Mk2 / QTIP HI2 v7 beats unweighted v6.2 on Hessian proxy-output 
         .blk_k = probe_spike.selected_blk_k,
         .hessian = hs.h,
         .act_amax = act_amax,
+        .smooth_alpha = 0.5,
         .use_ldlq = true,
         .hessian_weighted = true,
         .beam_width = 128,
