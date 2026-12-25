@@ -977,21 +977,19 @@ fn runEncodePass(
                 @memset(err_strip, 0.0);
 
                 // Optional two-sided left-side row-block LDLQ feedback from the prior pass
-                // (`W_eff[r, c] += sum_{i>r} L_out[i, r] * (ps[i]/ps[r]) * E_prev[i, c]`),
-                // strictly additive onto `work_orig` with safe `w^0.5` output pre-scaling.
+                // (`W_eff[r, c] += sum_{i>r} L_out[i, r] * E_prev[i, c]`),
+                // strictly additive onto `work_orig` in the same unscaled space as `d_out`-weighted scoring.
                 if (c.h_out_ldls) |out_ldls| {
                     if (c.prev_err_mat) |pe| {
                         const lo = &out_ldls[rt];
                         for (0..v7.TILE_H_V7) |tr| {
                             const r = r_base + tr;
                             if (c.dead_rows[r]) continue;
-                            const ps_r = c.row_prescale[r];
-                            if (!(ps_r > 0.0)) continue;
                             const we_row = w_eff[tr * c.cols ..][0..c.cols];
                             for (tr + 1..v7.TILE_H_V7) |ti| {
                                 const ri = r_base + ti;
                                 if (c.dead_rows[ri]) continue;
-                                const gain = lo.l[ti * lo.k + tr] * (c.row_prescale[ri] / ps_r);
+                                const gain = lo.l[ti * lo.k + tr];
                                 if (gain == 0.0) continue;
                                 const pe_row = pe[ri * c.cols ..][0..c.cols];
                                 for (0..c.cols) |col| we_row[col] += pe_row[col] * gain;
@@ -2687,4 +2685,33 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
     try std.testing.expect(score_unif > 0.0);
     try std.testing.expect(score_nonunif > score_unif * 50.0);
+
+    // 5. Verify non-diagonal h_out_block with differing pivots applies exact unscaled
+    // `L_out[i, r] * E_prev[i]` feedback (ignoring differing `row_prescale` values).
+    var hob_corr: [16 * 16]f64 = @splat(0.0);
+    for (0..16) |r| hob_corr[r * 16 + r] = if (r == 5) 100.0 else 1.0;
+    hob_corr[5 * 16 + 4] = 4.0;
+    hob_corr[4 * 16 + 5] = 4.0;
+    var ldl_corr = [_]hess.LdlFactor{try hess.blockLdlFactor(alloc, &hob_corr, 16, 0.01)};
+    defer ldl_corr[0].deinit(alloc);
+    try std.testing.expect(@abs(ldl_corr[0].l[5 * 16 + 4]) > 1.0);
+    try std.testing.expect(ldl_corr[0].d[5] > ldl_corr[0].d[4] * 10.0);
+
+    const zero_work = try alloc.alloc(f64, blk_elems);
+    defer alloc.free(zero_work);
+    @memset(zero_work, 0.0);
+    const prev_err = try alloc.alloc(f64, blk_elems);
+    defer alloc.free(prev_err);
+    @memset(prev_err, 0.0);
+    for (0..128) |c| prev_err[5 * 128 + c] = 0.25;
+    const w_eff_out = try alloc.alloc(f64, blk_elems);
+    defer alloc.free(w_eff_out);
+    var skew_ps: [16]f64 = @splat(1.0);
+    skew_ps[4] = 0.25;
+    skew_ps[5] = 4.0;
+    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, w_eff_out, null);
+    const want_r4 = ldl_corr[0].l[5 * 16 + 4] * 0.25;
+    for (0..128) |c| {
+        try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
+    }
 }
