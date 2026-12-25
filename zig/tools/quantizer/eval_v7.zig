@@ -102,6 +102,7 @@ pub fn metalWeightedBatchEncode(
 
 pub fn metalSupportsV7Codec(cid: u8) bool {
     const spec = v7.codeSpecV7(cid) catch return false;
+    if (spec.fam == v7.FAM_V7_MXFP_E2M1) return true;
     return (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM) and v62.batchSupportsCodec(cid);
 }
 
@@ -112,7 +113,7 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
     const msl = resolveGenericMetalMslPath(alloc, io) orelse return error.MetalMslNotFound;
     defer alloc.free(msl);
     var mc = MetalV7Ctx{ .msl_path = msl };
-    const cids = [_]u8{ 33, 2, 5, 6, 38, 9 };
+    const cids = [_]u8{ 33, 2, 5, 6, 38, 9, 41, 42 };
     const rows: u32 = 32;
     const cols: u32 = 128;
     const w = try alloc.alloc(f32, @as(usize, rows) * cols);
@@ -131,6 +132,7 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
         }
     }
     std.debug.print("=== METAL WEIGHTED VITERBI B=128 PARITY CHECK ({s}) ===\n", .{msl});
+    var any_fail = false;
     for (cids) |cid| {
         const spec = try v7.codeSpecV7(cid);
         var enc_cpu = try v7q.quantizeMatrixV7(alloc, .{
@@ -167,8 +169,9 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
             "  cid={d:>2} ({s:<20}) cpu={d:.4} dB gpu={d:.4} dB |delta|={d:.4} dB exact_words={}\n",
             .{ cid, spec.name, hm_cpu.proxy_sqnr_db, hm_gpu.proxy_sqnr_db, delta, exact_words },
         );
-        if (delta > 0.25) return error.MetalParityMismatch;
+        if (delta > 0.25) any_fail = true;
     }
+    if (any_fail) return error.MetalParityMismatch;
 
     // Also verify the 8-dispatch `local_kt` block-diagonal path (`n_in_blk=2`, `cols=256`).
     const cols2: u32 = 256;
@@ -229,7 +232,7 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
         );
         if (delta > 0.25) return error.MetalParityMismatch;
     }
-    std.debug.print("METAL_V7_PARITY_OK (6/6 codecs + 4/4 blk2)\n", .{});
+    std.debug.print("METAL_V7_PARITY_OK (8/8 codecs + 4/4 blk2)\n", .{});
 }
 
 const Mode = enum { sweep, e2e, all, dsv };
@@ -247,7 +250,7 @@ const Config = struct {
     lm_head_tokens: usize = 64,
     // Tunable v7 knobs for Stage 3 e2e validation (defaulting to M5U Stage 2 winners):
     // v6.2 arms always run an actual matched-bpw v6.2 codec via `hi2_v62.encodeMatrix`.
-    e2e_cid: u8 = 40, // v7_w4nl_perm (4.00 bpw) -> v6.2 cid 9 (u24_tri_f2_k4_d2)
+    e2e_cid: u8 = 9, // default 4.0 bpw body/expert codec: u24_tri_f2_k4_d2 (cid=40 opt-in)
     v7_damp: f64 = v7q.DEFAULT_DAMP,
     v7_beam: u16 = 256,
     v7_scale_iters: u8 = 1,

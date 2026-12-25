@@ -160,7 +160,10 @@ micro-exponents.
   `[16]i8` LUT via exact Hessian-weighted 1D Lloyd-Max over a 256-bin
   half-integer magnitude histogram (stored in the existing `w4nl_lut_off`
   section, `0` extra bytes) across 3 alternating `(LDLQ + row_scale + LUT16)`
-  passes.
+  passes. Because `v7_w4nl_perm` is a 1D scalar quantizer (~`20.17 dB` Gaussian
+  ceiling), the **default 4.00 bpw body/expert codec is `u24_tri_f2_k4_d2`
+  (`code_id = 9`)**, and `v7_w4nl_perm` (`code_id = 40`) is **opt-in** for
+  ALU-bound fast prefill.
 - Word packing: 8 little-endian 4-bit nibbles per `u32` (32 words per 16x16
   tile).
 - Hardware-exact RDNA1/2/3 6-VALU/4w LUT16 `v_perm_b32` decode (matching
@@ -221,7 +224,7 @@ use `v7_draft_u2` on transformer body layers** (verified `PPL = 2879.07` vs
 | `num_slices`, `r_slice`, `k_pad` | `u32` x 3 | Tensor shape (`r_slice % 16 == 0`, `k_pad % rot_in == 0`) |
 | `uniform_cid` | `u8` | Single codec ID from `CODES_V7` (no mixing) |
 | `tile_order` | `u8` | `0` = `input_major` (required) |
-| `rot_in`, `rot_out` | `u16` x 2 | `rot_in in {128, 256, 512}` |
+| `rot_in`, `rot_out` | `u16` x 2 | `rot_in in {128, 256, 512}`, `rot_out in {1, 128}` (`rot_out == 128` / `OUTER_SVH` requires `r_slice % 128 == 0` and `k_out == 0`) |
 | `n_words` | `u32` | Words per 16x16 tile for `uniform_cid` |
 | `k_out` | `u16` | Sparse outlier strip width (`{0, 4, 8, 16}`) |
 | `blk_k` | `u32` | Micro-exponent block size (`{0, 32, 64}`) |
@@ -310,8 +313,16 @@ reserved for draft/`lm_head` tensors (not transformer body weights; use
    (`PPL 15.45 vs 15.50`, `MeanKLD 0.03614 vs 0.03677`, `MedKLD 0.01941 vs 0.02003`,
    `PostKLD 0.03456 vs 0.03480`, `BF16m 57.8% vs 44.5%`) and `LFM3-1.7B`
    `cid=33` showed `-3.64 PPL` (`36.41 -> 32.77`, `MeanKLD 0.763 -> 0.678`).
-   Per-tensor weighted Lloyd-Max LUT16 fitting (`fitW4nlLutWeighted`, 3
-   alternating passes, `0` extra bytes) is enabled by default for `cid=40`.
+   Default 4.00 bpw body/expert codec is `cid=9` (`u24_tri_f2_k4_d2`); `cid=40`
+   (`v7_w4nl_perm` with weighted Lloyd-Max LUT16) is opt-in.
+   Optional **asymmetric Block-LDLQ / GPTAQ** (`hessian_asym_g = G_st = X_s^T X_t`)
+   applies `W_eff_asym = W @ G_st^T @ (H_ss + λI)^{-1}` prior to FWHT to cancel
+   upstream quantization error at `0` extra bytes. Optional **`OUTER_SVH`**
+   (`rot_out = 128`, strict `k_out == 0` guard) protects `out_proj` / `o_proj` /
+   `down_proj` / `w2` rows at `0.000 bpw`.
+   `qad_layerwise` adds opt-in `l2_reg` PTQ trust-region regularization (default
+   recipe `1e-2`) and `eval_every` keep-best validation checkpointing (default
+   recipe `25`) with byte-exact rollback when `best_val_mse >= base_val_mse`.
 2. **Dead-Neuron Nullspace Harvesting (`dead_neuron_rms_thresh`):**
    detects dead input neurons (`act_rms < thresh`, e.g., `1e-4` targeting
    `relu^2` MoEs such as Mistral-5-Nano) via `detectDeadNeurons`, collapses their

@@ -89,9 +89,17 @@ static const BatchCodecSpec kCodecs[] = {
 };
 #undef HIX2_KIR_CODEC
 
+static const BatchCodecSpec kV7MxfpCodecs[] = {
+    { 41u, 8u, 16u, 9u, 0u, 0u, "viterbi_u24_generic.metal" },
+    { 42u, 12u, 24u, 9u, 0u, 0u, "viterbi_u24_generic.metal" },
+};
+
 static const BatchCodecSpec *codec_find(uint32_t cid) {
     for (size_t i = 0; i < sizeof(kCodecs) / sizeof(kCodecs[0]); i++) {
         if (kCodecs[i].cid == cid) return &kCodecs[i];
+    }
+    for (size_t i = 0; i < sizeof(kV7MxfpCodecs) / sizeof(kV7MxfpCodecs[0]); i++) {
+        if (kV7MxfpCodecs[i].cid == cid) return &kV7MxfpCodecs[i];
     }
     return NULL;
 }
