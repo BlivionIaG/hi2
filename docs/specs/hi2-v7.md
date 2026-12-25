@@ -345,6 +345,13 @@ low column kurtosis (`wo_b`: `max_col_kurt=5.45`, `top16=0.29%`;
   - `u24_tri_k2` `damp=0.01`: `iters=0: 26.81 -> 1: 27.14 -> 2: 27.22 -> 3: 27.22 dB` (old flat `26.78 dB`, `+0.44 dB`)
   - `u24_tri_k2p5` `damp=0.01`: `iters=0: 29.77 -> 1: 30.22 -> 2: 30.25 -> 3: 30.25 dB` (old flat `29.95 dB`, `+0.30 dB`)
   - `u24_tri_k2p5` `damp=0.05`: `iters=0: 29.23 -> 1: 29.97 -> 2: 30.00 -> 3: 30.08 dB`
+- **6-pillar real-data KFC evaluation (`ca12bf3`, 24L `LFM3-1.7B`, `512` disjoint held-out tok, `pos >= 64`, `dead_c=15, dead_r=49`, `0` extra `HI2BLOB7` bytes, log `~/w4a8_runs/hi2_v7_m5u/stage3_6pillar_kfc.log`):**
+  - `bf16_ref` (`16.0000 bpw`): `PPL=33.75`, `MeanKLD=0.00000`, `ConfFlip=0.00% (0/420)`, `HMFlip=0.00% (0/133)`, `HPFlip=0.00% (0/70)`, `3g/4g=28.33%/25.00%`, `max_loop=0`, `EOS_acc=100.0% (0/4)`.
+  - `v6.2_ptq` (`cid=9 u24_tri_f2_k4_d2`, `4.0129 bpw`): `PPL=38.58`, `MeanKLD=0.17379`, `MedKLD=0.10046`, `PostKLD=0.13110`, `Top1=75.39%`, `ConfFlip=18.33% (77/420)`, `HMFlip=2.26% (3/133)`, `HPFlip=1.43% (1/70)`, `3g/4g=31.67%/29.31%`, `max_loop=2`, `BF16_match=9.4%`.
+  - `v7_base_ptq` (`cid=40 v7_w4nl_perm`, `4.0161 bpw`): `PPL=37.24`, `MeanKLD=0.24160`, `MedKLD=0.14400`, `PostKLD=0.20573`, `Top1=73.44%`, `ConfFlip=19.52% (82/420)`, `HMFlip=3.76% (5/133)`, `HPFlip=0.00% (0/70)`, `3g/4g=22.50%/18.10%`, `max_loop=0`, `BF16_match=15.6%`.
+  - `v7_kfc_fish` (`+ 2-draw MC H_out + dead-neuron nullspace`, `4.0161 bpw`): `PPL=37.32`, `MeanKLD=0.23776`, `MedKLD=0.14901`, `PostKLD=0.20414`, `Top1=74.22%`, `ConfFlip=19.05% (80/420)`, `HMFlip=2.26% (3/133)`, `HPFlip=0.00% (0/70)`, `3g/4g=28.33%/25.00%`, `max_loop=0`, `BF16_match=16.4%`.
+  - `v7_kfc` (`+ 64-tok embed_norm + L23.w2 row_scale KL calib`, train KL `0.70189 -> 0.54194`, `4.0161 bpw`): `PPL=37.53`, `MeanKLD=0.24536`, `MedKLD=0.15585`, `PostKLD=0.21098`, `Top1=74.22%`, `ConfFlip=19.05% (80/420)`, `HMFlip=1.50% (2/133)`, `HPFlip=0.00% (0/70)`, `3g/4g=20.00%/16.38%`, `max_loop=0`, `BF16_match=29.7%`.
+  - *Honest takeaway:* `v7_kfc_fish` lowered `MeanKLD`/`PostKLD`/`ConfFlip`/`HMFlip` and raised `Top1` at `0` extra bytes. The `64`-token zero-byte KL step strongly improved `HMFlip` (`3->2`) and free-gen `BF16_tok_match` (`16.4% -> 29.7%`) but slightly overfit held-out `MeanKLD`/`MedKLD`/`PPL`, so it stays opt-in pending full `>= 262,144`-token calibration.
 
 ---
 
