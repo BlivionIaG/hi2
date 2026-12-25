@@ -6069,6 +6069,17 @@ pub fn main(init: std.process.Init) !void {
         try port.qad_mistral5_run.runCli(qad_alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "qad-qwen4")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        const qad_alloc = if (comptime build_options.kfd_available or build_options.metal_available)
+            std.heap.c_allocator
+        else
+            alloc;
+        try port.qad_qwen4_run.runCli(qad_alloc, init.io, raw_args.items);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "expert-plan")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -6337,7 +6348,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|qad-qwen4|encode-row|mcp> ...\n",
         .{},
     );
 }

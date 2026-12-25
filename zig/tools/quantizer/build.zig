@@ -477,6 +477,11 @@ pub fn build(b: *std.Build) void {
     v7_quant_exe.addImport("hi2_v7", v7_loader_exe);
     v7_quant_exe.addImport("hi2_v62", quant);
     v7_quant_exe.addImport("hi2_hessian", hess);
+    port_mod.addImport("hi2_v7", v7_loader_exe);
+    port_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    if (is_macos) {
+        port_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
     const eval_v7_mod = b.createModule(.{
         .root_source_file = b.path("eval_v7.zig"),
         .target = target,
@@ -702,6 +707,109 @@ pub fn build(b: *std.Build) void {
     });
     const calib_manifest_tests = b.addTest(.{ .root_module = calib_manifest_mod });
     test_step.dependOn(&b.addRunArtifact(calib_manifest_tests).step);
+
+    const port_qwen4_config = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qwen4_config.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = port_qwen4_config })).step);
+
+    const port_qad_qwen4_ops = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_ops.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    if (is_macos) port_qad_qwen4_ops.linkFramework("Accelerate", .{ .needed = true });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = port_qad_qwen4_ops })).step);
+
+    const port_qad_qwen4_layer = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_layer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_qwen4_layer.addImport("kfd_aql", kh);
+    port_qad_qwen4_layer.addImport("hi2_v6", v6);
+    port_qad_qwen4_layer.addImport("hi2_v7", v7_loader);
+    port_qad_qwen4_layer.addImport("hi2_v7_quant", v7_quant);
+    port_qad_qwen4_layer.addImport("kir_compute", kir_compute);
+    port_qad_qwen4_layer.addImport("safetensors_write", sfw);
+    port_qad_qwen4_layer.addImport("safetensors_shards", sf_shards);
+    if (is_macos) {
+        port_qad_qwen4_layer.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_qwen4_layer.linkFramework("Metal", .{ .needed = true });
+        port_qad_qwen4_layer.linkFramework("Foundation", .{ .needed = true });
+        port_qad_qwen4_layer.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_qwen4_layer.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_qwen4_layer.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_qwen4_layer_tests = b.addTest(.{ .root_module = port_qad_qwen4_layer });
+    port_qad_qwen4_layer_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_layer_tests).step);
+
+    const port_qad_qwen4_model = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_model.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_qwen4_model.addImport("kfd_aql", kh);
+    port_qad_qwen4_model.addImport("hi2_v6", v6);
+    port_qad_qwen4_model.addImport("hi2_v7", v7_loader);
+    port_qad_qwen4_model.addImport("hi2_v7_quant", v7_quant);
+    port_qad_qwen4_model.addImport("kir_compute", kir_compute);
+    port_qad_qwen4_model.addImport("safetensors_write", sfw);
+    port_qad_qwen4_model.addImport("safetensors_shards", sf_shards);
+    if (is_macos) {
+        port_qad_qwen4_model.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_qwen4_model.linkFramework("Metal", .{ .needed = true });
+        port_qad_qwen4_model.linkFramework("Foundation", .{ .needed = true });
+        port_qad_qwen4_model.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_qwen4_model.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_qwen4_model.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_qwen4_model_tests = b.addTest(.{ .root_module = port_qad_qwen4_model });
+    port_qad_qwen4_model_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_model_tests).step);
+
+    const port_qad_qwen4_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_qwen4_run.addImport("kfd_aql", kh);
+    port_qad_qwen4_run.addImport("hi2_v6", v6);
+    port_qad_qwen4_run.addImport("hi2_v7", v7_loader);
+    port_qad_qwen4_run.addImport("hi2_v7_quant", v7_quant);
+    port_qad_qwen4_run.addImport("kir_compute", kir_compute);
+    port_qad_qwen4_run.addImport("safetensors_write", sfw);
+    port_qad_qwen4_run.addImport("safetensors_shards", sf_shards);
+    if (is_macos) {
+        port_qad_qwen4_run.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_qwen4_run.linkFramework("Metal", .{ .needed = true });
+        port_qad_qwen4_run.linkFramework("Foundation", .{ .needed = true });
+        port_qad_qwen4_run.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_qwen4_run.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_qwen4_run.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_qwen4_run_tests = b.addTest(.{ .root_module = port_qad_qwen4_run });
+    port_qad_qwen4_run_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_run_tests).step);
 
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
