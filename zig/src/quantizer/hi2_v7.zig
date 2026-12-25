@@ -1429,6 +1429,16 @@ pub fn quantizeMatrixV7(
         var grp_src: [v7.DRAFT_U2_GROUP_SIZE]f32 = undefined;
         var grp_q: [v7.DRAFT_U2_GROUP_SIZE]u2 = undefined;
         for (0..rows) |r| {
+            if (dead_rows[r]) {
+                row_scale[r] = 0.0;
+                @memset(&grp_src, 0.0);
+                for (0..n_grp) |g| {
+                    const c0 = r * cols + g * v7.DRAFT_U2_GROUP_SIZE;
+                    groups[r * n_grp + g] = v7.encodeDraftU2Group128(&grp_src, &grp_q);
+                    @memcpy(q_mat[c0..][0..v7.DRAFT_U2_GROUP_SIZE], &grp_q);
+                }
+                continue;
+            }
             for (0..n_grp) |g| {
                 const c0 = r * cols + g * v7.DRAFT_U2_GROUP_SIZE;
                 for (0..v7.DRAFT_U2_GROUP_SIZE) |j| grp_src[j] = @floatCast(work[c0 + j]);
@@ -2714,4 +2724,20 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     for (0..128) |c| {
         try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
     }
+
+    // 6. Verify v7_draft_u2 zeros dead rows (including non-zero weights killed by h_out_diag == 0).
+    const w_d2 = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w_d2);
+    @memcpy(w_d2, w);
+    for (0..cols) |c| w_d2[3 * cols + c] = 1.25; // nonzero weight, dead via h_out_diag[3] == 0
+    var enc_d2_dead = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_DRAFT_U2_CODE_ID,
+        .h_out_diag = &h_out_diag,
+        .dead_neuron_rms_thresh = 1e-4,
+    }, rows, cols, w_d2);
+    defer enc_d2_dead.deinit(alloc);
+    try std.testing.expectEqual(@as(f32, 0.0), enc_d2_dead.row_scale[3]);
+    const dq_d2_dead = try dequantizeMatrixV7(alloc, enc_d2_dead);
+    defer alloc.free(dq_d2_dead);
+    for (0..cols) |c| try std.testing.expectEqual(@as(f64, 0.0), dq_d2_dead[3 * cols + c]);
 }
