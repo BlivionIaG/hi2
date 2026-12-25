@@ -6077,6 +6077,20 @@ pub fn main(init: std.process.Init) !void {
             std.heap.c_allocator
         else
             alloc;
+        if (comptime build_options.metal_available) {
+            if (eval_v7.resolveGenericMetalMslPath(qad_alloc, init.io)) |msl| {
+                defer qad_alloc.free(msl);
+                var mc = eval_v7.MetalV7Ctx{ .msl_path = msl };
+                try port.qad_qwen4_run.runCliWithEncoder(
+                    qad_alloc,
+                    init.io,
+                    raw_args.items,
+                    eval_v7.metalWeightedBatchEncode,
+                    @ptrCast(&mc),
+                );
+                return;
+            }
+        }
         try port.qad_qwen4_run.runCli(qad_alloc, init.io, raw_args.items);
         return;
     }

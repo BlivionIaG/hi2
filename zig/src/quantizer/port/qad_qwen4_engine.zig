@@ -737,8 +737,41 @@ pub fn processLayerStreaming(
         sum_bpw += @as(f64, @floatFromInt((try hi2_v7.codeSpecV7(cid)).bpw_x100)) / 100.0;
     }
 
-    // 3. Stream each BF16 expert once: accumulate exact teacher routed target y_star
-    //    + quantize w13 (k_out=4) and w2 (OUTER_SVH rot_out=128, k_out=0).
+    // 3. Build single-pass CSR token routing table per expert (avoids E*N*T*K scan)
+    //    and stream each BF16 expert once using batched AMX cblas_sgemm.
+    const counts = try allocator.alloc(usize, n_exp);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    for (prefix_seqs) |ps| {
+        for (ps.route_ids) |eid| counts[eid] += 1;
+    }
+    const offsets = try allocator.alloc(usize, n_exp + 1);
+    defer allocator.free(offsets);
+    offsets[0] = 0;
+    for (0..n_exp) |ei| offsets[ei + 1] = offsets[ei] + counts[ei];
+    const csr_seq = try allocator.alloc(u32, total_tok * top_k);
+    defer allocator.free(csr_seq);
+    const csr_tok = try allocator.alloc(u32, total_tok * top_k);
+    defer allocator.free(csr_tok);
+    const csr_rw = try allocator.alloc(f32, total_tok * top_k);
+    defer allocator.free(csr_rw);
+    const cursors = try allocator.alloc(usize, n_exp);
+    defer allocator.free(cursors);
+    @memcpy(cursors, offsets[0..n_exp]);
+    for (prefix_seqs, 0..) |ps, si| {
+        for (0..t_len) |t| {
+            for (0..top_k) |kk| {
+                const p = t * top_k + kk;
+                const ei = ps.route_ids[p];
+                const dst = cursors[ei];
+                cursors[ei] = dst + 1;
+                csr_seq[dst] = @intCast(si);
+                csr_tok[dst] = @intCast(t);
+                csr_rw[dst] = ps.route_weights[p];
+            }
+        }
+    }
+
     const gu_name = try std.fmt.allocPrint(allocator, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer_idx});
     defer allocator.free(gu_name);
     const dn_name = try std.fmt.allocPrint(allocator, "model.language_model.layers.{d}.mlp.experts.down_proj", .{layer_idx});
@@ -767,10 +800,15 @@ pub fn processLayerStreaming(
         allocator.free(enc_w2s);
     }
 
-    const mid_buf = try allocator.alloc(f32, inter);
-    defer allocator.free(mid_buf);
-    const ye_buf = try allocator.alloc(f32, h);
-    defer allocator.free(ye_buf);
+    const chunk_cap: usize = 512;
+    const x_chunk = try allocator.alloc(f32, chunk_cap * h);
+    defer allocator.free(x_chunk);
+    const gu_chunk = try allocator.alloc(f32, chunk_cap * 2 * inter);
+    defer allocator.free(gu_chunk);
+    const mid_chunk = try allocator.alloc(f32, chunk_cap * inter);
+    defer allocator.free(mid_chunk);
+    const ye_chunk = try allocator.alloc(f32, chunk_cap * h);
+    defer allocator.free(ye_chunk);
     const n_blk_w2 = inter / rot_in;
     const h_in_w2 = try allocator.alloc(f64, n_blk_w2 * rot_in * rot_in);
     defer allocator.free(h_in_w2);
@@ -782,31 +820,36 @@ pub fn processLayerStreaming(
         defer allocator.free(w2_f);
 
         @memset(h_in_w2, 0.0);
-        for (0..n_seqs) |si| {
-            const ps = &prefix_seqs[si];
-            for (0..t_len) |t| {
-                for (0..top_k) |kk| {
-                    if (ps.route_ids[t * top_k + kk] != ei) continue;
-                    const rw: f64 = ps.route_weights[t * top_k + kk];
-                    const xt = ps.blk_in[t * h ..][0..h];
-                    try q4_ops.swigluExpertForward(allocator, xt, w13_f, w2_f, h, inter, mid_buf, ye_buf);
-                    for (0..h) |d| ps.y_star[t * h + d] = @floatCast(@as(f64, ps.y_star[t * h + d]) + rw * @as(f64, ye_buf[d]));
-                    for (0..n_blk_w2) |b| {
-                        const mb = mid_buf[b * rot_in ..][0..rot_in];
-                        const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-                        for (0..rot_in) |r| {
-                            const vr: f64 = mb[r];
-                            for (r..rot_in) |c| hb[r * rot_in + c] += vr * @as(f64, mb[c]);
-                        }
-                    }
-                }
+        const s0 = offsets[ei];
+        const total_e = counts[ei];
+        var off: usize = 0;
+        while (off < total_e) {
+            const m = @min(chunk_cap, total_e - off);
+            for (0..m) |i| {
+                const si = csr_seq[s0 + off + i];
+                const t = csr_tok[s0 + off + i];
+                @memcpy(x_chunk[i * h ..][0..h], prefix_seqs[si].blk_in[t * h ..][0..h]);
             }
-        }
-        for (0..n_blk_w2) |b| {
-            const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-            for (0..rot_in) |r| {
-                for (0..r) |c| hb[r * rot_in + c] = hb[c * rot_in + r];
+            q4_ops.matmulNt(x_chunk[0 .. m * h], w13_f, gu_chunk[0 .. m * 2 * inter], m, 2 * inter, h);
+            for (0..m) |i| {
+                const g = gu_chunk[i * 2 * inter ..][0..inter];
+                const u = gu_chunk[i * 2 * inter + inter ..][0..inter];
+                const md = mid_chunk[i * inter ..][0..inter];
+                for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
             }
+            q4_ops.matmulNt(mid_chunk[0 .. m * inter], w2_f, ye_chunk[0 .. m * h], m, h, inter);
+            for (0..m) |i| {
+                const si = csr_seq[s0 + off + i];
+                const t = csr_tok[s0 + off + i];
+                const rw: f64 = csr_rw[s0 + off + i];
+                const ys = prefix_seqs[si].y_star[t * h ..][0..h];
+                const ye = ye_chunk[i * h ..][0..h];
+                for (0..h) |d| ys[d] = @floatCast(@as(f64, ys[d]) + rw * @as(f64, ye[d]));
+            }
+            const hb_w2 = try q4_model.accumInputHessianBlocks(allocator, mid_chunk[0 .. m * inter], m, inter, rot_in);
+            defer allocator.free(hb_w2);
+            for (0..h_in_w2.len) |i| h_in_w2[i] += hb_w2[i];
+            off += m;
         }
 
         const cid = expert_cids[ei];
@@ -856,13 +899,13 @@ pub fn processLayerStreaming(
 
         fn evalLoss(ptr: ?*anyopaque, seq_index: usize) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
-            return @floatCast(try q4_layer.evalRoutedMoeCollapsed(c.alloc, c.pairs, &c.seqs[seq_index], c.rfs_a, 1.0, false));
+            return @floatCast(try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[seq_index], c.rfs_a, 1.0, false));
         }
 
         fn microbatch(ptr: ?*anyopaque, _: usize, _: usize, idxs: []const usize, loss_scale: f32) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
             var sum: f64 = 0.0;
-            for (idxs) |si| sum += try q4_layer.evalRoutedMoeCollapsed(c.alloc, c.pairs, &c.seqs[si], c.rfs_a, loss_scale, true);
+            for (idxs) |si| sum += try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[si], c.rfs_a, loss_scale, true);
             return @floatCast(sum);
         }
     };
@@ -883,7 +926,70 @@ pub fn processLayerStreaming(
         .microbatch = Ctx.microbatch,
     });
 
-    // 5. Patch trained row_scales in-place & export layer_{l:02}.safetensors.
+    // 5. Patch trained row_scales in-place & export layer_{l:02}.safetensors
+    //    (including frozen prefix weights so the output shard is self-contained).
+    const copyPrefix = struct {
+        fn go(alloc: Allocator, reader: *shards.SourceReader, fs: *std.ArrayList(sw.Field), obs: *std.ArrayList([]u8), name: []const u8) !void {
+            const f = reader.getField(name) orelse return;
+            const raw = try reader.readField(alloc, f);
+            errdefer alloc.free(raw);
+            const nm = try alloc.dupe(u8, name);
+            errdefer alloc.free(nm);
+            const shp = try alloc.dupe(usize, f.shape);
+            errdefer alloc.free(shp);
+            try obs.append(alloc, nm);
+            try obs.append(alloc, raw);
+            try obs.append(alloc, std.mem.sliceAsBytes(shp));
+            try fs.append(alloc, .{ .name = nm, .dtype = f.dtype, .shape = shp, .data = raw });
+        }
+    }.go;
+    const prefix_keys = [_][]const u8{
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "mlp.gate.weight",
+        "mlp.shared_expert_gate.weight",
+        "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",
+        "mlp.shared_expert.down_proj.weight",
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
+        "linear_attn.out_proj.weight",
+        "linear_attn.in_proj_a.weight",
+        "linear_attn.in_proj_b.weight",
+        "linear_attn.conv1d.weight",
+        "linear_attn.A_log",
+        "linear_attn.dt_bias",
+        "linear_attn.norm.weight",
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "self_attn.indexer.q_layernorm.weight",
+        "ple.key_proj.weight",
+        "ple.value_proj.weight",
+        "ple.norm_key.weight",
+        "ple.norm_query.weight",
+        "ple.norm_conv.weight",
+        "ple.conv1d.weight",
+        "ple.ple_embedding.layer_multipliers",
+        "ple.ple_embedding.ngram_heads_offsets",
+        "ple.ple_embedding.ngram_heads_vocab_sizes",
+    };
+    for (prefix_keys) |pk| {
+        const full_k = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.{s}", .{ layer_idx, pk });
+        try copyPrefix(allocator, sr, &fields, &owned_bufs, full_k);
+    }
+
     for (0..n_exp) |ei| {
         @memcpy(enc_w13s[ei].row_scale, pairs[ei].w13.row_scale);
         @memcpy(enc_w2s[ei].row_scale, pairs[ei].w2.row_scale);
@@ -928,7 +1034,6 @@ pub fn processLayerStreaming(
         try next_store.writeSeq(si, s_buf);
     }
 
-    _ = total_tok;
     return .{
         .layer_idx = layer_idx,
         .base_val_mse = report.base_val_mse,
@@ -1028,6 +1133,17 @@ pub fn exportStaticPleAndHead(
         const ds = try allocator.dupe(usize, f.shape);
         try owned.append(allocator, std.mem.sliceAsBytes(ds));
         try fields.append(allocator, .{ .name = dn, .dtype = f.dtype, .shape = ds, .data = dd });
+    }
+    if (sr.getField("lm_head.weight")) |lmf| {
+        const raw = try sr.readField(allocator, lmf);
+        defer allocator.free(raw);
+        const dn = try allocator.dupe(u8, "lm_head.weight");
+        try owned.append(allocator, dn);
+        const dd = try allocator.dupe(u8, raw);
+        try owned.append(allocator, dd);
+        const ds = try allocator.dupe(usize, lmf.shape);
+        try owned.append(allocator, std.mem.sliceAsBytes(ds));
+        try fields.append(allocator, .{ .name = dn, .dtype = lmf.dtype, .shape = ds, .data = dd });
     }
     if (fields.items.len > 0) try sw.write(allocator, io, out_path, fields.items);
 }
