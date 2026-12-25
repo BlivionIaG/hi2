@@ -782,6 +782,36 @@ pub fn build(b: *std.Build) void {
     port_qad_qwen4_model_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_model_tests).step);
 
+    const port_qad_qwen4_engine = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_qwen4_engine.addImport("kfd_aql", kh);
+    port_qad_qwen4_engine.addImport("hi2_v6", v6);
+    port_qad_qwen4_engine.addImport("hi2_v7", v7_loader);
+    port_qad_qwen4_engine.addImport("hi2_v7_quant", v7_quant);
+    port_qad_qwen4_engine.addImport("kir_compute", kir_compute);
+    port_qad_qwen4_engine.addImport("safetensors_write", sfw);
+    port_qad_qwen4_engine.addImport("safetensors_shards", sf_shards);
+    port_qad_qwen4_engine.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) {
+        port_qad_qwen4_engine.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_qwen4_engine.linkFramework("Metal", .{ .needed = true });
+        port_qad_qwen4_engine.linkFramework("Foundation", .{ .needed = true });
+        port_qad_qwen4_engine.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_qwen4_engine.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_qwen4_engine.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_qwen4_engine_tests = b.addTest(.{ .root_module = port_qad_qwen4_engine });
+    port_qad_qwen4_engine_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_engine_tests).step);
+
     const port_qad_qwen4_run = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_run.zig"),
         .target = target,
@@ -795,6 +825,7 @@ pub fn build(b: *std.Build) void {
     port_qad_qwen4_run.addImport("kir_compute", kir_compute);
     port_qad_qwen4_run.addImport("safetensors_write", sfw);
     port_qad_qwen4_run.addImport("safetensors_shards", sf_shards);
+    port_qad_qwen4_run.addImport("tokenizer", tokenizer_mod);
     if (is_macos) {
         port_qad_qwen4_run.addCSourceFile(.{
             .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
