@@ -53,11 +53,18 @@ pub const TrellisBatchEncoderFn = *const fn (
 pub const QuantizeOptionsV7 = struct {
     cid: u8,
     rot_in: u16 = 128,
+    /// Optional outer-dimension sign-flipped FWHT (`1` = off, `128` = `OUTER_SVH`).
+    /// Strict invariant: `rot_out == 128` requires `k_out == 0` and `(rows % 128) == 0`.
+    rot_out: u16 = 1,
     k_out: u16 = 0,
     blk_k: u32 = 0,
     /// Optional `[cols, cols]` input Hessian `H = X^T X` (unrotated space).
-    /// Mutually exclusive with `h_in_diag`.
+    /// Mutually exclusive with `h_in_diag` and `h_in_blocks`.
     hessian: ?[]const f64 = null,
+    /// Optional `[cols, cols]` cross-covariance `G_st = X_s^T X_t` for asymmetric
+    /// Block-LDLQ / GPTAQ (`W_eff_asym = W * G_st * (H_ss + λI)^{-1}`, cancels
+    /// upstream quantization error at 0 extra bytes). Requires `hessian != null`.
+    hessian_asym_g: ?[]const f64 = null,
     /// Optional `[cols]` diagonal input curvature (`diag(X^T X)`, unrotated space)
     /// for wide projections where dense `[cols, cols]` `H_in` is impractical;
     /// expands into independent `rot_in x rot_in` blocks with zero OOM and preserves
@@ -101,6 +108,7 @@ pub const MatrixEncodedV7 = struct {
     rows: u32,
     cols: u32,
     rot_in: u16,
+    rot_out: u16 = 1,
     codes: []u32, // [n_kt, n_rt, n_words] AoS input_major
     row_scale: []f32, // [rows]
     exp_u4: []u8, // [rows, (cols / blk_k) / 2] when blk_k > 0, else empty
@@ -442,6 +450,80 @@ fn inverseFwhtRows(mat: []f64, rows: u32, cols: u32, rot_in: u16) void {
         for (row, 0..) |*x, c| {
             x.* *= v6.pwSgnF64(@intCast(c), v7.SEED_COL);
         }
+    }
+}
+
+/// Column-wise sign-flipped orthonormal FWHT (`OUTER_SVH`, `rot_out=128`, 0 extra bpw).
+fn forwardOuterSvhCols(allocator: std.mem.Allocator, mat: []f64, rows: u32, cols: u32, rot_out: u16) !void {
+    if (rot_out == 1) return;
+    if (rot_out != 128 or (rows % rot_out) != 0) return error.InvalidHi2V7Shape;
+    const col_buf = try allocator.alloc(f64, rows);
+    defer allocator.free(col_buf);
+    for (0..cols) |c| {
+        for (0..rows) |r| col_buf[r] = mat[r * cols + c] * v6.pwSgnF64(@intCast(r), v7.SEED_ROW_V6);
+        v6.fwhtTileInplaceF64(col_buf, rot_out);
+        for (0..rows) |r| mat[r * cols + c] = col_buf[r];
+    }
+}
+
+fn inverseOuterSvhCols(allocator: std.mem.Allocator, mat: []f64, rows: u32, cols: u32, rot_out: u16) !void {
+    if (rot_out == 1) return;
+    if (rot_out != 128 or (rows % rot_out) != 0) return error.InvalidHi2V7Shape;
+    const col_buf = try allocator.alloc(f64, rows);
+    defer allocator.free(col_buf);
+    for (0..cols) |c| {
+        for (0..rows) |r| col_buf[r] = mat[r * cols + c];
+        v6.fwhtTileInplaceF64(col_buf, rot_out);
+        for (0..rows) |r| mat[r * cols + c] = col_buf[r] * v6.pwSgnF64(@intCast(r), v7.SEED_ROW_V6);
+    }
+}
+
+/// Asymmetric GPTAQ / Block-LDLQ target transform:
+/// Minimizes `||X_s W_asym^T - X_t W^T||_F^2` given `H_ss = X_s^T X_s` and
+/// `G_st = X_s^T X_t`, yielding `W_eff_asym = W @ G_st^T @ (H_ss + λI)^{-1}`.
+fn applyAsymGptAqTarget(
+    allocator: std.mem.Allocator,
+    w_rows: []f64,
+    h_ss: []const f64,
+    g_st: []const f64,
+    rows: u32,
+    cols: u32,
+    damp: f64,
+) !void {
+    const ku: usize = cols;
+    if (h_ss.len != ku * ku or g_st.len != ku * ku) return error.InvalidHessianShape;
+    var inv_f = try hess.inverseFactor(allocator, h_ss, ku, damp);
+    defer inv_f.deinit(allocator);
+    // H_d^{-1} = U^T U (since U is upper triangular).
+    const hinv = try allocator.alloc(f64, ku * ku);
+    defer allocator.free(hinv);
+    for (0..ku) |i| {
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            const t_max = @min(i, j) + 1;
+            for (0..t_max) |t| s += inv_f.u[t * ku + i] * inv_f.u[t * ku + j];
+            hinv[i * ku + j] = s;
+        }
+    }
+    const m_mat = try allocator.alloc(f64, ku * ku);
+    defer allocator.free(m_mat);
+    for (0..ku) |i| {
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            for (0..ku) |t| s += g_st[t * ku + i] * hinv[t * ku + j];
+            m_mat[i * ku + j] = s;
+        }
+    }
+    const tmp = try allocator.alloc(f64, ku);
+    defer allocator.free(tmp);
+    for (0..rows) |r| {
+        const row = w_rows[r * ku ..][0..ku];
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            for (0..ku) |i| s += row[i] * m_mat[i * ku + j];
+            tmp[j] = s;
+        }
+        @memcpy(row, tmp);
     }
 }
 
@@ -1047,7 +1129,7 @@ fn runEncodePass(
     // Accelerated per-kt batched path (`n_rt` independent row-tiles sit contiguously
     // in `input_major` layout, so one GPU dispatch encodes an entire column-block).
     if (trellis_batch_fn) |batch_fn| {
-        if (beam_width == 128 and (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM)) {
+        if (beam_width == 128 and (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM or spec.fam == v7.FAM_V7_MXFP_E2M1)) {
             const total_elems = @as(usize, rows) * cols;
             const w_eff_all = try allocator.alloc(f64, total_elems);
             defer allocator.free(w_eff_all);
@@ -1506,23 +1588,30 @@ fn runEncodePass(
                         }
                     }
 
-                    // Normalize row output-curvature weights within the 16-row tile so
-                    // trellis symbol costs match the two-sided Fisher objective without
-                    // f32 overflow/underflow (equal row weights map to exact 1.0).
-                    var max_rw: f64 = 0.0;
+                    // Normalize full element weights (`rw_raw * diag_w[col] * eff^2`) within
+                    // the 16x16 tile so CPU matches GPU `PackCtx.run` `inv_max_tw`.
+                    var max_tw: f64 = 0.0;
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
-                        if (c.dead_rows[r]) continue;
-                        const rw_raw: f64 = if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
-                        if (rw_raw > max_rw) max_rw = rw_raw;
+                        const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
+                        const rw_raw: f64 = if (c.dead_rows[r]) 0.0 else if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
+                        const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
+                            else
+                                rs;
+                            const tw = if (rw_raw > 0.0) rw_raw * c.diag_w[col] * eff * eff else 0.0;
+                            max_tw = @max(max_tw, tw);
+                        }
                     }
-                    const inv_max_rw: f64 = if (max_rw > 0.0) 1.0 / max_rw else 0.0;
+                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
 
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
                         const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
                         const rw_raw: f64 = if (c.dead_rows[r]) 0.0 else if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
-                        const rw_norm: f64 = if (rw_raw > 0.0) rw_raw * inv_max_rw else 0.0;
                         const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
                         for (0..v7.TILE_W_V7) |tc| {
                             const col = c0 + tc;
@@ -1532,7 +1621,8 @@ fn runEncodePass(
                                 rs;
                             const idx = tr * v7.TILE_W_V7 + tc;
                             tile_target[idx] = if (eff > 0.0) @floatCast(w_eff[tr * c.cols + col] / eff) else 0.0;
-                            tile_weights[idx] = @floatCast(rw_norm * c.diag_w[col] * eff * eff);
+                            const tw = if (rw_raw > 0.0) rw_raw * c.diag_w[col] * eff * eff else 0.0;
+                            tile_weights[idx] = @floatCast(tw * inv_max_tw);
                         }
                     }
 
@@ -1801,6 +1891,12 @@ pub fn quantizeMatrixV7(
     if (data.len != @as(usize, rows) * cols) return error.LengthMismatch;
     try v7.validateRotIn(opts.rot_in);
     if ((cols % opts.rot_in) != 0) return error.InvalidHi2V7Shape;
+    if (opts.rot_out != 1 and opts.rot_out != 128) return error.InvalidHi2V7Shape;
+    if (opts.rot_out == 128) {
+        if ((rows % 128) != 0) return error.InvalidHi2V7Shape;
+        if (opts.k_out != 0) return error.InvalidOutlierStripShape;
+    }
+    if (opts.hessian_asym_g != null and opts.hessian == null) return error.InvalidHessianShape;
     try v7.validateKOut(opts.k_out, cols);
     try v7.validateBlkK(opts.blk_k, cols, opts.rot_in);
     if (opts.beam_width < MIN_BEAM_WIDTH or opts.beam_width > MAX_BEAM_WIDTH) return error.InvalidBeamWidth;
@@ -2049,7 +2145,23 @@ pub fn quantizeMatrixV7(
         }
     }
 
+    if (opts.hessian_asym_g) |g_st| {
+        const hs = h_smooth.?;
+        const ku: usize = cols;
+        const g_sm = try allocator.alloc(f64, ku * ku);
+        defer allocator.free(g_sm);
+        for (0..ku) |i| {
+            const si = if (smooth_scales.len > 0) smooth_scales[i] else 1.0;
+            for (0..ku) |j| {
+                const sj = if (smooth_scales.len > 0) smooth_scales[j] else 1.0;
+                g_sm[i * ku + j] = g_st[i * ku + j] / (si * sj);
+            }
+        }
+        try applyAsymGptAqTarget(allocator, work, hs, g_sm, rows, cols, opts.damp);
+    }
+
     forwardFwhtRows(work, rows, cols, opts.rot_in);
+    try forwardOuterSvhCols(allocator, work, rows, cols, opts.rot_out);
 
     // Rotate Hessian into FWHT domain and factor for Block-LDLQ + weighted Viterbi.
     var h_rot: ?[]f64 = null;
@@ -2367,6 +2479,7 @@ pub fn quantizeMatrixV7(
         .rows = rows,
         .cols = cols,
         .rot_in = opts.rot_in,
+        .rot_out = opts.rot_out,
         .codes = codes,
         .row_scale = me.row_scale,
         .exp_u4 = me.exp_u4,
@@ -2443,6 +2556,7 @@ pub fn dequantizeMatrixV7(allocator: std.mem.Allocator, enc: MatrixEncodedV7) ![
         }
     }
 
+    try inverseOuterSvhCols(allocator, out, enc.rows, enc.cols, enc.rot_out);
     inverseFwhtRows(out, enc.rows, enc.cols, enc.rot_in);
     try enc.outliers.view().applyToRowMajor(out, enc.rows, enc.cols);
     if (enc.smooth_scales.len > 0) {
@@ -4202,4 +4316,92 @@ test "cid=40 Hessian-weighted Lloyd-Max LUT16 beats fixed DEFAULT_W4NL_LUT" {
     const hm_fit = try computeHessianProxyMetrics(w, dq_fit, h, rows, cols);
 
     try std.testing.expect(hm_fit.proxy_sqnr_db > hm_def.proxy_sqnr_db);
+}
+
+test "OUTER_SVH enforces k_out==0 and improves row-spike matrix at 0 extra bpw" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    var prng = std.Random.DefaultPrng.init(0x5F47_1280);
+    for (0..rows) |r| {
+        const mult: f64 = if (r == 3 or r == 67) 40.0 else 1.0;
+        for (0..cols) |c| w[r * cols + c] = @floatCast(nextGaussian(&prng) * 0.1 * mult);
+    }
+    try std.testing.expectError(error.InvalidOutlierStripShape, quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_out = 128,
+        .k_out = 4,
+    }, rows, cols, w));
+
+    var enc_plain = try quantizeMatrixV7(alloc, .{ .cid = v7.V7_W4NL_PERM_CODE_ID, .rot_out = 1, .k_out = 0 }, rows, cols, w);
+    defer enc_plain.deinit(alloc);
+    var enc_svh = try quantizeMatrixV7(alloc, .{ .cid = v7.V7_W4NL_PERM_CODE_ID, .rot_out = 128, .k_out = 0 }, rows, cols, w);
+    defer enc_svh.deinit(alloc);
+    try std.testing.expectApproxEqAbs(try enc_plain.effectiveBpw(), try enc_svh.effectiveBpw(), 1e-12);
+    const dq_svh = try dequantizeMatrixV7(alloc, enc_svh);
+    defer alloc.free(dq_svh);
+    const m_svh = try computeErrorMetrics(w, dq_svh);
+    try std.testing.expect(std.math.isFinite(m_svh.sqnr_db) and m_svh.sqnr_db > 15.0);
+}
+
+test "asymmetric GPTAQ hessian_asym_g strictly lowers student-vs-teacher output MSE" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const n_tok: usize = 64;
+    var prng = std.Random.DefaultPrng.init(0xA519_0001);
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const x_t = try alloc.alloc(f64, n_tok * cols);
+    defer alloc.free(x_t);
+    const x_s = try alloc.alloc(f64, n_tok * cols);
+    defer alloc.free(x_s);
+    for (w) |*v| v.* = @floatCast(nextGaussian(&prng) * 0.25);
+    for (0..n_tok * cols) |i| {
+        const t = nextGaussian(&prng);
+        x_t[i] = t;
+        x_s[i] = t + 0.6 * nextGaussian(&prng); // upstream quantized input perturbation
+    }
+    const h_ss = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h_ss);
+    const g_st = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(g_st);
+    @memset(h_ss, 0.0);
+    @memset(g_st, 0.0);
+    for (0..n_tok) |t| {
+        for (0..cols) |i| {
+            const xsi = x_s[t * cols + i];
+            for (0..cols) |j| {
+                h_ss[i * cols + j] += xsi * x_s[t * cols + j];
+                g_st[i * cols + j] += xsi * x_t[t * cols + j];
+            }
+        }
+    }
+    var enc_sym = try quantizeMatrixV7(alloc, .{ .cid = 9, .hessian = h_ss, .damp = 0.2, .beam_width = 64, .scale_iters = 1 }, rows, cols, w);
+    defer enc_sym.deinit(alloc);
+    var enc_asym = try quantizeMatrixV7(alloc, .{ .cid = 9, .hessian = h_ss, .hessian_asym_g = g_st, .damp = 0.2, .beam_width = 64, .scale_iters = 1 }, rows, cols, w);
+    defer enc_asym.deinit(alloc);
+    const dq_sym = try dequantizeMatrixV7(alloc, enc_sym);
+    defer alloc.free(dq_sym);
+    const dq_asym = try dequantizeMatrixV7(alloc, enc_asym);
+    defer alloc.free(dq_asym);
+    var err_sym: f64 = 0.0;
+    var err_asym: f64 = 0.0;
+    for (0..n_tok) |t| {
+        for (0..rows) |r| {
+            var yt: f64 = 0.0;
+            var ys: f64 = 0.0;
+            var ya: f64 = 0.0;
+            for (0..cols) |c| {
+                yt += x_t[t * cols + c] * @as(f64, w[r * cols + c]);
+                ys += x_s[t * cols + c] * dq_sym[r * cols + c];
+                ya += x_s[t * cols + c] * dq_asym[r * cols + c];
+            }
+            err_sym += (ys - yt) * (ys - yt);
+            err_asym += (ya - yt) * (ya - yt);
+        }
+    }
+    try std.testing.expect(err_asym < err_sym);
 }

@@ -52,7 +52,7 @@ const Config = struct {
     model_dir: []const u8 = "/Users/kletorch/models/Qwen3.5-9B",
     corpus_path: []const u8 = "/Users/kletorch/models/dsv41-calib/corpus-curated-real.txt",
     bf16_check_only: bool = false,
-    v7_cid: u8 = 40,
+    v7_cid: u8 = 9, // default 4.0 bpw body codec: u24_tri_f2_k4_d2 (cid=40 opt-in)
     train_windows: usize = 8,
     eval_windows: usize = 4,
     seq_len: usize = 128,
