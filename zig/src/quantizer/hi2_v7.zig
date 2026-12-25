@@ -1103,9 +1103,23 @@ fn runEncodePass(
                         }
                     }
 
+                    // Normalize row output-curvature weights within the 16-row tile so
+                    // trellis symbol costs match the two-sided Fisher objective without
+                    // f32 overflow/underflow (equal row weights map to exact 1.0).
+                    var max_rw: f64 = 0.0;
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        if (c.dead_rows[r]) continue;
+                        const rw_raw: f64 = if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
+                        if (rw_raw > max_rw) max_rw = rw_raw;
+                    }
+                    const inv_max_rw: f64 = if (max_rw > 0.0) 1.0 / max_rw else 0.0;
+
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
                         const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
+                        const rw_raw: f64 = if (c.dead_rows[r]) 0.0 else if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
+                        const rw_norm: f64 = if (rw_raw > 0.0) rw_raw * inv_max_rw else 0.0;
                         const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
                         for (0..v7.TILE_W_V7) |tc| {
                             const col = c0 + tc;
@@ -1115,7 +1129,7 @@ fn runEncodePass(
                                 rs;
                             const idx = tr * v7.TILE_W_V7 + tc;
                             tile_target[idx] = if (eff > 0.0) @floatCast(w_eff[tr * c.cols + col] / eff) else 0.0;
-                            tile_weights[idx] = @floatCast(c.diag_w[col] * eff * eff);
+                            tile_weights[idx] = @floatCast(rw_norm * c.diag_w[col] * eff * eff);
                         }
                     }
 
@@ -3258,4 +3272,56 @@ test "k_out strip residual stays inside dense target and Hessian feedback" {
 
     try std.testing.expect(hm_full.tr_err < hm_old.tr_err);
     try std.testing.expect(hm_full.proxy_sqnr_db > hm_old.proxy_sqnr_db);
+}
+
+test "output curvature weights drive trellis symbol selection for nonuniform h_out_diag and h_out_block" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const spec_tri = try v7.codeSpecV7(1); // u24_tri_k2 (trellis)
+    var prng = std.Random.DefaultPrng.init(0x7007_F154);
+    const work = try alloc.alloc(f64, @as(usize, rows) * cols);
+    defer alloc.free(work);
+    for (work) |*x| x.* = nextGaussian(&prng) * 4.0;
+    const ones_c: [cols]f64 = @splat(1.0);
+    const rs: [rows]f32 = @splat(1.0);
+    const no_dead: [rows]bool = @splat(false);
+    const no_exp: [0]u8 = .{};
+    const ones_r: [rows]f64 = @splat(1.0);
+
+    // Focus output Fisher heavily on the closing row (row 15: 1e6 vs 1.0 on rows 0..14),
+    // where the tail-biting beam carries state competition from earlier rows.
+    var ho_diag: [rows]f64 = @splat(1.0);
+    ho_diag[15] = 1.0e6;
+    const c_unif = try alloc.alloc(u32, 8 * spec_tri.n_words);
+    defer alloc.free(c_unif);
+    const c_skew = try alloc.alloc(u32, 8 * spec_tri.n_words);
+    defer alloc.free(c_skew);
+    const q_unif = try alloc.alloc(i8, @as(usize, rows) * cols);
+    defer alloc.free(q_unif);
+    const q_skew = try alloc.alloc(i8, @as(usize, rows) * cols);
+    defer alloc.free(q_skew);
+
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_unif, q_unif, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_skew, null, null);
+
+    var r15_err_unif: f64 = 0.0;
+    var r15_err_skew: f64 = 0.0;
+    for (0..cols) |c| {
+        const du = work[15 * cols + c] - @as(f64, @floatFromInt(q_unif[15 * cols + c]));
+        const ds = work[15 * cols + c] - @as(f64, @floatFromInt(q_skew[15 * cols + c]));
+        r15_err_unif += du * du;
+        r15_err_skew += ds * ds;
+    }
+    try std.testing.expect(r15_err_skew < r15_err_unif);
+
+    // Same invariant when supplied strictly through h_out_block LDL pivots.
+    var hob: [rows * rows]f64 = @splat(0.0);
+    for (0..rows) |r| hob[r * rows + r] = if (r == 15) 1.0e6 else 1.0;
+    var ldl_blk = [_]hess.LdlFactor{try hess.blockLdlFactor(alloc, &hob, rows, 0.0)};
+    defer ldl_blk[0].deinit(alloc);
+    const q_blk = try alloc.alloc(i8, @as(usize, rows) * cols);
+    defer alloc.free(q_blk);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_blk, null, null);
+    try std.testing.expectEqualSlices(i8, q_skew, q_blk);
 }
