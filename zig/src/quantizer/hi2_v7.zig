@@ -50,6 +50,16 @@ pub const QuantizeOptionsV7 = struct {
     scale_iters: u8 = DEFAULT_SCALE_ITERS,
     damp: f64 = DEFAULT_DAMP,
     w4nl_lut: ?[16]i8 = null,
+    /// Optional `[rows]` diagonal output Fisher curvature (`H_out` diag, 0 B runtime).
+    h_out_diag: ?[]const f64 = null,
+    /// Optional block-diagonal output Fisher `[rows / 16, 16, 16]` for two-sided Block-LDLQ.
+    h_out_block: ?[]const f64 = null,
+    h_out_block_size: u32 = 0,
+    /// Optional `[cols]` input activation RMS for dead-neuron nullspace harvesting.
+    act_rms: ?[]const f64 = null,
+    /// When `> 0` (e.g. `1e-4` for `relu^2` MoEs), collapses dead neurons to nullspace
+    /// and zeros dead output rows' scales.
+    dead_neuron_rms_thresh: f64 = 0.0,
 };
 
 pub const MatrixEncodedV7 = struct {
@@ -890,12 +900,18 @@ fn runEncodePass(
     exp_u4: []const u8,
     row_scale: []const f32,
     diag_w: []const f64,
+    row_weight: []const f64,
+    row_prescale: []const f64,
+    dead_rows: []const bool,
     ldl_opt: ?*const hess.LdlFactor,
+    h_out_ldls: ?[]const hess.LdlFactor,
+    prev_err_mat: ?[]const f64,
     beam_width: u16,
     w4nl_lut: [16]i8,
     codes_out: []u32,
     q_mat_out: []i8,
     w_eff_out: ?[]f64,
+    err_out: ?[]f64,
 ) !f64 {
     const n_rt: usize = rows / v7.TILE_H_V7;
     const n_kt: usize = cols / v7.TILE_W_V7;
@@ -922,13 +938,19 @@ fn runEncodePass(
         exp_u4: []const u8,
         row_scale: []const f32,
         diag_w: []const f64,
+        row_weight: []const f64,
+        row_prescale: []const f64,
+        dead_rows: []const bool,
         ldl_opt: ?*const hess.LdlFactor,
+        h_out_ldls: ?[]const hess.LdlFactor,
+        prev_err_mat: ?[]const f64,
         beam_width: u16,
         is_trellis: bool,
         w4nl_lut: [16]i8,
         codes_out: []u32,
         q_mat_out: []i8,
         w_eff_out: ?[]f64,
+        err_out: ?[]f64,
         strip_err: []f64,
 
         fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
@@ -954,6 +976,30 @@ fn runEncodePass(
                 @memcpy(w_eff, c.work_orig[r_base * c.cols ..][0..strip_elems]);
                 @memset(err_strip, 0.0);
 
+                // Optional two-sided left-side row-block LDLQ feedback from the prior pass
+                // (`W_eff[r, c] += sum_{i>r} L_out[i, r] * (ps[i]/ps[r]) * E_prev[i, c]`),
+                // strictly additive onto `work_orig` with safe `w^0.5` output pre-scaling.
+                if (c.h_out_ldls) |out_ldls| {
+                    if (c.prev_err_mat) |pe| {
+                        const lo = &out_ldls[rt];
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            if (c.dead_rows[r]) continue;
+                            const ps_r = c.row_prescale[r];
+                            if (!(ps_r > 0.0)) continue;
+                            const we_row = w_eff[tr * c.cols ..][0..c.cols];
+                            for (tr + 1..v7.TILE_H_V7) |ti| {
+                                const ri = r_base + ti;
+                                if (c.dead_rows[ri]) continue;
+                                const gain = lo.l[ti * lo.k + tr] * (c.row_prescale[ri] / ps_r);
+                                if (gain == 0.0) continue;
+                                const pe_row = pe[ri * c.cols ..][0..c.cols];
+                                for (0..c.cols) |col| we_row[col] += pe_row[col] * gain;
+                            }
+                        }
+                    }
+                }
+
                 // Right-to-left 16-column blocks: `kt = n_kt - 1` down to `0`.
                 var kt: usize = c.n_kt;
                 while (kt > 0) {
@@ -965,6 +1011,7 @@ fn runEncodePass(
                     if (c.ldl_opt) |ldl| {
                         if (c1 < c.cols) {
                             for (0..v7.TILE_H_V7) |tr| {
+                                if (c.dead_rows[r_base + tr]) continue;
                                 const we_row = w_eff[tr * c.cols ..][0..c.cols];
                                 const er_row = err_strip[tr * c.cols ..][0..c.cols];
                                 for (c0..c1) |col| {
@@ -978,7 +1025,7 @@ fn runEncodePass(
 
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
-                        const rs: f64 = c.row_scale[r];
+                        const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
                         const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
                         for (0..v7.TILE_W_V7) |tc| {
                             const col = c0 + tc;
@@ -1002,7 +1049,7 @@ fn runEncodePass(
 
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
-                        const rs: f64 = c.row_scale[r];
+                        const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
                         const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
                         for (0..v7.TILE_W_V7) |tc| {
                             const col = c0 + tc;
@@ -1010,7 +1057,7 @@ fn runEncodePass(
                                 v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
                             else
                                 rs;
-                            const q = tile_q[tr * v7.TILE_W_V7 + tc];
+                            const q: i8 = if (c.dead_rows[r]) 0 else tile_q[tr * v7.TILE_W_V7 + tc];
                             c.q_mat_out[r * c.cols + col] = q;
                             // Store TRUE quantization error `w_orig - w_q` so `sum_{j>=c1} err[j] * L[j, c]`
                             // equals the exact `(E * L)[:, c]` LDLQ compensation without compounding.
@@ -1022,6 +1069,9 @@ fn runEncodePass(
                 var err_acc: f64 = 0.0;
                 for (0..v7.TILE_H_V7) |tr| {
                     const r = r_base + tr;
+                    if (c.dead_rows[r]) continue;
+                    const rw = c.row_weight[r];
+                    if (rw == 0.0) continue;
                     const we_row = w_eff[tr * c.cols ..][0..c.cols];
                     const q_row = c.q_mat_out[r * c.cols ..][0..c.cols];
                     const rs: f64 = c.row_scale[r];
@@ -1032,11 +1082,14 @@ fn runEncodePass(
                         else
                             rs;
                         const e = we_row[col] - @as(f64, @floatFromInt(q_row[col])) * eff;
-                        err_acc += c.diag_w[col] * e * e;
+                        err_acc += rw * c.diag_w[col] * e * e;
                     }
                 }
                 if (c.w_eff_out) |dst| {
                     @memcpy(dst[r_base * c.cols ..][0..strip_elems], w_eff);
+                }
+                if (c.err_out) |dst| {
+                    @memcpy(dst[r_base * c.cols ..][0..strip_elems], err_strip);
                 }
                 c.strip_err[rt] = err_acc;
             }
@@ -1056,13 +1109,19 @@ fn runEncodePass(
         .exp_u4 = exp_u4,
         .row_scale = row_scale,
         .diag_w = diag_w,
+        .row_weight = row_weight,
+        .row_prescale = row_prescale,
+        .dead_rows = dead_rows,
         .ldl_opt = ldl_opt,
+        .h_out_ldls = h_out_ldls,
+        .prev_err_mat = prev_err_mat,
         .beam_width = beam_width,
         .is_trellis = is_trellis,
         .w4nl_lut = w4nl_lut,
         .codes_out = codes_out,
         .q_mat_out = q_mat_out,
         .w_eff_out = w_eff_out,
+        .err_out = err_out,
         .strip_err = StripErr,
     };
 
@@ -1072,9 +1131,9 @@ fn runEncodePass(
         try Ctx.work(ctx, &cursor);
     } else {
         const ThreadEntry = struct {
-            fn run(c: Ctx, cur: *std.atomic.Value(usize), err_out: *?anyerror) void {
+            fn run(c: Ctx, cur: *std.atomic.Value(usize), thread_err_out: *?anyerror) void {
                 Ctx.work(c, cur) catch |err| {
-                    err_out.* = err;
+                    thread_err_out.* = err;
                 };
             }
         };
@@ -1109,10 +1168,15 @@ fn updateClosedFormRowScales(
     blk_k: u32,
     exp_u4: []const u8,
     diag_w: []const f64,
+    dead_rows: []const bool,
     row_scale: []f32,
 ) void {
     const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
     for (0..rows) |r| {
+        if (dead_rows[r]) {
+            row_scale[r] = 0.0;
+            continue;
+        }
         const w_row = target_weights[r * cols ..][0..cols];
         const q_row = q_mat[r * cols ..][0..cols];
         const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
@@ -1194,6 +1258,88 @@ pub fn quantizeMatrixV7(
             }
             du[i] = @max(0.0, hs[i * ku + i]);
         }
+        // Dead-neuron nullspace harvesting: collapse inactive input dimensions before FWHT + LDLQ.
+        if (opts.dead_neuron_rms_thresh > 0.0) {
+            if (opts.act_rms) |arms| {
+                if (arms.len != ku) return error.LengthMismatch;
+                const dead_cols = try allocator.alloc(bool, ku);
+                defer allocator.free(dead_cols);
+                _ = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dead_cols);
+                _ = hess.harvestDeadNeuronNullspace(hs, ku, dead_cols);
+                for (dead_cols, 0..) |is_dead, i| {
+                    if (is_dead) du[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    // Two-sided Kronecker-Fisher output weights, safe `w^0.5` pre-scales, and dead-row mask.
+    const row_weight = try allocator.alloc(f64, rows);
+    defer allocator.free(row_weight);
+    @memset(row_weight, 1.0);
+    const row_prescale = try allocator.alloc(f64, rows);
+    defer allocator.free(row_prescale);
+    @memset(row_prescale, 1.0);
+    const dead_rows = try allocator.alloc(bool, rows);
+    defer allocator.free(dead_rows);
+    @memset(dead_rows, false);
+
+    if (opts.h_out_diag) |ho| {
+        if (ho.len != rows) return error.InvalidFisherShape;
+        var sum_d: f64 = 0.0;
+        var act_r: usize = 0;
+        for (ho) |v| {
+            if (v > 0.0 and std.math.isFinite(v)) {
+                sum_d += v;
+                act_r += 1;
+            }
+        }
+        const mean_d: f64 = if (act_r > 0) sum_d / @as(f64, @floatFromInt(act_r)) else 1.0;
+        for (ho, 0..) |v, r| {
+            if (!(v > 0.0) or !std.math.isFinite(v)) {
+                row_weight[r] = 0.0;
+                row_prescale[r] = 0.0;
+                if (opts.dead_neuron_rms_thresh > 0.0) dead_rows[r] = true;
+            } else {
+                row_weight[r] = v;
+                row_prescale[r] = std.math.clamp(@sqrt(v / mean_d), 0.25, 4.0);
+            }
+        }
+    }
+    if (opts.dead_neuron_rms_thresh > 0.0) {
+        for (0..rows) |r| {
+            var ss: f64 = 0.0;
+            const wr = w_smoothed[r * cols ..][0..cols];
+            for (wr) |x| ss += @as(f64, x) * @as(f64, x);
+            const r_rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+            if (!std.math.isFinite(r_rms) or r_rms < opts.dead_neuron_rms_thresh) {
+                dead_rows[r] = true;
+                row_weight[r] = 0.0;
+                row_prescale[r] = 0.0;
+            }
+        }
+    }
+
+    var h_out_ldls: ?[]hess.LdlFactor = null;
+    defer if (h_out_ldls) |list| {
+        for (list) |*lf| lf.deinit(allocator);
+        allocator.free(list);
+    };
+    if (opts.h_out_block) |hob| {
+        const bs: usize = if (opts.h_out_block_size == 0) v7.TILE_H_V7 else opts.h_out_block_size;
+        if (bs != v7.TILE_H_V7 or (rows % bs) != 0) return error.InvalidFisherShape;
+        const n_rb: usize = rows / bs;
+        if (hob.len != n_rb * bs * bs) return error.InvalidFisherShape;
+        const list = try allocator.alloc(hess.LdlFactor, n_rb);
+        var built: usize = 0;
+        errdefer {
+            for (list[0..built]) |*lf| lf.deinit(allocator);
+            allocator.free(list);
+        }
+        while (built < n_rb) : (built += 1) {
+            list[built] = try hess.blockLdlFactor(allocator, hob[built * bs * bs ..][0 .. bs * bs], bs, opts.damp);
+        }
+        h_out_ldls = list;
     }
 
     // Tier 1: sparse pre-FWHT outlier-channel strip.
@@ -1311,8 +1457,11 @@ pub fn quantizeMatrixV7(
     if (opts.scale_grid_init) {
         refineRowScalesGrid(spec, work, rows, cols, opts.blk_k, me.exp_u4, diag_w, lut, me.row_scale);
     }
+    for (dead_rows, 0..) |is_dead, r| {
+        if (is_dead) me.row_scale[r] = 0.0;
+    }
 
-    // Alternating Block-LDLQ encode <-> closed-form Hessian-optimal scale updates.
+    // Alternating two-sided Block-LDLQ encode <-> closed-form Hessian-optimal scale updates.
     const best_codes = try allocator.alloc(u32, codes.len);
     defer allocator.free(best_codes);
     const best_scales = try allocator.alloc(f32, rows);
@@ -1321,14 +1470,28 @@ pub fn quantizeMatrixV7(
     defer allocator.free(q_mat);
     var best_err = std.math.inf(f64);
 
-    const n_passes: usize = @as(usize, opts.scale_iters) + 1;
+    const has_out_ldlq = (h_out_ldls != null);
+    const n_passes: usize = @max(@as(usize, opts.scale_iters) + 1, if (has_out_ldlq) @as(usize, 2) else @as(usize, 1));
     const ldl_ptr: ?*const hess.LdlFactor = if (ldl_opt) |*lf| lf else null;
-    const w_eff_mat: ?[]f64 = if (n_passes > 1 and ldl_ptr != null)
+    const w_eff_mat: ?[]f64 = if (n_passes > 1 and (ldl_ptr != null or has_out_ldlq))
         try allocator.alloc(f64, data.len)
     else
         null;
     defer if (w_eff_mat) |wm| allocator.free(wm);
+    const err_buf_a: ?[]f64 = if (has_out_ldlq) try allocator.alloc(f64, data.len) else null;
+    defer if (err_buf_a) |ea| allocator.free(ea);
+    const err_buf_b: ?[]f64 = if (has_out_ldlq) try allocator.alloc(f64, data.len) else null;
+    defer if (err_buf_b) |eb| allocator.free(eb);
+
     for (0..n_passes) |p| {
+        const prev_err: ?[]const f64 = if (has_out_ldlq and p > 0)
+            (if ((p % 2) == 1) err_buf_a.? else err_buf_b.?)
+        else
+            null;
+        const next_err: ?[]f64 = if (has_out_ldlq)
+            (if ((p % 2) == 0) err_buf_a.? else err_buf_b.?)
+        else
+            null;
         const pass_err = try runEncodePass(
             allocator,
             spec,
@@ -1339,12 +1502,18 @@ pub fn quantizeMatrixV7(
             me.exp_u4,
             me.row_scale,
             diag_w,
+            row_weight,
+            row_prescale,
+            dead_rows,
             ldl_ptr,
+            h_out_ldls,
+            prev_err,
             opts.beam_width,
             lut,
             codes,
             q_mat,
             w_eff_mat,
+            next_err,
         );
         if (pass_err < best_err) {
             best_err = pass_err;
@@ -1353,7 +1522,7 @@ pub fn quantizeMatrixV7(
         }
         if (p + 1 < n_passes) {
             const fit_weights = w_eff_mat orelse work;
-            updateClosedFormRowScales(fit_weights, q_mat, rows, cols, opts.blk_k, me.exp_u4, diag_w, me.row_scale);
+            updateClosedFormRowScales(fit_weights, q_mat, rows, cols, opts.blk_k, me.exp_u4, diag_w, dead_rows, me.row_scale);
         }
     }
     @memcpy(codes, best_codes);
@@ -1661,6 +1830,288 @@ pub fn allocateRatesKnapsack(
         .routing_weighted_bpw = rbpw_sum,
         .total_loss = total_loss,
         .n_plain8_promoted = actual_promoted,
+    };
+}
+
+/// Builds a two-sided Kronecker-Fisher MCKP rate point (`tr(H_out dW H_in dW^T)`)
+/// so `allocateRatesKnapsack` optimizes per-tensor / per-expert (`w1`/`w2`) rates directly.
+pub fn buildRatePointFromTwoSidedFisher(
+    allocator: std.mem.Allocator,
+    code_id: u8,
+    bpw: f64,
+    w_ref: []const f32,
+    w_q: []const f64,
+    h_in: []const f64,
+    h_out_diag: ?[]const f64,
+    rows: usize,
+    cols: usize,
+) !RatePoint {
+    _ = try v7.codeSpecV7(code_id);
+    const loss = try hess.twoSidedFisherDistortion(allocator, w_ref, w_q, h_in, h_out_diag, rows, cols);
+    return .{ .code_id = code_id, .bpw = bpw, .hessian_loss = loss };
+}
+
+pub const TensorProtectionClass = enum {
+    protected_high_prec,
+    mtp_trunk,
+    standard,
+};
+
+/// Classifies sensitive projections (`mtp_linear`, `fc_hidden`, `fc_embedding`,
+/// `indexer`) for high-precision `plain8` protection, and MTP trunk layers for
+/// `v7_mxfp_e2m1_k2` on-policy rollout distillation targets.
+pub fn classifyTensorSensitivity(tensor_name: []const u8) TensorProtectionClass {
+    if (std.mem.indexOf(u8, tensor_name, "mtp_linear") != null or
+        std.mem.indexOf(u8, tensor_name, "fc_hidden") != null or
+        std.mem.indexOf(u8, tensor_name, "fc_embedding") != null or
+        std.mem.indexOf(u8, tensor_name, "indexer") != null)
+    {
+        return .protected_high_prec;
+    }
+    if (std.mem.indexOf(u8, tensor_name, "mtp_layers.") != null or
+        std.mem.indexOf(u8, tensor_name, "mtp.layers.") != null or
+        std.mem.indexOf(u8, tensor_name, "mtp_trunk") != null)
+    {
+        return .mtp_trunk;
+    }
+    return .standard;
+}
+
+/// Returns the HI2 v7 codec policy for `tensor_name` (keeping `plain8` pure `sdot4`/`WMMA_i8`,
+/// targeting `v7_mxfp_e2m1_k2` for MTP trunk distillation, and `base_cid` otherwise).
+pub fn recommendedCodecForTensor(tensor_name: []const u8, base_cid: u8) !u8 {
+    return switch (classifyTensorSensitivity(tensor_name)) {
+        .protected_high_prec => v6.PLAIN8_CODE_ID,
+        .mtp_trunk => v7.V7_MXFP_E2M1_K2_CODE_ID,
+        .standard => blk: {
+            _ = try v7.codeSpecV7(base_cid);
+            break :blk base_cid;
+        },
+    };
+}
+
+pub const FrozenKlCalibConfig = struct {
+    steps: u32 = 30,
+    lr_dense: f64 = 1e-2,
+    lr_moe: f64 = 5e-3,
+    is_moe: bool = false,
+    eps: f32 = 1e-5,
+    /// When `< 2.0` and `suh != null`, also tunes SmoothQuant `suh` (0 extra bytes if folded into norm).
+    mean_bpw: f64 = 2.5,
+};
+
+pub const FrozenKlCalibResult = struct {
+    init_kl: f64,
+    final_kl: f64,
+    steps_run: u32,
+    updated_suh: bool,
+};
+
+/// Zero-byte frozen-code scale + RMSNorm full-vocab logit-KL calibration.
+/// Keeps every packed trellis word 100% frozen (`0` bytes added to `HI2BLOB7`)
+/// while optimizing only existing `row_scale`, preceding `norm_w`, and
+/// (when `mean_bpw < 2.0`) SmoothQuant `suh` via Adam against `KL(p_teacher || p_student)`.
+pub fn calibrateScalesAndNormsKlFrozen(
+    allocator: std.mem.Allocator,
+    norm_w: []f32,
+    row_scale: []f32,
+    suh: ?[]f32,
+    q_deq_unit: []const f32,
+    x_raw: []const f32,
+    teacher_logits: []const f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+    cfg: FrozenKlCalibConfig,
+) !FrozenKlCalibResult {
+    if (tokens == 0 or rows == 0 or cols == 0) return error.InvalidHi2V7Shape;
+    if (norm_w.len != cols or row_scale.len != rows or
+        q_deq_unit.len != rows * cols or x_raw.len != tokens * cols or
+        teacher_logits.len != tokens * rows)
+    {
+        return error.LengthMismatch;
+    }
+    const tune_suh = (cfg.mean_bpw < 2.0 and suh != null);
+    if (suh) |sv| {
+        if (sv.len != cols) return error.LengthMismatch;
+    }
+
+    const lr = if (cfg.is_moe) cfg.lr_moe else cfg.lr_dense;
+    const b1: f64 = 0.9;
+    const b2: f64 = 0.999;
+    const adam_eps: f64 = 1e-8;
+    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(tokens));
+
+    const norm0 = try allocator.alloc(f32, cols);
+    defer allocator.free(norm0);
+    @memcpy(norm0, norm_w);
+    const scale0 = try allocator.alloc(f32, rows);
+    defer allocator.free(scale0);
+    @memcpy(scale0, row_scale);
+    const suh0 = if (tune_suh) try allocator.alloc(f32, cols) else null;
+    defer if (suh0) |s| allocator.free(s);
+    if (suh0) |s| @memcpy(s, suh.?);
+
+    // Precompute RMSNorm normalized activations `xn[t, c] = x_raw[t, c] / rms(x_raw[t])`.
+    const xn = try allocator.alloc(f64, tokens * cols);
+    defer allocator.free(xn);
+    for (0..tokens) |t| {
+        const xr = x_raw[t * cols ..][0..cols];
+        var ss: f64 = 0.0;
+        for (xr) |v| ss += @as(f64, v) * @as(f64, v);
+        const inv_rms = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(cols)) + @as(f64, cfg.eps));
+        for (0..cols) |c| xn[t * cols + c] = @as(f64, xr[c]) * inv_rms;
+    }
+
+    // Precompute teacher probabilities `p_teacher[t, r]` with log-sum-exp stability.
+    const p_t = try allocator.alloc(f64, tokens * rows);
+    defer allocator.free(p_t);
+    const log_pt = try allocator.alloc(f64, tokens * rows);
+    defer allocator.free(log_pt);
+    for (0..tokens) |t| {
+        const tl = teacher_logits[t * rows ..][0..rows];
+        var mx: f64 = -std.math.inf(f64);
+        for (tl) |v| mx = @max(mx, @as(f64, v));
+        var s: f64 = 0.0;
+        for (tl, 0..) |v, r| {
+            const e = @exp(@as(f64, v) - mx);
+            p_t[t * rows + r] = e;
+            s += e;
+        }
+        const ls = @log(s);
+        for (tl, 0..) |v, r| {
+            p_t[t * rows + r] /= s;
+            log_pt[t * rows + r] = (@as(f64, v) - mx) - ls;
+        }
+    }
+
+    const g_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(g_rs);
+    const m_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(m_rs);
+    const v_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(v_rs);
+    @memset(m_rs, 0.0);
+    @memset(v_rs, 0.0);
+
+    const g_nw = try allocator.alloc(f64, cols);
+    defer allocator.free(g_nw);
+    const m_nw = try allocator.alloc(f64, cols);
+    defer allocator.free(m_nw);
+    const v_nw = try allocator.alloc(f64, cols);
+    defer allocator.free(v_nw);
+    @memset(m_nw, 0.0);
+    @memset(v_nw, 0.0);
+
+    const g_suh = try allocator.alloc(f64, cols);
+    defer allocator.free(g_suh);
+    const m_suh = try allocator.alloc(f64, cols);
+    defer allocator.free(m_suh);
+    const v_suh = try allocator.alloc(f64, cols);
+    defer allocator.free(v_suh);
+    @memset(m_suh, 0.0);
+    @memset(v_suh, 0.0);
+
+    const s_logits = try allocator.alloc(f64, rows);
+    defer allocator.free(s_logits);
+    const p_s = try allocator.alloc(f64, rows);
+    defer allocator.free(p_s);
+    const u_dots = try allocator.alloc(f64, rows);
+    defer allocator.free(u_dots);
+
+    var init_kl: f64 = 0.0;
+    var final_kl: f64 = 0.0;
+    const total_evals: usize = @as(usize, cfg.steps) + 1;
+
+    for (0..total_evals) |step| {
+        @memset(g_rs, 0.0);
+        @memset(g_nw, 0.0);
+        if (tune_suh) @memset(g_suh, 0.0);
+        var kl_sum: f64 = 0.0;
+
+        for (0..tokens) |t| {
+            const xnr = xn[t * cols ..][0..cols];
+            var mx: f64 = -std.math.inf(f64);
+            for (0..rows) |r| {
+                const qr = q_deq_unit[r * cols ..][0..cols];
+                var dot: f64 = 0.0;
+                for (0..cols) |c| {
+                    const sc_c: f64 = if (suh) |sv| sv[c] else 1.0;
+                    dot += qr[c] * xnr[c] * norm_w[c] * sc_c;
+                }
+                u_dots[r] = dot;
+                const sl = dot * row_scale[r];
+                s_logits[r] = sl;
+                mx = @max(mx, sl);
+            }
+            var sum_e: f64 = 0.0;
+            for (0..rows) |r| {
+                const e = @exp(s_logits[r] - mx);
+                p_s[r] = e;
+                sum_e += e;
+            }
+            const lse = @log(sum_e);
+            for (0..rows) |r| {
+                p_s[r] /= sum_e;
+                const pt = p_t[t * rows + r];
+                if (pt > 0.0) {
+                    const log_ps = (s_logits[r] - mx) - lse;
+                    kl_sum += pt * (log_pt[t * rows + r] - log_ps);
+                }
+                const dlog = (p_s[r] - pt) * inv_t;
+                g_rs[r] += dlog * u_dots[r];
+                const d_rs = dlog * row_scale[r];
+                const qr = q_deq_unit[r * cols ..][0..cols];
+                for (0..cols) |c| {
+                    const sc_c: f64 = if (suh) |sv| sv[c] else 1.0;
+                    g_nw[c] += d_rs * qr[c] * xnr[c] * sc_c;
+                    if (tune_suh) g_suh[c] += d_rs * qr[c] * xnr[c] * norm_w[c];
+                }
+            }
+        }
+        const mean_kl = kl_sum * inv_t;
+        if (step == 0) init_kl = mean_kl;
+        final_kl = mean_kl;
+        if (step == cfg.steps) break;
+
+        const s1: f64 = @floatFromInt(step + 1);
+        const bc1 = 1.0 - std.math.pow(f64, b1, s1);
+        const bc2 = 1.0 - std.math.pow(f64, b2, s1);
+        for (0..rows) |r| {
+            m_rs[r] = b1 * m_rs[r] + (1.0 - b1) * g_rs[r];
+            v_rs[r] = b2 * v_rs[r] + (1.0 - b2) * g_rs[r] * g_rs[r];
+            const upd = lr * (m_rs[r] / bc1) / (@sqrt(v_rs[r] / bc2) + adam_eps);
+            const lo = @min(scale0[r] * 0.25, scale0[r] * 4.0);
+            const hi = @max(scale0[r] * 0.25, scale0[r] * 4.0);
+            row_scale[r] = @floatCast(std.math.clamp(@as(f64, row_scale[r]) - upd, @as(f64, lo), @as(f64, hi)));
+        }
+        for (0..cols) |c| {
+            m_nw[c] = b1 * m_nw[c] + (1.0 - b1) * g_nw[c];
+            v_nw[c] = b2 * v_nw[c] + (1.0 - b2) * g_nw[c] * g_nw[c];
+            const upd = lr * (m_nw[c] / bc1) / (@sqrt(v_nw[c] / bc2) + adam_eps);
+            const lo = @min(norm0[c] * 0.5, norm0[c] * 2.0);
+            const hi = @max(norm0[c] * 0.5, norm0[c] * 2.0);
+            norm_w[c] = @floatCast(std.math.clamp(@as(f64, norm_w[c]) - upd, @as(f64, lo), @as(f64, hi)));
+        }
+        if (tune_suh) {
+            const sv = suh.?;
+            const s0 = suh0.?;
+            for (0..cols) |c| {
+                m_suh[c] = b1 * m_suh[c] + (1.0 - b1) * g_suh[c];
+                v_suh[c] = b2 * v_suh[c] + (1.0 - b2) * g_suh[c] * g_suh[c];
+                const upd = lr * (m_suh[c] / bc1) / (@sqrt(v_suh[c] / bc2) + adam_eps);
+                const lo = @min(s0[c] * 0.5, s0[c] * 2.0);
+                const hi = @max(s0[c] * 0.5, s0[c] * 2.0);
+                sv[c] = @floatCast(std.math.clamp(@as(f64, sv[c]) - upd, @as(f64, lo), @as(f64, hi)));
+            }
+        }
+    }
+
+    return .{
+        .init_kl = init_kl,
+        .final_kl = final_kl,
+        .steps_run = cfg.steps,
+        .updated_suh = tune_suh,
     };
 }
 
@@ -2067,4 +2518,115 @@ test "act-order diagonal Hessian ranking and negative validation cases" {
     try std.testing.expectError(error.InvalidMicroExpBlockSize, quantizeMatrixV7(alloc, .{ .cid = v7.V7_DRAFT_U2_CODE_ID, .blk_k = 64 }, 16, 128, &tiny));
     try std.testing.expectError(error.InvalidMicroExpBlockSize, quantizeMatrixV7(alloc, .{ .cid = 1, .blk_k = 16 }, 16, 128, &tiny));
     try std.testing.expectError(error.InvalidBeamWidth, quantizeMatrixV7(alloc, .{ .cid = 1, .beam_width = 1024 }, 16, 128, &tiny));
+}
+
+test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-sided Fisher, frozen-code KL calib" {
+    const alloc = std.testing.allocator;
+
+    // 1. Sensitive projection / MTP protection policy.
+    try std.testing.expectEqual(TensorProtectionClass.protected_high_prec, classifyTensorSensitivity("model.mtp_linear.weight"));
+    try std.testing.expectEqual(TensorProtectionClass.protected_high_prec, classifyTensorSensitivity("model.fc_hidden.weight"));
+    try std.testing.expectEqual(TensorProtectionClass.protected_high_prec, classifyTensorSensitivity("model.fc_embedding.weight"));
+    try std.testing.expectEqual(TensorProtectionClass.protected_high_prec, classifyTensorSensitivity("layers.4.attn.indexer.wq.weight"));
+    try std.testing.expectEqual(TensorProtectionClass.mtp_trunk, classifyTensorSensitivity("mtp_layers.0.ffn.w1.weight"));
+    try std.testing.expectEqual(TensorProtectionClass.standard, classifyTensorSensitivity("model.layers.0.feed_forward.w2.weight"));
+    try std.testing.expectEqual(@as(u8, v6.PLAIN8_CODE_ID), try recommendedCodecForTensor("model.mtp_linear.weight", 1));
+    try std.testing.expectEqual(@as(u8, v7.V7_MXFP_E2M1_K2_CODE_ID), try recommendedCodecForTensor("mtp_layers.0.ffn.w1.weight", 2));
+    try std.testing.expectEqual(@as(u8, 2), try recommendedCodecForTensor("model.layers.0.feed_forward.w2.weight", 2));
+
+    // 2. Two-sided Kronecker-Fisher + dead-neuron nullspace harvesting (math fixture only).
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    var prng = std.Random.DefaultPrng.init(0x20261225);
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            w[r * cols + c] = if (r == 3) 0.0 else nextGaussian(&prng) * 0.5;
+        }
+    }
+    const h_in = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h_in);
+    @memset(h_in, 0.0);
+    for (0..cols) |i| h_in[i * cols + i] = 1.0 + @as(f64, @floatFromInt(i % 4)) * 2.0;
+    const act_rms = try alloc.alloc(f64, cols);
+    defer alloc.free(act_rms);
+    @memset(act_rms, 1.0);
+    act_rms[7] = 1e-6; // dead input neuron (< 1e-4)
+
+    var h_out_blk: [16 * 16]f64 = @splat(0.0);
+    var h_out_diag: [16]f64 = undefined;
+    for (0..16) |r| {
+        h_out_diag[r] = if (r == 3) 0.0 else 1.0 + @as(f64, @floatFromInt(r));
+        h_out_blk[r * 16 + r] = h_out_diag[r];
+        if (r + 1 < 16 and r != 2 and r != 3) {
+            h_out_blk[r * 16 + (r + 1)] = 0.25;
+            h_out_blk[(r + 1) * 16 + r] = 0.25;
+        }
+    }
+    var enc_kfc = try quantizeMatrixV7(alloc, .{
+        .cid = 1,
+        .hessian = h_in,
+        .h_out_diag = &h_out_diag,
+        .h_out_block = &h_out_blk,
+        .h_out_block_size = 16,
+        .act_rms = act_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_kfc.deinit(alloc);
+    try std.testing.expectEqual(@as(f32, 0.0), enc_kfc.row_scale[3]);
+    const dq_kfc = try dequantizeMatrixV7(alloc, enc_kfc);
+    defer alloc.free(dq_kfc);
+    for (0..cols) |c| try std.testing.expectEqual(@as(f64, 0.0), dq_kfc[3 * cols + c]);
+
+    const rp = try buildRatePointFromTwoSidedFisher(alloc, 1, try enc_kfc.effectiveBpw(), w, dq_kfc, h_in, &h_out_diag, rows, cols);
+    try std.testing.expect(rp.hessian_loss > 0.0 and std.math.isFinite(rp.hessian_loss));
+
+    // 3. Zero-byte frozen-code scale + RMSNorm KL calibration strictly lowers KL (0 bytes added).
+    const tok: usize = 8;
+    const v_rows: usize = 8;
+    const k_cols: usize = 16;
+    const q_unit = try alloc.alloc(f32, v_rows * k_cols);
+    defer alloc.free(q_unit);
+    const x_raw = try alloc.alloc(f32, tok * k_cols);
+    defer alloc.free(x_raw);
+    const t_logits = try alloc.alloc(f32, tok * v_rows);
+    defer alloc.free(t_logits);
+    const norm_w = try alloc.alloc(f32, k_cols);
+    defer alloc.free(norm_w);
+    const r_scale = try alloc.alloc(f32, v_rows);
+    defer alloc.free(r_scale);
+    const suh = try alloc.alloc(f32, k_cols);
+    defer alloc.free(suh);
+    for (q_unit) |*x| x.* = nextGaussian(&prng) * 0.5;
+    for (x_raw) |*x| x.* = nextGaussian(&prng);
+    @memset(norm_w, 1.0);
+    @memset(r_scale, 0.6); // intentionally mis-scaled student
+    @memset(suh, 1.0);
+    for (0..tok) |t| {
+        var ss: f64 = 0.0;
+        for (0..k_cols) |c| ss += @as(f64, x_raw[t * k_cols + c]) * @as(f64, x_raw[t * k_cols + c]);
+        const inv_rms = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(k_cols)) + 1e-5);
+        for (0..v_rows) |r| {
+            var d: f64 = 0.0;
+            for (0..k_cols) |c| d += q_unit[r * k_cols + c] * x_raw[t * k_cols + c] * inv_rms * 1.15;
+            t_logits[t * v_rows + r] = @floatCast(d * 1.1);
+        }
+    }
+    const kl_res = try calibrateScalesAndNormsKlFrozen(
+        alloc,
+        norm_w,
+        r_scale,
+        suh,
+        q_unit,
+        x_raw,
+        t_logits,
+        tok,
+        v_rows,
+        k_cols,
+        .{ .steps = 40, .lr_dense = 5e-2, .mean_bpw = 1.75 },
+    );
+    try std.testing.expect(kl_res.updated_suh);
+    try std.testing.expect(kl_res.final_kl < kl_res.init_kl * 0.25);
 }

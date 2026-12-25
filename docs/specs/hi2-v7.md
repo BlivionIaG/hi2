@@ -258,7 +258,42 @@ overhead), with defaults empirically locked on M5 Ultra against real
 6. **Lagrangian Marginal-Gain Knapsack Rate Allocator (`allocateRatesKnapsack`):**
    assigns per-expert uniform `CODES_V7` codecs by maximizing `-delta_E_H / delta_bits`
    subject to both mean bpw target and separate routing-weighted bpw cap, while
-   promoting the top 1–2% outlier experts uniformly to `plain8`.
+   promoting the top 1–2% outlier experts uniformly to `plain8` (rejecting
+   infeasible promoted baselines with `error.MeanBpwBudgetExceeded` /
+   `error.RoutingBpwBudgetExceeded`). Accepts two-sided Kronecker-Fisher
+   distortion via `buildRatePointFromTwoSidedFisher`.
+
+### 6.1 EXL3-KFC Extensions (Zero `HI2BLOB7` Bytes Added)
+
+All KFC extensions below are strictly quantizer-time / calibration-time and
+leave the **`HI2BLOB7` 128-byte binary layout 100% unchanged** (`0` extra bytes,
+zero runtime overhead in `hix2`):
+
+1. **Two-Sided Kronecker-Fisher (`H_out ⊗ H_in`, `hi2_hessian.OutputFisher`):**
+   accumulates 2-draw Rademacher/Gaussian Monte Carlo output Fisher curvature
+   (`diag[r] = E[g_r^2]` plus optional block-diagonal `16x16` blocks) alongside
+   `H_in = X^T X`. `quantizeMatrixV7` supports `h_out_diag` row weighting and
+   two-sided Block-LDLQ (`h_out_block`) with safe clamped `w^0.5` output
+   pre-scaling (`clamp(sqrt(diag / mean), 0.25, 4.0)`), feeding exact
+   `tr(H_out dW H_in dW^T)` distortion into `allocateRatesKnapsack` for
+   independent per-tensor / per-expert (`w1`/`w2`) rate allocation.
+2. **Dead-Neuron Nullspace Harvesting (`dead_neuron_rms_thresh`):**
+   detects dead input neurons (`act_rms < thresh`, e.g., `1e-4` targeting
+   `relu^2` MoEs such as Mistral-5-Nano) via `detectDeadNeurons`, collapses their
+   `H_in` rows/columns to exact zero nullspace (`harvestDeadNeuronNullspace`)
+   before FWHT + Block-LDLQ, and zeros dead output rows' `row_scale[r] = 0.0`.
+3. **Zero-Byte Scale + RMSNorm Logit-KL Calibration (`calibrateScalesAndNormsKlFrozen`):**
+   keeps every packed trellis code word 100% bit-for-bit frozen (`0` bytes
+   added) while optimizing only existing `row_scale`, preceding `RMSNorm`
+   weights, and (when `mean_bpw < 2.0`) SmoothQuant `suh` via Adam against
+   full-vocab teacher logits `KL(p_teacher || p_student)` with split
+   `lr_dense` / `lr_moe`. `hi2v7_qad_delta.safetensors` remains optional.
+4. **Sensitive Projection / MTP Protection (`classifyTensorSensitivity`):**
+   protects `mtp_linear`, `fc_hidden`, `fc_embedding`, and `indexer` projections
+   uniformly as `plain8` (100% pure `sdot4`/`WMMA_i8`, zero `bf16` fallback),
+   while allowing MTP trunk layers (`mtp_layers.`, `mtp.layers.`, `mtp_trunk`)
+   to target `v7_mxfp_e2m1_k2` (`code_id = 41`) for on-policy rollout
+   distillation.
 
 ---
 
@@ -289,12 +324,16 @@ low column kurtosis (`wo_b`: `max_col_kurt=5.45`, `top16=0.29%`;
   - `v7_draft_u2` on real `LFM3-1.7B` `lm_head` (`[128000, 2048]`, 64 held-out
     tokens): **`top1=62.50%`, `top5=95.31%`, `mean_kl=0.3255`**, `70.3 MiB` vs
     `500.0 MiB` BF16 (**`7.11x` smaller, `2.25 bpw`**).
-- **Full 24-layer `LFM3-1.7B` real-text E2E + QAD (`v7_w4nl_perm`, `512` disjoint held-out tokens):**
+- **Full 24-layer `LFM3-1.7B` real-text E2E + QAD (`a744fbea`, `v7_w4nl_perm`, `512` disjoint held-out tokens; baseline arm used `cid=40` unweighted `B=128` as algorithmic ablation — `eval_v7.zig` since `3611ec1` maps `v6.2` arms to actual `hi2_v62.encodeMatrix` on matched-bpw `v6.2` codecs, e.g., `cid=9 u24_tri_f2_k4_d2`):**
   - `bf16_ref`: `PPL=33.75`, `NLL=3.5190`
   - `v6.2_ptq` (`4.0127 bpw`): `PPL=42.35`, `KL=0.25113`, `Top1=73.44%`, `Top5=95.90%`
   - `v6.2_qad` (`4.0127 bpw`): `PPL=38.14`, `KL=0.22503`, `Top1=76.37%`, `Top5=97.07%`
   - `v7_ptq` (`4.0161 bpw`): `PPL=37.61` (`-4.74` vs `v6.2_ptq`), `KL=0.22791`, `Top1=74.61%`, `Top5=96.68%`
   - `v7_qad` (`4.0161 bpw`): `PPL=36.60` (`-1.54` vs `v6.2_qad`, `-66.9%` gap vs BF16), `KL=0.22333`, `Top1=73.24%`, `Top5=96.09%`
+- **`w_eff` scale-fit fix recheck (`3611ec1`, `L12.o_proj`, `128x2048`, `corpus-curated-real.txt`):**
+  - `u24_tri_k2` `damp=0.01`: `iters=0: 26.81 -> 1: 27.14 -> 2: 27.22 -> 3: 27.22 dB` (old flat `26.78 dB`, `+0.44 dB`)
+  - `u24_tri_k2p5` `damp=0.01`: `iters=0: 29.77 -> 1: 30.22 -> 2: 30.25 -> 3: 30.25 dB` (old flat `29.95 dB`, `+0.30 dB`)
+  - `u24_tri_k2p5` `damp=0.05`: `iters=0: 29.23 -> 1: 29.97 -> 2: 30.00 -> 3: 30.08 dB`
 
 ---
 
