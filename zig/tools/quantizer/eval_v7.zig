@@ -372,8 +372,81 @@ fn runParallelRows(
     for (0..spawned) |i| threads[i].join();
 }
 
+const CBLAS_ROW_MAJOR: c_int = 101;
+const CBLAS_NO_TRANS: c_int = 111;
+const CBLAS_TRANS: c_int = 112;
+
+extern "c" fn cblas_sgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+/// `out[M, N] = x[M, K] @ w[N, K]^T` via Accelerate AMX on macOS.
+fn f32GemmMtAccel(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    cblas_sgemm(
+        CBLAS_ROW_MAJOR,
+        CBLAS_NO_TRANS,
+        CBLAS_TRANS,
+        @intCast(tokens),
+        @intCast(rows),
+        @intCast(cols),
+        1.0,
+        x.ptr,
+        @intCast(cols),
+        w.ptr,
+        @intCast(cols),
+        0.0,
+        out.ptr,
+        @intCast(rows),
+    );
+}
+
+/// `out[M, K] = beta * out[M, K] + d_y[M, N] @ w[N, K]` via Accelerate AMX on macOS.
+fn f32GemmBackwardXAccel(w: []const f32, d_y: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool) void {
+    cblas_sgemm(
+        CBLAS_ROW_MAJOR,
+        CBLAS_NO_TRANS,
+        CBLAS_NO_TRANS,
+        @intCast(tokens),
+        @intCast(cols),
+        @intCast(rows),
+        1.0,
+        d_y.ptr,
+        @intCast(rows),
+        w.ptr,
+        @intCast(cols),
+        if (add) 1.0 else 0.0,
+        out.ptr,
+        @intCast(cols),
+    );
+}
+
+inline fn decodeBf16RawToF32(raw_w: []const u8, dst: []f32) void {
+    for (0..dst.len) |i| dst[i] = bf16ToF32(raw_w, i);
+}
+
 /// Multi-threaded BF16 `[rows, cols]` x F32 `[tokens, cols]^T` -> F32 `[tokens, rows]`.
 fn bf16MatmulMt(raw_w: []const u8, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and tokens >= 1 and rows * cols >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, rows * cols)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmMtAccel(wf, x, tokens, rows, cols, out);
+            return;
+        } else |_| {}
+    }
     const Ctx = struct { raw: []const u8, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32 };
     const work = struct {
         fn f(c: Ctx, r0: usize, r1: usize) void {
@@ -409,6 +482,10 @@ fn bf16MatmulMt(raw_w: []const u8, x: []const f32, tokens: usize, rows: usize, c
 
 /// Multi-threaded F32 `[rows, cols]` x F32 `[tokens, cols]^T` -> F32 `[tokens, rows]`.
 fn f32MatmulMt(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and tokens >= 1) {
+        f32GemmMtAccel(w, x, tokens, rows, cols, out);
+        return;
+    }
     const Ctx = struct { w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32 };
     const work = struct {
         fn f(c: Ctx, r0: usize, r1: usize) void {
@@ -519,6 +596,14 @@ pub fn bf16MatmulNoTransAccum(
     out: []f32,
     add: bool,
 ) void {
+    if (builtin.os.tag == .macos and rows * cols >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, rows * cols)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmBackwardXAccel(wf, d_y, tokens, rows, cols, out, add);
+            return;
+        } else |_| {}
+    }
     const Ctx = struct { raw: []const u8, dy: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool };
     const work = struct {
         fn f(c: Ctx, c0: usize, c1: usize) void {
@@ -1874,6 +1959,14 @@ pub fn evaluateNgramDegeneration(
 
 /// Real BF16 transposed projection `out[hidden] += W_bf16[vocab, hidden]^T @ g[vocab]`.
 fn bf16MatmulTransposeAccum(raw_w: []const u8, g: []const f32, vocab: usize, hidden: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and vocab * hidden >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, vocab * hidden)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmBackwardXAccel(wf, g, 1, vocab, hidden, out, false);
+            return;
+        } else |_| {}
+    }
     @memset(out, 0.0);
     for (0..vocab) |vi| {
         const gv = g[vi];
@@ -2120,11 +2213,13 @@ fn computeLfm3AllLayerFisher(
 
         const probs = try fa.alloc(f64, vocab);
         const signs = try fa.alloc(f64, vocab);
-        const v_draw = try fa.alloc(f32, vocab);
+        const v_all = try fa.alloc(f32, t_use * vocab);
         const d_en = try fa.alloc(f32, t_use * hidden);
         const d_sw = try fa.alloc(f32, t_use * inter);
         const d_ffn_n = try fa.alloc(f32, t_use * hidden);
         const d_op_n = try fa.alloc(f32, t_use * hidden);
+        const embed_f32_opt: ?[]f32 = if (builtin.os.tag == .macos) try fa.alloc(f32, vocab * hidden) else null;
+        if (embed_f32_opt) |ef| decodeBf16RawToF32(embed_raw, ef);
 
         for (0..n_draws) |di| {
             for (0..t_use) |t| {
@@ -2142,8 +2237,14 @@ fn computeLfm3AllLayerFisher(
                     probs[vi] *= inv_s;
                     signs[vi] = hess.sampleRademacherSign(0x4B464371 ^ (@as(u64, wi) << 16) ^ @as(u64, t), @intCast(di), vi);
                 }
-                centerSoftmaxFisherDraw(probs, signs, v_draw);
-                bf16MatmulTransposeAccum(embed_raw, v_draw, vocab, hidden, d_en[t * hidden ..][0..hidden]);
+                centerSoftmaxFisherDraw(probs, signs, v_all[t * vocab ..][0..vocab]);
+            }
+            if (embed_f32_opt) |ef| {
+                f32GemmBackwardXAccel(ef, v_all, t_use, vocab, hidden, d_en, false);
+            } else {
+                for (0..t_use) |t| {
+                    bf16MatmulTransposeAccum(embed_raw, v_all[t * vocab ..][0..vocab], vocab, hidden, d_en[t * hidden ..][0..hidden]);
+                }
             }
             var en_bw = try ops.rmsNormBackward(fa, &fn_res.cache, d_en);
             var d_h = en_bw.grad_x;
