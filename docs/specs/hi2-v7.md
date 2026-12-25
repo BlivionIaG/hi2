@@ -240,33 +240,41 @@ overhead), with defaults empirically locked on M5 Ultra against real
 `LFM3-1.7B` BF16 weights and real stratified disjoint splits of
 `corpus-curated-real.txt` (`zig/tools/quantizer/eval_v7.zig`):
 
-1. **Right-to-Left Block-LDLQ Error Feedback (`blockLdlFactor`):** factors the
-   rotated damped Hessian `H_d = L * diag(d) * L^T` (`L` lower unit-triangular,
-   `hi2_hessian.zig`, **`DEFAULT_DAMP = 0.05`** — beat `0.01` by `+0.67..+0.84 dB`
-   on heavy-tail `L22.w2` and beat `0.001` everywhere). Before encoding
-   16-column tile block `kt` (`n_kt - 1` down to `0`), adds
-   `sum_{j >= (kt+1)*16} (W[:, j] - W_q[:, j]) * L[j, c]` using true
-   quantization error `W - W_q` so `tr(E H_d E^T) = sum_c D[c] * (w_eff[c] - w_q[c])^2`.
-   Parallelizes cleanly across independent 16-row strips (up to 32 threads).
+1. **Right-to-Left Block-LDLQ Error Feedback (`h_in_blocks` default, `DEFAULT_DAMP = 1.00`):**
+   factors the rotated damped Hessian `H_d = L * diag(d) * L^T` (`L` lower
+   unit-triangular, `hi2_hessian.zig`) per independent `rot_in x rot_in` FWHT
+   block (`h_in_blocks`, matching dense block-diagonal `hessian` bit-for-bit
+   with global diagonal damping and live-only nullspace preservation via
+   `blockLdlFactorPsd`). Before encoding 16-column tile block `kt` (`n_kt - 1`
+   down to `0`), adds `sum_{j >= (kt+1)*16} (W[:, j] - W_q[:, j]) * L[j, c]`
+   using true quantization error `W - W_q` so
+   `tr(E H_d E^T) = sum_c D[c] * (w_eff[c] - w_q[c])^2`. Real `LFM3-1.7B` `L0`
+   ablations showed `damp = 0.05` overcompensated tail noise under heavy-tailed
+   activations, while `damp = 1.00` improved held-out output SQNR by
+   `+0.76..+4.14 dB` over `v6.2` while preserving `w_sqnr` (`~12.3 dB`).
+   Parallelizes cleanly across independent 16-row strips (up to 32 threads) and
+   batches `local_kt = (rot_in/16)-1 .. 0` into `8` Metal GPU dispatches
+   (`KIR_WEIGHTED=1`, `BEAM=128`, `simd32`).
 2. **Hessian-Diagonal-Weighted Viterbi (`DEFAULT_BEAM_WIDTH = 256`, up to `512`):**
    minimizes `sum_c D[c] * eff_scale[r, c]^2 * (q[r, c] - target[r, c])^2` with
    2-pass tail-biting closure across `u24_tri`, `u24_p3sum`, and
    `v7_mxfp_e2m1_k2`/`v7_mxfp_e2m1_k3`. `B = 256` captured the Pareto knee
-   (`+0.06..+0.27 dB` over `128`, vs `~+0.02 dB` for `512` at ~2x cost).
-3. **Alternating Closed-Form Hessian-Optimal Scale Refinement + Grid Init
-   (`DEFAULT_SCALE_ITERS = 1`):** replaces static `rms / sigma_c` with a
-   Hessian-weighted scale-grid search followed by `1` closed-form update
+   (`+0.06..+0.27 dB` over `128`, vs `~+0.02 dB` for `512` at ~2x cost);
+   `B = 128` enables accelerated Metal batching on Apple Silicon.
+3. **Alternating Closed-Form Hessian-Optimal Scale Refinement (`DEFAULT_SCALE_ITERS = 1`):**
+   replaces static `rms / sigma_c` with `1` closed-form update
    `s* = (sum D[c] w_eff[c] q[c] m[c]) / (sum D[c] (q[c] m[c])^2)` and
-   re-encoding (`iters = 2, 3` produced `+0.00 dB` across all 6 measured real
-   layers).
-4. **Activation-Outlier Smoothing (`computeSmoothScales`, `DEFAULT_SMOOTH_ALPHA = 0.0`):**
+   re-encoding (`scale_grid_init` via `scalarProxyQuant` is restricted to
+   non-trellis codecs `plain8` and `v7_w4nl_perm`, because scalar rounding
+   mis-scored rate-constrained trellis codebooks — e.g. `cid=38` biased to
+   `1.30x` and `cid=33` regressed `-0.04..-0.27 dB` on real `LFM3-1.7B` `L0`).
+4. **Activation-Outlier Smoothing (`computeSmoothScales`, `DEFAULT_SMOOTH_ALPHA = 0.0`, `auto_smooth = false`):**
    SmoothQuant/AWQ pre-scaling `s_act = amax_act^alpha / amax_w^(1 - alpha)`
    (foldable into preceding RMSNorm/LayerNorm and `W` with zero runtime cost).
-   Default is `0.0` because smoothing degraded weight-only Hessian proxy SQNR
-   when `x_max_kurt <= 330`; auto-enables `AUTO_SMOOTH_ALPHA = 0.25` paired
-   with `AUTO_STRIP_K_OUT = 8` on extreme activation-outlier layers
-   (`x_max_kurt >= 500.0`, measured **`+1.96 dB`** on `LFM3-1.7B` `L22.w2`,
-   `x_max_kurt = 1440.55`).
+   Disabled by default (including `eval_v7` `v7_auto_smooth = false`) after
+   real `LFM3-1.7B` `L0` ablations showed `alpha = 0.25` inflated `row_scale`
+   ~7x and regressed `L0.w2` held-out SQNR by `-2.20 dB` (below `v6.2`) and
+   `L0.conv.out_proj` `w_sqnr` by `-1.80 dB`.
 5. **Probe-Gated `u4` Micro-Exponents (`probeMicroExpGain`):** enables
    `blk_k = 64` (`+0.0625 bpw`) or `blk_k = 32` (`+0.125 bpw`) **only** when
    measured Hessian proxy-SQNR gain beats the trellis-state opportunity cost
@@ -282,20 +290,28 @@ overhead), with defaults empirically locked on M5 Ultra against real
    `error.RoutingBpwBudgetExceeded`). Accepts two-sided Kronecker-Fisher
    distortion via `buildRatePointFromTwoSidedFisher`.
 
-### 6.1 EXL3-KFC Extensions (Zero `HI2BLOB7` Bytes Added)
+### 6.1 Unified Full-KFC Extensions (Zero `HI2BLOB7` Bytes Added)
 
-All KFC extensions below are strictly quantizer-time / calibration-time and
-leave the **`HI2BLOB7` 128-byte binary layout 100% unchanged** (`0` extra bytes,
-zero runtime overhead in `hix2`):
+All Full-KFC extensions below are part of unified **HI2 v7** (`format_version:
+"7.0"`, `HI2BLOB7` 128-byte binary layout 100% unchanged, `0` extra bytes, zero
+runtime overhead in `hix2`). Note `v7_draft_u2` (`code_id = 43`) is strictly
+reserved for draft/`lm_head` tensors (not transformer body weights; use
+`cid = 33` `u24_tri_k2p25` for `2.25 bpw` body weights):
 
-1. **Two-Sided Kronecker-Fisher (`H_out ⊗ H_in`, `hi2_hessian.OutputFisher`):**
-   accumulates 2-draw Rademacher/Gaussian Monte Carlo output Fisher curvature
-   (`diag[r] = E[g_r^2]` plus optional block-diagonal `16x16` blocks) alongside
-   `H_in = X^T X`. `quantizeMatrixV7` supports `h_out_diag` row weighting and
-   two-sided Block-LDLQ (`h_out_block`) with safe clamped `w^0.5` output
-   pre-scaling (`clamp(sqrt(diag / mean), 0.25, 4.0)`), feeding exact
-   `tr(H_out dW H_in dW^T)` distortion into `allocateRatesKnapsack` for
-   independent per-tensor / per-expert (`w1`/`w2`) rate allocation.
+1. **Two-Sided Kronecker-Fisher (`H_out ⊗ H_in`, `hi2_hessian.OutputFisher`, default ON):**
+   accumulates 2-draw centered Rademacher Monte Carlo output Fisher curvature
+   (`v_j = sqrt(p_j) z_j - p_j sum_k sqrt(p_k) z_k`, backpropagated through
+   every transformer layer `L-1 -> 0`) alongside `h_in_blocks` (`X_b^T X_b`).
+   `quantizeMatrixV7` supports `h_out_diag` row weighting and two-sided
+   Block-LDLQ (`h_out_block`) with safe clamped `w^0.5` output pre-scaling,
+   feeding exact `tr(H_out dW H_in dW^T)` distortion into
+   `allocateRatesKnapsack`. Kept ON by default across all tiers after
+   `Muse-Glimmer-1.5-30B` `cid=40` showed `v7_kfc_fish` beating `v7_base_ptq`
+   (`PPL 15.45 vs 15.50`, `MeanKLD 0.03614 vs 0.03677`, `MedKLD 0.01941 vs 0.02003`,
+   `PostKLD 0.03456 vs 0.03480`, `BF16m 57.8% vs 44.5%`) and `LFM3-1.7B`
+   `cid=33` showed `-3.64 PPL` (`36.41 -> 32.77`, `MeanKLD 0.763 -> 0.678`).
+   Per-tensor weighted Lloyd-Max LUT16 fitting (`fitW4nlLutWeighted`, 3
+   alternating passes, `0` extra bytes) is enabled by default for `cid=40`.
 2. **Dead-Neuron Nullspace Harvesting (`dead_neuron_rms_thresh`):**
    detects dead input neurons (`act_rms < thresh`, e.g., `1e-4` targeting
    `relu^2` MoEs such as Mistral-5-Nano) via `detectDeadNeurons`, collapses their

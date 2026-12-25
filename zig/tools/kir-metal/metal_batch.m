@@ -335,7 +335,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     const uint32_t cand_beam = (weighted || exact_legacy) ? 128u : (beam_cands / 4u);
     // At full 512 candidates (beam=128) on KS=10, the 8-warp/tile s_head kernel
     // keeps higher core occupancy across the 1024-branch inner loop. All other
-    // widths (KS<=9, KS>=11), reduced-beam runs, and weighted HI2 v7.1 runs use simd32.
+    // widths (KS<=9, KS>=11), reduced-beam runs, and weighted HI2 v7 runs use simd32.
     const bool use_simd32 = weighted || (!exact_legacy && spec->fam != 6u &&
                              !(cand_beam == 128u && spec->ks == 10u));
     const uint32_t beam = use_simd32 ? cand_beam : 128u;
