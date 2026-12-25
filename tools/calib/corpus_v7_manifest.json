@@ -1,0 +1,178 @@
+{
+  "schema": "hi2_real_corpus_manifest_v1",
+  "bundle_id": "hi2-v7-curated-real-v1",
+  "real_text_only": true,
+  "synthetic_tokens": 0,
+  "est_tokens_min": 16000000,
+  "min_moe_tokens": 524288,
+  "min_dense_tokens": 262144,
+  "holdout_policy": {
+    "per_category_eval_tail_frac": 0.10,
+    "final_kl_source": "disjoint_train_pool_windows",
+    "disjoint_required": true
+  },
+  "framing": {
+    "header_template": "\n\n########## CATEGORY: {name} ##########\n",
+    "footer": "\n",
+    "reconciled_framing_bytes": 654,
+    "reconciled_framing_lines": 60
+  },
+  "corpus": {
+    "filename": "corpus-curated-real.txt",
+    "bytes": 67171655,
+    "lines": 1780704,
+    "sha256": "ce3bbea8e0b2db9bad1e6b46a5de57bf3e2a48e981ac901146f7d55e9eb4dd3e"
+  },
+  "categories": [
+    {
+      "name": "agentic",
+      "file": "categories/agentic.txt",
+      "bytes": 292673,
+      "lines": 4379,
+      "sha256": "e24135bbb5d82f87bcf0db0efc26e742f2cbf67fae4a6fe8b1ab06269d288106",
+      "weight_pct": 3.0,
+      "source": "~/.cursor/projects/**/agent-transcripts/**/*.jsonl (real sessions, local redacted)",
+      "public_source": false
+    },
+    {
+      "name": "english",
+      "file": "categories/english.txt",
+      "bytes": 12589137,
+      "lines": 371700,
+      "sha256": "306925481a8749308037e333ac3e8adb283bf9993a2849312ccf4b13c1aba39d",
+      "weight_pct": 11.0,
+      "source": "Tatoeba eng + existing real corpus.txt",
+      "public_source": true
+    },
+    {
+      "name": "french",
+      "file": "categories/french.txt",
+      "bytes": 6291447,
+      "lines": 246501,
+      "sha256": "81e95380f620163e365ff9b4a4f2e6a6219f44db431156c1b44614cf4f4d4eb7",
+      "weight_pct": 5.0,
+      "source": "Tatoeba French + long-form French Wikipedia",
+      "public_source": true
+    },
+    {
+      "name": "german",
+      "file": "categories/german.txt",
+      "bytes": 6291264,
+      "lines": 255426,
+      "sha256": "084bce6af97f4ce117c5ef79caa7f8486ae4935ea37291f28d021d5c3288f48c",
+      "weight_pct": 5.0,
+      "source": "Tatoeba German + long-form German Wikipedia",
+      "public_source": true
+    },
+    {
+      "name": "spanish",
+      "file": "categories/spanish.txt",
+      "bytes": 6291432,
+      "lines": 264468,
+      "sha256": "6b030a70804eb2c4baa853cade4eda975d0fe3b7d1b65302bbb481dc4ca4c4c1",
+      "weight_pct": 5.0,
+      "source": "Tatoeba Spanish + long-form Spanish Wikipedia",
+      "public_source": true
+    },
+    {
+      "name": "dutch",
+      "file": "categories/dutch.txt",
+      "bytes": 4194265,
+      "lines": 190218,
+      "sha256": "22d41b5dbf89ada732827e32e665d3e23f7544ddc33047ef294b185a79f68031",
+      "weight_pct": 3.0,
+      "source": "Tatoeba Dutch + long-form Dutch Wikipedia",
+      "public_source": true
+    },
+    {
+      "name": "math",
+      "file": "categories/math.txt",
+      "bytes": 4142554,
+      "lines": 56616,
+      "sha256": "4cf9e5d34d6d56457fab51f3b176c042a7568900085ea33b6eb37e36322bd1f1",
+      "weight_pct": 10.0,
+      "source": "openai/grade-school-math train.jsonl",
+      "public_source": true
+    },
+    {
+      "name": "code",
+      "file": "categories/code.txt",
+      "bytes": 10434832,
+      "lines": 249017,
+      "sha256": "80a50308d37a164d69fc3d3a5381dd6ee8d1f8a93b0bb1e099ab7bf597db938d",
+      "weight_pct": 15.0,
+      "source": "real local gfx1030_optimized source",
+      "public_source": false
+    },
+    {
+      "name": "complex_tasks",
+      "file": "categories/complex_tasks.txt",
+      "bytes": 653337,
+      "lines": 9824,
+      "sha256": "42b59e0e12ae3b8d13dafa09e8abf32eaaa98df89d6e98c870fbc53d178b4548",
+      "weight_pct": 4.0,
+      "source": "real agentic bench tasks, Cursor plans, repo design docs",
+      "public_source": false
+    },
+    {
+      "name": "research",
+      "file": "categories/research.txt",
+      "bytes": 2491565,
+      "lines": 6000,
+      "sha256": "6b95a91fe220c49cee94a3b5ebd678d62dddad26bb9f535489c1b0ffbe908ae9",
+      "weight_pct": 5.0,
+      "source": "arXiv cs.LG API abstracts",
+      "public_source": true
+    },
+    {
+      "name": "security",
+      "file": "categories/security.txt",
+      "bytes": 1042774,
+      "lines": 11705,
+      "sha256": "a164e8cb8357af74b5afd1eaaaa7bd5b3ed76db584596b459cdda006a6b24890",
+      "weight_pct": 4.0,
+      "source": "CISA KEV feed + local security docs",
+      "public_source": true
+    },
+    {
+      "name": "science",
+      "file": "categories/science.txt",
+      "bytes": 3904438,
+      "lines": 9000,
+      "sha256": "5d07a7caed48a01342ad1523c3e8e4b067112c6d910e6d4970721ddb9a80f8e2",
+      "weight_pct": 6.0,
+      "source": "arXiv physics.chem-ph, physics.gen-ph, cond-mat.mtrl-sci, eess.SY, physics.app-ph, cs.RO abstracts",
+      "public_source": true
+    },
+    {
+      "name": "chat",
+      "file": "categories/chat.txt",
+      "bytes": 4193709,
+      "lines": 45632,
+      "sha256": "9a2f2edc701a1e20769be40e0eae2bbb72bff32a12e3b7f9cff07b4ace7b63d8",
+      "weight_pct": 10.0,
+      "source": "HuggingFaceH4/no_robots real chat",
+      "public_source": true
+    },
+    {
+      "name": "agent_tools",
+      "file": "categories/agent_tools.txt",
+      "bytes": 2936850,
+      "lines": 49103,
+      "sha256": "91bd844a1641f6270a985521a0139df4f7a050827cce461df26c07986840315b",
+      "weight_pct": 10.0,
+      "source": "openbmb/UltraData-SFT-Agent-2609 real tool-call traces",
+      "public_source": true
+    },
+    {
+      "name": "multilingual_long",
+      "file": "categories/multilingual_long.txt",
+      "bytes": 1420724,
+      "lines": 11055,
+      "sha256": "e325c3929ce64ea2e0847011d0fb77d158470d03dd8002f01b7f8e1ada57e02d",
+      "weight_pct": 4.0,
+      "source": "fr/de/es/nl Wikipedia long-form extracts",
+      "public_source": true
+    }
+  ]
+}

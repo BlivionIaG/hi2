@@ -695,6 +695,14 @@ pub fn build(b: *std.Build) void {
     const qwen35_eval_tests = b.addTest(.{ .root_module = qwen35_eval_mod });
     test_step.dependOn(&b.addRunArtifact(qwen35_eval_tests).step);
 
+    const calib_manifest_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/calib_manifest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const calib_manifest_tests = b.addTest(.{ .root_module = calib_manifest_mod });
+    test_step.dependOn(&b.addRunArtifact(calib_manifest_tests).step);
+
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
         .target = target,

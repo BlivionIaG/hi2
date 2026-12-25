@@ -6,3 +6,7 @@ __pycache__/
 build/
 dist/
 adapters/
+calib_data/
+*.corpus.txt
+corpus-curated-real.txt
+categories/*.txt

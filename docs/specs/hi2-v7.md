@@ -390,6 +390,16 @@ overlay file `hi2v7_qad_delta.safetensors` carrying:
   tensors only (no raw unquantized body weights or trellis word mutations),
 - provenance metadata enforcing `real_text_calib == true` and the mandatory
   calibration floor (`>= 524,288` tokens for MoE, `>= 262,144` for dense).
+- canonical non-synthetic 15-domain bundle manifest, schema, builder, and
+  verifier: `tools/calib/manifest.schema.json`,
+  `tools/calib/corpus_v7_manifest.json` (`hi2-v7-curated-real-v1`,
+  `67,171,655` bytes = `67,171,001` category bytes + `654` framing bytes,
+  `1,780,704` lines = `1,780,644` category lines + `60` framing lines, SHA-256
+  `ce3bbea8e0b2db9bad1e6b46a5de57bf3e2a48e981ac901146f7d55e9eb4dd3e`),
+  `tools/calib/build_corpus_v7.py`, `tools/calib/verify_corpus_v7.py`, and
+  `zig/src/quantizer/port/calib_manifest.zig` (15-domain reweighted quotas +
+  10% per-category disjoint eval tail; raw 64 MiB corpus is never committed
+  to git).
 
 ---
 

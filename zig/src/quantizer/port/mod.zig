@@ -15,6 +15,7 @@ pub const qad_dsv41_run = @import("qad_dsv41_run.zig");
 pub const qad_dsv41_ops = @import("qad_dsv41_ops.zig");
 pub const qad_layerwise = @import("qad_layerwise.zig");
 pub const calib = @import("calib.zig");
+pub const calib_manifest = @import("calib_manifest.zig");
 pub const moe_transform = @import("moe_transform.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const service = @import("service.zig");
