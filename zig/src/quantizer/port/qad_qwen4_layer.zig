@@ -285,6 +285,99 @@ pub const QuantExpertProj = struct {
             }
         }
     }
+
+    /// Batched forward (`m` tokens routed to this expert) using BLAS/AMX `cblas_sgemm`.
+    pub fn forwardBatch(
+        self: *const QuantExpertProj,
+        allocator: Allocator,
+        x: []const f32,
+        m: usize,
+        y_out: []f32,
+        y_raw_out: ?[]f32,
+        x_g_out: ?[]f32,
+        rfs_a: f64,
+    ) !void {
+        if (m == 0) return;
+        const x_rot = try allocator.dupe(f32, x);
+        defer allocator.free(x_rot);
+        for (0..m) |t| forwardFwhtInplaceF32(x_rot[t * self.cols ..][0..self.cols], self.rot_in, hi2_v6.SEED_COL, 0);
+
+        const x_q = try allocator.alloc(f32, m * self.cols);
+        defer allocator.free(x_q);
+        const g_use = if (x_g_out) |xg| xg else try allocator.alloc(f32, m * self.cols);
+        defer if (x_g_out == null) allocator.free(g_use);
+        try qad_v6.rfsActPertokForward(x_rot, m, self.cols, rfs_a, x_q, g_use);
+
+        const y_raw = if (y_raw_out) |yr| yr else try allocator.alloc(f32, m * self.rows);
+        defer if (y_raw_out == null) allocator.free(y_raw);
+        q4_ops.matmulNt(x_q, self.q_unit, y_raw, m, self.rows, self.cols);
+
+        for (0..m) |t| {
+            const yr = y_raw[t * self.rows ..][0..self.rows];
+            const yo = y_out[t * self.rows ..][0..self.rows];
+            for (0..self.rows) |r| yo[r] = @floatCast(@as(f64, yr[r]) * @as(f64, self.row_scale[r]));
+            if (self.rot_out > 1) inverseFwhtInplaceF32(yo, self.rot_out, hi2_v6.SEED_ROW_V6, 0);
+            if (self.out_idx.len > 0) {
+                const xt = x[t * self.cols ..][0..self.cols];
+                const k_out = self.out_idx.len;
+                for (0..self.rows) |r| {
+                    const sc: f64 = self.out_scale[r];
+                    var acc: f64 = 0.0;
+                    for (self.out_idx, 0..) |col, j| {
+                        acc += @as(f64, xt[col]) * @as(f64, @floatFromInt(self.out_w[r * k_out + j]));
+                    }
+                    yo[r] = @floatCast(@as(f64, yo[r]) + acc * sc);
+                }
+            }
+        }
+    }
+
+    /// Batched backward accumulating `grad_row_scale` and returning `grad_x` (`[m, cols]`).
+    pub fn backwardBatch(
+        self: *QuantExpertProj,
+        allocator: Allocator,
+        grad_y: []const f32,
+        m: usize,
+        y_raw: []const f32,
+        x_g: []const f32,
+        grad_x_out: []f32,
+    ) !void {
+        if (m == 0) return;
+        const gy_sc = try allocator.alloc(f32, m * self.rows);
+        defer allocator.free(gy_sc);
+        const gy_rot = try allocator.alloc(f32, self.rows);
+        defer allocator.free(gy_rot);
+        for (0..m) |t| {
+            @memcpy(gy_rot, grad_y[t * self.rows ..][0..self.rows]);
+            if (self.rot_out > 1) forwardFwhtInplaceF32(gy_rot, self.rot_out, hi2_v6.SEED_ROW_V6, 0);
+            const yr = y_raw[t * self.rows ..][0..self.rows];
+            const gs = gy_sc[t * self.rows ..][0..self.rows];
+            for (0..self.rows) |r| {
+                const gyr: f64 = gy_rot[r];
+                if (self.isTrainable()) {
+                    self.grad_row_scale[r] = @floatCast(@as(f64, self.grad_row_scale[r]) + gyr * @as(f64, yr[r]));
+                }
+                gs[r] = @floatCast(gyr * @as(f64, self.row_scale[r]));
+            }
+        }
+        q4_ops.matmulNn(gy_sc, self.q_unit, grad_x_out, m, self.cols, self.rows);
+        for (0..m) |t| {
+            const gx = grad_x_out[t * self.cols ..][0..self.cols];
+            const xg = x_g[t * self.cols ..][0..self.cols];
+            for (0..self.cols) |c| gx[c] = @floatCast(@as(f64, gx[c]) * @as(f64, xg[c]));
+            inverseFwhtInplaceF32(gx, self.rot_in, hi2_v6.SEED_COL, 0);
+            if (self.out_idx.len > 0) {
+                const k_out = self.out_idx.len;
+                const gy = grad_y[t * self.rows ..][0..self.rows];
+                for (0..self.rows) |r| {
+                    const gy_sc_out = @as(f64, gy[r]) * @as(f64, self.out_scale[r]);
+                    for (self.out_idx, 0..) |col, j| {
+                        gx[col] = @floatCast(@as(f64, gx[col]) + gy_sc_out * @as(f64, @floatFromInt(self.out_w[r * k_out + j])));
+                    }
+                }
+            }
+        }
+    }
 };
 
 pub const QuantExpertPair = struct {
@@ -464,6 +557,169 @@ pub fn evalRoutedMoeCollapsed(
     return total_loss * loss_scale;
 }
 
+/// Batched token-grouped routed MoE forward + collapsed HC MSE + optional
+/// `row_scale` backward across one sequence (uses AMX `cblas_sgemm` per active
+/// expert instead of token-by-token GEMVs).
+pub fn evalRoutedMoeBatched(
+    allocator: Allocator,
+    experts: []QuantExpertPair,
+    seq: *const FrozenPrefixSeq,
+    rfs_a: f64,
+    loss_scale: f64,
+    compute_grad: bool,
+) !f64 {
+    const n_exp = experts.len;
+    const h = seq.hidden;
+    const top_k = seq.top_k;
+    const inter = experts[0].w2.cols;
+    const n_tok = seq.seq_len;
+    const n_pairs = n_tok * top_k;
+
+    const counts = try allocator.alloc(usize, n_exp);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    for (seq.route_ids) |eid| counts[eid] += 1;
+
+    const offsets = try allocator.alloc(usize, n_exp + 1);
+    defer allocator.free(offsets);
+    offsets[0] = 0;
+    for (0..n_exp) |e| offsets[e + 1] = offsets[e] + counts[e];
+
+    const tok_idx = try allocator.alloc(u32, n_pairs);
+    defer allocator.free(tok_idx);
+    const pair_rw = try allocator.alloc(f32, n_pairs);
+    defer allocator.free(pair_rw);
+    const cursors = try allocator.alloc(usize, n_exp);
+    defer allocator.free(cursors);
+    @memcpy(cursors, offsets[0..n_exp]);
+
+    for (0..n_tok) |t| {
+        for (0..top_k) |kk| {
+            const p = t * top_k + kk;
+            const e = seq.route_ids[p];
+            const dst = cursors[e];
+            cursors[e] = dst + 1;
+            tok_idx[dst] = @intCast(t);
+            pair_rw[dst] = seq.route_weights[p];
+        }
+    }
+
+    const r_sum = try allocator.alloc(f32, n_tok * h);
+    defer allocator.free(r_sum);
+    @memset(r_sum, 0.0);
+
+    var max_cnt: usize = 0;
+    for (counts) |cnt| max_cnt = @max(max_cnt, cnt);
+    if (max_cnt == 0) return 0.0;
+
+    const x_e = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(x_e);
+    const gu_e = try allocator.alloc(f32, max_cnt * 2 * inter);
+    defer allocator.free(gu_e);
+    const mid_e = try allocator.alloc(f32, max_cnt * inter);
+    defer allocator.free(mid_e);
+    const y_e = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(y_e);
+
+    // Forward pass grouped per expert.
+    for (0..n_exp) |e| {
+        const s0 = offsets[e];
+        const m = counts[e];
+        if (m == 0) continue;
+        for (0..m) |i| {
+            const t = tok_idx[s0 + i];
+            @memcpy(x_e[i * h ..][0..h], seq.blk_in[t * h ..][0..h]);
+        }
+        const ep = &experts[e];
+        try ep.w13.forwardBatch(allocator, x_e[0 .. m * h], m, gu_e[0 .. m * 2 * inter], null, null, rfs_a);
+        for (0..m) |i| {
+            const g = gu_e[i * 2 * inter ..][0..inter];
+            const u = gu_e[i * 2 * inter + inter ..][0..inter];
+            const md = mid_e[i * inter ..][0..inter];
+            for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+        }
+        try ep.w2.forwardBatch(allocator, mid_e[0 .. m * inter], m, y_e[0 .. m * h], null, null, rfs_a);
+        for (0..m) |i| {
+            const t = tok_idx[s0 + i];
+            const rw: f64 = pair_rw[s0 + i];
+            const src = y_e[i * h ..][0..h];
+            const dst = r_sum[t * h ..][0..h];
+            for (0..h) |d| dst[d] = @floatCast(@as(f64, dst[d]) + rw * @as(f64, src[d]));
+        }
+    }
+
+    const g_rs = try allocator.alloc(f32, n_tok * h);
+    defer allocator.free(g_rs);
+    var total_loss: f64 = 0.0;
+    const inv_tok: f64 = 1.0 / @as(f64, @floatFromInt(n_tok * h));
+    for (0..n_tok) |t| {
+        const asum: f64 = seq.alpha_sum[t];
+        const rs = r_sum[t * h ..][0..h];
+        const ys = seq.y_star[t * h ..][0..h];
+        const gr = g_rs[t * h ..][0..h];
+        for (0..h) |d| {
+            const diff = @as(f64, rs[d]) - @as(f64, ys[d]);
+            total_loss += asum * diff * diff * inv_tok;
+            gr[d] = @floatCast(2.0 * asum * diff * inv_tok * loss_scale);
+        }
+    }
+    if (!compute_grad) return total_loss * loss_scale;
+
+    const gu_raw = try allocator.alloc(f32, max_cnt * 2 * inter);
+    defer allocator.free(gu_raw);
+    const x_g = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(x_g);
+    const y_raw = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(y_raw);
+    const mid_g = try allocator.alloc(f32, max_cnt * inter);
+    defer allocator.free(mid_g);
+    const g_ye = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(g_ye);
+    const g_mid = try allocator.alloc(f32, max_cnt * inter);
+    defer allocator.free(g_mid);
+    const g_gu = try allocator.alloc(f32, max_cnt * 2 * inter);
+    defer allocator.free(g_gu);
+    const g_x_unused = try allocator.alloc(f32, max_cnt * h);
+    defer allocator.free(g_x_unused);
+
+    for (0..n_exp) |e| {
+        const s0 = offsets[e];
+        const m = counts[e];
+        if (m == 0) continue;
+        const ep = &experts[e];
+        if (!ep.w13.isTrainable() and !ep.w2.isTrainable()) continue;
+        for (0..m) |i| {
+            const t = tok_idx[s0 + i];
+            const rw: f64 = pair_rw[s0 + i];
+            @memcpy(x_e[i * h ..][0..h], seq.blk_in[t * h ..][0..h]);
+            const gr = g_rs[t * h ..][0..h];
+            const gy = g_ye[i * h ..][0..h];
+            for (0..h) |d| gy[d] = @floatCast(rw * @as(f64, gr[d]));
+        }
+        try ep.w13.forwardBatch(allocator, x_e[0 .. m * h], m, gu_e[0 .. m * 2 * inter], gu_raw[0 .. m * 2 * inter], x_g[0 .. m * h], rfs_a);
+        for (0..m) |i| {
+            const g = gu_e[i * 2 * inter ..][0..inter];
+            const u = gu_e[i * 2 * inter + inter ..][0..inter];
+            const md = mid_e[i * inter ..][0..inter];
+            for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+        }
+        try ep.w2.forwardBatch(allocator, mid_e[0 .. m * inter], m, y_e[0 .. m * h], y_raw[0 .. m * h], mid_g[0 .. m * inter], rfs_a);
+        try ep.w2.backwardBatch(allocator, g_ye[0 .. m * h], m, y_raw[0 .. m * h], mid_g[0 .. m * inter], g_mid[0 .. m * inter]);
+        for (0..m) |i| {
+            const g = gu_e[i * 2 * inter ..][0..inter];
+            const u = gu_e[i * 2 * inter + inter ..][0..inter];
+            const gm = g_mid[i * inter ..][0..inter];
+            const gg = g_gu[i * 2 * inter ..][0 .. 2 * inter];
+            for (0..inter) |j| {
+                gg[j] = @floatCast(@as(f64, gm[j]) * @as(f64, u[j]) * q4_ops.siluGradF64(g[j]));
+                gg[inter + j] = @floatCast(@as(f64, gm[j]) * q4_ops.siluF64(g[j]));
+            }
+        }
+        try ep.w13.backwardBatch(allocator, g_gu[0 .. m * 2 * inter], m, gu_raw[0 .. m * 2 * inter], x_g[0 .. m * h], g_x_unused[0 .. m * h]);
+    }
+    return total_loss * loss_scale;
+}
+
 /// Builds the `qad_layerwise.Param` slice for one layer's routed experts
 /// (`plain8` experts remain frozen at `lr_override = 0.0`).
 pub fn buildExpertParams(
@@ -558,6 +814,18 @@ test "qad_qwen4_layer FrozenPrefixCache + OUTER_SVH + k_out row_scale grad parit
 
     const base_loss = try evalRoutedMoeCollapsed(alloc, &experts, &seq, 0.0, 1.0, true);
     try std.testing.expect(std.math.isFinite(base_loss));
+
+    // Verify batched AMX path matches single-token reference loss and grads identically.
+    const saved_g13 = try alloc.dupe(f32, experts[0].w13.grad_row_scale);
+    defer alloc.free(saved_g13);
+    const saved_g2 = try alloc.dupe(f32, experts[0].w2.grad_row_scale);
+    defer alloc.free(saved_g2);
+    @memset(experts[0].w13.grad_row_scale, 0.0);
+    @memset(experts[0].w2.grad_row_scale, 0.0);
+    const bat_loss = try evalRoutedMoeBatched(alloc, &experts, &seq, 0.0, 1.0, true);
+    try std.testing.expectApproxEqAbs(base_loss, bat_loss, 1e-5);
+    for (saved_g13, experts[0].w13.grad_row_scale) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+    for (saved_g2, experts[0].w2.grad_row_scale) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
 
     const eps: f32 = 1e-4;
     for ([_]usize{ 0, 17, 127 }) |ri| {

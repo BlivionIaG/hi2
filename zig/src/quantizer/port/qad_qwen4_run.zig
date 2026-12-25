@@ -160,6 +160,16 @@ fn readConfigJson(allocator: Allocator, io: std.Io, model_dir: []const u8) ![]u8
 }
 
 pub fn runCli(allocator: Allocator, io: std.Io, raw_args: []const []const u8) !void {
+    return runCliWithEncoder(allocator, io, raw_args, null, null);
+}
+
+pub fn runCliWithEncoder(
+    allocator: Allocator,
+    io: std.Io,
+    raw_args: []const []const u8,
+    trellis_batch_fn: ?@import("hi2_v7_quant").TrellisBatchEncoderFn,
+    trellis_batch_ctx: ?*anyopaque,
+) !void {
     const parsed = parseArgs(raw_args) catch |err| {
         std.debug.print("qad-qwen4 error: {s}\n{s}", .{ @errorName(err), usage });
         return err;
@@ -232,6 +242,8 @@ pub fn runCli(allocator: Allocator, io: std.Io, raw_args: []const []const u8) !v
                 .rfs_a = opts.rfs_a,
                 .l2_reg = opts.l2_reg,
                 .eval_every = opts.eval_every,
+                .trellis_batch_fn = trellis_batch_fn,
+                .trellis_batch_ctx = trellis_batch_ctx,
             },
             opts.share_static_from,
             opts.report_path,
