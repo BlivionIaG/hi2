@@ -432,6 +432,53 @@ pub fn rotateHessianFwht(
     return out;
 }
 
+/// Factors a nullspace-harvested unrotated Hessian in FWHT space while keeping
+/// dead input directions (`dead_cols[i] == true`) strictly in the nullspace.
+/// Damping is added only to live unrotated diagonal entries before rotation,
+/// and `blockLdlFactorPsd` factors the rotated PSD matrix without re-damping
+/// the rotated dead subspace.
+fn factorHessianFwhtWithNullspace(
+    allocator: std.mem.Allocator,
+    hs: []const f64,
+    dead_cols: []const bool,
+    cols: u32,
+    rot_in: u16,
+    damp: f64,
+) !hess.LdlFactor {
+    const ku: usize = cols;
+    if (hs.len != ku * ku or dead_cols.len != ku) return error.InvalidHessianShape;
+    var live_diag_sum: f64 = 0.0;
+    var live_count: usize = 0;
+    for (0..ku) |i| {
+        if (!dead_cols[i]) {
+            live_diag_sum += hs[i * ku + i];
+            live_count += 1;
+        }
+    }
+    if (live_count == 0) return error.HessianNotFactorisable;
+    const mean_live_d = @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12);
+
+    const hs_damped = try allocator.alloc(f64, ku * ku);
+    defer allocator.free(hs_damped);
+
+    var attempt: u32 = 0;
+    while (attempt < 6) : (attempt += 1) {
+        @memcpy(hs_damped, hs);
+        const d_add = damp * mean_live_d * std.math.pow(f64, 10, @floatFromInt(attempt));
+        for (0..ku) |i| {
+            if (!dead_cols[i]) hs_damped[i * ku + i] += d_add;
+        }
+        const hr = try rotateHessianFwht(allocator, hs_damped, cols, rot_in);
+        defer allocator.free(hr);
+        const lf = hess.blockLdlFactorPsd(allocator, hr, cols, 1e-11) catch |err| switch (err) {
+            error.HessianNotFactorisable => continue,
+            else => return err,
+        };
+        return lf;
+    }
+    return error.HessianNotFactorisable;
+}
+
 const TrellisStepResult = struct {
     cost: f32,
     fine_packed: u32,
@@ -843,6 +890,14 @@ fn refineRowScalesGrid(
     w4nl_lut: [16]i8,
     row_scale: []f32,
 ) void {
+    var has_pos_w = false;
+    for (diag_w) |dw| {
+        if (dw > 0.0) {
+            has_pos_w = true;
+            break;
+        }
+    }
+    if (!has_pos_w) return;
     const grid = [_]f64{ 0.70, 0.85, 1.00, 1.15, 1.30 };
     const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
     for (0..rows) |r| {
@@ -1241,6 +1296,9 @@ pub fn quantizeMatrixV7(
     defer if (h_smooth) |hs| allocator.free(hs);
     var diag_unrot: ?[]f64 = null;
     defer if (diag_unrot) |du| allocator.free(du);
+    var dead_cols: ?[]bool = null;
+    defer if (dead_cols) |dc| allocator.free(dc);
+    var n_dead_cols: usize = 0;
     if (opts.hessian) |h_in| {
         const ku: usize = cols;
         if (h_in.len != ku * ku) return error.InvalidHessianShape;
@@ -1260,11 +1318,11 @@ pub fn quantizeMatrixV7(
         if (opts.dead_neuron_rms_thresh > 0.0) {
             if (opts.act_rms) |arms| {
                 if (arms.len != ku) return error.LengthMismatch;
-                const dead_cols = try allocator.alloc(bool, ku);
-                defer allocator.free(dead_cols);
-                _ = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dead_cols);
-                _ = hess.harvestDeadNeuronNullspace(hs, ku, dead_cols);
-                for (dead_cols, 0..) |is_dead, i| {
+                const dc = try allocator.alloc(bool, ku);
+                dead_cols = dc;
+                n_dead_cols = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dc);
+                _ = hess.harvestDeadNeuronNullspace(hs, ku, dc);
+                for (dc, 0..) |is_dead, i| {
                     if (is_dead) du[i] = 0.0;
                 }
             }
@@ -1393,18 +1451,26 @@ pub fn quantizeMatrixV7(
     @memset(diag_w, 1.0);
 
     if (h_smooth) |hs| {
-        const hr = try rotateHessianFwht(allocator, hs, cols, opts.rot_in);
-        h_rot = hr;
         if (opts.use_ldlq or opts.hessian_weighted) {
-            const lf = try hess.blockLdlFactor(allocator, hr, cols, opts.damp);
-            if (opts.hessian_weighted) {
-                @memcpy(diag_w, lf.d);
-            }
-            if (opts.use_ldlq) {
-                ldl_opt = lf;
+            if (n_dead_cols == cols) {
+                @memset(diag_w, 0.0);
             } else {
-                var tmp = lf;
-                tmp.deinit(allocator);
+                const lf = if (n_dead_cols > 0)
+                    try factorHessianFwhtWithNullspace(allocator, hs, dead_cols.?, cols, opts.rot_in, opts.damp)
+                else blk: {
+                    const hr = try rotateHessianFwht(allocator, hs, cols, opts.rot_in);
+                    h_rot = hr;
+                    break :blk try hess.blockLdlFactor(allocator, hr, cols, opts.damp);
+                };
+                if (opts.hessian_weighted) {
+                    @memcpy(diag_w, lf.d);
+                }
+                if (opts.use_ldlq) {
+                    ldl_opt = lf;
+                } else {
+                    var tmp = lf;
+                    tmp.deinit(allocator);
+                }
             }
         }
     }
@@ -2740,4 +2806,162 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     const dq_d2_dead = try dequantizeMatrixV7(alloc, enc_d2_dead);
     defer alloc.free(dq_d2_dead);
     for (0..cols) |c| try std.testing.expectEqual(@as(f64, 0.0), dq_d2_dead[3 * cols + c]);
+}
+
+test "harvested dead-input directions stay excluded from damped LDLQ and weighted-scale objectives" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const dead_idx = [_]usize{ 7, 19 };
+    const damp: f64 = 0.05;
+
+    var prng = std.Random.DefaultPrng.init(0xDEAD_C015);
+    const a = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(a);
+    const hs = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(hs);
+    for (0..cols) |i| {
+        for (0..cols) |j| a[i * cols + j] = nextGaussian(&prng) * 0.1;
+    }
+    for (0..cols) |i| {
+        for (0..cols) |j| {
+            var s: f64 = if (i == j) 1.0 else 0.0;
+            for (0..cols) |t| s += a[t * cols + i] * a[t * cols + j];
+            hs[i * cols + j] = s;
+        }
+    }
+    const hs_orig = try alloc.dupe(f64, hs);
+    defer alloc.free(hs_orig);
+
+    const act_rms = try alloc.alloc(f64, cols);
+    defer alloc.free(act_rms);
+    @memset(act_rms, 1.0);
+    const dead_mask = try alloc.alloc(bool, cols);
+    defer alloc.free(dead_mask);
+    for (dead_idx) |di| act_rms[di] = 1e-6;
+    try std.testing.expectEqual(@as(usize, dead_idx.len), hess.detectDeadNeurons(act_rms, 1e-4, dead_mask));
+    try std.testing.expectEqual(@as(usize, dead_idx.len), hess.harvestDeadNeuronNullspace(hs, cols, dead_mask));
+
+    var lf = try factorHessianFwhtWithNullspace(alloc, hs, dead_mask, cols, 128, damp);
+    defer lf.deinit(alloc);
+
+    var n_zero_pivots: usize = 0;
+    for (lf.d) |dv| {
+        try std.testing.expect(std.math.isFinite(dv) and dv >= 0.0);
+        if (dv == 0.0) n_zero_pivots += 1;
+    }
+    try std.testing.expectEqual(dead_idx.len, n_zero_pivots);
+
+    // 1. Dead directions in rotated space receive zero energy (not re-weighted by damping).
+    const e_rot = try alloc.alloc(f64, cols);
+    defer alloc.free(e_rot);
+    for (dead_idx) |di| {
+        @memset(e_rot, 0.0);
+        e_rot[di] = 1.0;
+        forwardFwhtRows(e_rot, 1, cols, 128);
+        var quad: f64 = 0.0;
+        for (0..cols) |t| {
+            if (lf.d[t] == 0.0) continue;
+            var dot: f64 = 0.0;
+            for (0..cols) |i| dot += lf.l[i * cols + t] * e_rot[i];
+            quad += lf.d[t] * dot * dot;
+        }
+        try std.testing.expect(quad < 1e-9);
+    }
+
+    // 2. Live subspace matches exact unrotated live submatrix + live-only damping.
+    var live_diag_sum: f64 = 0.0;
+    var live_count: usize = 0;
+    for (0..cols) |i| {
+        if (!dead_mask[i]) {
+            live_diag_sum += hs[i * cols + i];
+            live_count += 1;
+        }
+    }
+    const d_live = damp * (live_diag_sum / @as(f64, @floatFromInt(live_count)));
+    const x_live = try alloc.alloc(f64, cols);
+    defer alloc.free(x_live);
+    for (0..cols) |i| x_live[i] = if (dead_mask[i]) 0.0 else nextGaussian(&prng);
+    var expected_live: f64 = 0.0;
+    for (0..cols) |i| {
+        if (dead_mask[i]) continue;
+        for (0..cols) |j| {
+            if (dead_mask[j]) continue;
+            const hij = hs[i * cols + j] + (if (i == j) d_live else @as(f64, 0.0));
+            expected_live += x_live[i] * hij * x_live[j];
+        }
+    }
+    forwardFwhtRows(x_live, 1, cols, 128);
+    var actual_live: f64 = 0.0;
+    for (0..cols) |t| {
+        var dot: f64 = 0.0;
+        for (0..cols) |i| dot += lf.l[i * cols + t] * x_live[i];
+        actual_live += lf.d[t] * dot * dot;
+    }
+    try std.testing.expectApproxEqRel(expected_live, actual_live, 1e-9);
+
+    // 3. Perturbing a matrix strictly along dead input columns leaves the damped
+    //    LDLQ and weighted-scale objective score unchanged (no NaN, unpenalized error).
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const w_pert = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w_pert);
+    for (w) |*x| x.* = nextGaussian(&prng) * 0.5;
+    @memcpy(w_pert, w);
+    for (0..rows) |r| {
+        for (dead_idx) |di| w_pert[r * cols + di] += 25.0;
+    }
+    const w_rot = try alloc.alloc(f64, @as(usize, rows) * cols);
+    defer alloc.free(w_rot);
+    const wp_rot = try alloc.alloc(f64, @as(usize, rows) * cols);
+    defer alloc.free(wp_rot);
+    for (w, 0..) |x, i| w_rot[i] = x;
+    for (w_pert, 0..) |x, i| wp_rot[i] = x;
+    forwardFwhtRows(w_rot, rows, cols, 128);
+    forwardFwhtRows(wp_rot, rows, cols, 128);
+    var diff_quad: f64 = 0.0;
+    for (0..rows) |r| {
+        for (0..cols) |t| {
+            var dot: f64 = 0.0;
+            for (0..cols) |i| dot += lf.l[i * cols + t] * (wp_rot[r * cols + i] - w_rot[r * cols + i]);
+            diff_quad += lf.d[t] * dot * dot;
+        }
+    }
+    try std.testing.expect(diff_quad < 1e-9);
+
+    // 4. End-to-end quantizeMatrixV7 with partial and all-dead input columns yields finite outputs.
+    var enc_part = try quantizeMatrixV7(alloc, .{
+        .cid = 1,
+        .hessian = hs_orig,
+        .act_rms = act_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .damp = damp,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_part.deinit(alloc);
+    for (enc_part.row_scale) |s| try std.testing.expect(std.math.isFinite(s) and s >= 0.0);
+    const dq_part = try dequantizeMatrixV7(alloc, enc_part);
+    defer alloc.free(dq_part);
+    for (dq_part) |v| try std.testing.expect(std.math.isFinite(v));
+
+    const all_dead_rms = try alloc.alloc(f64, cols);
+    defer alloc.free(all_dead_rms);
+    @memset(all_dead_rms, 1e-6);
+    var enc_all_dead = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .hessian = hs_orig,
+        .act_rms = all_dead_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .damp = damp,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_all_dead.deinit(alloc);
+    for (enc_all_dead.row_scale) |s| try std.testing.expect(std.math.isFinite(s) and s >= 0.0);
+    const dq_all_dead = try dequantizeMatrixV7(alloc, enc_all_dead);
+    defer alloc.free(dq_all_dead);
+    for (dq_all_dead) |v| try std.testing.expect(std.math.isFinite(v));
 }

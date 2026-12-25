@@ -211,6 +211,61 @@ pub fn blockLdlFactor(
     return error.HessianNotFactorisable;
 }
 
+/// Unpivoted lower unit-triangular LDL^T factor for a PSD matrix `H` that may
+/// carry an exact zero nullspace (e.g., after dead-neuron harvesting before FWHT):
+/// `H = L * diag(d) * L^T` with `d[j] >= 0` and zeroed columns (`d[j] = 0`,
+/// `L[i, j] = 0` for `i > j`) whenever a Schur pivot falls within `tol_rel * max_diag`.
+/// Returns `error.HessianNotFactorisable` if a pivot is meaningfully negative or
+/// non-finite, without adding uniform diagonal damping.
+pub fn blockLdlFactorPsd(
+    allocator: std.mem.Allocator,
+    h: []const f64,
+    k: usize,
+    tol_rel: f64,
+) !LdlFactor {
+    if (h.len != k * k or k == 0) return error.InvalidHessianShape;
+    var max_diag: f64 = 0.0;
+    for (0..k) |i| {
+        const di = h[i * k + i];
+        if (!std.math.isFinite(di)) return error.HessianNotFactorisable;
+        max_diag = @max(max_diag, @abs(di));
+    }
+    const tol: f64 = @max(tol_rel * max_diag, 1e-18);
+    const neg_tol: f64 = @max(tol * 1e3, 1e-8 * max_diag);
+
+    const l = try allocator.alloc(f64, k * k);
+    errdefer allocator.free(l);
+    const d = try allocator.alloc(f64, k);
+    errdefer allocator.free(d);
+    @memset(l, 0.0);
+    @memset(d, 0.0);
+
+    for (0..k) |j| {
+        var s = h[j * k + j];
+        for (0..j) |p| {
+            const ljp = l[j * k + p];
+            s -= ljp * ljp * d[p];
+        }
+        if (!std.math.isFinite(s)) return error.HessianNotFactorisable;
+        if (s < -neg_tol) return error.HessianNotFactorisable;
+        l[j * k + j] = 1.0;
+        if (s <= tol) {
+            d[j] = 0.0;
+            continue;
+        }
+        d[j] = s;
+        for (j + 1..k) |i| {
+            var num = h[i * k + j];
+            for (0..j) |p| {
+                num -= l[i * k + p] * l[j * k + p] * d[p];
+            }
+            if (!std.math.isFinite(num)) return error.HessianNotFactorisable;
+            l[i * k + j] = num / s;
+        }
+    }
+    return .{ .k = k, .l = l, .d = d };
+}
+
 /// Deterministic Rademacher sign (`+1.0` or `-1.0`) for 2-draw Hutchinson MC
 /// output Fisher curvature probes.
 pub fn sampleRademacherSign(seed: u64, draw: u32, idx: usize) f64 {
@@ -575,6 +630,39 @@ test "blockLdlFactor obeys L * diag(d) * L^T = H + damp*mean(diag)*I" {
             try std.testing.expectApproxEqAbs(expected, s, 1e-9);
         }
     }
+}
+
+test "blockLdlFactorPsd preserves exact zero nullspace without damping" {
+    const allocator = std.testing.allocator;
+    const h = [_]f64{
+        1.0, 0.0, 1.0,
+        0.0, 2.0, 0.0,
+        1.0, 0.0, 1.0,
+    };
+    var f = try blockLdlFactorPsd(allocator, &h, 3, 1e-11);
+    defer f.deinit(allocator);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), f.d[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), f.d[1], 1e-12);
+    try std.testing.expectEqual(@as(f64, 0.0), f.d[2]);
+    for (0..3) |i| {
+        for (0..3) |j| {
+            var s: f64 = 0.0;
+            for (0..3) |t| s += f.l[i * 3 + t] * f.d[t] * f.l[j * 3 + t];
+            try std.testing.expectApproxEqAbs(h[i * 3 + j], s, 1e-12);
+        }
+    }
+    const z_null = [_]f64{ 1.0, 0.0, -1.0 };
+    var quad: f64 = 0.0;
+    for (0..3) |t| {
+        var dot: f64 = 0.0;
+        for (0..3) |i| dot += f.l[i * 3 + t] * z_null[i];
+        quad += f.d[t] * dot * dot;
+    }
+    try std.testing.expectEqual(@as(f64, 0.0), quad);
+
+    // Indefinite input still rejects instead of silently clamping.
+    const h_neg = [_]f64{ 1.0, 2.0, 2.0, 1.0 };
+    try std.testing.expectError(error.HessianNotFactorisable, blockLdlFactorPsd(allocator, &h_neg, 2, 1e-11));
 }
 
 test "hessian accumulates x x^T" {
