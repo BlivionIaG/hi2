@@ -53,6 +53,9 @@ const Config = struct {
     corpus_path: []const u8 = "/Users/kletorch/models/dsv41-calib/corpus-curated-real.txt",
     bf16_check_only: bool = false,
     v7_cid: u8 = 9, // default 4.0 bpw body codec: u24_tri_f2_k4_d2 (cid=40 opt-in)
+    train_tokens_bin: ?[]const u8 = null,
+    eval_tokens_bin: ?[]const u8 = null,
+    skip_v62: bool = false,
     train_windows: usize = 8,
     eval_windows: usize = 4,
     seq_len: usize = 128,
@@ -72,6 +75,7 @@ fn parseArgs(args: []const []const u8) !Config {
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             std.debug.print(
                 \\usage: hi2-zig eval-qwen35 [--bf16-check] [--model DIR] [--corpus PATH]
+                \\                           [--train-tokens-bin PATH] [--eval-tokens-bin PATH] [--skip-v62]
                 \\                           [--v7-cid N] [--train-windows N] [--eval-windows N]
                 \\                           [--seq-len N] [--max-layers N] [--beam N]
                 \\                           [--damp F] [--scale-iters N] [--gen-prompts N] [--gen-steps N]
@@ -92,6 +96,12 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.model_dir = try need(args, &i);
         } else if (std.mem.eql(u8, a, "--corpus")) {
             cfg.corpus_path = try need(args, &i);
+        } else if (std.mem.eql(u8, a, "--train-tokens-bin")) {
+            cfg.train_tokens_bin = try need(args, &i);
+        } else if (std.mem.eql(u8, a, "--eval-tokens-bin")) {
+            cfg.eval_tokens_bin = try need(args, &i);
+        } else if (std.mem.eql(u8, a, "--skip-v62")) {
+            cfg.skip_v62 = true;
         } else if (std.mem.eql(u8, a, "--v7-cid")) {
             cfg.v7_cid = try std.fmt.parseInt(u8, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--train-windows")) {
@@ -711,17 +721,62 @@ fn runOneArm(
     return ev_logits;
 }
 
+fn loadTokenWindowsBin(alloc: std.mem.Allocator, io: std.Io, path: []const u8, n_windows: usize, seq_len: usize) ![][]u32 {
+    const f = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const need_elems = n_windows * seq_len;
+    const raw = try alloc.alloc(u8, need_elems * 4);
+    defer alloc.free(raw);
+    const n_read = try f.readPositionalAll(io, raw, 0);
+    if (n_read != raw.len) return error.TruncatedTokenBin;
+    const wins = try alloc.alloc([]u32, n_windows);
+    var built: usize = 0;
+    errdefer {
+        for (wins[0..built]) |w| alloc.free(w);
+        alloc.free(wins);
+    }
+    for (0..n_windows) |wi| {
+        const w = try alloc.alloc(u32, seq_len);
+        for (0..seq_len) |t| {
+            const off = (wi * seq_len + t) * 4;
+            w[t] = std.mem.readInt(u32, raw[off..][0..4], .little);
+        }
+        wins[wi] = w;
+        built = wi + 1;
+    }
+    return wins;
+}
+
 pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
     const cfg = parseArgs(raw_args) catch |err| switch (err) {
         error.HelpShown => return,
         else => return err,
     };
     const v62_cid = try eval_v7.v62BaselineCidFor(cfg.v7_cid);
-    const tok_path = try std.fs.path.join(alloc, &.{ cfg.model_dir, "tokenizer.json" });
-    defer alloc.free(tok_path);
-    var tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, tok_path);
-    defer tok.deinit();
-    var splits = try glimmer.loadStratifiedRealSplits(alloc, io, cfg.corpus_path, &tok, cfg.train_windows, cfg.eval_windows, cfg.seq_len);
+    var splits: glimmer.RealSplits = undefined;
+    if (cfg.train_tokens_bin != null or cfg.eval_tokens_bin != null) {
+        if (cfg.train_tokens_bin == null or cfg.eval_tokens_bin == null) return error.MissingPairedTokenBin;
+        const tr = try loadTokenWindowsBin(alloc, io, cfg.train_tokens_bin.?, cfg.train_windows, cfg.seq_len);
+        errdefer {
+            for (tr) |w| alloc.free(w);
+            alloc.free(tr);
+        }
+        const ev = try loadTokenWindowsBin(alloc, io, cfg.eval_tokens_bin.?, cfg.eval_windows, cfg.seq_len);
+        splits = .{ .train_windows = tr, .eval_windows = ev };
+        std.debug.print(
+            "[CORPUS] tokens_bin train={s} ({d}x{d}) eval={s} ({d}x{d}) disjoint=external\n",
+            .{ cfg.train_tokens_bin.?, cfg.train_windows, cfg.seq_len, cfg.eval_tokens_bin.?, cfg.eval_windows, cfg.seq_len },
+        );
+    } else {
+        const tok_path = try std.fs.path.join(alloc, &.{ cfg.model_dir, "tokenizer.json" });
+        defer alloc.free(tok_path);
+        var tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, tok_path);
+        defer tok.deinit();
+        splits = try glimmer.loadStratifiedRealSplits(alloc, io, cfg.corpus_path, &tok, cfg.train_windows, cfg.eval_windows, cfg.seq_len);
+    }
     defer splits.deinit(alloc);
     var store = try glimmer.ShardStore.init(alloc, io, cfg.model_dir);
     defer store.deinit();
@@ -745,8 +800,10 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
     defer alloc.free(bf16_logits);
     if (cfg.bf16_check_only) return;
 
-    const v62_logits = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .v62_ptq, bf16_logits, metal_ctx_ptr);
-    alloc.free(v62_logits);
+    if (!cfg.skip_v62) {
+        const v62_logits = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .v62_ptq, bf16_logits, metal_ctx_ptr);
+        alloc.free(v62_logits);
+    }
     const v7_logits = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .v7_base_ptq, bf16_logits, metal_ctx_ptr);
     alloc.free(v7_logits);
 }
