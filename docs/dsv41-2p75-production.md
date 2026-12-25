@@ -276,3 +276,22 @@ entry point and uses the DeepSeek model/layer bridge. It requires:
 No final checkpoint is accepted from `quantize-model --qad 1`. The layer-wise
 runner writes a `--report` JSON; `qad-dsv41` does not emit
 `hi2v6_qad_manifest.json` yet, so do not claim that file.
+
+---
+
+## HI2 v7.0 Note
+
+This runbook remains authoritative for HI2 v6.2 (`hi2v6`) DSV4.1 checkpoints.
+When targeting **HI2 v7.0** (`"HI2BLOB7"`, uniform codec per tensor,
+`<= 12 VALU/4w`, `plain5`/`plain6`/`plain7` removed — `plain8` only for
+promoted outlier experts and protected projections), follow
+[`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
+
+- Enforce real-text provenance (`real_text_calib == true`, zero synthetic QAD)
+  and the `>= 524,288`-token MoE calibration floor (`>= 262,144` dense).
+- Keep the optional `hi2v7_qad_delta.safetensors` overlay separate (`0` extra
+  bytes in `HI2BLOB7`) and keep zero-byte frozen-code KL calibration **opt-in**
+  until executed at or above the `>= 262,144` / `>= 524,288`-token floor.
+- Gate releases on the normative **6-pillar verification suite** in
+  [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite)
+  (including Pillar 3 MoE router top-k agreement & gate KL vs BF16).

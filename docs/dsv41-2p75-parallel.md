@@ -325,3 +325,21 @@ output contains `model-00001-of-00003.safetensors` through
 tests (synthetic worker exit 7, corrupted `hi2v6_tile_code_id` byte, missing
 tensor, duplicate JSON key, extra header tensor, Engram tensor) all exit
 non-zero and leave no `.partial`/`.parallel-work`/output directories.
+
+---
+
+## HI2 v7.0 Note
+
+The parallel launcher above targets HI2 v6.2 (`hi2v6`) PTQ checkpoints only.
+For **HI2 v7.0** (`"HI2BLOB7"`, uniform codec per tensor, `input_major` tile
+order, `plain5`/`plain6`/`plain7` removed), follow
+[`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
+
+- Use real tokenized calibration text only (`real_text_calib == true`, zero
+  synthetic QAD or tuning) at `>= 524,288` MoE tokens / `>= 262,144` dense
+  tokens.
+- Any optional `hi2v7_qad_delta.safetensors` overlay (`§8`) must leave
+  `HI2BLOB7` unchanged (`0` extra bytes); zero-byte frozen-code KL calibration
+  stays **opt-in** until run at the full `>= 262,144`-token floor.
+- Qualify final checkpoints with the normative **6-pillar verification suite**
+  in [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite).
