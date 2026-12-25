@@ -869,7 +869,7 @@ const Config = struct {
     gen_steps: usize = 32,
     fisher_tokens: usize = 64,
     beam_width: u16 = 128,
-    damp: f64 = 0.05,
+    damp: f64 = v7q.DEFAULT_DAMP,
     scale_iters: u8 = 1,
     dead_thresh: f64 = 1e-4,
     want_v62: bool = true,
@@ -924,6 +924,10 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.gen_steps = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--beam")) {
             cfg.beam_width = try std.fmt.parseInt(u16, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--damp")) {
+            cfg.damp = try std.fmt.parseFloat(f64, try need(args, &i));
+        } else if (std.mem.eql(u8, a, "--scale-iters")) {
+            cfg.scale_iters = try std.fmt.parseInt(u8, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--fisher-tokens")) {
             cfg.fisher_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--arms")) {
@@ -1425,7 +1429,7 @@ fn quantizeOneProj(
         .beam_width = cfg.beam_width,
         .use_ldlq = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
         .hessian_weighted = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
-        .scale_grid_init = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
+        .scale_grid_init = (cfg.v7_cid == v7.V7_W4NL_PERM_CODE_ID or cfg.v7_cid == v6.PLAIN8_CODE_ID),
         .scale_iters = if (cfg.v7_cid == v7.V7_DRAFT_U2_CODE_ID) 0 else cfg.scale_iters,
         .trellis_batch_fn = if (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid))
             eval_v7.metalWeightedBatchEncode

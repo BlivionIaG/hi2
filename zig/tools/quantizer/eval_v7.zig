@@ -169,7 +169,67 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
         );
         if (delta > 0.25) return error.MetalParityMismatch;
     }
-    std.debug.print("METAL_V7_PARITY_OK (6/6 codecs)\n", .{});
+
+    // Also verify the 8-dispatch `local_kt` block-diagonal path (`n_in_blk=2`, `cols=256`).
+    const cols2: u32 = 256;
+    const w2 = try alloc.alloc(f32, @as(usize, rows) * cols2);
+    defer alloc.free(w2);
+    const hb2 = try alloc.alloc(f64, 2 * 128 * 128);
+    defer alloc.free(hb2);
+    for (w2) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    @memset(hb2, 0.0);
+    for (0..2) |bi| {
+        const off = bi * 128 * 128;
+        for (0..128) |i| {
+            hb2[off + i * 128 + i] = if (i < 32) 12.0 else 1.0;
+            if (i + 1 < 128) {
+                hb2[off + i * 128 + i + 1] = 0.25;
+                hb2[off + (i + 1) * 128 + i] = 0.25;
+            }
+        }
+    }
+    for ([_]u8{ 33, 5, 38, 9 }) |cid| {
+        const spec = try v7.codeSpecV7(cid);
+        var enc_cpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .h_in_blocks = hb2,
+            .beam_width = 128,
+            .damp = v7q.DEFAULT_DAMP,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_grid_init = false,
+            .scale_iters = 1,
+        }, rows, cols2, w2);
+        defer enc_cpu.deinit(alloc);
+        const dq_cpu = try v7q.dequantizeMatrixV7(alloc, enc_cpu);
+        defer alloc.free(dq_cpu);
+        const m_cpu = try v7q.computeErrorMetrics(w2, dq_cpu);
+
+        var enc_gpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .h_in_blocks = hb2,
+            .beam_width = 128,
+            .damp = v7q.DEFAULT_DAMP,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_grid_init = false,
+            .scale_iters = 1,
+            .trellis_batch_fn = metalWeightedBatchEncode,
+            .trellis_batch_ctx = @ptrCast(&mc),
+        }, rows, cols2, w2);
+        defer enc_gpu.deinit(alloc);
+        const dq_gpu = try v7q.dequantizeMatrixV7(alloc, enc_gpu);
+        defer alloc.free(dq_gpu);
+        const m_gpu = try v7q.computeErrorMetrics(w2, dq_gpu);
+
+        const delta = @abs(m_gpu.sqnr_db - m_cpu.sqnr_db);
+        std.debug.print(
+            "  blk2 cid={d:>2} ({s:<20}) cpu={d:.4} dB gpu={d:.4} dB |delta|={d:.4} dB\n",
+            .{ cid, spec.name, m_cpu.sqnr_db, m_gpu.sqnr_db, delta },
+        );
+        if (delta > 0.25) return error.MetalParityMismatch;
+    }
+    std.debug.print("METAL_V7_PARITY_OK (6/6 codecs + 4/4 blk2)\n", .{});
 }
 
 const Mode = enum { sweep, e2e, all, dsv };
@@ -188,14 +248,14 @@ const Config = struct {
     // Tunable v7 knobs for Stage 3 e2e validation (defaulting to M5U Stage 2 winners):
     // v6.2 arms always run an actual matched-bpw v6.2 codec via `hi2_v62.encodeMatrix`.
     e2e_cid: u8 = 40, // v7_w4nl_perm (4.00 bpw) -> v6.2 cid 9 (u24_tri_f2_k4_d2)
-    v7_damp: f64 = 0.05,
+    v7_damp: f64 = v7q.DEFAULT_DAMP,
     v7_beam: u16 = 256,
     v7_scale_iters: u8 = 1,
     v7_smooth_alpha: f64 = 0.0,
     v7_k_out: u16 = 0,
     v7_blk_k: u32 = 0,
     v7_probe_blk: bool = false,
-    v7_auto_smooth: bool = true,
+    v7_auto_smooth: bool = false,
     // 6-pillar verification + HI2 v7-KFC knobs:
     post_window_pos: usize = 0, // 0 => auto: min(256, seq_len / 2)
     gen_prompts: usize = 4, // 0 disables Pillar 5 free generation
@@ -280,6 +340,8 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.v7_blk_k = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--no-probe")) {
             cfg.v7_probe_blk = false;
+        } else if (std.mem.eql(u8, a, "--auto-smooth")) {
+            cfg.v7_auto_smooth = true;
         } else if (std.mem.eql(u8, a, "--post-window-pos")) {
             cfg.post_window_pos = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--gen-prompts")) {
@@ -2888,8 +2950,8 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         );
     }
     std.debug.print(
-        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, wide_H_in=blk128(cols>2048), H_out=all_layer_revmode, dead_thr={e:.1}, kl_steps={d}) ===\n",
-        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
+        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, auto_smooth={}, H_in=blk128, H_out=all_layer_revmode, dead_thr={e:.1}, kl_steps={d}) ===\n",
+        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.v7_auto_smooth, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
     );
 
     std.debug.print("[KFC] Computing all-layer reverse-mode centered softmax KL Fisher across 24 layers ({d} real train tok x 2 draws)...\n", .{n_fisher});
@@ -3004,7 +3066,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 .use_ldlq = (h_opt != null or h_in_blocks_opt != null),
                 .hessian_weighted = (h_opt != null or h_in_blocks_opt != null),
                 .beam_width = c_cfg.v7_beam,
-                .scale_grid_init = true,
+                .scale_grid_init = (c_cfg.e2e_cid == v7.V7_W4NL_PERM_CODE_ID or c_cfg.e2e_cid == v6.PLAIN8_CODE_ID),
                 .scale_iters = c_cfg.v7_scale_iters,
                 .trellis_batch_fn = if (metal_ctx_p != null and c_cfg.v7_beam == 128 and metalSupportsV7Codec(c_cfg.e2e_cid))
                     metalWeightedBatchEncode
