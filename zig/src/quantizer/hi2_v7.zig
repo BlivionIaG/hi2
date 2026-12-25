@@ -2555,6 +2555,12 @@ pub const FrozenKlCalibConfig = struct {
     lr_moe: f64 = 5e-3,
     is_moe: bool = false,
     eps: f32 = 1e-5,
+    /// Relative L2 trust-region penalty around PTQ `(row_scale, norm_w, suh)`.
+    l2_reg: f64 = 1e-2,
+    /// Disjoint tail fraction of `tokens` held out strictly for validation early-stopping.
+    val_frac: f64 = 0.2,
+    /// Early-stop after this many consecutive non-improving validation steps (`0` disables).
+    patience: u32 = 8,
     /// When `< 2.0` and `suh != null`, also tunes SmoothQuant `suh` (0 extra bytes if folded into norm).
     mean_bpw: f64 = 2.5,
 };
@@ -2562,6 +2568,9 @@ pub const FrozenKlCalibConfig = struct {
 pub const FrozenKlCalibResult = struct {
     init_kl: f64,
     final_kl: f64,
+    init_val_kl: f64,
+    best_val_kl: f64,
+    best_step: u32,
     steps_run: u32,
     updated_suh: bool,
 };
@@ -2599,7 +2608,13 @@ pub fn calibrateScalesAndNormsKlFrozen(
     const b1: f64 = 0.9;
     const b2: f64 = 0.999;
     const adam_eps: f64 = 1e-8;
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(tokens));
+    const n_val: usize = if (cfg.val_frac > 0.0 and tokens >= 5)
+        @max(@as(usize, 1), @min(tokens - 1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(tokens)) * cfg.val_frac)))))
+    else
+        0;
+    const n_tr: usize = tokens - n_val;
+    const inv_tr: f64 = 1.0 / @as(f64, @floatFromInt(n_tr));
+    const inv_val: f64 = if (n_val > 0) 1.0 / @as(f64, @floatFromInt(n_val)) else inv_tr;
 
     const norm0 = try allocator.alloc(f32, cols);
     defer allocator.free(norm0);
@@ -2610,6 +2625,16 @@ pub fn calibrateScalesAndNormsKlFrozen(
     const suh0 = if (tune_suh) try allocator.alloc(f32, cols) else null;
     defer if (suh0) |s| allocator.free(s);
     if (suh0) |s| @memcpy(s, suh.?);
+
+    const best_norm = try allocator.alloc(f32, cols);
+    defer allocator.free(best_norm);
+    @memcpy(best_norm, norm_w);
+    const best_scale = try allocator.alloc(f32, rows);
+    defer allocator.free(best_scale);
+    @memcpy(best_scale, row_scale);
+    const best_suh = if (tune_suh) try allocator.alloc(f32, cols) else null;
+    defer if (best_suh) |s| allocator.free(s);
+    if (best_suh) |s| @memcpy(s, suh.?);
 
     // Precompute RMSNorm normalized activations `xn[t, c] = x_raw[t, c] / rms(x_raw[t])`.
     const xn = try allocator.alloc(f64, tokens * cols);
@@ -2680,15 +2705,22 @@ pub fn calibrateScalesAndNormsKlFrozen(
 
     var init_kl: f64 = 0.0;
     var final_kl: f64 = 0.0;
+    var init_val_kl: f64 = 0.0;
+    var best_val_kl: f64 = std.math.inf(f64);
+    var best_step: u32 = 0;
+    var steps_run: u32 = 0;
+    var stale_steps: u32 = 0;
     const total_evals: usize = @as(usize, cfg.steps) + 1;
 
     for (0..total_evals) |step| {
         @memset(g_rs, 0.0);
         @memset(g_nw, 0.0);
         if (tune_suh) @memset(g_suh, 0.0);
-        var kl_sum: f64 = 0.0;
+        var tr_kl_sum: f64 = 0.0;
+        var val_kl_sum: f64 = 0.0;
 
         for (0..tokens) |t| {
+            const is_val = (t >= n_tr);
             const xnr = xn[t * cols ..][0..cols];
             var mx: f64 = -std.math.inf(f64);
             for (0..rows) |r| {
@@ -2715,9 +2747,11 @@ pub fn calibrateScalesAndNormsKlFrozen(
                 const pt = p_t[t * rows + r];
                 if (pt > 0.0) {
                     const log_ps = (s_logits[r] - mx) - lse;
-                    kl_sum += pt * (log_pt[t * rows + r] - log_ps);
+                    const kl_inc = pt * (log_pt[t * rows + r] - log_ps);
+                    if (is_val) val_kl_sum += kl_inc else tr_kl_sum += kl_inc;
                 }
-                const dlog = (p_s[r] - pt) * inv_t;
+                if (is_val) continue;
+                const dlog = (p_s[r] - pt) * inv_tr;
                 g_rs[r] += dlog * u_dots[r];
                 const d_rs = dlog * row_scale[r];
                 const qr = q_deq_unit[r * cols ..][0..cols];
@@ -2728,10 +2762,43 @@ pub fn calibrateScalesAndNormsKlFrozen(
                 }
             }
         }
-        const mean_kl = kl_sum * inv_t;
-        if (step == 0) init_kl = mean_kl;
-        final_kl = mean_kl;
-        if (step == cfg.steps) break;
+        const mean_tr_kl = tr_kl_sum * inv_tr;
+        const mean_val_kl = if (n_val > 0) val_kl_sum * inv_val else mean_tr_kl;
+        if (step == 0) {
+            init_kl = mean_tr_kl;
+            init_val_kl = mean_val_kl;
+            best_val_kl = mean_val_kl;
+            best_step = 0;
+        } else if (mean_val_kl < best_val_kl - 1e-7) {
+            best_val_kl = mean_val_kl;
+            best_step = @intCast(step);
+            stale_steps = 0;
+            @memcpy(best_norm, norm_w);
+            @memcpy(best_scale, row_scale);
+            if (best_suh) |bs| @memcpy(bs, suh.?);
+        } else {
+            stale_steps += 1;
+        }
+        final_kl = mean_tr_kl;
+        steps_run = @intCast(step);
+        if (step == cfg.steps or (cfg.patience > 0 and stale_steps >= cfg.patience)) break;
+
+        // Relative L2 trust-region penalty around PTQ parameters (`0.5 * l2_reg * ((p-p0)/p0)^2`).
+        if (cfg.l2_reg > 0.0) {
+            for (0..rows) |r| {
+                const denom = @max(@as(f64, scale0[r]) * @as(f64, scale0[r]), 1e-12);
+                g_rs[r] += cfg.l2_reg * (@as(f64, row_scale[r]) - @as(f64, scale0[r])) / denom;
+            }
+            for (0..cols) |c| {
+                const denom = @max(@as(f64, norm0[c]) * @as(f64, norm0[c]), 1e-12);
+                g_nw[c] += cfg.l2_reg * (@as(f64, norm_w[c]) - @as(f64, norm0[c])) / denom;
+                if (tune_suh) {
+                    const s0c = suh0.?[c];
+                    const sdenom = @max(@as(f64, s0c) * @as(f64, s0c), 1e-12);
+                    g_suh[c] += cfg.l2_reg * (@as(f64, suh.?[c]) - @as(f64, s0c)) / sdenom;
+                }
+            }
+        }
 
         const s1: f64 = @floatFromInt(step + 1);
         const bc1 = 1.0 - std.math.pow(f64, b1, s1);
@@ -2766,10 +2833,18 @@ pub fn calibrateScalesAndNormsKlFrozen(
         }
     }
 
+    // Restore best validation checkpoint (guaranteed <= step 0 init_val_kl).
+    @memcpy(norm_w, best_norm);
+    @memcpy(row_scale, best_scale);
+    if (best_suh) |bs| @memcpy(suh.?, bs);
+
     return .{
         .init_kl = init_kl,
         .final_kl = final_kl,
-        .steps_run = cfg.steps,
+        .init_val_kl = init_val_kl,
+        .best_val_kl = best_val_kl,
+        .best_step = best_step,
+        .steps_run = steps_run,
         .updated_suh = tune_suh,
     };
 }
@@ -3284,10 +3359,34 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
         tok,
         v_rows,
         k_cols,
-        .{ .steps = 40, .lr_dense = 5e-2, .mean_bpw = 1.75 },
+        .{ .steps = 40, .lr_dense = 5e-2, .l2_reg = 1e-3, .mean_bpw = 1.75 },
     );
     try std.testing.expect(kl_res.updated_suh);
     try std.testing.expect(kl_res.final_kl < kl_res.init_kl * 0.25);
+    try std.testing.expect(kl_res.best_val_kl <= kl_res.init_val_kl + 1e-9);
+
+    // Trust-region + disjoint validation early-stopping: on an already-optimal
+    // checkpoint, parameters stay intact and best_val_kl never exceeds init_val_kl.
+    var norm_opt = try alloc.alloc(f32, k_cols);
+    defer alloc.free(norm_opt);
+    @memset(norm_opt, 1.0);
+    var scale_opt = try alloc.alloc(f32, v_rows);
+    defer alloc.free(scale_opt);
+    @memset(scale_opt, 1.0);
+    for (0..tok) |t| {
+        var ss: f64 = 0.0;
+        for (0..k_cols) |c| ss += @as(f64, x_raw[t * k_cols + c]) * @as(f64, x_raw[t * k_cols + c]);
+        const inv_rms = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(k_cols)) + 1e-5);
+        for (0..v_rows) |r| {
+            var d: f64 = 0.0;
+            for (0..k_cols) |c| d += q_unit[r * k_cols + c] * x_raw[t * k_cols + c] * inv_rms;
+            t_logits[t * v_rows + r] = @floatCast(d);
+        }
+    }
+    const kl_opt = try calibrateScalesAndNormsKlFrozen(alloc, norm_opt, scale_opt, null, q_unit, x_raw, t_logits, tok, v_rows, k_cols, .{ .steps = 20, .lr_dense = 5e-2, .l2_reg = 1e-2, .patience = 4 });
+    try std.testing.expectEqual(@as(u32, 0), kl_opt.best_step);
+    try std.testing.expect(kl_opt.best_val_kl <= kl_opt.init_val_kl + 1e-12);
+    for (scale_opt) |s| try std.testing.expectEqual(@as(f32, 1.0), s);
 
     // 4. Verify runEncodePass includes h_out_block LDL pivots when h_out_diag is omitted.
     const spec_w4 = try v7.codeSpecV7(v7.V7_W4NL_PERM_CODE_ID);
