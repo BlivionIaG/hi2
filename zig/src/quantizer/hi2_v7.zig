@@ -33,6 +33,21 @@ pub const AUTO_STRIP_TOP16_PCT: f64 = 5.0;
 /// `docs/research/v62-lowbit-2p35bpw-2026-12-13.md` §2 (~1.35 dB per 0.25 bpw).
 pub const TRELLIS_STATE_DB_PER_BPW: f64 = 5.4;
 
+/// Optional GPU/accelerator batch encoder for right-to-left Block-LDLQ strips.
+/// Given `n_tiles` independent 16x16 tiles at one column-block `kt`, encodes
+/// each tile with `B=128` weighted 2-pass tail-biting Viterbi (`targets` and
+/// `weights` are `[n_tiles * 256]`, `q_out` is `[n_tiles * 256]`, `words_out`
+/// is `[n_tiles * n_words]` matching `input_major` contiguous `rt` layout).
+pub const TrellisBatchEncoderFn = *const fn (
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    weights: []const f32,
+    n_tiles: u32,
+    q_out: []i8,
+    words_out: []u32,
+) anyerror!void;
+
 pub const QuantizeOptionsV7 = struct {
     cid: u8,
     rot_in: u16 = 128,
@@ -71,6 +86,11 @@ pub const QuantizeOptionsV7 = struct {
     /// When `> 0` (e.g. `1e-4` for `relu^2` MoEs), collapses dead neurons to nullspace
     /// and zeros dead output rows' scales.
     dead_neuron_rms_thresh: f64 = 0.0,
+    /// Optional accelerator hook (e.g. M5U Metal `KIR_WEIGHTED=1` `B=128` `simd32`
+    /// kernel) invoked once per `kt` column block across all `n_rt` independent
+    /// row-tiles when `beam_width == 128` and codec family is `u24_tri`/`u24_p3sum`.
+    trellis_batch_fn: ?TrellisBatchEncoderFn = null,
+    trellis_batch_ctx: ?*anyopaque = null,
 };
 
 pub const MatrixEncodedV7 = struct {
@@ -1007,6 +1027,8 @@ fn runEncodePass(
     prev_err_mat: ?[]const f64,
     beam_width: u16,
     w4nl_lut: [16]i8,
+    trellis_batch_fn: ?TrellisBatchEncoderFn,
+    trellis_batch_ctx: ?*anyopaque,
     codes_out: []u32,
     q_mat_out: []i8,
     w_eff_out: ?[]f64,
@@ -1019,6 +1041,179 @@ fn runEncodePass(
     const is_trellis = (spec.fam == v6.FAM_U24_TRI or
         spec.fam == v6.FAM_U24_P3SUM or
         spec.fam == v7.FAM_V7_MXFP_E2M1);
+
+    // Accelerated per-kt batched path (`n_rt` independent row-tiles sit contiguously
+    // in `input_major` layout, so one GPU dispatch encodes an entire column-block).
+    if (trellis_batch_fn) |batch_fn| {
+        if (beam_width == 128 and (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM)) {
+            const total_elems = @as(usize, rows) * cols;
+            const w_eff_all = try allocator.alloc(f64, total_elems);
+            defer allocator.free(w_eff_all);
+            const err_all = try allocator.alloc(f64, total_elems);
+            defer allocator.free(err_all);
+            const all_targets = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_targets);
+            const all_weights = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_weights);
+            const all_q = try allocator.alloc(i8, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_q);
+
+            @memcpy(w_eff_all, work_orig);
+            @memset(err_all, 0.0);
+
+            if (h_out_ldls) |out_ldls| {
+                if (prev_err_mat) |pe| {
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        const lo = &out_ldls[rt];
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            if (dead_rows[r]) continue;
+                            const we_row = w_eff_all[r * cols ..][0..cols];
+                            for (tr + 1..v7.TILE_H_V7) |ti| {
+                                const ri = r_base + ti;
+                                if (dead_rows[ri]) continue;
+                                const gain = lo.l[ti * lo.k + tr];
+                                if (gain == 0.0) continue;
+                                const pe_row = pe[ri * cols ..][0..cols];
+                                for (0..cols) |col| we_row[col] += pe_row[col] * gain;
+                            }
+                        }
+                    }
+                }
+            }
+
+            var kt: usize = n_kt;
+            while (kt > 0) {
+                kt -= 1;
+                const c0 = kt * v7.TILE_W_V7;
+                const c1 = c0 + v7.TILE_W_V7;
+                const blk_idx = c0 / rot_in;
+                const b_start = blk_idx * rot_in;
+                const b_end = b_start + rot_in;
+
+                for (0..n_rt) |rt| {
+                    const r_base = rt * v7.TILE_H_V7;
+                    if (ldl_opt) |ldl| {
+                        if (c1 < cols) {
+                            for (0..v7.TILE_H_V7) |tr| {
+                                const r = r_base + tr;
+                                if (dead_rows[r]) continue;
+                                const we_row = w_eff_all[r * cols ..][0..cols];
+                                const er_row = err_all[r * cols ..][0..cols];
+                                for (c0..c1) |col| {
+                                    var corr: f64 = 0.0;
+                                    for (c1..cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
+                                    we_row[col] += corr;
+                                }
+                            }
+                        }
+                    } else if (h_in_ldls) |in_ldls| {
+                        if (c1 < b_end) {
+                            const ldl_b = &in_ldls[blk_idx];
+                            for (0..v7.TILE_H_V7) |tr| {
+                                const r = r_base + tr;
+                                if (dead_rows[r]) continue;
+                                const we_row = w_eff_all[r * cols ..][0..cols];
+                                const er_row = err_all[r * cols ..][0..cols];
+                                for (c0..c1) |col| {
+                                    var corr: f64 = 0.0;
+                                    for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + (col - b_start)];
+                                    we_row[col] += corr;
+                                }
+                            }
+                        }
+                    }
+
+                    var max_tw: f64 = 0.0;
+                    const t_base = rt * v7.TILE_ELEMS_V7;
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                        const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                            else
+                                rs;
+                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                            all_targets[idx] = if (eff > 0.0) @floatCast(w_eff_all[r * cols + col] / eff) else 0.0;
+                            const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                            max_tw = @max(max_tw, tw);
+                        }
+                    }
+                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                        const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                            else
+                                rs;
+                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                            const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                            all_weights[idx] = @floatCast(tw * inv_max_tw);
+                        }
+                    }
+                }
+
+                const kt_words = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
+                try batch_fn(trellis_batch_ctx, spec.code_id, all_targets, all_weights, @intCast(n_rt), all_q, kt_words);
+
+                for (0..n_rt) |rt| {
+                    const r_base = rt * v7.TILE_H_V7;
+                    const t_base = rt * v7.TILE_ELEMS_V7;
+                    for (0..v7.TILE_H_V7) |tr| {
+                        const r = r_base + tr;
+                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                            else
+                                rs;
+                            const q: i8 = if (dead_rows[r]) 0 else all_q[t_base + tr * v7.TILE_W_V7 + tc];
+                            q_mat_out[r * cols + col] = q;
+                            err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                        }
+                    }
+                }
+            }
+
+            var total_err: f64 = 0.0;
+            for (0..n_rt) |rt| {
+                const r_base = rt * v7.TILE_H_V7;
+                for (0..v7.TILE_H_V7) |tr| {
+                    const r = r_base + tr;
+                    if (dead_rows[r]) continue;
+                    const rw: f64 = if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                    if (rw == 0.0) continue;
+                    const we_row = w_eff_all[r * cols ..][0..cols];
+                    const q_row = q_mat_out[r * cols ..][0..cols];
+                    const rs: f64 = row_scale[r];
+                    const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                    for (0..cols) |col| {
+                        const eff: f64 = if (row_exp) |eb|
+                            v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                        else
+                            rs;
+                        const e = we_row[col] - @as(f64, @floatFromInt(q_row[col])) * eff;
+                        total_err += rw * diag_w[col] * e * e;
+                    }
+                }
+            }
+            if (w_eff_out) |dst| @memcpy(dst, w_eff_all);
+            if (err_out) |dst| @memcpy(dst, err_all);
+            return total_err;
+        }
+    }
 
     const StripErr = try allocator.alloc(f64, n_rt);
     defer allocator.free(StripErr);
@@ -1968,6 +2163,8 @@ pub fn quantizeMatrixV7(
             prev_err,
             opts.beam_width,
             active_lut,
+            opts.trellis_batch_fn,
+            opts.trellis_batch_ctx,
             codes,
             q_mat,
             w_eff_mat,
@@ -3120,8 +3317,8 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     defer alloc.free(c_out);
     const q_out = try alloc.alloc(i8, blk_elems);
     defer alloc.free(q_out);
-    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
-    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, null, null);
+    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, null, null);
     try std.testing.expect(score_unif > 0.0);
     try std.testing.expect(score_nonunif > score_unif * 50.0);
 
@@ -3148,7 +3345,7 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     var skew_ps: [16]f64 = @splat(1.0);
     skew_ps[4] = 0.25;
     skew_ps[5] = 4.0;
-    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, w_eff_out, null);
+    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, w_eff_out, null);
     const want_r4 = ldl_corr[0].l[5 * 16 + 4] * 0.25;
     for (0..128) |c| {
         try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
@@ -3529,8 +3726,8 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     const q_skew = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_skew);
 
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_unif, q_unif, null, null);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_skew, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_unif, q_unif, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_skew, q_skew, null, null);
 
     var r15_err_unif: f64 = 0.0;
     var r15_err_skew: f64 = 0.0;
@@ -3549,7 +3746,7 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     defer ldl_blk[0].deinit(alloc);
     const q_blk = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_blk);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_blk, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_skew, q_blk, null, null);
     try std.testing.expectEqualSlices(i8, q_skew, q_blk);
 }
 

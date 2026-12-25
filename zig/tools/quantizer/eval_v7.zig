@@ -9,6 +9,7 @@
 //! `HI2-2.8-M5U-qad` `plain8` shards).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const v6 = @import("hi2_v6");
 const v62 = @import("hi2_v62");
 const v7 = @import("hi2_v7");
@@ -17,6 +18,159 @@ const hess = @import("hi2_hessian");
 const sfp = @import("safetensors_portable");
 const tok_mod = @import("tokenizer");
 const ops = @import("port_mod").qad_lfm3_ops;
+
+extern fn kir_metal_encode_batch_codec(
+    msl_path: [*:0]const u8,
+    src: [*]const f32,
+    n_tiles: u32,
+    cid: u32,
+    q: [*]i8,
+    words: [*]u32,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
+extern fn kir_metal_encode_batch_codec_weighted(
+    msl_path: [*:0]const u8,
+    src: [*]const f32,
+    weights: [*]const f32,
+    n_tiles: u32,
+    cid: u32,
+    q: [*]i8,
+    words: [*]u32,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
+pub const MetalV7Ctx = struct {
+    msl_path: [:0]const u8,
+};
+
+pub fn resolveGenericMetalMslPath(alloc: std.mem.Allocator, io: std.Io) ?[:0]u8 {
+    if (builtin.os.tag != .macos) return null;
+    const candidates = [_][]const u8{
+        "../../kernels/metal/quant/viterbi_u24_generic.metal",
+        "zig/kernels/metal/quant/viterbi_u24_generic.metal",
+        "kernels/metal/quant/viterbi_u24_generic.metal",
+    };
+    for (candidates) |p| {
+        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+            return alloc.dupeSentinel(u8, p, 0) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
+pub fn metalUnweightedBatchEncode(
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    q_tiles: []i8,
+    words: []u32,
+) anyerror!void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const mc: *const MetalV7Ctx = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
+    const n_tiles: u32 = @intCast(targets.len / 256);
+    var err_buf: [1024]u8 = undefined;
+    err_buf[0] = 0;
+    const rc = kir_metal_encode_batch_codec(mc.msl_path.ptr, targets.ptr, n_tiles, cid, q_tiles.ptr, words.ptr, err_buf[0..].ptr, err_buf.len);
+    if (rc != 0) {
+        std.debug.print("metal unweighted encode error {d}: {s}\n", .{ rc, std.mem.sliceTo(&err_buf, 0) });
+        return error.MetalBatchEncodeFailed;
+    }
+}
+
+pub fn metalWeightedBatchEncode(
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    weights: []const f32,
+    n_tiles: u32,
+    q_tiles: []i8,
+    words: []u32,
+) anyerror!void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const mc: *const MetalV7Ctx = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
+    var err_buf: [1024]u8 = undefined;
+    err_buf[0] = 0;
+    const rc = kir_metal_encode_batch_codec_weighted(mc.msl_path.ptr, targets.ptr, weights.ptr, n_tiles, cid, q_tiles.ptr, words.ptr, err_buf[0..].ptr, err_buf.len);
+    if (rc != 0) {
+        std.debug.print("metal weighted encode error {d}: {s}\n", .{ rc, std.mem.sliceTo(&err_buf, 0) });
+        return error.MetalBatchEncodeFailed;
+    }
+}
+
+pub fn metalSupportsV7Codec(cid: u8) bool {
+    const spec = v7.codeSpecV7(cid) catch return false;
+    return (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM) and v62.batchSupportsCodec(cid);
+}
+
+/// Real-hardware parity check for `KIR_WEIGHTED=1` `BEAM=128` `simd32` Metal Viterbi
+/// across all 6 target cids (`33, 2, 5, 6, 38, 9`) vs CPU `B=128` reference.
+pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const msl = resolveGenericMetalMslPath(alloc, io) orelse return error.MetalMslNotFound;
+    defer alloc.free(msl);
+    var mc = MetalV7Ctx{ .msl_path = msl };
+    const cids = [_]u8{ 33, 2, 5, 6, 38, 9 };
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const h = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h);
+    var prng = std.Random.DefaultPrng.init(0x4E7A_1280);
+    const rng = prng.random();
+    for (w) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    @memset(h, 0.0);
+    for (0..cols) |i| {
+        h[i * cols + i] = if (i < 32) 12.0 else 1.0;
+        if (i + 1 < cols) {
+            h[i * cols + i + 1] = 0.25;
+            h[(i + 1) * cols + i] = 0.25;
+        }
+    }
+    std.debug.print("=== METAL WEIGHTED VITERBI B=128 PARITY CHECK ({s}) ===\n", .{msl});
+    for (cids) |cid| {
+        const spec = try v7.codeSpecV7(cid);
+        var enc_cpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .hessian = h,
+            .beam_width = 128,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_iters = 1,
+        }, rows, cols, w);
+        defer enc_cpu.deinit(alloc);
+        const dq_cpu = try v7q.dequantizeMatrixV7(alloc, enc_cpu);
+        defer alloc.free(dq_cpu);
+        const hm_cpu = try v7q.computeHessianProxyMetrics(w, dq_cpu, h, rows, cols);
+
+        var enc_gpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .hessian = h,
+            .beam_width = 128,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_iters = 1,
+            .trellis_batch_fn = metalWeightedBatchEncode,
+            .trellis_batch_ctx = @ptrCast(&mc),
+        }, rows, cols, w);
+        defer enc_gpu.deinit(alloc);
+        const dq_gpu = try v7q.dequantizeMatrixV7(alloc, enc_gpu);
+        defer alloc.free(dq_gpu);
+        const hm_gpu = try v7q.computeHessianProxyMetrics(w, dq_gpu, h, rows, cols);
+
+        const delta = @abs(hm_gpu.proxy_sqnr_db - hm_cpu.proxy_sqnr_db);
+        const exact_words = std.mem.eql(u32, enc_cpu.codes, enc_gpu.codes);
+        std.debug.print(
+            "  cid={d:>2} ({s:<20}) cpu={d:.4} dB gpu={d:.4} dB |delta|={d:.4} dB exact_words={}\n",
+            .{ cid, spec.name, hm_cpu.proxy_sqnr_db, hm_gpu.proxy_sqnr_db, delta, exact_words },
+        );
+        if (delta > 0.25) return error.MetalParityMismatch;
+    }
+    std.debug.print("METAL_V7_PARITY_OK (6/6 codecs)\n", .{});
+}
 
 const Mode = enum { sweep, e2e, all, dsv };
 
@@ -2569,6 +2723,13 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const v62_cid = try v62BaselineCidFor(cfg.e2e_cid);
     const v62_spec = try v6.codeSpec(v62_cid);
     const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
+    const metal_msl: ?[:0]u8 = if (builtin.os.tag == .macos) resolveGenericMetalMslPath(alloc, io) else null;
+    defer if (metal_msl) |p| alloc.free(p);
+    var metal_ctx_val: MetalV7Ctx = .{ .msl_path = if (metal_msl) |p| p else "" };
+    const metal_ctx_ptr: ?*MetalV7Ctx = if (metal_msl != null) &metal_ctx_val else null;
+    if (metal_msl) |p| {
+        std.debug.print("[METAL] enabled generic MSL={s} (v6.2 B=128 GPU; v7 B=128 weighted GPU when --v7-beam 128)\n", .{p});
+    }
     if (cfg.e2e_cid == v7.V7_DRAFT_U2_CODE_ID) {
         std.debug.print(
             "[WARNING] cid=43 (v7_draft_u2) is strictly a draft/head lm_head codec, NOT a transformer body codec; use cid=33 (u24_tri_k2p25) for 2.25 bpw body weights.\n",
@@ -2599,6 +2760,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             n_ev_t: usize,
             c_cfg: Config,
             v62_cid_p: u8,
+            metal_ctx_p: ?*MetalV7Ctx,
             h_out_diag_p: ?[]const f64,
             v62_b: *f64,
             v7b_b: *f64,
@@ -2665,8 +2827,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const aa_opt: ?[]f32 = if (eff_alpha > 0.0) try computeActAmax(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (aa_opt) |aa| al.free(aa);
 
-            // Arm 1: actual v6.2 PTQ path on matched-bpw v6.2 codec (`hi2_v62.encodeMatrix`).
-            var enc62 = try v62.encodeMatrix(al, v62_cid_p, rows_p, cols_p, w_f32);
+            // Arm 1: actual v6.2 PTQ path on matched-bpw v6.2 codec (`hi2_v62.encodeMatrixBlkWith`).
+            const v62_batch: ?v62.BatchEncoder = if (metal_ctx_p != null and v62.batchSupportsCodec(v62_cid_p))
+                .{ .ctx = @ptrCast(metal_ctx_p.?), .encode_fn = metalUnweightedBatchEncode }
+            else
+                null;
+            var enc62 = try v62.encodeMatrixBlkWith(al, v62_cid_p, rows_p, cols_p, w_f32, 0, v62_batch);
             defer enc62.deinit(al);
             v62_b.* += @floatFromInt(enc62.codes.len * 32 + enc62.row_scale.len * 32 + enc62.tile_code_id.len * 8);
             const dq62 = try decodeV62MatrixF32(al, v62_cid_p, rows_p, cols_p, enc62);
@@ -2692,6 +2858,14 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 .beam_width = c_cfg.v7_beam,
                 .scale_grid_init = true,
                 .scale_iters = c_cfg.v7_scale_iters,
+                .trellis_batch_fn = if (metal_ctx_p != null and c_cfg.v7_beam == 128 and metalSupportsV7Codec(c_cfg.e2e_cid))
+                    metalWeightedBatchEncode
+                else
+                    null,
+                .trellis_batch_ctx = if (metal_ctx_p != null and c_cfg.v7_beam == 128 and metalSupportsV7Codec(c_cfg.e2e_cid))
+                    @ptrCast(metal_ctx_p.?)
+                else
+                    null,
             };
             var enc7b = try v7q.quantizeMatrixV7(al, base_opts, @intCast(rows_p), @intCast(cols_p), w_f32);
             defer enc7b.deinit(al);
@@ -2780,7 +2954,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const in_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li});
                 const in_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].in_proj, &saved_lw[1][li].in_proj, &saved_lw[2][li].in_proj } else null;
-                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].in_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, in_sv);
+                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].in_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, in_sv);
                 var co_tr: [arms.len][]const f32 = undefined;
                 var co_ev: [arms.len][]const f32 = undefined;
                 for (0..arms.len) |ai| {
@@ -2799,7 +2973,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const out_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li});
                 const out_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].out_proj, &saved_lw[1][li].out_proj, &saved_lw[2][li].out_proj } else null;
-                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].out_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
+                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].out_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
             },
             .full_attention, .sliding_attention => {
                 const qn = try loadBf16TensorF32(a, &sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
@@ -2824,13 +2998,13 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const q_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li});
                 const q_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].q_proj, &saved_lw[1][li].q_proj, &saved_lw[2][li].q_proj } else null;
-                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].q_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, q_sv);
+                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].q_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, q_sv);
                 const k_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li});
                 const k_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].k_proj, &saved_lw[1][li].k_proj, &saved_lw[2][li].k_proj } else null;
-                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].k_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, k_sv);
+                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].k_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, k_sv);
                 const v_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li});
                 const v_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].v_proj, &saved_lw[1][li].v_proj, &saved_lw[2][li].v_proj } else null;
-                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].v_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, v_sv);
+                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].v_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, v_sv);
                 const g_w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
                 for (0..arms.len) |ai| {
                     bf16MatmulMt(g_w, op_n_tr[ai], n_tr_tok, n_q, hidden, g_tr[ai]);
@@ -2896,7 +3070,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const o_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li});
                 const o_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].o_proj, &saved_lw[1][li].o_proj, &saved_lw[2][li].o_proj } else null;
-                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].o_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
+                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].o_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
             },
         }
         for (0..arms.len) |ai| {
@@ -2929,17 +3103,17 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         }
         const w1_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li});
         const w1_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w1, &saved_lw[1][li].w1, &saved_lw[2][li].w1 } else null;
-        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].w1, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w1_sv);
+        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w1, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w1_sv);
         const w3_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li});
         const w3_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w3, &saved_lw[1][li].w3, &saved_lw[2][li].w3 } else null;
-        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].w3, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w3_sv);
+        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w3, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w3_sv);
         for (0..arms.len) |ai| {
             sw_tr[ai] = (try ops.swigluForward(a, w1_tr[ai], w3_tr[ai])).out;
             sw_ev[ai] = (try ops.swigluForward(a, w1_ev[ai], w3_ev[ai])).out;
         }
         const w2_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li});
         const w2_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w2, &saved_lw[1][li].w2, &saved_lw[2][li].w2 } else null;
-        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, all_fisher.layers[li].w2, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
+        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w2, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
         if (li == 23) {
             const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
             last_pre_ffn_tr = try alloc.dupe(f32, h_tr[3][0 .. n_kl * hidden]);
