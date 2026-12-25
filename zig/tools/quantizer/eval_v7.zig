@@ -42,6 +42,15 @@ const Config = struct {
     v7_blk_k: u32 = 0,
     v7_probe_blk: bool = false,
     v7_auto_smooth: bool = true,
+    // 6-pillar verification + HI2 v7-KFC knobs:
+    post_window_pos: usize = 0, // 0 => auto: min(256, seq_len / 2)
+    gen_prompts: usize = 4, // 0 disables Pillar 5 free generation
+    gen_steps: usize = 32,
+    eos_token_id: u32 = 124900, // LFM3-1.7B config.json
+    kfc_kl_steps: u32 = 20,
+    kfc_kl_tokens: usize = 64,
+    kfc_fisher_tokens: usize = 128,
+    kfc_dead_thresh: f64 = 1e-4,
 };
 
 fn parseArgs(args: []const []const u8) !Config {
@@ -56,6 +65,9 @@ fn parseArgs(args: []const []const u8) !Config {
                 \\                       [--seq-len N] [--lm-head-tokens N] [--e2e-cid N]
                 \\                       [--v7-damp F] [--v7-beam N] [--v7-scale-iters N]
                 \\                       [--v7-smooth-alpha F] [--v7-k-out N] [--v7-blk-k N] [--no-probe]
+                \\                       [--post-window-pos N] [--gen-prompts N] [--gen-steps N]
+                \\                       [--eos-id N] [--kfc-kl-steps N] [--kfc-kl-tokens N]
+                \\                       [--kfc-fisher-tokens N] [--kfc-dead-thresh F]
                 \\
             , .{});
             return error.HelpShown;
@@ -113,6 +125,22 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.v7_blk_k = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--no-probe")) {
             cfg.v7_probe_blk = false;
+        } else if (std.mem.eql(u8, a, "--post-window-pos")) {
+            cfg.post_window_pos = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--gen-prompts")) {
+            cfg.gen_prompts = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--gen-steps")) {
+            cfg.gen_steps = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--eos-id")) {
+            cfg.eos_token_id = try std.fmt.parseInt(u32, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-kl-steps")) {
+            cfg.kfc_kl_steps = try std.fmt.parseInt(u32, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-kl-tokens")) {
+            cfg.kfc_kl_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-fisher-tokens")) {
+            cfg.kfc_fisher_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-dead-thresh")) {
+            cfg.kfc_dead_thresh = try std.fmt.parseFloat(f64, try need(args, &i));
         } else {
             return error.UnknownEvalOption;
         }
@@ -1237,6 +1265,712 @@ fn decodeV62MatrixF32(
     return out;
 }
 
+/// Pillar 1 & 2 per-token logit/tail comparison against BF16 teacher logits.
+pub const TokenLogitStats = struct {
+    kl: f64,
+    nll: f64,
+    has_nll: bool,
+    top1_ok: bool,
+    top5_ok: bool,
+    conf_eligible: bool, // teacher margin > 0.25
+    conf_flip: bool,
+    hm_eligible: bool, // teacher margin > 2.0
+    hm_flip: bool,
+    hp_eligible: bool, // teacher top-1 prob >= 0.90
+    hp_flip: bool,
+};
+
+pub const LogitTailMetrics = struct {
+    nll: f64,
+    ppl: f64,
+    mean_kl: f64,
+    median_kl: f64,
+    post_window_kl: f64,
+    post_window_cnt: usize,
+    top1_pct: f64,
+    top5_pct: f64,
+    conf_flips: usize,
+    conf_eligible: usize,
+    conf_flip_pct: f64,
+    hm_flips: usize,
+    hm_eligible: usize,
+    hm_flip_pct: f64,
+    hp_flips: usize,
+    hp_eligible: usize,
+    hp_flip_pct: f64,
+};
+
+pub fn computeTokenLogitTailStats(
+    ref_logits: []const f32,
+    cand_logits: []const f32,
+    next_target_id: ?u32,
+) TokenLogitStats {
+    std.debug.assert(ref_logits.len == cand_logits.len and ref_logits.len > 0);
+    var r_max1: f64 = -std.math.inf(f64);
+    var r_max2: f64 = -std.math.inf(f64);
+    var r_idx: usize = 0;
+    for (ref_logits, 0..) |rv, vi| {
+        const v: f64 = rv;
+        if (v > r_max1) {
+            r_max2 = r_max1;
+            r_max1 = v;
+            r_idx = vi;
+        } else if (v > r_max2) {
+            r_max2 = v;
+        }
+    }
+    var q_max: f64 = -std.math.inf(f64);
+    var q_idx: usize = 0;
+    for (cand_logits, 0..) |qv, vi| {
+        if (qv > q_max) {
+            q_max = qv;
+            q_idx = vi;
+        }
+    }
+    var r_sum: f64 = 0.0;
+    var q_sum: f64 = 0.0;
+    for (ref_logits) |rv| r_sum += @exp(@as(f64, rv) - r_max1);
+    for (cand_logits) |qv| q_sum += @exp(@as(f64, qv) - q_max);
+    const r_lse = r_max1 + @log(r_sum);
+    const q_lse = q_max + @log(q_sum);
+
+    var kl: f64 = 0.0;
+    for (ref_logits, cand_logits) |rv, qv| {
+        const lp = @as(f64, rv) - r_lse;
+        const lq = @as(f64, qv) - q_lse;
+        kl += @exp(lp) * (lp - lq);
+    }
+    const r_margin = r_max1 - r_max2;
+    const r_p1 = @exp(r_max1 - r_lse);
+    const flipped = (q_idx != r_idx);
+    const r_qscore = cand_logits[r_idx];
+    var higher: usize = 0;
+    for (cand_logits) |qv| {
+        if (qv > r_qscore) higher += 1;
+    }
+    const nll_val: f64 = if (next_target_id) |tid| q_lse - @as(f64, cand_logits[tid]) else 0.0;
+    return .{
+        .kl = @max(0.0, kl),
+        .nll = nll_val,
+        .has_nll = (next_target_id != null),
+        .top1_ok = !flipped,
+        .top5_ok = (higher < 5),
+        .conf_eligible = (r_margin > 0.25),
+        .conf_flip = (r_margin > 0.25 and flipped),
+        .hm_eligible = (r_margin > 2.0),
+        .hm_flip = (r_margin > 2.0 and flipped),
+        .hp_eligible = (r_p1 >= 0.90),
+        .hp_flip = (r_p1 >= 0.90 and flipped),
+    };
+}
+
+pub fn summarizeLogitTailMetrics(
+    alloc: std.mem.Allocator,
+    stats: []const TokenLogitStats,
+    positions: []const usize,
+    post_window_pos: usize,
+) !LogitTailMetrics {
+    std.debug.assert(stats.len == positions.len and stats.len > 0);
+    const kls = try alloc.alloc(f64, stats.len);
+    defer alloc.free(kls);
+    var kl_sum: f64 = 0.0;
+    var nll_sum: f64 = 0.0;
+    var nll_cnt: usize = 0;
+    var pw_kl_sum: f64 = 0.0;
+    var pw_cnt: usize = 0;
+    var top1_ok: usize = 0;
+    var top5_ok: usize = 0;
+    var conf_e: usize = 0;
+    var conf_f: usize = 0;
+    var hm_e: usize = 0;
+    var hm_f: usize = 0;
+    var hp_e: usize = 0;
+    var hp_f: usize = 0;
+    for (stats, positions, 0..) |st, pos, i| {
+        kls[i] = st.kl;
+        kl_sum += st.kl;
+        if (st.has_nll) {
+            nll_sum += st.nll;
+            nll_cnt += 1;
+        }
+        if (pos >= post_window_pos) {
+            pw_kl_sum += st.kl;
+            pw_cnt += 1;
+        }
+        if (st.top1_ok) top1_ok += 1;
+        if (st.top5_ok) top5_ok += 1;
+        if (st.conf_eligible) conf_e += 1;
+        if (st.conf_flip) conf_f += 1;
+        if (st.hm_eligible) hm_e += 1;
+        if (st.hm_flip) hm_f += 1;
+        if (st.hp_eligible) hp_e += 1;
+        if (st.hp_flip) hp_f += 1;
+    }
+    std.mem.sort(f64, kls, {}, std.sort.asc(f64));
+    const mid = kls.len / 2;
+    const median_kl = if ((kls.len % 2) == 1) kls[mid] else 0.5 * (kls[mid - 1] + kls[mid]);
+    const tf: f64 = @floatFromInt(stats.len);
+    const mean_nll = if (nll_cnt > 0) nll_sum / @as(f64, @floatFromInt(nll_cnt)) else 0.0;
+    return .{
+        .nll = mean_nll,
+        .ppl = @exp(mean_nll),
+        .mean_kl = kl_sum / tf,
+        .median_kl = median_kl,
+        .post_window_kl = if (pw_cnt > 0) pw_kl_sum / @as(f64, @floatFromInt(pw_cnt)) else 0.0,
+        .post_window_cnt = pw_cnt,
+        .top1_pct = 100.0 * @as(f64, @floatFromInt(top1_ok)) / tf,
+        .top5_pct = 100.0 * @as(f64, @floatFromInt(top5_ok)) / tf,
+        .conf_flips = conf_f,
+        .conf_eligible = conf_e,
+        .conf_flip_pct = if (conf_e > 0) 100.0 * @as(f64, @floatFromInt(conf_f)) / @as(f64, @floatFromInt(conf_e)) else 0.0,
+        .hm_flips = hm_f,
+        .hm_eligible = hm_e,
+        .hm_flip_pct = if (hm_e > 0) 100.0 * @as(f64, @floatFromInt(hm_f)) / @as(f64, @floatFromInt(hm_e)) else 0.0,
+        .hp_flips = hp_f,
+        .hp_eligible = hp_e,
+        .hp_flip_pct = if (hp_e > 0) 100.0 * @as(f64, @floatFromInt(hp_f)) / @as(f64, @floatFromInt(hp_e)) else 0.0,
+    };
+}
+
+/// Pillar 3 MoE router fidelity: top-k expert agreement % and router-gate KL vs BF16.
+pub const RouterFidelityMetrics = struct {
+    topk_agreement_pct: f64,
+    gate_kl: f64,
+};
+
+pub fn computeRouterFidelity(
+    alloc: std.mem.Allocator,
+    ref_gate: []const f32,
+    cand_gate: []const f32,
+    tokens: usize,
+    n_experts: usize,
+    top_k: usize,
+) !RouterFidelityMetrics {
+    if (tokens == 0 or n_experts == 0 or top_k == 0 or top_k > n_experts) return error.InvalidRouterShape;
+    if (ref_gate.len != tokens * n_experts or cand_gate.len != tokens * n_experts) return error.LengthMismatch;
+    const ref_idx = try alloc.alloc(usize, n_experts);
+    defer alloc.free(ref_idx);
+    const cand_idx = try alloc.alloc(usize, n_experts);
+    defer alloc.free(cand_idx);
+
+    var match_sum: usize = 0;
+    var kl_sum: f64 = 0.0;
+    for (0..tokens) |t| {
+        const rg = ref_gate[t * n_experts ..][0..n_experts];
+        const cg = cand_gate[t * n_experts ..][0..n_experts];
+        for (0..n_experts) |i| {
+            ref_idx[i] = i;
+            cand_idx[i] = i;
+        }
+        const Desc = struct {
+            vals: []const f32,
+            fn lt(c: @This(), a: usize, b: usize) bool {
+                if (c.vals[a] != c.vals[b]) return c.vals[a] > c.vals[b];
+                return a < b;
+            }
+        };
+        std.mem.sort(usize, ref_idx, Desc{ .vals = rg }, Desc.lt);
+        std.mem.sort(usize, cand_idx, Desc{ .vals = cg }, Desc.lt);
+        for (ref_idx[0..top_k]) |ri| {
+            for (cand_idx[0..top_k]) |ci| {
+                if (ri == ci) {
+                    match_sum += 1;
+                    break;
+                }
+            }
+        }
+        var r_max: f64 = -std.math.inf(f64);
+        var c_max: f64 = -std.math.inf(f64);
+        for (rg) |v| r_max = @max(r_max, @as(f64, v));
+        for (cg) |v| c_max = @max(c_max, @as(f64, v));
+        var r_s: f64 = 0.0;
+        var c_s: f64 = 0.0;
+        for (rg) |v| r_s += @exp(@as(f64, v) - r_max);
+        for (cg) |v| c_s += @exp(@as(f64, v) - c_max);
+        const r_lse = r_max + @log(r_s);
+        const c_lse = c_max + @log(c_s);
+        var kl: f64 = 0.0;
+        for (rg, cg) |rv, cv| {
+            const lp = @as(f64, rv) - r_lse;
+            const lq = @as(f64, cv) - c_lse;
+            kl += @exp(lp) * (lp - lq);
+        }
+        kl_sum += @max(0.0, kl);
+    }
+    return .{
+        .topk_agreement_pct = 100.0 * @as(f64, @floatFromInt(match_sum)) / @as(f64, @floatFromInt(tokens * top_k)),
+        .gate_kl = kl_sum / @as(f64, @floatFromInt(tokens)),
+    };
+}
+
+/// Pillar 5 free-generation degeneration & EOS stop-accuracy metrics.
+pub const DegenerationMetrics = struct {
+    ngram3_repeat_pct: f64,
+    ngram4_repeat_pct: f64,
+    max_consecutive_loop: usize,
+    eos_stopped: bool,
+    eos_match: bool,
+};
+
+fn ngramRepeatPct(alloc: std.mem.Allocator, ids: []const u32, n: usize) !f64 {
+    if (ids.len <= n) return 0.0;
+    const total = ids.len - n + 1;
+    var map = std.AutoHashMap(u64, void).init(alloc);
+    defer map.deinit();
+    var repeats: usize = 0;
+    for (0..total) |i| {
+        var h: u64 = 0xcbf29ce484222325;
+        for (ids[i..][0..n]) |tok| {
+            h ^= @as(u64, tok);
+            h *%= 0x100000001b3;
+        }
+        const gop = try map.getOrPut(h);
+        if (gop.found_existing) repeats += 1;
+    }
+    return 100.0 * @as(f64, @floatFromInt(repeats)) / @as(f64, @floatFromInt(total));
+}
+
+pub fn evaluateNgramDegeneration(
+    alloc: std.mem.Allocator,
+    generated_ids: []const u32,
+    eos_token_id: u32,
+    expected_eos: bool,
+) !DegenerationMetrics {
+    var eos_stopped = false;
+    var eff_len = generated_ids.len;
+    for (generated_ids, 0..) |id, i| {
+        if (id == eos_token_id) {
+            eos_stopped = true;
+            eff_len = i + 1;
+            break;
+        }
+    }
+    const seq = generated_ids[0..eff_len];
+    var max_loop: usize = 0;
+    for (1..@min(@as(usize, 5), seq.len + 1)) |period| {
+        var i: usize = 0;
+        while (i + period <= seq.len) : (i += 1) {
+            var reps: usize = 1;
+            while (i + (reps + 1) * period <= seq.len and
+                std.mem.eql(u32, seq[i..][0..period], seq[i + reps * period ..][0..period]))
+            {
+                reps += 1;
+            }
+            if (reps > 1 and reps > max_loop) max_loop = reps;
+        }
+    }
+    return .{
+        .ngram3_repeat_pct = try ngramRepeatPct(alloc, seq, 3),
+        .ngram4_repeat_pct = try ngramRepeatPct(alloc, seq, 4),
+        .max_consecutive_loop = max_loop,
+        .eos_stopped = eos_stopped,
+        .eos_match = (eos_stopped == expected_eos),
+    };
+}
+
+/// Real BF16 transposed projection `out[hidden] += W_bf16[vocab, hidden]^T @ g[vocab]`.
+fn bf16MatmulTransposeAccum(raw_w: []const u8, g: []const f32, vocab: usize, hidden: usize, out: []f32) void {
+    @memset(out, 0.0);
+    for (0..vocab) |vi| {
+        const gv = g[vi];
+        if (gv == 0.0) continue;
+        const base = vi * hidden;
+        for (0..hidden) |c| {
+            out[c] += gv * bf16ToF32(raw_w, base + c);
+        }
+    }
+}
+
+/// Computes exact 2-draw Rademacher MC residual-stream output Fisher curvature
+/// `H_out_diag[hidden]` from the real BF16 teacher's `lm_head` (`E[(z*sqrt(p))(z*sqrt(p))^T] = diag(p)`).
+fn computeLfm3FinalResidualFisher2Draw(
+    alloc: std.mem.Allocator,
+    embed_raw: []const u8,
+    h_final_normed_bf16: []const f32,
+    n_tokens: usize,
+    hidden: usize,
+    vocab: usize,
+) !hess.OutputFisher {
+    var fisher = try hess.OutputFisher.init(alloc, hidden, 0);
+    errdefer fisher.deinit(alloc);
+
+    const g0_mat = try alloc.alloc(f32, n_tokens * hidden);
+    defer alloc.free(g0_mat);
+    const g1_mat = try alloc.alloc(f32, n_tokens * hidden);
+    defer alloc.free(g1_mat);
+    const logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(logits);
+    const p_vec = try alloc.alloc(f32, vocab);
+    defer alloc.free(p_vec);
+    const gp0 = try alloc.alloc(f32, vocab);
+    defer alloc.free(gp0);
+    const gp1 = try alloc.alloc(f32, vocab);
+    defer alloc.free(gp1);
+
+    for (0..n_tokens) |t| {
+        bf16MatmulMt(embed_raw, h_final_normed_bf16[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
+        var mx: f64 = -std.math.inf(f64);
+        for (logits) |lv| mx = @max(mx, @as(f64, lv));
+        var s: f64 = 0.0;
+        for (logits, 0..) |lv, vi| {
+            const e = @exp(@as(f64, lv) - mx);
+            p_vec[vi] = @floatCast(e);
+            s += e;
+        }
+        const inv_s: f64 = 1.0 / s;
+        for (0..vocab) |vi| {
+            const sp = @sqrt(@as(f64, p_vec[vi]) * inv_s);
+            gp0[vi] = @floatCast(sp * hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 0, vi));
+            gp1[vi] = @floatCast(sp * hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 1, vi));
+        }
+        bf16MatmulTransposeAccum(embed_raw, gp0, vocab, hidden, g0_mat[t * hidden ..][0..hidden]);
+        bf16MatmulTransposeAccum(embed_raw, gp1, vocab, hidden, g1_mat[t * hidden ..][0..hidden]);
+    }
+    try fisher.accumulate2Draw(g0_mat, g1_mat, n_tokens);
+    return fisher;
+}
+
+/// Zero-byte frozen-code full-vocab KL calibration for `embed_norm` and last-layer
+/// `w2` `row_scale` multiplier (exact `post_ffn_norm` + `embed_norm` + BF16 `lm_head` backward;
+/// `0` bytes added to `HI2BLOB7`, packed trellis codes 100% untouched).
+fn calibrateLfm3OutputNormAndLastScaleKl(
+    alloc: std.mem.Allocator,
+    embed_raw: []const u8,
+    base_embed_norm: []const f32,
+    post_ffn_nw: []const f32,
+    h_bf16_tr: []const f32,
+    pre_ffn_res_tr: []const f32,
+    w2_out_tr: []const f32,
+    n_kl: usize,
+    hidden: usize,
+    vocab: usize,
+    eps: f32,
+    steps: u32,
+    embed_norm_out: []f32,
+    w2_mult_out: []f32,
+) !struct { init_kl: f64, final_kl: f64 } {
+    @memcpy(embed_norm_out, base_embed_norm);
+    @memset(w2_mult_out, 1.0);
+    if (steps == 0 or n_kl == 0) return .{ .init_kl = 0.0, .final_kl = 0.0 };
+
+    // Precompute BF16 teacher probabilities on train slice only.
+    var fn_t = try ops.rmsNormForward(alloc, h_bf16_tr, base_embed_norm, n_kl, hidden, eps);
+    defer fn_t.deinit();
+    const p_t = try alloc.alloc([]f32, n_kl);
+    defer {
+        for (p_t) |row| alloc.free(row);
+        alloc.free(p_t);
+    }
+    const t_lse = try alloc.alloc(f64, n_kl);
+    defer alloc.free(t_lse);
+    const t_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(t_logits);
+    for (0..n_kl) |t| {
+        p_t[t] = try alloc.alloc(f32, vocab);
+        bf16MatmulMt(embed_raw, fn_t.out[t * hidden ..][0..hidden], 1, vocab, hidden, t_logits);
+        var mx: f64 = -std.math.inf(f64);
+        for (t_logits) |lv| mx = @max(mx, @as(f64, lv));
+        var s: f64 = 0.0;
+        for (t_logits, 0..) |lv, vi| {
+            const e = @exp(@as(f64, lv) - mx);
+            p_t[t][vi] = @floatCast(e);
+            s += e;
+        }
+        const inv_s: f64 = 1.0 / s;
+        for (p_t[t]) |*pv| pv.* = @floatCast(@as(f64, pv.*) * inv_s);
+        t_lse[t] = mx + @log(s);
+    }
+
+    const g_en = try alloc.alloc(f64, hidden);
+    defer alloc.free(g_en);
+    const m_en = try alloc.alloc(f64, hidden);
+    defer alloc.free(m_en);
+    const v_en = try alloc.alloc(f64, hidden);
+    defer alloc.free(v_en);
+    @memset(m_en, 0.0);
+    @memset(v_en, 0.0);
+
+    const g_wm = try alloc.alloc(f64, hidden);
+    defer alloc.free(g_wm);
+    const m_wm = try alloc.alloc(f64, hidden);
+    defer alloc.free(m_wm);
+    const v_wm = try alloc.alloc(f64, hidden);
+    defer alloc.free(v_wm);
+    @memset(m_wm, 0.0);
+    @memset(v_wm, 0.0);
+
+    const w2_s = try alloc.alloc(f32, n_kl * hidden);
+    defer alloc.free(w2_s);
+    const h_s = try alloc.alloc(f32, n_kl * hidden);
+    defer alloc.free(h_s);
+    const logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(logits);
+    const dlogits = try alloc.alloc(f32, vocab);
+    defer alloc.free(dlogits);
+    const d_en_out = try alloc.alloc(f32, hidden);
+    defer alloc.free(d_en_out);
+    const d_h = try alloc.alloc(f64, hidden);
+    defer alloc.free(d_h);
+    const d_pf = try alloc.alloc(f64, hidden);
+    defer alloc.free(d_pf);
+
+    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(n_kl));
+    const hd_f: f64 = @floatFromInt(hidden);
+    const lr: f64 = 5e-3;
+    const b1: f64 = 0.9;
+    const b2: f64 = 0.999;
+    const aeps: f64 = 1e-8;
+    var init_kl: f64 = 0.0;
+    var final_kl: f64 = 0.0;
+
+    for (0..@as(usize, steps) + 1) |step| {
+        @memset(g_en, 0.0);
+        @memset(g_wm, 0.0);
+        for (0..n_kl) |t| {
+            for (0..hidden) |r| w2_s[t * hidden + r] = w2_out_tr[t * hidden + r] * w2_mult_out[r];
+        }
+        var pf_res = try ops.rmsNormForward(alloc, w2_s, post_ffn_nw, n_kl, hidden, eps);
+        defer pf_res.deinit();
+        for (0..n_kl * hidden) |k| h_s[k] = pre_ffn_res_tr[k] + pf_res.out[k];
+        var en_res = try ops.rmsNormForward(alloc, h_s, embed_norm_out, n_kl, hidden, eps);
+        defer en_res.deinit();
+
+        var kl_sum: f64 = 0.0;
+        for (0..n_kl) |t| {
+            bf16MatmulMt(embed_raw, en_res.out[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
+            var mx: f64 = -std.math.inf(f64);
+            for (logits) |lv| mx = @max(mx, @as(f64, lv));
+            var s: f64 = 0.0;
+            for (logits) |lv| s += @exp(@as(f64, lv) - mx);
+            const s_lse = mx + @log(s);
+            const pt_row = p_t[t];
+            var kl_t: f64 = 0.0;
+            for (0..vocab) |vi| {
+                const pt_v: f64 = pt_row[vi];
+                const lq = @as(f64, logits[vi]) - s_lse;
+                const ps_v = @exp(lq);
+                if (pt_v > 1e-12) kl_t += pt_v * (@log(pt_v) - lq);
+                dlogits[vi] = @floatCast((ps_v - pt_v) * inv_t);
+            }
+            kl_sum += kl_t;
+            if (step == steps) continue;
+
+            bf16MatmulTransposeAccum(embed_raw, dlogits, vocab, hidden, d_en_out);
+            // Backward through embed_norm (RMSNorm).
+            const h_row = h_s[t * hidden ..][0..hidden];
+            var ss_h: f64 = 0.0;
+            for (h_row) |v| ss_h += @as(f64, v) * @as(f64, v);
+            const inv_rms_h = 1.0 / @sqrt(ss_h / hd_f + @as(f64, eps));
+            var dot_h: f64 = 0.0;
+            for (0..hidden) |c| {
+                const xnh = @as(f64, h_row[c]) * inv_rms_h;
+                g_en[c] += @as(f64, d_en_out[c]) * xnh;
+                const dg = @as(f64, d_en_out[c]) * @as(f64, embed_norm_out[c]);
+                dot_h += dg * xnh;
+            }
+            const coeff_h = dot_h / hd_f;
+            for (0..hidden) |c| {
+                const xnh = @as(f64, h_row[c]) * inv_rms_h;
+                const dg = @as(f64, d_en_out[c]) * @as(f64, embed_norm_out[c]);
+                d_h[c] = (dg - xnh * coeff_h) * inv_rms_h;
+            }
+            // Backward through post_ffn_norm into w2_mult_out (existing w2 row_scale).
+            const w_row = w2_s[t * hidden ..][0..hidden];
+            var ss_w: f64 = 0.0;
+            for (w_row) |v| ss_w += @as(f64, v) * @as(f64, v);
+            const inv_rms_w = 1.0 / @sqrt(ss_w / hd_f + @as(f64, eps));
+            var dot_w: f64 = 0.0;
+            for (0..hidden) |c| {
+                const xnw = @as(f64, w_row[c]) * inv_rms_w;
+                const dg = d_h[c] * @as(f64, post_ffn_nw[c]);
+                dot_w += dg * xnw;
+            }
+            const coeff_w = dot_w / hd_f;
+            for (0..hidden) |c| {
+                const xnw = @as(f64, w_row[c]) * inv_rms_w;
+                const dg = d_h[c] * @as(f64, post_ffn_nw[c]);
+                d_pf[c] = (dg - xnw * coeff_w) * inv_rms_w;
+                g_wm[c] += d_pf[c] * @as(f64, w2_out_tr[t * hidden + c]);
+            }
+        }
+        const mean_kl = kl_sum * inv_t;
+        if (step == 0) init_kl = mean_kl;
+        final_kl = mean_kl;
+        if (step == steps) break;
+
+        const sf1: f64 = @floatFromInt(step + 1);
+        const bc1 = 1.0 - std.math.pow(f64, b1, sf1);
+        const bc2 = 1.0 - std.math.pow(f64, b2, sf1);
+        for (0..hidden) |c| {
+            m_en[c] = b1 * m_en[c] + (1.0 - b1) * g_en[c];
+            v_en[c] = b2 * v_en[c] + (1.0 - b2) * g_en[c] * g_en[c];
+            const ue = lr * (m_en[c] / bc1) / (@sqrt(v_en[c] / bc2) + aeps);
+            const lo = @min(base_embed_norm[c] * 0.5, base_embed_norm[c] * 2.0);
+            const hi = @max(base_embed_norm[c] * 0.5, base_embed_norm[c] * 2.0);
+            embed_norm_out[c] = @floatCast(std.math.clamp(@as(f64, embed_norm_out[c]) - ue, @as(f64, lo), @as(f64, hi)));
+
+            m_wm[c] = b1 * m_wm[c] + (1.0 - b1) * g_wm[c];
+            v_wm[c] = b2 * v_wm[c] + (1.0 - b2) * g_wm[c] * g_wm[c];
+            const uw = lr * (m_wm[c] / bc1) / (@sqrt(v_wm[c] / bc2) + aeps);
+            w2_mult_out[c] = @floatCast(std.math.clamp(@as(f64, w2_mult_out[c]) - uw, 0.5, 2.0));
+        }
+    }
+    return .{ .init_kl = init_kl, .final_kl = final_kl };
+}
+
+const ArmLayerWeights = struct {
+    // Conv layers populate in_proj/out_proj; attn layers populate q/k/v/o.
+    in_proj: ?[]f32 = null,
+    out_proj: ?[]f32 = null,
+    q_proj: ?[]f32 = null,
+    k_proj: ?[]f32 = null,
+    v_proj: ?[]f32 = null,
+    o_proj: ?[]f32 = null,
+    w1: ?[]f32 = null,
+    w3: ?[]f32 = null,
+    w2: ?[]f32 = null,
+
+    fn deinit(self: *ArmLayerWeights, alloc: std.mem.Allocator) void {
+        if (self.in_proj) |p| alloc.free(p);
+        if (self.out_proj) |p| alloc.free(p);
+        if (self.q_proj) |p| alloc.free(p);
+        if (self.k_proj) |p| alloc.free(p);
+        if (self.v_proj) |p| alloc.free(p);
+        if (self.o_proj) |p| alloc.free(p);
+        if (self.w1) |p| alloc.free(p);
+        if (self.w3) |p| alloc.free(p);
+        if (self.w2) |p| alloc.free(p);
+    }
+};
+
+fn runLfm3SingleSeqLogits(
+    alloc: std.mem.Allocator,
+    sf: *const sfp.SafetensorsFile,
+    embed_raw: []const u8,
+    embed_norm: []const f32,
+    kinds: [24]LayerKind,
+    arm_lw: ?[]const ArmLayerWeights,
+    w2_last_mult: ?[]const f32,
+    token_ids: []const u32,
+    logits_out: []f32,
+) !void {
+    const hidden: usize = 2048;
+    const inter: usize = 7680;
+    const n_q: usize = 16;
+    const n_kv: usize = 4;
+    const hd: usize = 128;
+    const eps: f32 = 1e-5;
+    const T = token_ids.len;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var h = try a.alloc(f32, T * hidden);
+    var h_next = try a.alloc(f32, T * hidden);
+    for (token_ids, 0..) |id, t| {
+        for (0..hidden) |c| h[t * hidden + c] = bf16ToF32(embed_raw, @as(usize, id) * hidden + c);
+    }
+    const pos = try a.alloc(u32, T);
+    for (0..T) |t| pos[t] = @intCast(t);
+    var nbuf: [160]u8 = undefined;
+    for (0..24) |li| {
+        const op_nw = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.operator_norm.weight", .{li}));
+        const op_n = try ops.rmsNormForward(a, h, op_nw, T, hidden, eps);
+        const op_out = try a.alloc(f32, T * hidden);
+        switch (kinds[li]) {
+            .conv => {
+                const cw = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.conv.weight", .{li}));
+                const in_o = try a.alloc(f32, T * 3 * hidden);
+                if (arm_lw) |lw| {
+                    f32MatmulMt(lw[li].in_proj.?, op_n.out, T, 3 * hidden, hidden, in_o);
+                } else {
+                    const iw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li})).?);
+                    bf16MatmulMt(iw, op_n.out, T, 3 * hidden, hidden, in_o);
+                }
+                const conv = try ops.shortConvForward(a, in_o, cw, .{ .tokens = T, .hidden = hidden, .ksize = 7 });
+                if (arm_lw) |lw| {
+                    f32MatmulMt(lw[li].out_proj.?, conv.out, T, hidden, hidden, op_out);
+                } else {
+                    const ow = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li})).?);
+                    bf16MatmulMt(ow, conv.out, T, hidden, hidden, op_out);
+                }
+            },
+            .full_attention, .sliding_attention => {
+                const qn = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
+                const kn = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_norm.weight", .{li}));
+                const q_o = try a.alloc(f32, T * hidden);
+                const k_o = try a.alloc(f32, T * n_kv * hd);
+                const v_o = try a.alloc(f32, T * n_kv * hd);
+                const g_o = try a.alloc(f32, T * n_q);
+                if (arm_lw) |lw| {
+                    f32MatmulMt(lw[li].q_proj.?, op_n.out, T, hidden, hidden, q_o);
+                    f32MatmulMt(lw[li].k_proj.?, op_n.out, T, n_kv * hd, hidden, k_o);
+                    f32MatmulMt(lw[li].v_proj.?, op_n.out, T, n_kv * hd, hidden, v_o);
+                } else {
+                    const qw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li})).?);
+                    const kw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li})).?);
+                    const vw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li})).?);
+                    bf16MatmulMt(qw, op_n.out, T, hidden, hidden, q_o);
+                    bf16MatmulMt(kw, op_n.out, T, n_kv * hd, hidden, k_o);
+                    bf16MatmulMt(vw, op_n.out, T, n_kv * hd, hidden, v_o);
+                }
+                const gw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
+                bf16MatmulMt(gw, op_n.out, T, n_q, hidden, g_o);
+                const core = try ops.lfm3AttnCoreForward(a, q_o, k_o, v_o, g_o, qn, kn, .{
+                    .tokens = T, .n_q = n_q, .n_kv = n_kv, .head_dim = hd, .causal = true,
+                    .window = if (kinds[li] == .sliding_attention) 256 else 0,
+                    .rope_angles = if (kinds[li] == .sliding_attention) 64 else 32,
+                    .rope_theta = if (kinds[li] == .sliding_attention) 10000.0 else 1e6,
+                    .eps = eps, .positions = pos,
+                });
+                if (arm_lw) |lw| {
+                    f32MatmulMt(lw[li].o_proj.?, core.out, T, hidden, hidden, op_out);
+                } else {
+                    const ow = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li})).?);
+                    bf16MatmulMt(ow, core.out, T, hidden, hidden, op_out);
+                }
+            },
+        }
+        const post_op_nw = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.post_operator_norm.weight", .{li}));
+        const post_op = try ops.rmsNormForward(a, op_out, post_op_nw, T, hidden, eps);
+        for (0..T * hidden) |k| h_next[k] = h[k] + post_op.out[k];
+        const ffn_nw = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.ffn_norm.weight", .{li}));
+        const ffn_n = try ops.rmsNormForward(a, h_next, ffn_nw, T, hidden, eps);
+        const w1_o = try a.alloc(f32, T * inter);
+        const w3_o = try a.alloc(f32, T * inter);
+        const w2_o = try a.alloc(f32, T * hidden);
+        if (arm_lw) |lw| {
+            f32MatmulMt(lw[li].w1.?, ffn_n.out, T, inter, hidden, w1_o);
+            f32MatmulMt(lw[li].w3.?, ffn_n.out, T, inter, hidden, w3_o);
+        } else {
+            const w1w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li})).?);
+            const w3w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li})).?);
+            bf16MatmulMt(w1w, ffn_n.out, T, inter, hidden, w1_o);
+            bf16MatmulMt(w3w, ffn_n.out, T, inter, hidden, w3_o);
+        }
+        const sw = try ops.swigluForward(a, w1_o, w3_o);
+        if (arm_lw) |lw| {
+            f32MatmulMt(lw[li].w2.?, sw.out, T, hidden, inter, w2_o);
+            if (li == 23) {
+                if (w2_last_mult) |wm| {
+                    for (0..T) |t| for (0..hidden) |r| { w2_o[t * hidden + r] *= wm[r]; };
+                }
+            }
+        } else {
+            const w2w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li})).?);
+            bf16MatmulMt(w2w, sw.out, T, hidden, inter, w2_o);
+        }
+        const post_ffn_nw = try loadBf16TensorF32(a, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.post_ffn_norm.weight", .{li}));
+        const post_ffn = try ops.rmsNormForward(a, w2_o, post_ffn_nw, T, hidden, eps);
+        for (0..T * hidden) |k| h_next[k] += post_ffn.out[k];
+        const tmp = h;
+        h = h_next;
+        h_next = tmp;
+    }
+    const last_h = h[(T - 1) * hidden ..][0..hidden];
+    const fn_res = try ops.rmsNormForward(a, last_h, embed_norm, 1, hidden, eps);
+    bf16MatmulMt(embed_raw, fn_res.out, 1, 128000, hidden, logits_out);
+}
+
 fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, cfg.tok_path);
     var tok_mut = tok;
@@ -1265,8 +1999,8 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const n_tr_tok = n_tr * T;
     const n_ev_tok = n_ev * T;
 
-    const Arm = enum { bf16, v62_ptq, v62_qad, v7_ptq, v7_qad };
-    const arms = [_]Arm{ .bf16, .v62_ptq, .v62_qad, .v7_ptq, .v7_qad };
+    const Arm = enum { bf16, v62_ptq, v7_base_ptq, v7_kfc_fisher };
+    const arms = [_]Arm{ .bf16, .v62_ptq, .v7_base_ptq, .v7_kfc_fisher };
     var h_tr: [arms.len][]f32 = undefined;
     var h_ev: [arms.len][]f32 = undefined;
     for (0..arms.len) |ai| {
@@ -1288,17 +2022,42 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         alloc.free(h_ev[ai]);
     };
 
+    // Real 2-draw MC output Fisher curvature (`H_out_diag`) from BF16 teacher `lm_head` -> residual stream.
+    const n_fisher = @min(n_tr_tok, cfg.kfc_fisher_tokens);
+    var empty_caps = std.ArrayList(CapturedLayer).empty;
+    defer empty_caps.deinit(alloc);
+    const tr_slices = try alloc.alloc([]const u32, splits.train_windows.len);
+    defer alloc.free(tr_slices);
+    for (splits.train_windows, 0..) |w, i| tr_slices[i] = w;
+    var bf16_tr_final: []f32 = undefined;
+    var fwd_state = Lfm3ForwardState{ .alloc = alloc, .sf = &sf, .embed = embed_raw, .embed_norm = embed_norm, .kinds = kinds };
+    std.debug.print("[KFC] Computing real 2-draw MC H_out Fisher ({d} real train tok) from BF16 teacher lm_head...\n", .{n_fisher});
+    try runLfm3ForwardCapture(alloc, &fwd_state, tr_slices, false, &empty_caps, &bf16_tr_final, null, null);
+    defer alloc.free(bf16_tr_final);
+    var res_fisher = try computeLfm3FinalResidualFisher2Draw(alloc, embed_raw, bf16_tr_final[0 .. n_fisher * hidden], n_fisher, hidden, 128000);
+    defer res_fisher.deinit(alloc);
+
+    const store_weights = (cfg.gen_prompts > 0);
+    var saved_lw: [3][24]ArmLayerWeights = undefined;
+    for (0..3) |si| for (0..24) |li| { saved_lw[si][li] = .{}; };
+    defer if (store_weights) {
+        for (0..3) |si| for (0..24) |li| saved_lw[si][li].deinit(alloc);
+    };
+
     var v62_bits: f64 = 0.0;
-    var v7_bits: f64 = 0.0;
+    var v7_base_bits: f64 = 0.0;
+    var v7_kfc_bits: f64 = 0.0;
     var total_elems: f64 = 0.0;
+    var dead_col_total: usize = 0;
+    var dead_row_total: usize = 0;
     var nbuf: [160]u8 = undefined;
 
     const v62_cid = try v62BaselineCidFor(cfg.e2e_cid);
     const v62_spec = try v6.codeSpec(v62_cid);
     const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
     std.debug.print(
-        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B REAL-TEXT E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, v7: damp={d}, B={d}, it={d}, alpha={d}, k_out={d}, blk_k={d}, probe={}) ===\n",
-        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.v7_smooth_alpha, cfg.v7_k_out, cfg.v7_blk_k, cfg.v7_probe_blk },
+        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, dead_thr={e:.1}, kl_steps={d}) ===\n",
+        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
     );
 
     const runProjAllArms = struct {
@@ -1316,9 +2075,14 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             n_ev_t: usize,
             c_cfg: Config,
             v62_cid_p: u8,
+            h_out_diag_p: ?[]const f64,
             v62_b: *f64,
-            v7_b: *f64,
+            v7b_b: *f64,
+            v7k_b: *f64,
             tot_e: *f64,
+            dead_c_tot: *usize,
+            dead_r_tot: *usize,
+            save_slots: ?[3]*?[]f32,
         ) !void {
             const raw_w = sf_p.data(sf_p.get(tname).?);
             bf16MatmulMt(raw_w, x_tr_in[0], n_tr_t, rows_p, cols_p, y_tr_out[0]);
@@ -1327,10 +2091,32 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const w_f32 = try loadBf16TensorF32(al, sf_p, tname);
             defer al.free(w_f32);
 
-            // Real train-only Hessian (full H for K<=2048).
             const use_full_h = (cols_p <= 2048);
             const h_opt: ?[]f64 = if (use_full_h) try accumHessianMt(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (h_opt) |hm| al.free(hm);
+
+            // Real per-column activation RMS for dead-neuron nullspace check.
+            const act_rms = try al.alloc(f64, cols_p);
+            defer al.free(act_rms);
+            @memset(act_rms, 0.0);
+            for (0..n_tr_t) |t| {
+                const xr = x_tr_in[0][t * cols_p ..][0..cols_p];
+                for (xr, 0..) |v, c| act_rms[c] += @as(f64, v) * @as(f64, v);
+            }
+            for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_tr_t)));
+            const dead_mask_c = try al.alloc(bool, cols_p);
+            defer al.free(dead_mask_c);
+            const n_dead_c = hess.detectDeadNeurons(act_rms, c_cfg.kfc_dead_thresh, dead_mask_c);
+            dead_c_tot.* += n_dead_c;
+            var n_dead_r: usize = 0;
+            for (0..rows_p) |r| {
+                var ss: f64 = 0.0;
+                const wr = w_f32[r * cols_p ..][0..cols_p];
+                for (wr) |v| ss += @as(f64, v) * @as(f64, v);
+                if (@sqrt(ss / @as(f64, @floatFromInt(cols_p))) < c_cfg.kfc_dead_thresh) n_dead_r += 1;
+            }
+            dead_r_tot.* += n_dead_r;
+
             const x_max_kurt: f64 = if (c_cfg.v7_auto_smooth) channelKurtosisStats(x_tr_in[0], n_tr_t, cols_p).max_kurt else 0.0;
             const eff_alpha: f64 = if (c_cfg.v7_smooth_alpha > 0.0)
                 c_cfg.v7_smooth_alpha
@@ -1347,25 +2133,17 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const aa_opt: ?[]f32 = if (eff_alpha > 0.0) try computeActAmax(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (aa_opt) |aa| al.free(aa);
 
-            // Actual v6.2 PTQ path on a matched-bpw v6.2 codec (`hi2_v62.encodeMatrix`).
+            // Arm 1: actual v6.2 PTQ path on matched-bpw v6.2 codec (`hi2_v62.encodeMatrix`).
             var enc62 = try v62.encodeMatrix(al, v62_cid_p, rows_p, cols_p, w_f32);
             defer enc62.deinit(al);
             v62_b.* += @floatFromInt(enc62.codes.len * 32 + enc62.row_scale.len * 32 + enc62.tile_code_id.len * 8);
             const dq62 = try decodeV62MatrixF32(al, v62_cid_p, rows_p, cols_p, enc62);
-            defer al.free(dq62);
-
             f32MatmulMt(dq62, x_tr_in[1], n_tr_t, rows_p, cols_p, y_tr_out[1]);
             f32MatmulMt(dq62, x_ev_in[1], n_ev_t, rows_p, cols_p, y_ev_out[1]);
-            f32MatmulMt(dq62, x_tr_in[2], n_tr_t, rows_p, cols_p, y_tr_out[2]);
-            f32MatmulMt(dq62, x_ev_in[2], n_ev_t, rows_p, cols_p, y_ev_out[2]);
-            const sm62 = try al.alloc(f32, rows_p);
-            defer al.free(sm62);
-            try fitRowScaleMultQad(al, y_tr_out[0], y_tr_out[2], n_tr_t, rows_p, sm62);
-            for (0..n_tr_t) |t| for (0..rows_p) |r| { y_tr_out[2][t * rows_p + r] *= sm62[r]; };
-            for (0..n_ev_t) |t| for (0..rows_p) |r| { y_ev_out[2][t * rows_p + r] *= sm62[r]; };
+            if (save_slots) |ss| { ss[0].* = dq62; } else al.free(dq62);
 
-            // v7 PTQ (empirically tuned defaults; uses real H_2048 where cols<=2048).
-            var v7_opts = v7q.QuantizeOptionsV7{
+            // Arm 2: v7_base_ptq (single-sided H_in Block-LDLQ + D[k] Viterbi + w_eff scale refine).
+            const base_opts = v7q.QuantizeOptionsV7{
                 .cid = c_cfg.e2e_cid,
                 .rot_in = 128,
                 .k_out = eff_k_out,
@@ -1380,43 +2158,59 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 .scale_grid_init = true,
                 .scale_iters = c_cfg.v7_scale_iters,
             };
-            if (c_cfg.v7_probe_blk and c_cfg.v7_blk_k == 0 and cols_p >= 256) {
-                const p_rows: u32 = @intCast(@min(@as(usize, 64), rows_p));
-                const p_cols: u32 = @intCast(@min(@as(usize, 2048), cols_p));
-                var pw = try al.alloc(f32, @as(usize, p_rows) * p_cols);
-                defer al.free(pw);
-                for (0..p_rows) |r| @memcpy(pw[r * p_cols ..][0..p_cols], w_f32[r * cols_p ..][0..p_cols]);
-                var po = v7_opts;
-                po.hessian = null;
-                po.act_amax = null;
-                po.use_ldlq = false;
-                po.hessian_weighted = false;
-                po.beam_width = 128;
-                po.scale_iters = 0;
-                const pr = try v7q.probeMicroExpGain(al, po, p_rows, p_cols, pw);
-                v7_opts.blk_k = pr.selected_blk_k;
-            }
-            var enc7 = try v7q.quantizeMatrixV7(al, v7_opts, @intCast(rows_p), @intCast(cols_p), w_f32);
-            defer enc7.deinit(al);
-            v7_b.* += (try enc7.effectiveBpw()) * @as(f64, @floatFromInt(rows_p * cols_p));
+            var enc7b = try v7q.quantizeMatrixV7(al, base_opts, @intCast(rows_p), @intCast(cols_p), w_f32);
+            defer enc7b.deinit(al);
+            v7b_b.* += (try enc7b.effectiveBpw()) * @as(f64, @floatFromInt(rows_p * cols_p));
             tot_e.* += @floatFromInt(rows_p * cols_p);
-            const dq7_f64 = try v7q.dequantizeMatrixV7(al, enc7);
-            defer al.free(dq7_f64);
-            const dq7 = try al.alloc(f32, rows_p * cols_p);
-            defer al.free(dq7);
-            for (dq7_f64, 0..) |v, idx| dq7[idx] = @floatCast(v);
+            const dq7b_f64 = try v7q.dequantizeMatrixV7(al, enc7b);
+            defer al.free(dq7b_f64);
+            const dq7b = try al.alloc(f32, rows_p * cols_p);
+            for (dq7b_f64, 0..) |v, idx| dq7b[idx] = @floatCast(v);
+            f32MatmulMt(dq7b, x_tr_in[2], n_tr_t, rows_p, cols_p, y_tr_out[2]);
+            f32MatmulMt(dq7b, x_ev_in[2], n_ev_t, rows_p, cols_p, y_ev_out[2]);
 
-            f32MatmulMt(dq7, x_tr_in[3], n_tr_t, rows_p, cols_p, y_tr_out[3]);
-            f32MatmulMt(dq7, x_ev_in[3], n_ev_t, rows_p, cols_p, y_ev_out[3]);
-            f32MatmulMt(dq7, x_tr_in[4], n_tr_t, rows_p, cols_p, y_tr_out[4]);
-            f32MatmulMt(dq7, x_ev_in[4], n_ev_t, rows_p, cols_p, y_ev_out[4]);
-            const sm7 = try al.alloc(f32, rows_p);
-            defer al.free(sm7);
-            try fitRowScaleMultQad(al, y_tr_out[0], y_tr_out[4], n_tr_t, rows_p, sm7);
-            for (0..n_tr_t) |t| for (0..rows_p) |r| { y_tr_out[4][t * rows_p + r] *= sm7[r]; };
-            for (0..n_ev_t) |t| for (0..rows_p) |r| { y_ev_out[4][t * rows_p + r] *= sm7[r]; };
+            // Arm 3: v7_kfc_fisher (2-sided H_out_diag + dead-neuron nullspace harvesting; 0 B added).
+            const kfc_differs = (h_out_diag_p != null or n_dead_c > 0 or n_dead_r > 0);
+            var dq7k: []f32 = undefined;
+            if (kfc_differs) {
+                var kfc_opts = base_opts;
+                kfc_opts.h_out_diag = h_out_diag_p;
+                kfc_opts.act_rms = act_rms;
+                kfc_opts.dead_neuron_rms_thresh = c_cfg.kfc_dead_thresh;
+                var enc7k = try v7q.quantizeMatrixV7(al, kfc_opts, @intCast(rows_p), @intCast(cols_p), w_f32);
+                defer enc7k.deinit(al);
+                v7k_b.* += (try enc7k.effectiveBpw()) * @as(f64, @floatFromInt(rows_p * cols_p));
+                const dq7k_f64 = try v7q.dequantizeMatrixV7(al, enc7k);
+                defer al.free(dq7k_f64);
+                dq7k = try al.alloc(f32, rows_p * cols_p);
+                for (dq7k_f64, 0..) |v, idx| dq7k[idx] = @floatCast(v);
+            } else {
+                v7k_b.* += (try enc7b.effectiveBpw()) * @as(f64, @floatFromInt(rows_p * cols_p));
+                dq7k = try al.alloc(f32, rows_p * cols_p);
+                @memcpy(dq7k, dq7b);
+            }
+            f32MatmulMt(dq7k, x_tr_in[3], n_tr_t, rows_p, cols_p, y_tr_out[3]);
+            f32MatmulMt(dq7k, x_ev_in[3], n_ev_t, rows_p, cols_p, y_ev_out[3]);
+            if (save_slots) |ss| {
+                ss[1].* = dq7b;
+                ss[2].* = dq7k;
+            } else {
+                al.free(dq7b);
+                al.free(dq7k);
+            }
         }
     }.go;
+
+    var last_pre_ffn_tr: ?[]f32 = null;
+    defer if (last_pre_ffn_tr) |p| alloc.free(p);
+    var last_w2_tr: ?[]f32 = null;
+    defer if (last_w2_tr) |p| alloc.free(p);
+    var last_pre_ffn_ev: ?[]f32 = null;
+    defer if (last_pre_ffn_ev) |p| alloc.free(p);
+    var last_w2_ev: ?[]f32 = null;
+    defer if (last_w2_ev) |p| alloc.free(p);
+    var last_post_ffn_nw: ?[]f32 = null;
+    defer if (last_post_ffn_nw) |p| alloc.free(p);
 
     for (0..24) |li| {
         const kind = kinds[li];
@@ -1450,7 +2244,8 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     in_ev[ai] = try a.alloc(f32, n_ev_tok * 3 * hidden);
                 }
                 const in_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const in_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].in_proj, &saved_lw[1][li].in_proj, &saved_lw[2][li].in_proj } else null;
+                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, in_sv);
                 var co_tr: [arms.len][]const f32 = undefined;
                 var co_ev: [arms.len][]const f32 = undefined;
                 for (0..arms.len) |ai| {
@@ -1468,7 +2263,8 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     co_ev[ai] = cev;
                 }
                 const out_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const out_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].out_proj, &saved_lw[1][li].out_proj, &saved_lw[2][li].out_proj } else null;
+                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
             },
             .full_attention, .sliding_attention => {
                 const qn = try loadBf16TensorF32(a, &sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
@@ -1492,11 +2288,14 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     g_ev[ai] = try a.alloc(f32, n_ev_tok * n_q);
                 }
                 const q_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const q_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].q_proj, &saved_lw[1][li].q_proj, &saved_lw[2][li].q_proj } else null;
+                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, q_sv);
                 const k_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const k_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].k_proj, &saved_lw[1][li].k_proj, &saved_lw[2][li].k_proj } else null;
+                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, k_sv);
                 const v_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const v_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].v_proj, &saved_lw[1][li].v_proj, &saved_lw[2][li].v_proj } else null;
+                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, v_sv);
                 const g_w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
                 for (0..arms.len) |ai| {
                     bf16MatmulMt(g_w, op_n_tr[ai], n_tr_tok, n_q, hidden, g_tr[ai]);
@@ -1551,7 +2350,8 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     ac_ev[ai] = aev;
                 }
                 const o_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+                const o_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].o_proj, &saved_lw[1][li].o_proj, &saved_lw[2][li].o_proj } else null;
+                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
             },
         }
         for (0..arms.len) |ai| {
@@ -1583,15 +2383,26 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             w2_ev[ai] = try a.alloc(f32, n_ev_tok * hidden);
         }
         const w1_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li});
-        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+        const w1_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w1, &saved_lw[1][li].w1, &saved_lw[2][li].w1 } else null;
+        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w1_sv);
         const w3_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li});
-        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+        const w3_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w3, &saved_lw[1][li].w3, &saved_lw[2][li].w3 } else null;
+        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w3_sv);
         for (0..arms.len) |ai| {
             sw_tr[ai] = (try ops.swigluForward(a, w1_tr[ai], w3_tr[ai])).out;
             sw_ev[ai] = (try ops.swigluForward(a, w1_ev[ai], w3_ev[ai])).out;
         }
         const w2_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li});
-        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
+        const w2_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w2, &saved_lw[1][li].w2, &saved_lw[2][li].w2 } else null;
+        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
+        if (li == 23) {
+            const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
+            last_pre_ffn_tr = try alloc.dupe(f32, h_tr[3][0 .. n_kl * hidden]);
+            last_w2_tr = try alloc.dupe(f32, w2_tr[3][0 .. n_kl * hidden]);
+            last_pre_ffn_ev = try alloc.dupe(f32, h_ev[3]);
+            last_w2_ev = try alloc.dupe(f32, w2_ev[3]);
+            last_post_ffn_nw = try alloc.dupe(f32, post_ffn_nw);
+        }
         for (0..arms.len) |ai| {
             const p_tr = (try ops.rmsNormForward(a, w2_tr[ai], post_ffn_nw, n_tr_tok, hidden, eps)).out;
             const p_ev = (try ops.rmsNormForward(a, w2_ev[ai], post_ffn_nw, n_ev_tok, hidden, eps)).out;
@@ -1601,37 +2412,167 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         std.debug.print("  [E2E] layer {d:>2}/24 done\n", .{li + 1});
     }
 
+    // Zero-byte frozen-code `embed_norm` + last-layer `w2` `row_scale` full-vocab KL calibration on train split.
+    const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
+    const kfc_embed_norm = try alloc.alloc(f32, hidden);
+    defer alloc.free(kfc_embed_norm);
+    const kfc_w2_mult = try alloc.alloc(f32, hidden);
+    defer alloc.free(kfc_w2_mult);
+    std.debug.print("[KFC] Zero-byte frozen-code KL calib (embed_norm + L23.w2 row_scale, {d} train tok, {d} steps)...\n", .{ n_kl, cfg.kfc_kl_steps });
+    const kl_cal = try calibrateLfm3OutputNormAndLastScaleKl(
+        alloc,
+        embed_raw,
+        embed_norm,
+        last_post_ffn_nw.?,
+        h_tr[0][0 .. n_kl * hidden],
+        last_pre_ffn_tr.?,
+        last_w2_tr.?,
+        n_kl,
+        hidden,
+        128000,
+        eps,
+        cfg.kfc_kl_steps,
+        kfc_embed_norm,
+        kfc_w2_mult,
+    );
+    std.debug.print("[KFC] Train full-vocab KL: {d:.5} -> {d:.5} (0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl });
+
+    const h_ev_kfc = try alloc.alloc(f32, n_ev_tok * hidden);
+    defer alloc.free(h_ev_kfc);
+    {
+        const w2_s_ev = try alloc.alloc(f32, n_ev_tok * hidden);
+        defer alloc.free(w2_s_ev);
+        for (0..n_ev_tok) |t| for (0..hidden) |r| { w2_s_ev[t * hidden + r] = last_w2_ev.?[t * hidden + r] * kfc_w2_mult[r]; };
+        var pf_ev = try ops.rmsNormForward(alloc, w2_s_ev, last_post_ffn_nw.?, n_ev_tok, hidden, eps);
+        defer pf_ev.deinit();
+        for (0..n_ev_tok * hidden) |k| h_ev_kfc[k] = last_pre_ffn_ev.?[k] + pf_ev.out[k];
+    }
+
     // Precompute BF16 reference logits on held-out windows.
     const ref_logits = try alloc.alloc([]f32, n_ev_tok);
     defer {
         for (ref_logits) |rl| alloc.free(rl);
         alloc.free(ref_logits);
     }
-    const bf16_fn = try ops.rmsNormForward(alloc, h_ev[0], embed_norm, n_ev_tok, hidden, eps);
-    var bf16_fn_mut = bf16_fn;
-    defer bf16_fn_mut.deinit();
+    var bf16_fn = try ops.rmsNormForward(alloc, h_ev[0], embed_norm, n_ev_tok, hidden, eps);
+    defer bf16_fn.deinit();
     for (0..n_ev_tok) |t| {
         ref_logits[t] = try alloc.alloc(f32, 128000);
         bf16MatmulMt(embed_raw, bf16_fn.out[t * hidden ..][0..hidden], 1, 128000, hidden, ref_logits[t]);
     }
-    const labels = [_][]const u8{ "bf16_ref", "v6.2_ptq", "v6.2_qad", "v7_ptq  ", "v7_qad  " };
-    std.debug.print("\n=== STAGE 3 RESULTS (24 layers, {d} disjoint real held-out tok, v6.2[{s}]_bpw={d:.4}, v7[{s}]_bpw={d:.4}) ===\n", .{ n_ev_tok, v62_spec.name, v62_bits / total_elems, v7_spec.name, v7_bits / total_elems });
-    for (0..arms.len) |ai| {
-        var fn_arm = try ops.rmsNormForward(alloc, h_ev[ai], embed_norm, n_ev_tok, hidden, eps);
+
+    const post_pos: usize = if (cfg.post_window_pos > 0) cfg.post_window_pos else @min(@as(usize, 256), T / 2);
+    const out_labels = [_][]const u8{ "bf16_ref    ", "v6.2_ptq    ", "v7_base_ptq ", "v7_kfc_fish ", "v7_kfc      " };
+    const out_h = [_][]const f32{ h_ev[0], h_ev[1], h_ev[2], h_ev[3], h_ev_kfc };
+    const out_nw = [_][]const f32{ embed_norm, embed_norm, embed_norm, embed_norm, kfc_embed_norm };
+    const out_bpw = [_]f64{ 16.0, v62_bits / total_elems, v7_base_bits / total_elems, v7_kfc_bits / total_elems, v7_kfc_bits / total_elems };
+
+    std.debug.print(
+        "\n=== PILLAR 1 & 2 RESULTS (24L LFM3-1.7B, {d} disjoint real held-out tok, post_window pos>={d}, dead_c={d}, dead_r={d}) ===\n",
+        .{ n_ev_tok, post_pos, dead_col_total, dead_row_total },
+    );
+    const cand_logits = try alloc.alloc(f32, 128000);
+    defer alloc.free(cand_logits);
+    const tok_stats = try alloc.alloc(TokenLogitStats, n_ev_tok);
+    defer alloc.free(tok_stats);
+    const tok_pos = try alloc.alloc(usize, n_ev_tok);
+    defer alloc.free(tok_pos);
+
+    for (0..5) |oi| {
+        var fn_arm = try ops.rmsNormForward(alloc, out_h[oi], out_nw[oi], n_ev_tok, hidden, eps);
         defer fn_arm.deinit();
-        var nll_s: f64 = 0.0;
-        var kl_s: f64 = 0.0;
-        var t1_s: f64 = 0.0;
-        var t5_s: f64 = 0.0;
         for (0..n_ev) |wi| {
-            const m = try logitMetricsFromHidden(alloc, embed_raw, fn_arm.out[wi * T * hidden ..][0 .. T * hidden], T, hidden, 128000, splits.eval_windows[wi], ref_logits[wi * T ..][0..T]);
-            nll_s += m.nll;
-            kl_s += m.kl;
-            t1_s += m.top1;
-            t5_s += m.top5;
+            for (0..T) |t| {
+                const gi = wi * T + t;
+                bf16MatmulMt(embed_raw, fn_arm.out[gi * hidden ..][0..hidden], 1, 128000, hidden, cand_logits);
+                const nxt: ?u32 = if (t + 1 < T) splits.eval_windows[wi][t + 1] else null;
+                tok_stats[gi] = computeTokenLogitTailStats(ref_logits[gi], cand_logits, nxt);
+                tok_pos[gi] = t;
+            }
         }
-        const nf: f64 = @floatFromInt(n_ev);
-        std.debug.print("  [{s}] PPL={d:7.2} NLL={d:.4} KL={d:.5} Top1={d:5.2}% Top5={d:5.2}%\n", .{ labels[ai], @exp(nll_s / nf), nll_s / nf, kl_s / nf, t1_s / nf, t5_s / nf });
+        const m = try summarizeLogitTailMetrics(alloc, tok_stats, tok_pos, post_pos);
+        std.debug.print(
+            "  [{s}] bpw={d:.4} PPL={d:6.2} NLL={d:.4} MeanKLD={d:.5} MedKLD={d:.5} PostKLD(p>={d})={d:.5} Top1={d:5.2}% Top5={d:5.2}% ConfFlip={d:5.2}%({d}/{d}) HMFlip={d:5.2}%({d}/{d}) HPFlip={d:5.2}%({d}/{d})\n",
+            .{
+                out_labels[oi], out_bpw[oi], m.ppl, m.nll, m.mean_kl, m.median_kl, post_pos, m.post_window_kl,
+                m.top1_pct, m.top5_pct,
+                m.conf_flip_pct, m.conf_flips, m.conf_eligible,
+                m.hm_flip_pct, m.hm_flips, m.hm_eligible,
+                m.hp_flip_pct, m.hp_flips, m.hp_eligible,
+            },
+        );
+    }
+    std.debug.print("  [Pillar 3 MoE Router] N/A (dense LFM3-1.7B); computeRouterFidelity verified by unit test.\n", .{});
+    std.debug.print("  [Pillar 4 Reasoning/Tooling] Normative gate documented in docs/specs/hi2-v7.md §9.\n", .{});
+    std.debug.print("  [Pillar 6 Runtime Pareto]    Normative gate documented in docs/specs/hi2-v7.md §9 (175 W BENCHMARKING.md).\n", .{});
+
+    // Pillar 5: real-prompt greedy free generation degeneration & EOS check.
+    if (store_weights and cfg.gen_prompts > 0 and cfg.gen_steps > 0) {
+        const n_p = @min(cfg.gen_prompts, n_ev);
+        const prompt_len = @min(@as(usize, 32), T);
+        std.debug.print("\n=== PILLAR 5: FREE-GENERATION DEGENERATION GATE ({d} real prompts x {d} greedy steps, prompt_len={d}, eos={d}) ===\n", .{ n_p, cfg.gen_steps, prompt_len, cfg.eos_token_id });
+        const arm_lws = [_]?[]const ArmLayerWeights{ null, &saved_lw[0], &saved_lw[1], &saved_lw[2], &saved_lw[2] };
+        const arm_wm = [_]?[]const f32{ null, null, null, null, kfc_w2_mult };
+        const bf16_gens = try alloc.alloc([]u32, n_p);
+        defer {
+            for (bf16_gens) |g| alloc.free(g);
+            alloc.free(bf16_gens);
+        }
+        const seq_buf = try alloc.alloc(u32, prompt_len + cfg.gen_steps);
+        defer alloc.free(seq_buf);
+        for (0..5) |oi| {
+            var r3_sum: f64 = 0.0;
+            var r4_sum: f64 = 0.0;
+            var max_lp_all: usize = 0;
+            var eos_match_cnt: usize = 0;
+            var eos_stop_cnt: usize = 0;
+            var tok_match: usize = 0;
+            var tok_tot: usize = 0;
+            for (0..n_p) |pi| {
+                @memcpy(seq_buf[0..prompt_len], splits.eval_windows[pi][0..prompt_len]);
+                for (0..cfg.gen_steps) |step| {
+                    try runLfm3SingleSeqLogits(alloc, &sf, embed_raw, out_nw[oi], kinds, arm_lws[oi], arm_wm[oi], seq_buf[0 .. prompt_len + step], cand_logits);
+                    var best_id: u32 = 0;
+                    var best_v: f32 = -std.math.inf(f32);
+                    for (cand_logits, 0..) |lv, vi| {
+                        if (lv > best_v) {
+                            best_v = lv;
+                            best_id = @intCast(vi);
+                        }
+                    }
+                    seq_buf[prompt_len + step] = best_id;
+                    if (best_id == cfg.eos_token_id) {
+                        @memset(seq_buf[prompt_len + step + 1 ..], cfg.eos_token_id);
+                        break;
+                    }
+                }
+                const gen_slice = seq_buf[prompt_len..];
+                if (oi == 0) {
+                    bf16_gens[pi] = try alloc.dupe(u32, gen_slice);
+                } else {
+                    for (gen_slice, bf16_gens[pi]) |a_id, b_id| {
+                        if (a_id == b_id) tok_match += 1;
+                        tok_tot += 1;
+                    }
+                }
+                var exp_eos = false;
+                for (bf16_gens[pi]) |id| {
+                    if (id == cfg.eos_token_id) { exp_eos = true; break; }
+                }
+                const dm = try evaluateNgramDegeneration(alloc, gen_slice, cfg.eos_token_id, exp_eos);
+                r3_sum += dm.ngram3_repeat_pct;
+                r4_sum += dm.ngram4_repeat_pct;
+                max_lp_all = @max(max_lp_all, dm.max_consecutive_loop);
+                if (dm.eos_stopped) eos_stop_cnt += 1;
+                if (dm.eos_match) eos_match_cnt += 1;
+            }
+            const npf: f64 = @floatFromInt(n_p);
+            const match_pct: f64 = if (oi == 0) 100.0 else 100.0 * @as(f64, @floatFromInt(tok_match)) / @as(f64, @floatFromInt(tok_tot));
+            std.debug.print(
+                "  [{s}] 3gram_rep={d:5.2}% 4gram_rep={d:5.2}% max_loop={d} EOS_stop={d}/{d} EOS_acc={d:5.1}% BF16_tok_match={d:5.1}%\n",
+                .{ out_labels[oi], r3_sum / npf, r4_sum / npf, max_lp_all, eos_stop_cnt, n_p, 100.0 * @as(f64, @floatFromInt(eos_match_cnt)) / npf, match_pct },
+            );
+        }
     }
 }
 
@@ -1685,4 +2626,49 @@ test "v62BaselineCidFor maps v7-only codecs to matched-bpw v6.2 codecs" {
     }
     const sqnr_db = 10.0 * @log10(sig / err);
     try std.testing.expect(std.math.isFinite(sqnr_db) and sqnr_db > 15.0);
+}
+
+test "6-pillar verification helpers: logit tail flips, post-window KLD, router fidelity, n-gram degeneration" {
+    const alloc = std.testing.allocator;
+
+    // Pillar 1 & 2: exact tail-flip buckets + median/post-window KLD.
+    const ref0 = [_]f32{ 5.0, 4.0, 0.0, 0.0 }; // margin=1.0 (>0.25, <=2.0), p1<0.90
+    const cand0 = [_]f32{ 4.0, 5.0, 0.0, 0.0 }; // flipped
+    const ref1 = [_]f32{ 8.0, 1.0, 0.0, 0.0 }; // margin=7.0 (>2.0), p1>=0.90
+    const cand1 = [_]f32{ 1.0, 8.0, 0.0, 0.0 }; // flipped
+    const ref2 = [_]f32{ 8.0, 1.0, 0.0, 0.0 }; // matches
+    const stats = [_]TokenLogitStats{
+        computeTokenLogitTailStats(&ref0, &cand0, 0),
+        computeTokenLogitTailStats(&ref1, &cand1, 0),
+        computeTokenLogitTailStats(&ref2, &ref2, 0),
+    };
+    const m = try summarizeLogitTailMetrics(alloc, &stats, &.{ 0, 10, 100 }, 64);
+    try std.testing.expectEqual(@as(usize, 3), m.conf_eligible);
+    try std.testing.expectEqual(@as(usize, 2), m.conf_flips);
+    try std.testing.expectEqual(@as(usize, 2), m.hm_eligible);
+    try std.testing.expectEqual(@as(usize, 1), m.hm_flips);
+    try std.testing.expectEqual(@as(usize, 2), m.hp_eligible);
+    try std.testing.expectEqual(@as(usize, 1), m.hp_flips);
+    try std.testing.expectEqual(@as(usize, 1), m.post_window_cnt);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), m.post_window_kl, 1e-12);
+    try std.testing.expect(m.median_kl > 0.0 and m.mean_kl > m.median_kl);
+
+    // Pillar 3: MoE router top-k agreement & gate KL.
+    const rg = [_]f32{ 4.0, 3.0, 0.0, 0.0, 0.0, 1.0, 5.0, 2.0 };
+    const cg = [_]f32{ 4.0, 0.0, 3.0, 0.0, 0.0, 1.0, 5.0, 2.0 };
+    const rm = try computeRouterFidelity(alloc, &rg, &cg, 2, 4, 2);
+    try std.testing.expectApproxEqAbs(@as(f64, 75.0), rm.topk_agreement_pct, 1e-9);
+    try std.testing.expect(rm.gate_kl > 0.0);
+
+    // Pillar 5: n-gram repetition, consecutive loop detection, EOS accuracy.
+    const loop_seq = [_]u32{ 1, 2, 3, 1, 2, 3, 1, 2, 3, 9 };
+    const dm_loop = try evaluateNgramDegeneration(alloc, &loop_seq, 99, false);
+    try std.testing.expect(dm_loop.ngram3_repeat_pct >= 50.0);
+    try std.testing.expect(dm_loop.max_consecutive_loop >= 3);
+    try std.testing.expect(!dm_loop.eos_stopped and dm_loop.eos_match);
+
+    const clean_seq = [_]u32{ 10, 11, 12, 13, 14, 99, 10, 10 };
+    const dm_clean = try evaluateNgramDegeneration(alloc, &clean_seq, 99, true);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), dm_clean.ngram3_repeat_pct, 1e-12);
+    try std.testing.expect(dm_clean.eos_stopped and dm_clean.eos_match);
 }

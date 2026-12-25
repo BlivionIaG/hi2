@@ -359,3 +359,25 @@ overlay file `hi2v7_qad_delta.safetensors` carrying:
   tensors only (no raw unquantized body weights or trellis word mutations),
 - provenance metadata enforcing `real_text_calib == true` and the mandatory
   calibration floor (`>= 524,288` tokens for MoE, `>= 262,144` for dense).
+
+---
+
+## 9. Normative 6-Pillar Verification Suite
+
+Every production HI2 v7 checkpoint and encoder change is evaluated against the
+six pillars below using **real tokenized text** (stratified disjoint train vs
+held-out splits; zero synthetic data):
+
+| Pillar | Metrics & Gate | Executable Verifier |
+| --- | --- | --- |
+| **1. Short-context logit & tail stability** | `Med KLD`, `Mean KLD`, `PPL` / `NLL`, `Conf Flip` (teacher margin `m > 0.25`), `High-Margin Flip` (`m > 2.0`), `High-Prob Flip` (`p >= 0.90`) across multi-domain splits | `eval_v7.zig` (`computeTokenLogitTailStats`, `summarizeLogitTailMetrics`) |
+| **2. Long-context compounding** | Post-window KLD (`pos >= window`) + `262K` multi-needle / RULER retrieval gate | `eval_v7.zig` (`post_window_kl`, `--post-window-pos`); serving harness for `262K` RULER |
+| **3. MoE router fidelity** | Top-k expert agreement `%` + router-gate `KL(p_ref \|\| p_cand)` vs BF16 | `eval_v7.zig` (`computeRouterFidelity`) |
+| **4. Autoregressive reasoning & tooling** | Code/math exact-match + JSON / tool-call schema validity gates vs BF16 | Serving / task harness (mandatory before production release) |
+| **5. Long-generation degeneration gate** | `3-gram` / `4-gram` repeat `%`, max consecutive loop period count, and `EOS` stop accuracy over free greedy generation on real prompts | `eval_v7.zig` (`evaluateNgramDegeneration`, `runFreeGen` in Stage 3) |
+| **6. Runtime Pareto** | `spec_accept_rate`, Core GPU GiB, and `tok/s` prefill/decode at fixed `175 W` (`BENCHMARKING.md` `262K+` tiers) | Serving harness (`BENCHMARKING.md`) |
+
+Zero-byte invariant: HI2 v7-KFC (`H_out` 2-draw MC curvature, dead-neuron
+nullspace harvesting, frozen-code `row_scale` + `RMSNorm` KL calibration) MUST
+produce a standard `HI2BLOB7` stream with `0` extra bytes and zero runtime
+decode changes in `hix2`.
