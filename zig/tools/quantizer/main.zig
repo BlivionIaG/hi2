@@ -14,6 +14,7 @@ const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const dequant = @import("dequant");
 const eval_v7 = @import("eval_v7");
+const glimmer_eval = @import("glimmer_eval");
 const port = @import("port_mod");
 const service = port.service;
 const port_pipeline = port.pipeline;
@@ -6028,6 +6029,13 @@ pub fn main(init: std.process.Init) !void {
         defer raw_args.deinit(alloc);
         while (args.next()) |a| try raw_args.append(alloc, a);
         try eval_v7.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "eval-glimmer")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try glimmer_eval.runCli(alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "qad-dsv41")) {

@@ -492,6 +492,24 @@ pub fn build(b: *std.Build) void {
     eval_v7_mod.addImport("tokenizer", tokenizer_mod);
     eval_v7_mod.addImport("port_mod", port_mod);
     root.addImport("eval_v7", eval_v7_mod);
+    const glimmer_eval_mod = b.createModule(.{
+        .root_source_file = b.path("glimmer_eval.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    glimmer_eval_mod.addImport("hi2_v6", v6);
+    glimmer_eval_mod.addImport("hi2_v62", quant);
+    glimmer_eval_mod.addImport("hi2_v7", v7_loader_exe);
+    glimmer_eval_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    glimmer_eval_mod.addImport("hi2_hessian", hess);
+    glimmer_eval_mod.addImport("safetensors_portable", sfp);
+    glimmer_eval_mod.addImport("tokenizer", tokenizer_mod);
+    glimmer_eval_mod.addImport("eval_v7", eval_v7_mod);
+    if (is_macos) {
+        glimmer_eval_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
+    root.addImport("glimmer_eval", glimmer_eval_mod);
     root.addImport("hi2_v6", v6);
     root.addImport("vocab_head", vocab_head_mod);
     root.addImport("hi2_v6_profiles", v6_profiles);
@@ -528,6 +546,7 @@ pub fn build(b: *std.Build) void {
         root.linkFramework("Metal", .{ .needed = true });
         root.linkFramework("Foundation", .{ .needed = true });
         root.linkFramework("QuartzCore", .{ .needed = true });
+        root.linkFramework("Accelerate", .{ .needed = true });
         root.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
     }
     const exe = b.addExecutable(.{ .name = "hi2-zig", .root_module = root });
@@ -649,6 +668,9 @@ pub fn build(b: *std.Build) void {
 
     const eval_v7_tests = b.addTest(.{ .root_module = eval_v7_mod });
     test_step.dependOn(&b.addRunArtifact(eval_v7_tests).step);
+
+    const glimmer_eval_tests = b.addTest(.{ .root_module = glimmer_eval_mod });
+    test_step.dependOn(&b.addRunArtifact(glimmer_eval_tests).step);
 
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
