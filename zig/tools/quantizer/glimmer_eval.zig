@@ -1419,6 +1419,12 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
         else => return err,
     };
     const v62_cid = try eval_v7.v62BaselineCidFor(cfg.v7_cid);
+    if (cfg.v7_cid == v7.V7_DRAFT_U2_CODE_ID) {
+        std.debug.print(
+            "[WARNING] cid=43 (v7_draft_u2) is strictly a draft/head lm_head codec, NOT a transformer body codec; use cid=33 (u24_tri_k2p25) for 2.25 bpw body weights.\n",
+            .{},
+        );
+    }
     const tok_path = try std.fs.path.join(alloc, &.{ cfg.model_dir, "tokenizer.json" });
     defer alloc.free(tok_path);
     var tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, tok_path);
@@ -1480,13 +1486,13 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
         std.debug.print(
             "  [{s:<11}] bpw={d:.4} PPL={d:>6.2} NLL={d:.4} MeanKLD={d:.5} MedKLD={d:.5} PostKLD={d:.5} Top1={d:>6.2}% Top5={d:>6.2}% ConfFlip={d:>5.2}%({d}/{d}) HMFlip={d:>5.2}%({d}/{d}) HPFlip={d:>5.2}%({d}/{d}) 3g/4g={d:.2}%/{d:.2}% loop={d} EOS={d:.1}% BF16m={d:.1}% qMw/s={d:.2} dead_c={d} dead_r={d} wall={d:.1}s\n",
             .{
-                r.name,     r.bpw,           r.ppl,           r.nll,
-                r.mean_kld, r.med_kld,       r.post_kld,      r.top1,
-                r.top5,     r.conf_flip_pct, r.conf_flips,    r.conf_elig,
-                r.hm_flip_pct, r.hm_flips,   r.hm_elig,       r.hp_flip_pct,
-                r.hp_flips, r.hp_elig,       r.ngram3,        r.ngram4,
-                r.max_loop, r.eos_acc,       r.bf16_match,    r.quant_mws,
-                r.dead_c,   r.dead_r,        r.wall_s,
+                r.name,        r.bpw,           r.ppl,        r.nll,
+                r.mean_kld,    r.med_kld,       r.post_kld,   r.top1,
+                r.top5,        r.conf_flip_pct, r.conf_flips, r.conf_elig,
+                r.hm_flip_pct, r.hm_flips,      r.hm_elig,    r.hp_flip_pct,
+                r.hp_flips,    r.hp_elig,       r.ngram3,     r.ngram4,
+                r.max_loop,    r.eos_acc,       r.bf16_match, r.quant_mws,
+                r.dead_c,      r.dead_r,        r.wall_s,
             },
         );
     }

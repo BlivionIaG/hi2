@@ -180,16 +180,28 @@ pub fn blockLdlFactor(
     damp: f64,
 ) !LdlFactor {
     if (h.len != k * k or k == 0) return error.InvalidHessianShape;
-    const a = try allocator.alloc(f64, k * k);
-    defer allocator.free(a);
     var diag_sum: f64 = 0.0;
     for (0..k) |i| diag_sum += h[i * k + i];
     const mean_d = @max(diag_sum / @as(f64, @floatFromInt(k)), 1e-12);
+    return blockLdlFactorAbs(allocator, h, k, damp * mean_d);
+}
+
+/// Same as `blockLdlFactor`, taking an explicit absolute diagonal damping term
+/// `damp_abs` (used by block-diagonal `h_in_blocks` to match global `mean_diag`).
+pub fn blockLdlFactorAbs(
+    allocator: std.mem.Allocator,
+    h: []const f64,
+    k: usize,
+    damp_abs: f64,
+) !LdlFactor {
+    if (h.len != k * k or k == 0) return error.InvalidHessianShape;
+    const a = try allocator.alloc(f64, k * k);
+    defer allocator.free(a);
 
     var attempt: u32 = 0;
     while (attempt < 6) : (attempt += 1) {
         @memcpy(a, h);
-        const d_add = damp * mean_d * std.math.pow(f64, 10, @floatFromInt(attempt));
+        const d_add = damp_abs * std.math.pow(f64, 10, @floatFromInt(attempt));
         for (0..k) |i| a[i * k + i] += d_add;
         if (choleskyLower(a, k)) {
             const l = try allocator.alloc(f64, k * k);

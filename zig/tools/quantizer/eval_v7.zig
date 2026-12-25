@@ -2175,6 +2175,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const v62_cid = try v62BaselineCidFor(cfg.e2e_cid);
     const v62_spec = try v6.codeSpec(v62_cid);
     const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
+    if (cfg.e2e_cid == v7.V7_DRAFT_U2_CODE_ID) {
+        std.debug.print(
+            "[WARNING] cid=43 (v7_draft_u2) is strictly a draft/head lm_head codec, NOT a transformer body codec; use cid=33 (u24_tri_k2p25) for 2.25 bpw body weights.\n",
+            .{},
+        );
+    }
     std.debug.print(
         "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, wide_H_in=diag(cols>2048), dead_thr={e:.1}, kl_steps={d}) ===\n",
         .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
