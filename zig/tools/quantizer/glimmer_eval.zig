@@ -126,7 +126,7 @@ fn gemmBackwardX(d_y: []const f32, w: []const f32, m: usize, n: usize, k: usize,
 }
 
 /// Exact block-diagonal FP64 Hessian `H_b = X_b^T X_b` (`[cols/blk_k, blk_k, blk_k]`).
-fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, cols: usize, blk_k: usize) ![]f64 {
+pub fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, cols: usize, blk_k: usize) ![]f64 {
     if (blk_k == 0 or (cols % blk_k) != 0 or x.len != tokens * cols) return error.InvalidHessianShape;
     if (builtin.os.tag == .macos) {
         const n_blk = cols / blk_k;
@@ -169,7 +169,7 @@ fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, c
 }
 
 /// `out[M, N] = x[M, K] @ w[N, K]^T` (Accelerate AMX on macOS, pure Zig fallback elsewhere).
-fn gemmMtF32(x: []const f32, w: []const f32, m: usize, n: usize, k: usize, out: []f32) void {
+pub fn gemmMtF32(x: []const f32, w: []const f32, m: usize, n: usize, k: usize, out: []f32) void {
     std.debug.assert(x.len >= m * k and w.len >= n * k and out.len >= m * n);
     if (builtin.os.tag == .macos) {
         cblas_sgemm(
@@ -230,12 +230,12 @@ fn gemvTransAccumF32(g: []const f32, w: []const f32, v: usize, k: usize, out: []
     }
 }
 
-inline fn bf16ToF32(raw: []const u8, idx: usize) f32 {
+pub inline fn bf16ToF32(raw: []const u8, idx: usize) f32 {
     const bits: u16 = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
     return @bitCast(@as(u32, bits) << 16);
 }
 
-fn decodeBf16ToF32Slice(raw: []const u8, dst: []f32) void {
+pub fn decodeBf16ToF32Slice(raw: []const u8, dst: []f32) void {
     const n = dst.len;
     std.debug.assert(raw.len == n * 2);
     const workers: usize = if (n < 131072) 1 else @min(@as(usize, 16), std.Thread.getCpuCount() catch 1);
@@ -262,7 +262,7 @@ fn decodeBf16ToF32Slice(raw: []const u8, dst: []f32) void {
     for (0..spawned) |i| threads[i].join();
 }
 
-fn decodeF16ToF32Slice(src: []const f16, dst: []f32) void {
+pub fn decodeF16ToF32Slice(src: []const f16, dst: []f32) void {
     const n = dst.len;
     std.debug.assert(src.len == n);
     const workers: usize = if (n < 131072) 1 else @min(@as(usize, 16), std.Thread.getCpuCount() catch 1);
@@ -289,13 +289,13 @@ fn decodeF16ToF32Slice(src: []const f16, dst: []f32) void {
     for (0..spawned) |i| threads[i].join();
 }
 
-fn encodeF32ToF16Slice(src: []const f32, dst: []f16) void {
+pub fn encodeF32ToF16Slice(src: []const f32, dst: []f16) void {
     for (src, dst) |v, *o| {
         o.* = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
     }
 }
 
-fn rmsNormRows(x: []const f32, w: ?[]const f32, tokens: usize, hidden: usize, eps: f32, out: []f32) void {
+pub fn rmsNormRows(x: []const f32, w: ?[]const f32, tokens: usize, hidden: usize, eps: f32, out: []f32) void {
     for (0..tokens) |t| {
         const xr = x[t * hidden ..][0..hidden];
         const orow = out[t * hidden ..][0..hidden];
@@ -428,7 +428,7 @@ fn causalGqaGatedAttn(
     }
 }
 
-fn swigluInplace(gate: []const f32, up: []const f32, out: []f32) void {
+pub fn swigluInplace(gate: []const f32, up: []const f32, out: []f32) void {
     for (gate, up, out) |g, u, *o| {
         o.* = (g / (1.0 + @exp(-g))) * u;
     }
@@ -632,14 +632,14 @@ fn causalGqaGatedAttnBackward(
     }
 }
 
-const ShardStore = struct {
+pub const ShardStore = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     model_dir: []const u8,
     weight_map: std.StringHashMap([]u8),
     shards: std.StringHashMap(sfp.SafetensorsFile),
 
-    fn init(alloc: std.mem.Allocator, io: std.Io, model_dir: []const u8) !ShardStore {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, model_dir: []const u8) !ShardStore {
         const idx_path = try std.fs.path.join(alloc, &.{ model_dir, "model.safetensors.index.json" });
         defer alloc.free(idx_path);
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, alloc, .limited(8 * 1024 * 1024));
@@ -669,7 +669,7 @@ const ShardStore = struct {
         };
     }
 
-    fn deinit(self: *ShardStore) void {
+    pub fn deinit(self: *ShardStore) void {
         var si = self.shards.iterator();
         while (si.next()) |e| {
             e.value_ptr.deinit();
@@ -684,7 +684,7 @@ const ShardStore = struct {
         self.weight_map.deinit();
     }
 
-    fn getRaw(self: *ShardStore, name: []const u8) ![]const u8 {
+    pub fn getRaw(self: *ShardStore, name: []const u8) ![]const u8 {
         const shard_name = self.weight_map.get(name) orelse return error.MissingTensor;
         const sf_ptr = if (self.shards.getPtr(shard_name)) |p| p else blk: {
             const path = try std.fs.path.join(self.alloc, &.{ self.model_dir, shard_name });
@@ -698,7 +698,7 @@ const ShardStore = struct {
         return sf_ptr.data(meta);
     }
 
-    fn loadNormF32(self: *ShardStore, alloc: std.mem.Allocator, name: []const u8, add_one: bool) ![]f32 {
+    pub fn loadNormF32(self: *ShardStore, alloc: std.mem.Allocator, name: []const u8, add_one: bool) ![]f32 {
         const raw = try self.getRaw(name);
         const n = raw.len / 2;
         const out = try alloc.alloc(f32, n);
@@ -732,7 +732,7 @@ const StoredProj = struct {
     }
 };
 
-fn decodeV62MatrixF32(
+pub fn decodeV62MatrixF32(
     alloc: std.mem.Allocator,
     cid: u8,
     rows: usize,
@@ -786,11 +786,11 @@ fn stripCorpusHeaders(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-const RealSplits = struct {
+pub const RealSplits = struct {
     train_windows: [][]u32,
     eval_windows: [][]u32,
 
-    fn deinit(self: *RealSplits, alloc: std.mem.Allocator) void {
+    pub fn deinit(self: *RealSplits, alloc: std.mem.Allocator) void {
         for (self.train_windows) |w| alloc.free(w);
         for (self.eval_windows) |w| alloc.free(w);
         alloc.free(self.train_windows);
@@ -798,7 +798,7 @@ const RealSplits = struct {
     }
 };
 
-fn loadStratifiedRealSplits(
+pub fn loadStratifiedRealSplits(
     alloc: std.mem.Allocator,
     io: std.Io,
     corpus_path: []const u8,
@@ -2080,8 +2080,10 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
 
     const bf16_out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .bf16, null, null, null, null);
     defer alloc.free(bf16_out.ev_logits);
-    defer for (bf16_out.res.gen_ids) |g| alloc.free(g);
-    defer if (bf16_out.res.gen_ids.len > 0) alloc.free(bf16_out.res.gen_ids);
+    defer if (bf16_out.res.gen_ids.len > 0) {
+        for (bf16_out.res.gen_ids) |g| alloc.free(g);
+        alloc.free(bf16_out.res.gen_ids);
+    };
 
     var results = std.ArrayList(ArmResult).empty;
     defer results.deinit(alloc);

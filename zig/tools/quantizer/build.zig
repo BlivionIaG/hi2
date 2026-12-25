@@ -513,6 +513,23 @@ pub fn build(b: *std.Build) void {
         glimmer_eval_mod.linkFramework("Accelerate", .{ .needed = true });
     }
     root.addImport("glimmer_eval", glimmer_eval_mod);
+    const qwen35_eval_mod = b.createModule(.{
+        .root_source_file = b.path("qwen35_eval.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    qwen35_eval_mod.addImport("hi2_v6", v6);
+    qwen35_eval_mod.addImport("hi2_v62", quant);
+    qwen35_eval_mod.addImport("hi2_v7", v7_loader_exe);
+    qwen35_eval_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    qwen35_eval_mod.addImport("tokenizer", tokenizer_mod);
+    qwen35_eval_mod.addImport("eval_v7", eval_v7_mod);
+    qwen35_eval_mod.addImport("glimmer_eval", glimmer_eval_mod);
+    if (is_macos) {
+        qwen35_eval_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
+    root.addImport("qwen35_eval", qwen35_eval_mod);
     root.addImport("hi2_v6", v6);
     root.addImport("vocab_head", vocab_head_mod);
     root.addImport("hi2_v6_profiles", v6_profiles);
@@ -674,6 +691,9 @@ pub fn build(b: *std.Build) void {
 
     const glimmer_eval_tests = b.addTest(.{ .root_module = glimmer_eval_mod });
     test_step.dependOn(&b.addRunArtifact(glimmer_eval_tests).step);
+
+    const qwen35_eval_tests = b.addTest(.{ .root_module = qwen35_eval_mod });
+    test_step.dependOn(&b.addRunArtifact(qwen35_eval_tests).step);
 
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
