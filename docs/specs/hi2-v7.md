@@ -156,6 +156,11 @@ micro-exponents.
   `pos = {5, 16, 26, 38, 51, 66, 85, 114}`:
   - `idx in 0..7` -> `+pos[idx]`
   - `idx in 8..15` -> `-pos[idx - 8]`
+  When `w4nl_lut == null`, `quantizeMatrixV7` fits a per-tensor symmetric
+  `[16]i8` LUT via exact Hessian-weighted 1D Lloyd-Max over a 256-bin
+  half-integer magnitude histogram (stored in the existing `w4nl_lut_off`
+  section, `0` extra bytes) across 3 alternating `(LDLQ + row_scale + LUT16)`
+  passes.
 - Word packing: 8 little-endian 4-bit nibbles per `u32` (32 words per 16x16
   tile).
 - Hardware-exact RDNA1/2/3 6-VALU/4w LUT16 `v_perm_b32` decode (matching
@@ -195,8 +200,11 @@ OCP_E2M1_X2_LUT = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
 
 ### 4.3 `v7_draft_u2` (`code_id = 43`, `2.00 bpw` codes + `0.25 bpw` g128 params, `<= 4 VALU/4w`)
 
-Asymmetric 2-bit group-128 (`scale: f16`, `zp: f16`) codec for MTP/DSpark
-draft `lm_head` (from `radiance#73`).
+Asymmetric 2-bit group-128 (`scale: f16`, `zp: f16`) codec **strictly for
+MTP/DSpark draft `lm_head` and head tensors** (from `radiance#73`). **Do NOT
+use `v7_draft_u2` on transformer body layers** (verified `PPL = 2879.07` vs
+`15.43` BF16 on 52L `Muse-Glimmer-1.5-30B`); use `u24_tri_k2p25` (`code_id = 33`,
+`2.25 bpw`) for `2.25 bpw` body weights.
 
 - 16 little-endian 2-bit unsigned codes `q in {0, 1, 2, 3}` per `u32` (16 words
   per 16x16 tile).
