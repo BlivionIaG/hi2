@@ -55,7 +55,7 @@ pub const MIN_DENSE_CALIB_TOKENS: u64 = 262_144;
 /// real post-FWHT `LFM3-1.7B` weights (`corpus-curated-real.txt`, M5U Stage 2C;
 /// theoretical `N(0,1)*40` was `{5,16,26,38,50,65,83,109}`).
 /// Indices `0..7` map to `+pos[i]`, indices `8..15` map to `-pos[i - 8]`,
-/// unlocking borrow-free 6-VALU/4w dual-`v_perm_b32` decode on RDNA2.
+/// decoded via the hardware-exact 6-VALU/4w RDNA1/2/3 LUT16 `v_perm_b32` sequence.
 pub const DEFAULT_W4NL_POS: [8]i8 = .{ 5, 16, 26, 38, 51, 66, 85, 114 };
 pub const DEFAULT_W4NL_LUT: [16]i8 = .{
     5,  16,  26,  38,  51,  66,  85,  114,
@@ -766,27 +766,51 @@ pub fn decodeTileV7(
     };
 }
 
-/// Exact software model of RDNA2 `v_perm_b32(src0, src1, sel)` for non-negative
-/// `src0`/`src1` tables (bit 7 == 0 across all 8 bytes).
-fn rdna2PermNonNeg(src0: u32, src1: u32, sel: u32) u32 {
+/// Exact software model of AMD RDNA1/2/3 `v_perm_b32(src0, src1, sel)`:
+///   - `0..3`   -> byte `s` of `src1`
+///   - `4..7`   -> byte `s - 4` of `src0`
+///   - `8`/`9`  -> sign fill (`0x00`/`0xFF`) of `src1` byte 1 / byte 3
+///   - `10`/`11`-> sign fill (`0x00`/`0xFF`) of `src0` byte 1 / byte 3
+///   - `12`     -> `0x00`
+///   - `13..15` -> `0xFF` (AMD trap if negative indices reach `sel >= 13`)
+fn rdnaHwPermB32(src0: u32, src1: u32, sel: u32) u32 {
     var out: u32 = 0;
     for (0..4) |lane| {
-        const s: u8 = @truncate(sel >> @intCast(8 * lane));
-        const b: u32 = if (s < 4)
-            (src1 >> @intCast(8 * s)) & 0xFF
-        else if (s < 8)
-            (src0 >> @intCast(8 * (s - 4))) & 0xFF
-        else
-            0; // sign bit of non-negative table entries is always 0
+        const s: u8 = @as(u8, @truncate(sel >> @intCast(8 * lane))) & 0x0F;
+        const b: u32 = switch (s) {
+            0...3 => (src1 >> @intCast(8 * s)) & 0xFF,
+            4...7 => (src0 >> @intCast(8 * (s - 4))) & 0xFF,
+            8 => if (((src1 >> 15) & 1) != 0) 0xFF else 0x00,
+            9 => if (((src1 >> 31) & 1) != 0) 0xFF else 0x00,
+            10 => if (((src0 >> 15) & 1) != 0) 0xFF else 0x00,
+            11 => if (((src0 >> 31) & 1) != 0) 0xFF else 0x00,
+            12 => 0x00,
+            13...15 => 0xFF,
+            else => unreachable,
+        };
         out |= b << @intCast(8 * lane);
     }
     return out;
 }
 
-fn pack4Pos(vals: [4]i8) u32 {
+fn pack4I8(vals: [4]i8) u32 {
     var w: u32 = 0;
-    for (vals, 0..) |v, i| w |= @as(u32, @intCast(v)) << @intCast(8 * i);
+    for (vals, 0..) |v, i| w |= @as(u32, @as(u8, @bitCast(v))) << @intCast(8 * i);
     return w;
+}
+
+/// Hardware-exact 6-VALU/4w RDNA1/2/3 LUT16 decode matching `hix2#320`
+/// (`kernels/hip/quant/hi2_v7.hip:v7_lut16_decode4`). All selectors stay in `0..7`.
+fn rdnaLut16Decode4(lut: [16]i8, idx4: u32) u32 {
+    const lut0 = pack4I8(lut[0..4].*);
+    const lut1 = pack4I8(lut[4..8].*);
+    const lut2 = pack4I8(lut[8..12].*);
+    const lut3 = pack4I8(lut[12..16].*);
+    const m_sel = idx4 & 0x07070707;
+    const lo = rdnaHwPermB32(lut1, lut0, m_sel);
+    const hi = rdnaHwPermB32(lut3, lut2, m_sel);
+    const s_sel = ((idx4 >> 1) & 0x04040404) | 0x03020100;
+    return rdnaHwPermB32(hi, lo, s_sel);
 }
 
 test "CODES_V7 has 20 codecs, <= 12 VALU/4w, and removes plain5/6/7" {
@@ -811,30 +835,28 @@ test "CODES_V7 has 20 codecs, <= 12 VALU/4w, and removes plain5/6/7" {
     try std.testing.expectEqual(TileOrder.input_major, try parseTileOrder("input_major"));
 }
 
-test "dual v_perm_b32 borrow-free decode matches W4NL and OCP E2M1x2 tables" {
-    inline for (.{
-        .{ DEFAULT_W4NL_POS, DEFAULT_W4NL_LUT },
-        .{ OCP_E2M1_X2_POS, OCP_E2M1_X2_LUT },
-    }) |pair| {
-        const pos_tbl = pair[0];
-        const full_lut = pair[1];
-        const lo = pack4Pos(pos_tbl[0..4].*);
-        const hi = pack4Pos(pos_tbl[4..8].*);
+test "hardware-exact RDNA v_perm_b32 LUT16 decode matches W4NL and OCP E2M1x2 tables" {
+    inline for (.{ DEFAULT_W4NL_LUT, OCP_E2M1_X2_LUT }) |full_lut| {
         for (0..4) |base_idx| {
             const idx0: u32 = @intCast((base_idx * 4 + 0) & 0xF);
             const idx1: u32 = @intCast((base_idx * 4 + 1) & 0xF);
             const idx2: u32 = @intCast((base_idx * 4 + 2) & 0xF);
             const idx3: u32 = @intCast((base_idx * 4 + 3) & 0xF);
             const idx_w: u32 = idx0 | (idx1 << 8) | (idx2 << 16) | (idx3 << 24);
-            const pos = rdna2PermNonNeg(hi, lo, idx_w);
-            const neg = rdna2PermNonNeg(hi, lo, idx_w ^ 0x08080808);
-            const q_w: u32 = ((pos | 0x80808080) -% neg) ^ 0x80808080;
+            const q_w = rdnaLut16Decode4(full_lut, idx_w);
             for (0..4) |lane| {
                 const got: i8 = @bitCast(@as(u8, @truncate(q_w >> @intCast(8 * lane))));
                 try std.testing.expectEqual(full_lut[base_idx * 4 + lane], got);
             }
         }
     }
+    // Verify AMD RDNA1/2/3 v_perm_b32 trap semantics (sel=12 -> 0x00, sel=13..15 -> 0xFF).
+    const lo = pack4I8(DEFAULT_W4NL_POS[0..4].*);
+    const hi = pack4I8(DEFAULT_W4NL_POS[4..8].*);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FF00), rdnaHwPermB32(hi, lo, 0x0F0E_0D0C));
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), rdnaHwPermB32(hi, lo, 0x0B0A_0908));
+    // Verify the legacy `idx ^ 0x08080808` path breaks on sel=13..15 under real hardware semantics.
+    try std.testing.expect(rdnaHwPermB32(hi, lo, 0x0F0E_0D0C) != 0);
     for (OCP_E2M1_X2_LUT) |v| {
         try std.testing.expect(isValidOcpE2m1X2(v));
         const c = try e2m1X2ToCode(v);

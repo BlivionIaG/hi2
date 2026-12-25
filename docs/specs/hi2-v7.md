@@ -158,18 +158,29 @@ micro-exponents.
   - `idx in 8..15` -> `-pos[idx - 8]`
 - Word packing: 8 little-endian 4-bit nibbles per `u32` (32 words per 16x16
   tile).
-- Borrow-free dual-`v_perm_b32` RDNA2 decode for 4 byte-lane indices `idx`:
+- Hardware-exact RDNA1/2/3 6-VALU/4w LUT16 `v_perm_b32` decode (matching
+  `hix2#320`, `kernels/hip/quant/hi2_v7.hip:v7_lut16_decode4`). All selectors
+  stay strictly in `0..7`, avoiding the AMD hardware trap where
+  `v_perm_b32(src0, src1, sel)` returns `0xFF` (not `0x00`) for
+  `sel in {13, 14, 15}` (and sign-fills bytes `8..11`, `0x00` for `sel == 12`):
   ```text
-  pos = v_perm_b32(pos_hi, pos_lo, idx)            // 0 on idx>=8 (MSB=0)
-  neg = v_perm_b32(pos_hi, pos_lo, idx ^ 0x08080808)
-  q   = ((pos | 0x80808080) - neg) ^ 0x80808080    // exact in [-127,127], 6 VALU/4w
+  // lut0=lut[0..4], lut1=lut[4..8], lut2=lut[8..12], lut3=lut[12..16]
+  m_sel = idx4 & 0x07070707u;
+  lo    = v_perm_b32(lut1, lut0, m_sel);
+  hi    = v_perm_b32(lut3, lut2, m_sel);
+  s_sel = ((idx4 >> 1) & 0x04040404u) | 0x03020100u;
+  q     = v_perm_b32(hi, lo, s_sel);     // exact signed int8 in [-127,127], 6 VALU/4w
   ```
+  *(With nibble unpacking/interleaving in `v7_decode_w4nl_8`, total is
+  `7.5 VALU/4w`, still strictly `<= 12 VALU/4w`.)*
 
 ### 4.2 `v7_mxfp_e2m1_k2` & `v7_mxfp_e2m1_k3` (`41`, `42`, `2.00`/`3.00 bpw`, `<= 12 VALU/4w`)
 
 TrellisMX-inspired cyclic ring-3 (`L = 24` circular MSB-first state window)
 trellis decoded via one `__umul24` NPK MCG multiply (`U24_K0[t & 3]`) plus the
-same borrow-free dual-`v_perm_b32` lookup strictly onto **`2 x OCP E2M1`**:
+same hardware-exact 6-VALU/4w LUT16 `v_perm_b32` sequence (`m_sel = (a >> 4) & 0x07070707u`,
+`s_sel = ((a >> 5) & 0x04040404u) | 0x03020100u`, `8 VALU/4w` total) strictly
+onto **`2 x OCP E2M1`**:
 
 ```text
 OCP_E2M1_X2_POS = {0, 1, 2, 3, 4, 6, 8, 12}
