@@ -39,7 +39,13 @@ pub const QuantizeOptionsV7 = struct {
     k_out: u16 = 0,
     blk_k: u32 = 0,
     /// Optional `[cols, cols]` input Hessian `H = X^T X` (unrotated space).
+    /// Mutually exclusive with `h_in_diag`.
     hessian: ?[]const f64 = null,
+    /// Optional `[cols]` diagonal input curvature (`diag(X^T X)`, unrotated space)
+    /// for wide projections where dense `[cols, cols]` `H_in` is impractical;
+    /// expands into independent `rot_in x rot_in` blocks with zero OOM and preserves
+    /// dead-input nullspace harvesting. Mutually exclusive with `hessian`.
+    h_in_diag: ?[]const f64 = null,
     /// Optional `[cols]` activation abs-max for SmoothQuant/AWQ pre-scaling.
     act_amax: ?[]const f32 = null,
     smooth_alpha: f64 = DEFAULT_SMOOTH_ALPHA,
@@ -951,6 +957,7 @@ fn runEncodePass(
     work_orig: []const f64,
     rows: u32,
     cols: u32,
+    rot_in: u16,
     blk_k: u32,
     exp_u4: []const u8,
     row_scale: []const f32,
@@ -959,6 +966,7 @@ fn runEncodePass(
     row_prescale: []const f64,
     dead_rows: []const bool,
     ldl_opt: ?*const hess.LdlFactor,
+    h_in_ldls: ?[]const hess.LdlFactor,
     h_out_ldls: ?[]const hess.LdlFactor,
     prev_err_mat: ?[]const f64,
     beam_width: u16,
@@ -985,6 +993,7 @@ fn runEncodePass(
         spec: v7.V7CodeSpec,
         work_orig: []const f64,
         cols: usize,
+        rot_in: usize,
         n_rt: usize,
         n_kt: usize,
         n_words: usize,
@@ -997,6 +1006,7 @@ fn runEncodePass(
         row_prescale: []const f64,
         dead_rows: []const bool,
         ldl_opt: ?*const hess.LdlFactor,
+        h_in_ldls: ?[]const hess.LdlFactor,
         h_out_ldls: ?[]const hess.LdlFactor,
         prev_err_mat: ?[]const f64,
         beam_width: u16,
@@ -1070,6 +1080,23 @@ fn runEncodePass(
                                 for (c0..c1) |col| {
                                     var corr: f64 = 0.0;
                                     for (c1..c.cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
+                                    we_row[col] += corr;
+                                }
+                            }
+                        }
+                    } else if (c.h_in_ldls) |in_ldls| {
+                        const blk_idx = c0 / c.rot_in;
+                        const b_start = blk_idx * c.rot_in;
+                        const b_end = b_start + c.rot_in;
+                        if (c1 < b_end) {
+                            const ldl_b = &in_ldls[blk_idx];
+                            for (0..v7.TILE_H_V7) |tr| {
+                                if (c.dead_rows[r_base + tr]) continue;
+                                const we_row = w_eff[tr * c.cols ..][0..c.cols];
+                                const er_row = err_strip[tr * c.cols ..][0..c.cols];
+                                for (c0..c1) |col| {
+                                    var corr: f64 = 0.0;
+                                    for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + (col - b_start)];
                                     we_row[col] += corr;
                                 }
                             }
@@ -1154,6 +1181,7 @@ fn runEncodePass(
         .spec = spec,
         .work_orig = work_orig,
         .cols = cols,
+        .rot_in = rot_in,
         .n_rt = n_rt,
         .n_kt = n_kt,
         .n_words = n_words,
@@ -1166,6 +1194,7 @@ fn runEncodePass(
         .row_prescale = row_prescale,
         .dead_rows = dead_rows,
         .ldl_opt = ldl_opt,
+        .h_in_ldls = h_in_ldls,
         .h_out_ldls = h_out_ldls,
         .prev_err_mat = prev_err_mat,
         .beam_width = beam_width,
@@ -1291,7 +1320,8 @@ pub fn quantizeMatrixV7(
         @memcpy(w_smoothed, data);
     }
 
-    // Prepare Hessian in smoothed unrotated domain (if provided).
+    // Prepare Hessian (dense or diagonal-block) in smoothed unrotated domain (if provided).
+    if (opts.hessian != null and opts.h_in_diag != null) return error.InvalidHessianShape;
     var h_smooth: ?[]f64 = null;
     defer if (h_smooth) |hs| allocator.free(hs);
     var diag_unrot: ?[]f64 = null;
@@ -1322,6 +1352,27 @@ pub fn quantizeMatrixV7(
                 dead_cols = dc;
                 n_dead_cols = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dc);
                 _ = hess.harvestDeadNeuronNullspace(hs, ku, dc);
+                for (dc, 0..) |is_dead, i| {
+                    if (is_dead) du[i] = 0.0;
+                }
+            }
+        }
+    } else if (opts.h_in_diag) |hd| {
+        const ku: usize = cols;
+        if (hd.len != ku) return error.InvalidHessianShape;
+        const du = try allocator.alloc(f64, ku);
+        diag_unrot = du;
+        for (0..ku) |i| {
+            if (!std.math.isFinite(hd[i]) or hd[i] < 0.0) return error.InvalidHessianShape;
+            const si = if (smooth_scales.len > 0) smooth_scales[i] else 1.0;
+            du[i] = hd[i] / (si * si);
+        }
+        if (opts.dead_neuron_rms_thresh > 0.0) {
+            if (opts.act_rms) |arms| {
+                if (arms.len != ku) return error.LengthMismatch;
+                const dc = try allocator.alloc(bool, ku);
+                dead_cols = dc;
+                n_dead_cols = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dc);
                 for (dc, 0..) |is_dead, i| {
                     if (is_dead) du[i] = 0.0;
                 }
@@ -1446,6 +1497,11 @@ pub fn quantizeMatrixV7(
     defer if (h_rot) |hr| allocator.free(hr);
     var ldl_opt: ?hess.LdlFactor = null;
     defer if (ldl_opt) |*lf| lf.deinit(allocator);
+    var h_in_ldls: ?[]hess.LdlFactor = null;
+    defer if (h_in_ldls) |list| {
+        for (list) |*lf| lf.deinit(allocator);
+        allocator.free(list);
+    };
     const diag_w = try allocator.alloc(f64, cols);
     defer allocator.free(diag_w);
     @memset(diag_w, 1.0);
@@ -1471,6 +1527,62 @@ pub fn quantizeMatrixV7(
                     var tmp = lf;
                     tmp.deinit(allocator);
                 }
+            }
+        }
+    } else if (diag_unrot) |du| {
+        // Lightweight wide-projection input curvature: block-diagonal `rot_in x rot_in`
+        // factors of `diag(H_in)` (since sign matrix `D_b` commutes with diagonal `H_in`,
+        // `D_b^2 = I`, so local-index rotation is exact).
+        if (opts.use_ldlq or opts.hessian_weighted) {
+            if (n_dead_cols == cols) {
+                @memset(diag_w, 0.0);
+            } else {
+                const blk_k: usize = opts.rot_in;
+                const n_in_blk: usize = cols / blk_k;
+                const hs_b = try allocator.alloc(f64, blk_k * blk_k);
+                defer allocator.free(hs_b);
+                const list: ?[]hess.LdlFactor = if (opts.use_ldlq) try allocator.alloc(hess.LdlFactor, n_in_blk) else null;
+                var built: usize = 0;
+                errdefer if (list) |lst| {
+                    for (lst[0..built]) |*lf| lf.deinit(allocator);
+                    allocator.free(lst);
+                };
+                while (built < n_in_blk) : (built += 1) {
+                    const b0 = built * blk_k;
+                    var blk_dead: usize = 0;
+                    if (dead_cols) |dc| {
+                        for (dc[b0..][0..blk_k]) |is_dead| {
+                            if (is_dead) blk_dead += 1;
+                        }
+                    }
+                    const lf_b: hess.LdlFactor = if (blk_dead == blk_k) zero_blk: {
+                        const l = try allocator.alloc(f64, blk_k * blk_k);
+                        errdefer allocator.free(l);
+                        const d = try allocator.alloc(f64, blk_k);
+                        @memset(l, 0.0);
+                        @memset(d, 0.0);
+                        break :zero_blk .{ .k = blk_k, .l = l, .d = d };
+                    } else live_blk: {
+                        @memset(hs_b, 0.0);
+                        for (0..blk_k) |i| hs_b[i * blk_k + i] = du[b0 + i];
+                        if (blk_dead > 0) {
+                            break :live_blk try factorHessianFwhtWithNullspace(allocator, hs_b, dead_cols.?[b0..][0..blk_k], opts.rot_in, opts.rot_in, opts.damp);
+                        }
+                        const hr_b = try rotateHessianFwht(allocator, hs_b, opts.rot_in, opts.rot_in);
+                        defer allocator.free(hr_b);
+                        break :live_blk try hess.blockLdlFactor(allocator, hr_b, blk_k, opts.damp);
+                    };
+                    if (opts.hessian_weighted) {
+                        @memcpy(diag_w[b0..][0..blk_k], lf_b.d);
+                    }
+                    if (list) |lst| {
+                        lst[built] = lf_b;
+                    } else {
+                        var tmp = lf_b;
+                        tmp.deinit(allocator);
+                    }
+                }
+                h_in_ldls = list;
             }
         }
     }
@@ -1569,10 +1681,11 @@ pub fn quantizeMatrixV7(
     defer allocator.free(q_mat);
     var best_err = std.math.inf(f64);
 
+    const has_in_ldlq = (ldl_opt != null or h_in_ldls != null);
     const has_out_ldlq = (h_out_ldls != null);
     const n_passes: usize = @max(@as(usize, opts.scale_iters) + 1, if (has_out_ldlq) @as(usize, 2) else @as(usize, 1));
     const ldl_ptr: ?*const hess.LdlFactor = if (ldl_opt) |*lf| lf else null;
-    const w_eff_mat: ?[]f64 = if (n_passes > 1 and (ldl_ptr != null or has_out_ldlq))
+    const w_eff_mat: ?[]f64 = if (n_passes > 1 and (has_in_ldlq or has_out_ldlq))
         try allocator.alloc(f64, data.len)
     else
         null;
@@ -1597,6 +1710,7 @@ pub fn quantizeMatrixV7(
             work,
             rows,
             cols,
+            opts.rot_in,
             opts.blk_k,
             me.exp_u4,
             me.row_scale,
@@ -1605,6 +1719,7 @@ pub fn quantizeMatrixV7(
             row_prescale,
             dead_rows,
             ldl_ptr,
+            h_in_ldls,
             h_out_ldls,
             prev_err,
             opts.beam_width,
@@ -2359,11 +2474,11 @@ test "TrellisMX Mk2 / QTIP HI2 v7 beats unweighted v6.2 on Hessian proxy-output 
             "[HI2 v7 Hessian Proxy] e2m1_k2       v7_k4_qtip  : proxy_sqnr={d:.2} dB tr_err={e:.3} bpw={d:.3}\n" ++
             "[HI2 v7 Probe Gate]    spike+burst  : blk0={d:.2} dB blk64={d:.2} dB blk32={d:.2} dB -> selected_blk_k={d}\n",
         .{
-            hm_v62.proxy_sqnr_db,    hm_v62.tr_err,    wm_v62.sqnr_db,    wm_v62.max_abs,    try enc_v62.effectiveBpw(),
-            hm_v62_hi.proxy_sqnr_db, hm_v62_hi.tr_err, wm_v62_hi.sqnr_db, wm_v62_hi.max_abs, try enc_v62_hi.effectiveBpw(),
-            hm_v7.proxy_sqnr_db,     hm_v7.tr_err,     wm_v7.sqnr_db,     wm_v7.max_abs,     try enc_v7.effectiveBpw(), v7_opts.blk_k,
-            hm_mx.proxy_sqnr_db,     hm_mx.tr_err,     try enc_mx.effectiveBpw(),
-            probe_spike.sqnr_blk0_db, probe_spike.sqnr_blk64_db, probe_spike.sqnr_blk32_db, probe_spike.selected_blk_k,
+            hm_v62.proxy_sqnr_db,      hm_v62.tr_err,             wm_v62.sqnr_db,             wm_v62.max_abs,            try enc_v62.effectiveBpw(),
+            hm_v62_hi.proxy_sqnr_db,   hm_v62_hi.tr_err,          wm_v62_hi.sqnr_db,          wm_v62_hi.max_abs,         try enc_v62_hi.effectiveBpw(),
+            hm_v7.proxy_sqnr_db,       hm_v7.tr_err,              wm_v7.sqnr_db,              wm_v7.max_abs,             try enc_v7.effectiveBpw(),
+            v7_opts.blk_k,             hm_mx.proxy_sqnr_db,       hm_mx.tr_err,               try enc_mx.effectiveBpw(), probe_spike.sqnr_blk0_db,
+            probe_spike.sqnr_blk64_db, probe_spike.sqnr_blk32_db, probe_spike.selected_blk_k,
         },
     );
 
@@ -2757,8 +2872,8 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     defer alloc.free(c_out);
     const q_out = try alloc.alloc(i8, blk_elems);
     defer alloc.free(q_out);
-    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
-    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
     try std.testing.expect(score_unif > 0.0);
     try std.testing.expect(score_nonunif > score_unif * 50.0);
 
@@ -2785,7 +2900,7 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     var skew_ps: [16]f64 = @splat(1.0);
     skew_ps[4] = 0.25;
     skew_ps[5] = 4.0;
-    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, w_eff_out, null);
+    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, w_eff_out, null);
     const want_r4 = ldl_corr[0].l[5 * 16 + 4] * 0.25;
     for (0..128) |c| {
         try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
@@ -2964,4 +3079,89 @@ test "harvested dead-input directions stay excluded from damped LDLQ and weighte
     const dq_all_dead = try dequantizeMatrixV7(alloc, enc_all_dead);
     defer alloc.free(dq_all_dead);
     for (dq_all_dead) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "h_in_diag matches dense diagonal Hessian and handles dead blocks cleanly" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols_1: u32 = 128;
+    var prng = std.Random.DefaultPrng.init(0xD1A6_1280);
+    const w1 = try alloc.alloc(f32, @as(usize, rows) * cols_1);
+    defer alloc.free(w1);
+    for (w1) |*v| v.* = nextGaussian(&prng) * 0.5;
+    const h_diag_1 = try alloc.alloc(f64, cols_1);
+    defer alloc.free(h_diag_1);
+    const h_dense_1 = try alloc.alloc(f64, @as(usize, cols_1) * cols_1);
+    defer alloc.free(h_dense_1);
+    @memset(h_dense_1, 0.0);
+    const act_rms_1 = try alloc.alloc(f64, cols_1);
+    defer alloc.free(act_rms_1);
+    for (0..cols_1) |c| {
+        const d: f64 = if (c == 5 or c == 41) 0.0 else 0.5 + @as(f64, @floatFromInt(c % 7)) * 3.0;
+        h_diag_1[c] = d;
+        h_dense_1[c * cols_1 + c] = d;
+        act_rms_1[c] = if (c == 5 or c == 41) 1e-6 else @sqrt(d);
+    }
+
+    var enc_dense = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .hessian = h_dense_1,
+        .act_rms = act_rms_1,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols_1, w1);
+    defer enc_dense.deinit(alloc);
+    var enc_diag = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .h_in_diag = h_diag_1,
+        .act_rms = act_rms_1,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols_1, w1);
+    defer enc_diag.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc_dense.codes, enc_diag.codes);
+    try std.testing.expectEqualSlices(f32, enc_dense.row_scale, enc_diag.row_scale);
+
+    // Mutually exclusive validation.
+    try std.testing.expectError(error.InvalidHessianShape, quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .hessian = h_dense_1,
+        .h_in_diag = h_diag_1,
+    }, rows, cols_1, w1));
+
+    // Wide 2-block matrix: block 0 partial dead, block 1 all dead.
+    const cols_2: u32 = 256;
+    const w2 = try alloc.alloc(f32, @as(usize, rows) * cols_2);
+    defer alloc.free(w2);
+    for (w2) |*v| v.* = nextGaussian(&prng) * 0.5;
+    const h_diag_2 = try alloc.alloc(f64, cols_2);
+    defer alloc.free(h_diag_2);
+    const act_rms_2 = try alloc.alloc(f64, cols_2);
+    defer alloc.free(act_rms_2);
+    for (0..cols_2) |c| {
+        const is_dead = (c == 9) or (c >= 128);
+        h_diag_2[c] = if (is_dead) 0.0 else 1.0 + @as(f64, @floatFromInt(c % 5));
+        act_rms_2[c] = if (is_dead) 0.0 else @sqrt(h_diag_2[c]);
+    }
+    var enc_wide = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .h_in_diag = h_diag_2,
+        .act_rms = act_rms_2,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols_2, w2);
+    defer enc_wide.deinit(alloc);
+    for (enc_wide.row_scale) |s| try std.testing.expect(std.math.isFinite(s) and s >= 0.0);
+    const dq_wide = try dequantizeMatrixV7(alloc, enc_wide);
+    defer alloc.free(dq_wide);
+    for (dq_wide) |v| try std.testing.expect(std.math.isFinite(v));
 }

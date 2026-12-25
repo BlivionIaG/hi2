@@ -1265,6 +1265,15 @@ fn fitRowScaleMultQad(
     }
 }
 
+/// Effective encoded bpw (×100) including mandatory per-group metadata (e.g.,
+/// `v7_draft_u2` carries 32 bits of `scale_f16 + zp_f16` per 128 weights = +0.25 bpw).
+pub fn effectiveCodecBpwX100(spec: v7.V7CodeSpec) u16 {
+    return switch (spec.code_id) {
+        v7.V7_DRAFT_U2_CODE_ID => spec.bpw_x100 + 25,
+        else => spec.bpw_x100,
+    };
+}
+
 /// Resolves the actual HI2 v6.2 codec used by the `v6.2_ptq`/`v6.2_qad` arms
 /// so v7-only codec IDs (`40..43`) are never reported as a v6.2 baseline.
 pub fn v62BaselineCidFor(cid: u8) !u8 {
@@ -1273,12 +1282,12 @@ pub fn v62BaselineCidFor(cid: u8) !u8 {
         v7.V7_W4NL_PERM_CODE_ID => 9, // u24_tri_f2_k4_d2 (4.00 bpw)
         v7.V7_MXFP_E2M1_K2_CODE_ID => 1, // u24_tri_k2 (2.00 bpw)
         v7.V7_MXFP_E2M1_K3_CODE_ID => 6, // u24_tri_f1_k3_d3 (3.00 bpw)
-        v7.V7_DRAFT_U2_CODE_ID => 1, // u24_tri_k2 (2.00 bpw)
+        v7.V7_DRAFT_U2_CODE_ID => 33, // u24_tri_k2p25 (2.25 bpw, matches 2.00 + 0.25 group meta)
         else => spec.code_id,
     };
     const v62_spec = try v6.codeSpec(v62_cid);
     if (!v62.codecSupported(v62_cid)) return error.UnsupportedCodec;
-    if (v62_spec.bpw_x100 != spec.bpw_x100) return error.MismatchedBaselineBpw;
+    if (v62_spec.bpw_x100 != effectiveCodecBpwX100(spec)) return error.MismatchedBaselineBpw;
     return v62_cid;
 }
 
@@ -2167,7 +2176,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const v62_spec = try v6.codeSpec(v62_cid);
     const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
     std.debug.print(
-        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, dead_thr={e:.1}, kl_steps={d}) ===\n",
+        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, wide_H_in=diag(cols>2048), dead_thr={e:.1}, kl_steps={d}) ===\n",
         .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
     );
 
@@ -2206,13 +2215,21 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const h_opt: ?[]f64 = if (use_full_h) try accumHessianMt(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (h_opt) |hm| al.free(hm);
 
-            // Real per-column activation RMS for dead-neuron nullspace check.
+            // Real per-column activation RMS (and diagonal H_in = sum_t x[t,c]^2 for wide cols_p > 2048
+            // so wide projections still optimize H_out x diag(H_in) and harvest dead-input columns).
             const act_rms = try al.alloc(f64, cols_p);
             defer al.free(act_rms);
+            const h_in_diag_opt: ?[]f64 = if (!use_full_h) try al.alloc(f64, cols_p) else null;
+            defer if (h_in_diag_opt) |h_d| al.free(h_d);
             @memset(act_rms, 0.0);
+            if (h_in_diag_opt) |h_d| @memset(h_d, 0.0);
             for (0..n_tr_t) |t| {
                 const xr = x_tr_in[0][t * cols_p ..][0..cols_p];
-                for (xr, 0..) |v, c| act_rms[c] += @as(f64, v) * @as(f64, v);
+                for (xr, 0..) |v, c| {
+                    const sq = @as(f64, v) * @as(f64, v);
+                    act_rms[c] += sq;
+                    if (h_in_diag_opt) |h_d| h_d[c] += sq;
+                }
             }
             for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_tr_t)));
             const dead_mask_c = try al.alloc(bool, cols_p);
@@ -2262,11 +2279,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 .k_out = eff_k_out,
                 .blk_k = c_cfg.v7_blk_k,
                 .hessian = h_opt,
+                .h_in_diag = h_in_diag_opt,
                 .act_amax = aa_opt,
                 .smooth_alpha = eff_alpha,
                 .damp = c_cfg.v7_damp,
-                .use_ldlq = (h_opt != null),
-                .hessian_weighted = (h_opt != null),
+                .use_ldlq = (h_opt != null or h_in_diag_opt != null),
+                .hessian_weighted = (h_opt != null or h_in_diag_opt != null),
                 .beam_width = c_cfg.v7_beam,
                 .scale_grid_init = true,
                 .scale_iters = c_cfg.v7_scale_iters,
@@ -2750,12 +2768,15 @@ test "v62BaselineCidFor maps v7-only codecs to matched-bpw v6.2 codecs" {
     try std.testing.expectEqual(@as(u8, 9), try v62BaselineCidFor(v7.V7_W4NL_PERM_CODE_ID));
     try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(v7.V7_MXFP_E2M1_K2_CODE_ID));
     try std.testing.expectEqual(@as(u8, 6), try v62BaselineCidFor(v7.V7_MXFP_E2M1_K3_CODE_ID));
-    try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(v7.V7_DRAFT_U2_CODE_ID));
+    try std.testing.expectEqual(@as(u8, 33), try v62BaselineCidFor(v7.V7_DRAFT_U2_CODE_ID));
+    try std.testing.expectEqual(@as(u16, 225), (try v6.codeSpec(try v62BaselineCidFor(v7.V7_DRAFT_U2_CODE_ID))).bpw_x100);
+    try std.testing.expectEqual(@as(u16, 225), effectiveCodecBpwX100(try v7.codeSpecV7(v7.V7_DRAFT_U2_CODE_ID)));
     try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(1));
     try std.testing.expectEqual(@as(u8, 9), try v62BaselineCidFor(9));
     try std.testing.expectError(error.RemovedPlainCodec, v62BaselineCidFor(v7.REMOVED_PLAIN6_CODE_ID));
 
-    // Verify the actual hi2_v62 encode + decodeV62MatrixF32 path round-trips cleanly.
+    // Verify the actual hi2_v62 encode + decodeV62MatrixF32 path round-trips cleanly
+    // and that v6.2 cid=33 matches v7_draft_u2 effective bpw (including group metadata).
     const alloc = std.testing.allocator;
     const rows: usize = 16;
     const cols: usize = 128;
@@ -2764,6 +2785,13 @@ test "v62BaselineCidFor maps v7-only codecs to matched-bpw v6.2 codecs" {
     var prng = std.Random.DefaultPrng.init(0xC0DEC062);
     const rng = prng.random();
     for (w) |*x| x.* = rng.floatNorm(f32);
+    const cid_d2_base = try v62BaselineCidFor(v7.V7_DRAFT_U2_CODE_ID);
+    var enc_d2_base = try v62.encodeMatrix(alloc, cid_d2_base, rows, cols, w);
+    defer enc_d2_base.deinit(alloc);
+    const bpw_d2_base = @as(f64, @floatFromInt(enc_d2_base.codes.len * 32 + enc_d2_base.row_scale.len * 32)) / @as(f64, @floatFromInt(rows * cols));
+    var enc_d2 = try v7q.quantizeMatrixV7(alloc, .{ .cid = v7.V7_DRAFT_U2_CODE_ID }, @intCast(rows), @intCast(cols), w);
+    defer enc_d2.deinit(alloc);
+    try std.testing.expectApproxEqAbs(bpw_d2_base, try enc_d2.effectiveBpw(), 1e-12);
     const cid = try v62BaselineCidFor(v7.V7_W4NL_PERM_CODE_ID);
     var enc = try v62.encodeMatrix(alloc, cid, rows, cols, w);
     defer enc.deinit(alloc);
