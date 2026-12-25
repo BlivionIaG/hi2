@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const q4_cfg = @import("qwen4_config.zig");
 const q4_model = @import("qad_qwen4_model.zig");
+const q4_engine = @import("qad_qwen4_engine.zig");
 const calib_m = @import("calib_manifest.zig");
 const shards = @import("safetensors_shards");
 
@@ -29,6 +30,7 @@ pub const usage =
     \\  --l2-reg F             PTQ trust-region L2 penalty (default: 0.01)
     \\  --eval-every N         keep-best val eval interval (default: 25)
     \\  --final-kl             run val-gated post-QAD frozen-code final KL calibration
+    \\  --plan-only            verify config/shards and emit qad_plan.json without running QAD
     \\  --share-static-from D  APFS cp -c clone PLE/static shards from existing HI2 v7 dir
     \\  --manifest-sha HEX     corpus manifest SHA-256 recorded in qad.json provenance
     \\  --scratch DIR          scratch directory for ping-pong calibration stores
@@ -51,6 +53,7 @@ pub const Options = struct {
     l2_reg: f32 = 1e-2,
     eval_every: usize = 25,
     final_kl: bool = false,
+    plan_only: bool = false,
     share_static_from: ?[]const u8 = null,
     manifest_sha: []const u8 = "unverified-local",
     scratch_dir: ?[]const u8 = null,
@@ -113,6 +116,8 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.eval_every = std.fmt.parseInt(usize, try nextVal(raw_args, &i, inline_v), 10) catch return error.InvalidEvalEvery;
         } else if (std.mem.eql(u8, name, "final-kl") or std.mem.eql(u8, name, "final_kl")) {
             opts.final_kl = true;
+        } else if (std.mem.eql(u8, name, "plan-only") or std.mem.eql(u8, name, "plan_only")) {
+            opts.plan_only = true;
         } else if (std.mem.eql(u8, name, "share-static-from")) {
             opts.share_static_from = try nextVal(raw_args, &i, inline_v);
         } else if (std.mem.eql(u8, name, "manifest-sha")) {
@@ -200,6 +205,39 @@ pub fn runCli(allocator: Allocator, io: std.Io, raw_args: []const []const u8) !v
             opts.final_kl,
         },
     );
+
+    if (!opts.plan_only) {
+        const default_scratch = if (opts.scratch_dir == null)
+            try std.fmt.allocPrint(allocator, "{s}.scratch", .{std.mem.trimEnd(u8, opts.out_dir, "/")})
+        else
+            null;
+        defer if (default_scratch) |p| allocator.free(p);
+        const sdir = opts.scratch_dir orelse default_scratch.?;
+        try q4_engine.runFullQwen4Pipeline(
+            allocator,
+            io,
+            opts.model_dir,
+            opts.corpus_path,
+            opts.out_dir,
+            sdir,
+            opts.manifest_sha,
+            opts.train_seqs,
+            opts.eval_seqs,
+            opts.seq_len,
+            .{
+                .recipe = opts.recipe,
+                .steps = opts.steps,
+                .batch = opts.batch,
+                .eval_seqs = opts.eval_seqs,
+                .rfs_a = opts.rfs_a,
+                .l2_reg = opts.l2_reg,
+                .eval_every = opts.eval_every,
+            },
+            opts.share_static_from,
+            opts.report_path,
+        );
+        return;
+    }
 
     if (opts.share_static_from) |src_dir| {
         try std.Io.Dir.cwd().createDirPath(io, opts.out_dir);

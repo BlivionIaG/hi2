@@ -37,4 +37,5 @@ pub const qwen4_config = @import("qwen4_config.zig");
 pub const qad_qwen4_ops = @import("qad_qwen4_ops.zig");
 pub const qad_qwen4_layer = @import("qad_qwen4_layer.zig");
 pub const qad_qwen4_model = @import("qad_qwen4_model.zig");
+pub const qad_qwen4_engine = @import("qad_qwen4_engine.zig");
 pub const qad_qwen4_run = @import("qad_qwen4_run.zig");
