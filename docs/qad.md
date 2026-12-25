@@ -757,3 +757,29 @@ ideas remain research observations, not promises of an implemented speedup.
    milliseconds. The real cost is the 41 GiB of RAM they take, which is why the earlier
    fast run fell back to bf16 - and bf16 buffers put the early stop's 1 % threshold at
    the noise floor, so they and the early stop do not mix.
+
+---
+
+## HI2 v7.0 QAD & Verification
+
+For **HI2 v7.0** (`format_version: "7.0"`, `"HI2BLOB7"`, uniform codec per
+tensor, `<= 12 VALU/4w`, `plain5`/`plain6`/`plain7` removed), see the normative
+specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
+
+- **Real-text provenance (mandatory):** every QAD, Hessian, output Fisher, and
+  tuning pass must use real tokenized text (`real_text_calib == true`, disjoint
+  train vs held-out splits); zero synthetic QAD or tuning data is accepted.
+- **Calibration floors:** `>= 524,288` tokens for MoE checkpoints and
+  `>= 262,144` tokens for dense checkpoints.
+- **Companion delta overlay (`§8`):** `hi2v7_qad_delta.safetensors` is an
+  optional norm/router/Engram/`row_scale`/`scale_mult`/LUT delta overlay; the
+  128-byte `HI2BLOB7` binary layout remains unchanged (`0` extra bytes).
+- **Zero-byte frozen-code KL calibration (`§6.1`):**
+  `calibrateScalesAndNormsKlFrozen` (optimizing only existing `row_scale`,
+  `RMSNorm`, and optional `suh` when `< 2 bpw`) remains **opt-in** until run at
+  the full `>= 262,144`-token floor (`64`-token M5U trials lowered train KL
+  `-22.8%` and `HMFlip` `3->2` but slightly overfit held-out KLD/PPL).
+- **Verification gate (`§9`):** production checkpoints must pass the normative
+  **6-pillar verification suite** (short-context logit & tail flips,
+  long-context compounding / `262K` RULER, MoE router fidelity, reasoning &
+  tooling, free-generation degeneration / EOS gate, and `175 W` runtime Pareto).
