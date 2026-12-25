@@ -3292,11 +3292,11 @@ fn isEightBitRole(name: []const u8) bool {
     // Non-expert linear work stays at plain8: attention/MLA/indexer/compressor
     // and the always-active shared expert. Static tensors are already skipped.
     const needles = [_][]const u8{
-        ".attn.",       ".attention.",  "self_attn",
-        "q_lora",       "kv_lora",      "q_proj",
-        "k_proj",       "v_proj",       "o_proj",
-        "kv_b_proj",    "q_a_proj",     "q_b_proj",
-        "compressor",   "indexer",      "mla",
+        ".attn.",        ".attention.", "self_attn",
+        "q_lora",        "kv_lora",     "q_proj",
+        "k_proj",        "v_proj",      "o_proj",
+        "kv_b_proj",     "q_a_proj",    "q_b_proj",
+        "compressor",    "indexer",     "mla",
         "shared_expert", ".shared",
     };
     for (needles) |needle| {
@@ -6038,6 +6038,10 @@ pub fn main(init: std.process.Init) !void {
         try glimmer_eval.runCli(alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "test-metal-v7")) {
+        try eval_v7.runMetalParityCheck(alloc, init.io);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "qad-dsv41")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -6341,7 +6345,7 @@ test "batch backend capability lookup matches KIR descriptor table" {
     }
     // Scalar-only codecs must not select a KFD batch runtime even when a
     // HSACO directory was requested.
-    for ([_]u8{ 3 }) |cid| {
+    for ([_]u8{3}) |cid| {
         if (try maybeKfdBatch(std.testing.allocator, std.testing.io, cid, "/nonexistent")) |runtime| {
             var owned = runtime;
             owned.deinit();

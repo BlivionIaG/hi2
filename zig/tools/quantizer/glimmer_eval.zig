@@ -1347,6 +1347,7 @@ fn quantizeOneProj(
     arm: ArmKind,
     cfg: Config,
     v62_cid: u8,
+    metal_ctx_p: ?*eval_v7.MetalV7Ctx,
     w_f32: []const f32,
     w_out_f32: []f32,
     rows: usize,
@@ -1370,7 +1371,11 @@ fn quantizeOneProj(
 
     const t0 = std.Io.Clock.Timestamp.now(io, .awake);
     if (arm == .v62_ptq) {
-        var enc = try v62.encodeMatrix(alloc, v62_cid, rows, cols, w_f32);
+        const v62_batch: ?v62.BatchEncoder = if (metal_ctx_p != null and v62.batchSupportsCodec(v62_cid))
+            .{ .ctx = @ptrCast(metal_ctx_p.?), .encode_fn = eval_v7.metalUnweightedBatchEncode }
+        else
+            null;
+        var enc = try v62.encodeMatrixBlkWith(alloc, v62_cid, rows, cols, w_f32, 0, v62_batch);
         defer enc.deinit(alloc);
         const t1 = std.Io.Clock.Timestamp.now(io, .awake);
         q_sec_tot.* += @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) * 1e-9;
@@ -1422,6 +1427,14 @@ fn quantizeOneProj(
         .hessian_weighted = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
         .scale_grid_init = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
         .scale_iters = if (cfg.v7_cid == v7.V7_DRAFT_U2_CODE_ID) 0 else cfg.scale_iters,
+        .trellis_batch_fn = if (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid))
+            eval_v7.metalWeightedBatchEncode
+        else
+            null,
+        .trellis_batch_ctx = if (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid))
+            @ptrCast(metal_ctx_p.?)
+        else
+            null,
     };
     var enc = try v7q.quantizeMatrixV7(alloc, opts, @intCast(rows), @intCast(cols), w_f32);
     const t1 = std.Io.Clock.Timestamp.now(io, .awake);
@@ -1640,6 +1653,7 @@ fn runOneArm(
     bf16_ev_logits: ?[]const f32,
     bf16_gen_ids: ?[]const []const u32,
     all_fisher_opt: ?*const GlimmerAllLayerFisher,
+    metal_ctx_p: ?*eval_v7.MetalV7Ctx,
 ) !struct { res: ArmResult, ev_logits: []f32 } {
     const t_start = std.Io.Clock.Timestamp.now(io, .awake);
     const T = cfg.seq_len;
@@ -1770,6 +1784,7 @@ fn runOneArm(
             arm_p: ArmKind,
             cfg_p: Config,
             v62_c: u8,
+            metal_p: ?*eval_v7.MetalV7Ctx,
             x_tr_ref: []const f32,
             x_tr_a: []const f32,
             x_ev_a: []const f32,
@@ -1789,7 +1804,7 @@ fn runOneArm(
             const raw = try st_p.getRaw(tname);
             decodeBf16ToF32Slice(raw, wb[0 .. rows * cols]);
             if (y_tr_ref) |yr| gemmMtF32(x_tr_ref, wb[0 .. rows * cols], n_trt, rows, cols, yr);
-            try quantizeOneProj(al, io_p, arm_p, cfg_p, v62_c, wb[0 .. rows * cols], wa[0 .. rows * cols], rows, cols, x_tr_ref, n_trt, ho_diag, dc, dr, bt, et, qt);
+            try quantizeOneProj(al, io_p, arm_p, cfg_p, v62_c, metal_p, wb[0 .. rows * cols], wa[0 .. rows * cols], rows, cols, x_tr_ref, n_trt, ho_diag, dc, dr, bt, et, qt);
             gemmMtF32(x_tr_a, wa[0 .. rows * cols], n_trt, rows, cols, y_tr_a);
             gemmMtF32(x_ev_a, wa[0 .. rows * cols], n_evt, rows, cols, y_ev_a);
             if (save_f16) |dst_ptr| {
@@ -1823,10 +1838,10 @@ fn runOneArm(
             &all_fisher_opt.?.layers[li]
         else
             null;
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, q_tr_r, q_tr_a, q_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.q else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.q_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, k_tr_r, k_tr_a, k_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.k else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.k_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, v_tr_r, v_tr_a, v_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.v else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.v_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, g_tr_r, g_tr_a, g_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.g else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.g_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, q_tr_r, q_tr_a, q_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.q else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.q_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, k_tr_r, k_tr_a, k_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.k else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.k_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, v_tr_r, v_tr_a, v_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.v else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.v_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, g_tr_r, g_tr_a, g_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.g else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.g_proj else null);
 
         for (0..n_tr) |wi| {
             qkPrepHeads(q_tr_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], k_tr_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], T, 0, theta);
@@ -1841,7 +1856,7 @@ fn runOneArm(
             try causalGqaGatedAttn(alloc, q_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], k_ev_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], v_ev_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], g_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], T, 0, T, win_sz, a_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM]);
         }
 
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, Q_DIM, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) a_tr_a else a_tr_r.?, a_tr_a, a_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.o else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.o_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, Q_DIM, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, if (is_ref) a_tr_a else a_tr_r.?, a_tr_a, a_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.o else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.o_proj else null);
 
         rmsNormAddRows(if (is_ref) o_tr_a else o_tr_r.?, post_attn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_ref);
         if (!is_ref) rmsNormAddRows(o_tr_a, post_attn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_arm);
@@ -1851,13 +1866,13 @@ fn runOneArm(
         rmsNormRows(if (is_ref) h_tr_ref else h_tr_arm, pre_ffn_nw, n_tr_tok, HIDDEN, RMS_EPS, hn_tr_a);
         rmsNormRows(h_ev_arm, pre_ffn_nw, n_ev_tok, HIDDEN, RMS_EPS, hn_ev_a);
 
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mg_tr_r, mg_tr_a, mg_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.gate else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.gate_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mu_tr_r, mu_tr_a, mu_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.up else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.up_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, mg_tr_r, mg_tr_a, mg_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.gate else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.gate_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, hn_tr_ref, hn_tr_a, hn_ev_a, mu_tr_r, mu_tr_a, mu_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.up else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.up_proj else null);
         swigluInplace(mg_tr_a, mu_tr_a, mh_tr_a);
         swigluInplace(mg_ev_a, mu_ev_a, mh_ev_a);
         if (!is_ref) swigluInplace(mg_tr_r.?, mu_tr_r.?, mh_tr_r.?);
 
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) mh_tr_a else mh_tr_r.?, mh_tr_a, mh_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.down else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.down_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, w_bf16, w_arm, arm, cfg, v62_cid, metal_ctx_p, if (is_ref) mh_tr_a else mh_tr_r.?, mh_tr_a, mh_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.down else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.down_proj else null);
 
         rmsNormAddRows(if (is_ref) o_tr_a else o_tr_r.?, post_ffn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_ref);
         if (!is_ref) rmsNormAddRows(o_tr_a, post_ffn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_arm);
@@ -2043,6 +2058,14 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
         },
     );
 
+    const metal_msl: ?[:0]u8 = if (builtin.os.tag == .macos) eval_v7.resolveGenericMetalMslPath(alloc, io) else null;
+    defer if (metal_msl) |p| alloc.free(p);
+    var metal_ctx_val = eval_v7.MetalV7Ctx{ .msl_path = if (metal_msl) |p| p else "" };
+    const metal_ctx_ptr: ?*eval_v7.MetalV7Ctx = if (metal_msl != null) &metal_ctx_val else null;
+    if (metal_msl) |p| {
+        std.debug.print("[METAL] enabled generic MSL={s} (v6.2 + v7 B=128 weighted GPU)\n", .{p});
+    }
+
     var all_fisher: ?GlimmerAllLayerFisher = null;
     defer if (all_fisher) |*af| af.deinit(alloc);
     if (cfg.want_v7_kfc) {
@@ -2051,7 +2074,7 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
         all_fisher = try computeGlimmerAllLayerFisher(alloc, &store, embed_raw, final_norm, lm_head_f32, splits.train_windows, cfg.seq_len, @min(NUM_LAYERS, cfg.max_layers), nf, 2);
     }
 
-    const bf16_out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .bf16, null, null, null);
+    const bf16_out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .bf16, null, null, null, null);
     defer alloc.free(bf16_out.ev_logits);
     defer for (bf16_out.res.gen_ids) |g| alloc.free(g);
     defer if (bf16_out.res.gen_ids.len > 0) alloc.free(bf16_out.res.gen_ids);
@@ -2068,7 +2091,7 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
     for (runExtra) |item| {
         if (!item.want) continue;
         const af_ptr: ?*const GlimmerAllLayerFisher = if (all_fisher) |*af| af else null;
-        const out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, item.kind, bf16_out.ev_logits, if (bf16_out.res.gen_ids.len > 0) bf16_out.res.gen_ids else null, af_ptr);
+        const out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, item.kind, bf16_out.ev_logits, if (bf16_out.res.gen_ids.len > 0) bf16_out.res.gen_ids else null, af_ptr, metal_ctx_ptr);
         alloc.free(out.ev_logits);
         for (out.res.gen_ids) |g| alloc.free(g);
         if (out.res.gen_ids.len > 0) alloc.free(out.res.gen_ids);
