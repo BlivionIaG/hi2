@@ -3367,10 +3367,10 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
 
     // Trust-region + disjoint validation early-stopping: on an already-optimal
     // checkpoint, parameters stay intact and best_val_kl never exceeds init_val_kl.
-    var norm_opt = try alloc.alloc(f32, k_cols);
+    const norm_opt = try alloc.alloc(f32, k_cols);
     defer alloc.free(norm_opt);
     @memset(norm_opt, 1.0);
-    var scale_opt = try alloc.alloc(f32, v_rows);
+    const scale_opt = try alloc.alloc(f32, v_rows);
     defer alloc.free(scale_opt);
     @memset(scale_opt, 1.0);
     for (0..tok) |t| {
