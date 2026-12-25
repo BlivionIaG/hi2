@@ -69,6 +69,105 @@ extern "c" fn cblas_sgemm(
     ldc: c_int,
 ) void;
 
+extern "c" fn cblas_dgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f64,
+    a: [*]const f64,
+    lda: c_int,
+    b: [*]const f64,
+    ldb: c_int,
+    beta: f64,
+    c: [*]f64,
+    ldc: c_int,
+) void;
+
+/// `d_x[M, K] = beta * d_x[M, K] + d_y[M, N] @ w[N, K]` (Accelerate AMX on macOS).
+fn gemmBackwardX(d_y: []const f32, w: []const f32, m: usize, n: usize, k: usize, d_x: []f32, beta: f32) void {
+    std.debug.assert(d_y.len >= m * n and w.len >= n * k and d_x.len >= m * k);
+    if (builtin.os.tag == .macos) {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_NO_TRANS,
+            @intCast(m),
+            @intCast(k),
+            @intCast(n),
+            1.0,
+            d_y.ptr,
+            @intCast(n),
+            w.ptr,
+            @intCast(k),
+            beta,
+            d_x.ptr,
+            @intCast(k),
+        );
+        return;
+    }
+    for (0..m) |mi| {
+        const dxr = d_x[mi * k ..][0..k];
+        if (beta == 0.0) {
+            @memset(dxr, 0.0);
+        } else if (beta != 1.0) {
+            for (dxr) |*v| v.* *= beta;
+        }
+        const dyr = d_y[mi * n ..][0..n];
+        for (0..n) |ni| {
+            const gv = dyr[ni];
+            if (gv == 0.0) continue;
+            const wr = w[ni * k ..][0..k];
+            for (0..k) |ci| dxr[ci] += gv * wr[ci];
+        }
+    }
+}
+
+/// Exact block-diagonal FP64 Hessian `H_b = X_b^T X_b` (`[cols/blk_k, blk_k, blk_k]`).
+fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, cols: usize, blk_k: usize) ![]f64 {
+    if (blk_k == 0 or (cols % blk_k) != 0 or x.len != tokens * cols) return error.InvalidHessianShape;
+    const n_blk = cols / blk_k;
+    const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
+    errdefer alloc.free(out);
+    if (builtin.os.tag == .macos) {
+        const xb = try alloc.alloc(f64, tokens * blk_k);
+        defer alloc.free(xb);
+        for (0..n_blk) |bi| {
+            const c0 = bi * blk_k;
+            for (0..tokens) |t| {
+                const src = x[t * cols + c0 ..][0..blk_k];
+                const dst = xb[t * blk_k ..][0..blk_k];
+                for (0..blk_k) |j| dst[j] = src[j];
+            }
+            const hb = out[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+            cblas_dgemm(
+                CBLAS_ROW_MAJOR,
+                CBLAS_TRANS,
+                CBLAS_NO_TRANS,
+                @intCast(blk_k),
+                @intCast(blk_k),
+                @intCast(tokens),
+                1.0,
+                xb.ptr,
+                @intCast(blk_k),
+                xb.ptr,
+                @intCast(blk_k),
+                0.0,
+                hb.ptr,
+                @intCast(blk_k),
+            );
+            // Enforce exact bit-symmetry.
+            for (0..blk_k) |i| {
+                for (i + 1..blk_k) |j| hb[j * blk_k + i] = hb[i * blk_k + j];
+            }
+        }
+        return out;
+    }
+    return eval_v7.accumHessianBlocksMt(alloc, x, tokens, cols, blk_k);
+}
+
 /// `out[M, N] = x[M, K] @ w[N, K]^T` (Accelerate AMX on macOS, pure Zig fallback elsewhere).
 fn gemmMtF32(x: []const f32, w: []const f32, m: usize, n: usize, k: usize, out: []f32) void {
     std.debug.assert(x.len >= m * k and w.len >= n * k and out.len >= m * n);
@@ -339,6 +438,197 @@ fn applyOutputSoftcap(logits: []f32) void {
     for (logits) |*v| {
         const s = v.* * OUTPUT_MULT;
         v.* = std.math.tanh(s / SOFTCAP) * SOFTCAP;
+    }
+}
+
+fn rmsNormBackwardRows(x: []const f32, w: ?[]const f32, d_out: []const f32, tokens: usize, hidden: usize, eps: f32, d_x: []f32) void {
+    const hd_f: f64 = @floatFromInt(hidden);
+    for (0..tokens) |t| {
+        const xr = x[t * hidden ..][0..hidden];
+        const dr = d_out[t * hidden ..][0..hidden];
+        const dxr = d_x[t * hidden ..][0..hidden];
+        var ss: f64 = 0.0;
+        for (xr) |v| ss += @as(f64, v) * @as(f64, v);
+        const inv = 1.0 / @sqrt(ss / hd_f + @as(f64, eps));
+        var dot: f64 = 0.0;
+        for (0..hidden) |i| {
+            const wv: f64 = if (w) |wv_arr| wv_arr[i] else 1.0;
+            dot += (@as(f64, dr[i]) * wv) * (@as(f64, xr[i]) * inv);
+        }
+        const coeff = dot / hd_f;
+        for (0..hidden) |i| {
+            const wv: f64 = if (w) |wv_arr| wv_arr[i] else 1.0;
+            const xn = @as(f64, xr[i]) * inv;
+            dxr[i] = @floatCast((@as(f64, dr[i]) * wv - xn * coeff) * inv);
+        }
+    }
+}
+
+fn swigluBackward(gate: []const f32, up: []const f32, d_out: []const f32, d_gate: []f32, d_up: []f32) void {
+    for (gate, up, d_out, d_gate, d_up) |g, u, d_o, *dg, *du| {
+        const gf: f64 = g;
+        const sig: f64 = if (gf >= 0.0) 1.0 / (1.0 + @exp(-gf)) else @exp(gf) / (1.0 + @exp(gf));
+        const silu = gf * sig;
+        const d_silu = sig * (1.0 + gf * (1.0 - sig));
+        dg.* = @floatCast(@as(f64, d_o) * @as(f64, u) * d_silu);
+        du.* = @floatCast(@as(f64, d_o) * silu);
+    }
+}
+
+fn qkPrepHeadsBackward(
+    q_raw: []const f32,
+    k_raw: []const f32,
+    d_q_out: []const f32,
+    d_k_out: []const f32,
+    tokens: usize,
+    pos_start: usize,
+    rope_theta: f32,
+    d_q_raw: []f32,
+    d_k_raw: []f32,
+) void {
+    var freqs: [HEAD_DIM / 2]f32 = undefined;
+    if (rope_theta > 0.0) {
+        for (0..HEAD_DIM / 2) |j| {
+            freqs[j] = std.math.pow(f32, rope_theta, -2.0 * @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(HEAD_DIM)));
+        }
+    }
+    var tmp: [HEAD_DIM]f32 = undefined;
+    var tmp_dx: [HEAD_DIM]f32 = undefined;
+    for (0..tokens) |t| {
+        const pos: f32 = @floatFromInt(pos_start + t);
+        for (0..N_Q) |h| {
+            const off = (t * N_Q + h) * HEAD_DIM;
+            const dq_o = d_q_out[off..][0..HEAD_DIM];
+            if (rope_theta > 0.0) {
+                for (0..HEAD_DIM / 2) |j| {
+                    const ang = pos * freqs[j];
+                    const ca = @cos(ang);
+                    const sa = @sin(ang);
+                    const do0 = dq_o[j];
+                    const do1 = dq_o[j + HEAD_DIM / 2];
+                    tmp[j] = do0 * ca + do1 * sa;
+                    tmp[j + HEAD_DIM / 2] = -do0 * sa + do1 * ca;
+                }
+            } else {
+                @memcpy(&tmp, dq_o);
+            }
+            for (&tmp) |*v| v.* *= QK_SCALE;
+            rmsNormBackwardRows(q_raw[off..][0..HEAD_DIM], null, &tmp, 1, HEAD_DIM, RMS_EPS, &tmp_dx);
+            @memcpy(d_q_raw[off..][0..HEAD_DIM], &tmp_dx);
+        }
+        for (0..N_KV) |kh| {
+            const off = (t * N_KV + kh) * HEAD_DIM;
+            const dk_o = d_k_out[off..][0..HEAD_DIM];
+            if (rope_theta > 0.0) {
+                for (0..HEAD_DIM / 2) |j| {
+                    const ang = pos * freqs[j];
+                    const ca = @cos(ang);
+                    const sa = @sin(ang);
+                    const do0 = dk_o[j];
+                    const do1 = dk_o[j + HEAD_DIM / 2];
+                    tmp[j] = do0 * ca + do1 * sa;
+                    tmp[j + HEAD_DIM / 2] = -do0 * sa + do1 * ca;
+                }
+            } else {
+                @memcpy(&tmp, dk_o);
+            }
+            rmsNormBackwardRows(k_raw[off..][0..HEAD_DIM], null, &tmp, 1, HEAD_DIM, RMS_EPS, &tmp_dx);
+            @memcpy(d_k_raw[off..][0..HEAD_DIM], &tmp_dx);
+        }
+    }
+}
+
+fn causalGqaGatedAttnBackward(
+    alloc: std.mem.Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    gate: []const f32,
+    d_out: []const f32,
+    tokens: usize,
+    pos_start: usize,
+    window: usize,
+    d_q: []f32,
+    d_k: []f32,
+    d_v: []f32,
+    d_gate: []f32,
+) !void {
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
+    const group: usize = N_Q / N_KV;
+    @memset(d_q, 0.0);
+    @memset(d_k, 0.0);
+    @memset(d_v, 0.0);
+    @memset(d_gate, 0.0);
+    const probs = try alloc.alloc(f32, tokens);
+    defer alloc.free(probs);
+    const dp = try alloc.alloc(f32, tokens);
+    defer alloc.free(dp);
+    var attn_o: [HEAD_DIM]f32 = undefined;
+    var d_attn: [HEAD_DIM]f32 = undefined;
+
+    for (0..tokens) |qt| {
+        const qpos = pos_start + qt;
+        const k_lo: usize = if (window > 0 and qpos + 1 > window) qpos + 1 - window else 0;
+        const k_hi: usize = qt + 1;
+        for (0..N_Q) |qh| {
+            const kvh = qh / group;
+            const qv = q[(qt * N_Q + qh) * HEAD_DIM ..][0..HEAD_DIM];
+            const gv = gate[(qt * N_Q + qh) * HEAD_DIM ..][0..HEAD_DIM];
+            const dov = d_out[(qt * N_Q + qh) * HEAD_DIM ..][0..HEAD_DIM];
+            const dqv = d_q[(qt * N_Q + qh) * HEAD_DIM ..][0..HEAD_DIM];
+            const dgv = d_gate[(qt * N_Q + qh) * HEAD_DIM ..][0..HEAD_DIM];
+
+            var mx: f32 = -std.math.inf(f32);
+            for (k_lo..k_hi) |kp| {
+                const kv = k[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                var dot: f32 = 0.0;
+                for (0..HEAD_DIM) |d| dot += qv[d] * kv[d];
+                const sc = dot * scale;
+                probs[kp] = sc;
+                mx = @max(mx, sc);
+            }
+            var sum_e: f32 = 0.0;
+            for (k_lo..k_hi) |kp| {
+                const e = @exp(probs[kp] - mx);
+                probs[kp] = e;
+                sum_e += e;
+            }
+            const inv_s: f32 = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
+            @memset(&attn_o, 0.0);
+            for (k_lo..k_hi) |kp| {
+                const p = probs[kp] * inv_s;
+                probs[kp] = p;
+                const vv = v[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                for (0..HEAD_DIM) |d| attn_o[d] += p * vv[d];
+            }
+            for (0..HEAD_DIM) |d| {
+                const sig = 1.0 / (1.0 + @exp(-gv[d]));
+                dgv[d] = dov[d] * attn_o[d] * sig * (1.0 - sig);
+                d_attn[d] = dov[d] * sig;
+            }
+            var dot_p: f32 = 0.0;
+            for (k_lo..k_hi) |kp| {
+                const p = probs[kp];
+                const vv = v[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                const dvv = d_v[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                var s_dp: f32 = 0.0;
+                for (0..HEAD_DIM) |d| {
+                    dvv[d] += p * d_attn[d];
+                    s_dp += d_attn[d] * vv[d];
+                }
+                dp[kp] = s_dp;
+                dot_p += p * s_dp;
+            }
+            for (k_lo..k_hi) |kp| {
+                const ds = probs[kp] * (dp[kp] - dot_p) * scale;
+                const kv = k[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                const dkv = d_k[(kp * N_KV + kvh) * HEAD_DIM ..][0..HEAD_DIM];
+                for (0..HEAD_DIM) |d| {
+                    dqv[d] += ds * kv[d];
+                    dkv[d] += ds * qv[d];
+                }
+            }
+        }
     }
 }
 
@@ -648,6 +938,310 @@ fn parseArgs(args: []const []const u8) !Config {
     return cfg;
 }
 
+const GlimmerLayerFisher = struct {
+    q: []f64,
+    k: []f64,
+    v: []f64,
+    g: []f64,
+    o: []f64,
+    gate: []f64,
+    up: []f64,
+    down: []f64,
+
+    fn deinit(self: *GlimmerLayerFisher, alloc: std.mem.Allocator) void {
+        alloc.free(self.q);
+        alloc.free(self.k);
+        alloc.free(self.v);
+        alloc.free(self.g);
+        alloc.free(self.o);
+        alloc.free(self.gate);
+        alloc.free(self.up);
+        alloc.free(self.down);
+    }
+};
+
+const GlimmerAllLayerFisher = struct {
+    layers: []GlimmerLayerFisher,
+
+    fn deinit(self: *GlimmerAllLayerFisher, alloc: std.mem.Allocator) void {
+        for (self.layers) |*lf| lf.deinit(alloc);
+        alloc.free(self.layers);
+    }
+};
+
+fn accumDiagSq(dst: []f64, g: []const f32, tokens: usize, dim: usize) void {
+    for (0..tokens) |t| {
+        const gr = g[t * dim ..][0..dim];
+        for (0..dim) |d| {
+            const v: f64 = gr[d];
+            dst[d] += v * v;
+        }
+    }
+}
+
+/// Exact all-layer reverse-mode centered softmax KL Fisher across all 52 Muse-Glimmer-1.5-30B layers.
+/// Independent centered Rademacher draws `v_t = sqrt(p_t) z_t - p_t (sqrt(p_t).z_t)` propagate
+/// through softcap * out_mult, lm_head, uncentered final norm, and layers `51 -> 0` in batched
+/// AMX `cblas_sgemm` passes (~1.0 GB activation cache at `n_fisher=64`).
+fn computeGlimmerAllLayerFisher(
+    alloc: std.mem.Allocator,
+    store: *ShardStore,
+    embed_raw: []const u8,
+    final_norm: []const f32,
+    lm_head_f32: []const f32,
+    train_windows: []const []const u32,
+    seq_len: usize,
+    n_layers: usize,
+    n_fisher_tok: usize,
+    n_draws: usize,
+) !GlimmerAllLayerFisher {
+    const layers_f = try alloc.alloc(GlimmerLayerFisher, n_layers);
+    var init_done: usize = 0;
+    errdefer {
+        for (layers_f[0..init_done]) |*lf| lf.deinit(alloc);
+        alloc.free(layers_f);
+    }
+    while (init_done < n_layers) : (init_done += 1) {
+        const q = try alloc.alloc(f64, Q_DIM);
+        @memset(q, 0.0);
+        const k = try alloc.alloc(f64, KV_DIM);
+        @memset(k, 0.0);
+        const v = try alloc.alloc(f64, KV_DIM);
+        @memset(v, 0.0);
+        const g = try alloc.alloc(f64, Q_DIM);
+        @memset(g, 0.0);
+        const o = try alloc.alloc(f64, HIDDEN);
+        @memset(o, 0.0);
+        const gate = try alloc.alloc(f64, INTER);
+        @memset(gate, 0.0);
+        const up = try alloc.alloc(f64, INTER);
+        @memset(up, 0.0);
+        const down = try alloc.alloc(f64, HIDDEN);
+        @memset(down, 0.0);
+        layers_f[init_done] = .{ .q = q, .k = k, .v = v, .g = g, .o = o, .gate = gate, .up = up, .down = down };
+    }
+
+    const n_win = @min(train_windows.len, @max(@as(usize, 1), (n_fisher_tok + seq_len - 1) / seq_len));
+    const w_scratch = try alloc.alloc(f32, INTER * HIDDEN);
+    defer alloc.free(w_scratch);
+    var nbuf: [160]u8 = undefined;
+    var total_tok_draws: usize = 0;
+
+    for (0..n_win) |wi| {
+        const t_use = @min(seq_len, if (wi + 1 == n_win and n_fisher_tok % seq_len != 0) n_fisher_tok % seq_len else seq_len);
+        const win_ids = train_windows[wi][0..t_use];
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const SavedL = struct {
+            in_nw: []f32,
+            post_attn_nw: []f32,
+            pre_ffn_nw: []f32,
+            post_ffn_nw: []f32,
+            h_in: []f32,
+            h_mid: []f32,
+            q_raw: []f32,
+            k_raw: []f32,
+            q_prep: []f32,
+            k_prep: []f32,
+            v: []f32,
+            g: []f32,
+            o_attn: []f32,
+            mg: []f32,
+            mu: []f32,
+            o_ffn: []f32,
+        };
+        const saved = try a.alloc(SavedL, n_layers);
+        var h = try a.alloc(f32, t_use * HIDDEN);
+        const emb_tmp = try a.alloc(f32, HIDDEN);
+        for (win_ids, 0..) |tok, t| {
+            for (0..HIDDEN) |c| emb_tmp[c] = bf16ToF32(embed_raw, @as(usize, tok) * HIDDEN + c);
+            rmsNormRows(emb_tmp, null, 1, HIDDEN, RMS_EPS, h[t * HIDDEN ..][0..HIDDEN]);
+        }
+        const hn = try a.alloc(f32, t_use * HIDDEN);
+        const a_buf = try a.alloc(f32, t_use * Q_DIM);
+        const mh_buf = try a.alloc(f32, t_use * INTER);
+
+        for (0..n_layers) |li| {
+            const is_full = ((li % FULL_INTERVAL) == FULL_INTERVAL - 1);
+            const theta: f32 = if (is_full) 0.0 else ROPE_THETA;
+            const win_sz: usize = if (is_full) 0 else SLIDING_WINDOW;
+
+            const in_nw = try store.loadNormF32(a, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.input_layernorm.weight", .{li}), true);
+            const post_attn_nw = try store.loadNormF32(a, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.post_attention_layernorm.weight", .{li}), true);
+            const pre_ffn_nw = try store.loadNormF32(a, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.pre_feedforward_layernorm.weight", .{li}), true);
+            const post_ffn_nw = try store.loadNormF32(a, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.post_feedforward_layernorm.weight", .{li}), true);
+
+            const h_in = try a.dupe(f32, h);
+            rmsNormRows(h_in, in_nw, t_use, HIDDEN, RMS_EPS, hn);
+            const q_raw = try a.alloc(f32, t_use * Q_DIM);
+            const k_raw = try a.alloc(f32, t_use * KV_DIM);
+            const v_b = try a.alloc(f32, t_use * KV_DIM);
+            const g_b = try a.alloc(f32, t_use * Q_DIM);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li})), w_scratch[0 .. Q_DIM * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. Q_DIM * HIDDEN], t_use, Q_DIM, HIDDEN, q_raw);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li})), w_scratch[0 .. KV_DIM * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. KV_DIM * HIDDEN], t_use, KV_DIM, HIDDEN, k_raw);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li})), w_scratch[0 .. KV_DIM * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. KV_DIM * HIDDEN], t_use, KV_DIM, HIDDEN, v_b);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li})), w_scratch[0 .. Q_DIM * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. Q_DIM * HIDDEN], t_use, Q_DIM, HIDDEN, g_b);
+
+            const q_prep = try a.dupe(f32, q_raw);
+            const k_prep = try a.dupe(f32, k_raw);
+            qkPrepHeads(q_prep, k_prep, t_use, 0, theta);
+            try causalGqaGatedAttn(a, q_prep, k_prep, v_b, g_b, t_use, 0, t_use, win_sz, a_buf);
+            const o_attn = try a.alloc(f32, t_use * HIDDEN);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li})), w_scratch[0 .. HIDDEN * Q_DIM]);
+            gemmMtF32(a_buf, w_scratch[0 .. HIDDEN * Q_DIM], t_use, HIDDEN, Q_DIM, o_attn);
+            const h_mid = try a.dupe(f32, h_in);
+            rmsNormAddRows(o_attn, post_attn_nw, t_use, HIDDEN, POST_EPS, h_mid);
+
+            rmsNormRows(h_mid, pre_ffn_nw, t_use, HIDDEN, RMS_EPS, hn);
+            const mg = try a.alloc(f32, t_use * INTER);
+            const mu = try a.alloc(f32, t_use * INTER);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li})), w_scratch[0 .. INTER * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. INTER * HIDDEN], t_use, INTER, HIDDEN, mg);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li})), w_scratch[0 .. INTER * HIDDEN]);
+            gemmMtF32(hn, w_scratch[0 .. INTER * HIDDEN], t_use, INTER, HIDDEN, mu);
+            swigluInplace(mg, mu, mh_buf);
+            const o_ffn = try a.alloc(f32, t_use * HIDDEN);
+            decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li})), w_scratch[0 .. HIDDEN * INTER]);
+            gemmMtF32(mh_buf, w_scratch[0 .. HIDDEN * INTER], t_use, HIDDEN, INTER, o_ffn);
+            const h_next = try a.dupe(f32, h_mid);
+            rmsNormAddRows(o_ffn, post_ffn_nw, t_use, HIDDEN, POST_EPS, h_next);
+            saved[li] = .{
+                .in_nw = in_nw,
+                .post_attn_nw = post_attn_nw,
+                .pre_ffn_nw = pre_ffn_nw,
+                .post_ffn_nw = post_ffn_nw,
+                .h_in = h_in,
+                .h_mid = h_mid,
+                .q_raw = q_raw,
+                .k_raw = k_raw,
+                .q_prep = q_prep,
+                .k_prep = k_prep,
+                .v = v_b,
+                .g = g_b,
+                .o_attn = o_attn,
+                .mg = mg,
+                .mu = mu,
+                .o_ffn = o_ffn,
+            };
+            h = h_next;
+        }
+
+        // Final norm + softcapped logits across all t_use tokens.
+        rmsNormRows(h, final_norm, t_use, HIDDEN, RMS_EPS, hn);
+        const logits_all = try a.alloc(f32, t_use * VOCAB);
+        gemmMtF32(hn, lm_head_f32, t_use, VOCAB, HIDDEN, logits_all);
+        applyOutputSoftcap(logits_all);
+
+        const probs = try a.alloc(f64, VOCAB);
+        const signs = try a.alloc(f64, VOCAB);
+        const v_all = try a.alloc(f32, t_use * VOCAB);
+        const d_hn = try a.alloc(f32, t_use * HIDDEN);
+        const d_h = try a.alloc(f32, t_use * HIDDEN);
+        const d_tmp_h = try a.alloc(f32, t_use * HIDDEN);
+        const d_mh = try a.alloc(f32, t_use * INTER);
+        const d_mg = try a.alloc(f32, t_use * INTER);
+        const d_mu = try a.alloc(f32, t_use * INTER);
+        const d_a = try a.alloc(f32, t_use * Q_DIM);
+        const d_qp = try a.alloc(f32, t_use * Q_DIM);
+        const d_kp = try a.alloc(f32, t_use * KV_DIM);
+        const d_qr = try a.alloc(f32, t_use * Q_DIM);
+        const d_kr = try a.alloc(f32, t_use * KV_DIM);
+        const d_v = try a.alloc(f32, t_use * KV_DIM);
+        const d_g = try a.alloc(f32, t_use * Q_DIM);
+
+        for (0..n_draws) |di| {
+            for (0..t_use) |t| {
+                const lr = logits_all[t * VOCAB ..][0..VOCAB];
+                var mx: f64 = -std.math.inf(f64);
+                for (lr) |lv| mx = @max(mx, @as(f64, lv));
+                var se: f64 = 0.0;
+                for (lr, 0..) |lv, j| {
+                    const e = @exp(@as(f64, lv) - mx);
+                    probs[j] = e;
+                    se += e;
+                }
+                const inv_s = 1.0 / se;
+                for (0..VOCAB) |j| {
+                    probs[j] *= inv_s;
+                    signs[j] = hess.sampleRademacherSign(0x6119_E215 ^ (@as(u64, wi) << 16) ^ @as(u64, t), @intCast(di), j);
+                }
+                const vd_row = v_all[t * VOCAB ..][0..VOCAB];
+                eval_v7.centerSoftmaxFisherDraw(probs, signs, vd_row);
+                for (vd_row, lr) |*vd, lv| {
+                    const tn = lv / SOFTCAP;
+                    vd.* *= OUTPUT_MULT * (1.0 - tn * tn);
+                }
+            }
+            gemmBackwardX(v_all, lm_head_f32, t_use, VOCAB, HIDDEN, d_hn, 0.0);
+            rmsNormBackwardRows(h, final_norm, d_hn, t_use, HIDDEN, RMS_EPS, d_h);
+
+            var li: usize = n_layers;
+            while (li > 0) {
+                li -= 1;
+                const is_full = ((li % FULL_INTERVAL) == FULL_INTERVAL - 1);
+                const theta: f32 = if (is_full) 0.0 else ROPE_THETA;
+                const win_sz: usize = if (is_full) 0 else SLIDING_WINDOW;
+                const sl = &saved[li];
+
+                rmsNormBackwardRows(sl.o_ffn, sl.post_ffn_nw, d_h, t_use, HIDDEN, POST_EPS, d_tmp_h);
+                accumDiagSq(layers_f[li].down, d_tmp_h, t_use, HIDDEN);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li})), w_scratch[0 .. HIDDEN * INTER]);
+                gemmBackwardX(d_tmp_h, w_scratch[0 .. HIDDEN * INTER], t_use, HIDDEN, INTER, d_mh, 0.0);
+                swigluBackward(sl.mg, sl.mu, d_mh, d_mg, d_mu);
+                accumDiagSq(layers_f[li].gate, d_mg, t_use, INTER);
+                accumDiagSq(layers_f[li].up, d_mu, t_use, INTER);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li})), w_scratch[0 .. INTER * HIDDEN]);
+                gemmBackwardX(d_mg, w_scratch[0 .. INTER * HIDDEN], t_use, INTER, HIDDEN, d_tmp_h, 0.0);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li})), w_scratch[0 .. INTER * HIDDEN]);
+                gemmBackwardX(d_mu, w_scratch[0 .. INTER * HIDDEN], t_use, INTER, HIDDEN, d_tmp_h, 1.0);
+                rmsNormBackwardRows(sl.h_mid, sl.pre_ffn_nw, d_tmp_h, t_use, HIDDEN, RMS_EPS, d_hn);
+                for (0..t_use * HIDDEN) |k| d_h[k] += d_hn[k];
+
+                rmsNormBackwardRows(sl.o_attn, sl.post_attn_nw, d_h, t_use, HIDDEN, POST_EPS, d_tmp_h);
+                accumDiagSq(layers_f[li].o, d_tmp_h, t_use, HIDDEN);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li})), w_scratch[0 .. HIDDEN * Q_DIM]);
+                gemmBackwardX(d_tmp_h, w_scratch[0 .. HIDDEN * Q_DIM], t_use, HIDDEN, Q_DIM, d_a, 0.0);
+                try causalGqaGatedAttnBackward(a, sl.q_prep, sl.k_prep, sl.v, sl.g, d_a, t_use, 0, win_sz, d_qp, d_kp, d_v, d_g);
+                qkPrepHeadsBackward(sl.q_raw, sl.k_raw, d_qp, d_kp, t_use, 0, theta, d_qr, d_kr);
+                accumDiagSq(layers_f[li].q, d_qr, t_use, Q_DIM);
+                accumDiagSq(layers_f[li].k, d_kr, t_use, KV_DIM);
+                accumDiagSq(layers_f[li].v, d_v, t_use, KV_DIM);
+                accumDiagSq(layers_f[li].g, d_g, t_use, Q_DIM);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li})), w_scratch[0 .. Q_DIM * HIDDEN]);
+                gemmBackwardX(d_qr, w_scratch[0 .. Q_DIM * HIDDEN], t_use, Q_DIM, HIDDEN, d_tmp_h, 0.0);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li})), w_scratch[0 .. KV_DIM * HIDDEN]);
+                gemmBackwardX(d_kr, w_scratch[0 .. KV_DIM * HIDDEN], t_use, KV_DIM, HIDDEN, d_tmp_h, 1.0);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li})), w_scratch[0 .. KV_DIM * HIDDEN]);
+                gemmBackwardX(d_v, w_scratch[0 .. KV_DIM * HIDDEN], t_use, KV_DIM, HIDDEN, d_tmp_h, 1.0);
+                decodeBf16ToF32Slice(try store.getRaw(try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li})), w_scratch[0 .. Q_DIM * HIDDEN]);
+                gemmBackwardX(d_g, w_scratch[0 .. Q_DIM * HIDDEN], t_use, Q_DIM, HIDDEN, d_tmp_h, 1.0);
+                rmsNormBackwardRows(sl.h_in, sl.in_nw, d_tmp_h, t_use, HIDDEN, RMS_EPS, d_hn);
+                for (0..t_use * HIDDEN) |k| d_h[k] += d_hn[k];
+            }
+            total_tok_draws += t_use;
+        }
+    }
+
+    const inv_norm = 1.0 / @as(f64, @floatFromInt(total_tok_draws));
+    for (layers_f) |*lf| {
+        for (lf.q) |*x| x.* *= inv_norm;
+        for (lf.k) |*x| x.* *= inv_norm;
+        for (lf.v) |*x| x.* *= inv_norm;
+        for (lf.g) |*x| x.* *= inv_norm;
+        for (lf.o) |*x| x.* *= inv_norm;
+        for (lf.gate) |*x| x.* *= inv_norm;
+        for (lf.up) |*x| x.* *= inv_norm;
+        for (lf.down) |*x| x.* *= inv_norm;
+    }
+    return .{ .layers = layers_f };
+}
+
 fn computeGlimmerLastDownFisher2Draw(
     alloc: std.mem.Allocator,
     store: *ShardStore,
@@ -786,19 +1380,20 @@ fn quantizeOneProj(
         return;
     }
 
-    // Real per-column activation RMS + diagonal H_in = sum_t x[t,c]^2 (zero-OOM block-128 LDL).
+    // Real per-column activation RMS + exact block-128 H_in = X_b^T X_b (`h_in_blocks`,
+    // capturing full intra-FWHT correlations with zero OOM on wide 6656/19968 shapes).
     const act_rms = try alloc.alloc(f64, cols);
     defer alloc.free(act_rms);
-    const h_in_diag = try alloc.alloc(f64, cols);
-    defer alloc.free(h_in_diag);
+    const h_in_blocks: ?[]f64 = if (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID)
+        try accumHessianBlocks(alloc, x_tr_bf16, n_tr_tok, cols, 128)
+    else
+        null;
+    defer if (h_in_blocks) |hb| alloc.free(hb);
     @memset(act_rms, 0.0);
-    @memset(h_in_diag, 0.0);
     for (0..n_tr_tok) |t| {
         const xr = x_tr_bf16[t * cols ..][0..cols];
         for (xr, 0..) |xv, c| {
-            const sq = @as(f64, xv) * @as(f64, xv);
-            act_rms[c] += sq;
-            h_in_diag[c] += sq;
+            act_rms[c] += @as(f64, xv) * @as(f64, xv);
         }
     }
     for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_tr_tok)));
@@ -817,7 +1412,7 @@ fn quantizeOneProj(
     const opts = v7q.QuantizeOptionsV7{
         .cid = cfg.v7_cid,
         .rot_in = 128,
-        .h_in_diag = if (cfg.v7_cid == v7.V7_DRAFT_U2_CODE_ID) null else h_in_diag,
+        .h_in_blocks = h_in_blocks,
         .h_out_diag = if (arm == .v7_kfc_fish) h_out_diag else null,
         .act_rms = if (arm == .v7_kfc_fish) act_rms else null,
         .dead_neuron_rms_thresh = if (arm == .v7_kfc_fish) cfg.dead_thresh else 0.0,
@@ -1044,7 +1639,7 @@ fn runOneArm(
     arm: ArmKind,
     bf16_ev_logits: ?[]const f32,
     bf16_gen_ids: ?[]const []const u32,
-    l51_fisher_io: *?hess.OutputFisher,
+    all_fisher_opt: ?*const GlimmerAllLayerFisher,
 ) !struct { res: ArmResult, ev_logits: []f32 } {
     const t_start = std.Io.Clock.Timestamp.now(io, .awake);
     const T = cfg.seq_len;
@@ -1224,10 +1819,14 @@ fn runOneArm(
         rmsNormRows(h_ev_arm, in_nw, n_ev_tok, HIDDEN, RMS_EPS, hn_ev_a);
 
         var sp: StoredProj = undefined;
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, q_tr_r, q_tr_a, q_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.q_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, k_tr_r, k_tr_a, k_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.k_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, v_tr_r, v_tr_a, v_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.v_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, g_tr_r, g_tr_a, g_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.g_proj else null);
+        const lf_opt: ?*const GlimmerLayerFisher = if (arm == .v7_kfc_fish and all_fisher_opt != null)
+            &all_fisher_opt.?.layers[li]
+        else
+            null;
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, q_tr_r, q_tr_a, q_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.q else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.q_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, k_tr_r, k_tr_a, k_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.k else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.k_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{li}), KV_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, v_tr_r, v_tr_a, v_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.v else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.v_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.gate_proj.weight", .{li}), Q_DIM, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, g_tr_r, g_tr_a, g_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.g else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.g_proj else null);
 
         for (0..n_tr) |wi| {
             qkPrepHeads(q_tr_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], k_tr_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], T, 0, theta);
@@ -1242,7 +1841,7 @@ fn runOneArm(
             try causalGqaGatedAttn(alloc, q_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], k_ev_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], v_ev_a[wi * T * KV_DIM ..][0 .. T * KV_DIM], g_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM], T, 0, T, win_sz, a_ev_a[wi * T * Q_DIM ..][0 .. T * Q_DIM]);
         }
 
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, Q_DIM, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) a_tr_a else a_tr_r.?, a_tr_a, a_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.o_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{li}), HIDDEN, Q_DIM, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) a_tr_a else a_tr_r.?, a_tr_a, a_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.o else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.o_proj else null);
 
         rmsNormAddRows(if (is_ref) o_tr_a else o_tr_r.?, post_attn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_ref);
         if (!is_ref) rmsNormAddRows(o_tr_a, post_attn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_arm);
@@ -1252,28 +1851,17 @@ fn runOneArm(
         rmsNormRows(if (is_ref) h_tr_ref else h_tr_arm, pre_ffn_nw, n_tr_tok, HIDDEN, RMS_EPS, hn_tr_a);
         rmsNormRows(h_ev_arm, pre_ffn_nw, n_ev_tok, HIDDEN, RMS_EPS, hn_ev_a);
 
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mg_tr_r, mg_tr_a, mg_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.gate_proj else null);
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mu_tr_r, mu_tr_a, mu_ev_a, n_tr_tok, n_ev_tok, null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.up_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mg_tr_r, mg_tr_a, mg_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.gate else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.gate_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.up_proj.weight", .{li}), INTER, HIDDEN, w_bf16, w_arm, arm, cfg, v62_cid, hn_tr_ref, hn_tr_a, hn_ev_a, mu_tr_r, mu_tr_a, mu_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.up else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.up_proj else null);
         swigluInplace(mg_tr_a, mu_tr_a, mh_tr_a);
         swigluInplace(mg_ev_a, mu_ev_a, mh_ev_a);
         if (!is_ref) swigluInplace(mg_tr_r.?, mu_tr_r.?, mh_tr_r.?);
 
-        const ho_local: ?[]const f64 = if (arm == .v7_kfc_fish and li == NUM_LAYERS - 1 and l51_fisher_io.* != null)
-            l51_fisher_io.*.?.diag
-        else
-            null;
-        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) mh_tr_a else mh_tr_r.?, mh_tr_a, mh_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, ho_local, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.down_proj else null);
+        try doProj(alloc, io, store, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.down_proj.weight", .{li}), HIDDEN, INTER, w_bf16, w_arm, arm, cfg, v62_cid, if (is_ref) mh_tr_a else mh_tr_r.?, mh_tr_a, mh_ev_a, o_tr_r, o_tr_a, o_ev_a, n_tr_tok, n_ev_tok, if (lf_opt) |lf| lf.down else null, &dead_c, &dead_r, &bits_tot, &elems_tot, &q_sec_tot, if (stored != null) &sp.down_proj else null);
 
         rmsNormAddRows(if (is_ref) o_tr_a else o_tr_r.?, post_ffn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_ref);
         if (!is_ref) rmsNormAddRows(o_tr_a, post_ffn_nw, n_tr_tok, HIDDEN, POST_EPS, h_tr_arm);
         rmsNormAddRows(o_ev_a, post_ffn_nw, n_ev_tok, HIDDEN, POST_EPS, h_ev_arm);
-
-        // Compute exact layer-local centered 2-draw MC H_out Fisher at L51.down_proj during bf16_ref pass.
-        if (is_ref and li == NUM_LAYERS - 1 and cfg.want_v7_kfc and l51_fisher_io.* == null) {
-            const nf = @min(n_tr_tok, cfg.fisher_tokens);
-            std.debug.print("[KFC] Computing exact centered 2-draw MC H_out Fisher at L51.down_proj ({d} real train tok)...\n", .{nf});
-            l51_fisher_io.* = try computeGlimmerLastDownFisher2Draw(alloc, store, final_norm, post_ffn_nw, lm_head_f32, h_tr_ref[0 .. nf * HIDDEN], o_tr_a[0 .. nf * HIDDEN], nf);
-        }
 
         if (stored) |st_arr| {
             st_arr[n_stored] = sp;
@@ -1443,7 +2031,7 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
     decodeBf16ToF32Slice(lm_head_raw, lm_head_f32);
 
     std.debug.print(
-        "\n=== Muse-Glimmer-1.5-30B E2E 6-PILLAR EVAL (layers={d}/{d}, v7 cid={d} {s} vs v6.2 cid={d} {s}, accel_amx={}, wide_H_in=diag) ===\n",
+        "\n=== Muse-Glimmer-1.5-30B E2E 6-PILLAR EVAL (layers={d}/{d}, v7 cid={d} {s} vs v6.2 cid={d} {s}, accel_amx={}, wide_H_in=blk128, H_out=all_layer_revmode) ===\n",
         .{
             @min(NUM_LAYERS, cfg.max_layers),
             NUM_LAYERS,
@@ -1455,10 +2043,15 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
         },
     );
 
-    var l51_fisher: ?hess.OutputFisher = null;
-    defer if (l51_fisher) |*f| f.deinit(alloc);
+    var all_fisher: ?GlimmerAllLayerFisher = null;
+    defer if (all_fisher) |*af| af.deinit(alloc);
+    if (cfg.want_v7_kfc) {
+        const nf = @min(splits.train_windows.len * cfg.seq_len, cfg.fisher_tokens);
+        std.debug.print("[KFC] Computing all-layer reverse-mode centered softmax KL Fisher across {d} layers ({d} real train tok x 2 draws)...\n", .{ @min(NUM_LAYERS, cfg.max_layers), nf });
+        all_fisher = try computeGlimmerAllLayerFisher(alloc, &store, embed_raw, final_norm, lm_head_f32, splits.train_windows, cfg.seq_len, @min(NUM_LAYERS, cfg.max_layers), nf, 2);
+    }
 
-    const bf16_out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .bf16, null, null, &l51_fisher);
+    const bf16_out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, .bf16, null, null, null);
     defer alloc.free(bf16_out.ev_logits);
     defer for (bf16_out.res.gen_ids) |g| alloc.free(g);
     defer if (bf16_out.res.gen_ids.len > 0) alloc.free(bf16_out.res.gen_ids);
@@ -1474,7 +2067,8 @@ pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8
     };
     for (runExtra) |item| {
         if (!item.want) continue;
-        const out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, item.kind, bf16_out.ev_logits, if (bf16_out.res.gen_ids.len > 0) bf16_out.res.gen_ids else null, &l51_fisher);
+        const af_ptr: ?*const GlimmerAllLayerFisher = if (all_fisher) |*af| af else null;
+        const out = try runOneArm(alloc, io, &store, embed_raw, final_norm, lm_head_f32, splits, cfg, v62_cid, item.kind, bf16_out.ev_logits, if (bf16_out.res.gen_ids.len > 0) bf16_out.res.gen_ids else null, af_ptr);
         alloc.free(out.ev_logits);
         for (out.res.gen_ids) |g| alloc.free(g);
         if (out.res.gen_ids.len > 0) alloc.free(out.res.gen_ids);
@@ -1511,4 +2105,255 @@ test "glimmer_eval softcap and NeoX RoPE match hix2 reference math" {
     try std.testing.expectApproxEqAbs(@as(f32, SOFTCAP * std.math.tanh(100.0 * OUTPUT_MULT / SOFTCAP)), l[1], 1e-5);
     try std.testing.expectApproxEqAbs(-l[1], l[2], 1e-5);
     try std.testing.expectEqual(@as(usize, 52), NUM_LAYERS);
+}
+
+test "glimmer backward primitives match finite differences" {
+    const alloc = std.testing.allocator;
+    const h: f64 = 1e-3;
+    var prng = std.Random.DefaultPrng.init(0x6119_BACC);
+    const rng = prng.random();
+
+    // 1. gemmBackwardX
+    {
+        const m = 2;
+        const n = 3;
+        const k = 4;
+        var x: [m * k]f32 = undefined;
+        var w: [n * k]f32 = undefined;
+        var dy: [m * n]f32 = undefined;
+        var dx: [m * k]f32 = undefined;
+        for (&x) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (&w) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (&dy) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        gemmBackwardX(&dy, &w, m, n, k, &dx, 0.0);
+        var yp: [m * n]f32 = undefined;
+        var ym: [m * n]f32 = undefined;
+        for (0..m * k) |i| {
+            var xp = x;
+            var xm = x;
+            xp[i] = @floatCast(@as(f64, x[i]) + h);
+            xm[i] = @floatCast(@as(f64, x[i]) - h);
+            gemmMtF32(&xp, &w, m, n, k, &yp);
+            gemmMtF32(&xm, &w, m, n, k, &ym);
+            var lp: f64 = 0.0;
+            var lm: f64 = 0.0;
+            for (0..m * n) |j| {
+                lp += @as(f64, yp[j]) * @as(f64, dy[j]);
+                lm += @as(f64, ym[j]) * @as(f64, dy[j]);
+            }
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * h), dx[i], 2e-3);
+        }
+    }
+
+    // 2. rmsNormBackwardRows (weighted and weightless)
+    inline for (.{ true, false }) |weighted| {
+        const x0 = [_]f32{ 0.4, -1.1, 0.7, 0.3, -0.5, 1.0, -0.6, 0.8 };
+        const w0 = [_]f32{ 1.1, 0.9, 1.2, 0.8, 1.0, 0.7, 1.3, 0.6 };
+        const dout = [_]f32{ 0.2, -0.4, 0.5, -0.1, 0.3, -0.2, 0.4, -0.3 };
+        var dx: [8]f32 = undefined;
+        rmsNormBackwardRows(&x0, if (weighted) &w0 else null, &dout, 1, 8, RMS_EPS, &dx);
+        var yp: [8]f32 = undefined;
+        var ym: [8]f32 = undefined;
+        for (0..8) |i| {
+            var xp = x0;
+            var xm = x0;
+            xp[i] = @floatCast(@as(f64, x0[i]) + 1e-4);
+            xm[i] = @floatCast(@as(f64, x0[i]) - 1e-4);
+            rmsNormRows(&xp, if (weighted) &w0 else null, 1, 8, RMS_EPS, &yp);
+            rmsNormRows(&xm, if (weighted) &w0 else null, 1, 8, RMS_EPS, &ym);
+            var lp: f64 = 0.0;
+            var lm: f64 = 0.0;
+            for (0..8) |j| {
+                lp += @as(f64, yp[j]) * @as(f64, dout[j]);
+                lm += @as(f64, ym[j]) * @as(f64, dout[j]);
+            }
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * 1e-4), dx[i], 5e-4);
+        }
+    }
+
+    // 3. swigluBackward
+    {
+        const g0 = [_]f32{ -1.5, -0.2, 0.5, 2.1 };
+        const up0 = [_]f32{ 0.7, -0.9, 1.2, -0.4 };
+        const dout = [_]f32{ 0.3, -0.5, 0.8, 0.2 };
+        var dg: [4]f32 = undefined;
+        var du: [4]f32 = undefined;
+        swigluBackward(&g0, &up0, &dout, &dg, &du);
+        var yp: [4]f32 = undefined;
+        var ym: [4]f32 = undefined;
+        for (0..4) |i| {
+            var gp = g0;
+            var gm = g0;
+            gp[i] = @floatCast(@as(f64, g0[i]) + 1e-4);
+            gm[i] = @floatCast(@as(f64, g0[i]) - 1e-4);
+            swigluInplace(&gp, &up0, &yp);
+            swigluInplace(&gm, &up0, &ym);
+            var lp: f64 = 0.0;
+            var lm: f64 = 0.0;
+            for (0..4) |j| {
+                lp += @as(f64, yp[j]) * @as(f64, dout[j]);
+                lm += @as(f64, ym[j]) * @as(f64, dout[j]);
+            }
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * 1e-4), dg[i], 5e-4);
+
+            var up = up0;
+            var um = up0;
+            up[i] = @floatCast(@as(f64, up0[i]) + 1e-4);
+            um[i] = @floatCast(@as(f64, up0[i]) - 1e-4);
+            swigluInplace(&g0, &up, &yp);
+            swigluInplace(&g0, &um, &ym);
+            lp = 0.0;
+            lm = 0.0;
+            for (0..4) |j| {
+                lp += @as(f64, yp[j]) * @as(f64, dout[j]);
+                lm += @as(f64, ym[j]) * @as(f64, dout[j]);
+            }
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * 1e-4), du[i], 5e-4);
+        }
+    }
+
+    // 4. qkPrepHeadsBackward (RoPE theta=500000 and NoPE theta=0) + causalGqaGatedAttnBackward
+    {
+        const tok: usize = 2;
+        const qr = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(qr);
+        const kr = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(kr);
+        const dqo = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(dqo);
+        const dko = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(dko);
+        const dqr = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(dqr);
+        const dkr = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(dkr);
+        for (qr) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (kr) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (dqo) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (dko) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        const qt_p = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(qt_p);
+        const kt_p = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(kt_p);
+        const qt_m = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(qt_m);
+        const kt_m = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(kt_m);
+
+        inline for (.{ ROPE_THETA, @as(f32, 0.0) }) |theta| {
+            qkPrepHeadsBackward(qr, kr, dqo, dko, tok, 1, theta, dqr, dkr);
+            for ([_]usize{ 0, 64, Q_DIM + 17 }) |idx| {
+                @memcpy(qt_p, qr);
+                @memcpy(kt_p, kr);
+                @memcpy(qt_m, qr);
+                @memcpy(kt_m, kr);
+                qt_p[idx] = @floatCast(@as(f64, qr[idx]) + 1e-3);
+                qt_m[idx] = @floatCast(@as(f64, qr[idx]) - 1e-3);
+                qkPrepHeads(qt_p, kt_p, tok, 1, theta);
+                qkPrepHeads(qt_m, kt_m, tok, 1, theta);
+                var lp: f64 = 0.0;
+                var lm: f64 = 0.0;
+                for (0..tok * Q_DIM) |j| {
+                    lp += @as(f64, qt_p[j]) * @as(f64, dqo[j]);
+                    lm += @as(f64, qt_m[j]) * @as(f64, dqo[j]);
+                }
+                try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * 1e-3), dqr[idx], 5e-3);
+            }
+            for ([_]usize{ 0, 65, KV_DIM + 3 }) |idx| {
+                @memcpy(qt_p, qr);
+                @memcpy(kt_p, kr);
+                @memcpy(qt_m, qr);
+                @memcpy(kt_m, kr);
+                kt_p[idx] = @floatCast(@as(f64, kr[idx]) + 1e-3);
+                kt_m[idx] = @floatCast(@as(f64, kr[idx]) - 1e-3);
+                qkPrepHeads(qt_p, kt_p, tok, 1, theta);
+                qkPrepHeads(qt_m, kt_m, tok, 1, theta);
+                var lp: f64 = 0.0;
+                var lm: f64 = 0.0;
+                for (0..tok * KV_DIM) |j| {
+                    lp += @as(f64, kt_p[j]) * @as(f64, dko[j]);
+                    lm += @as(f64, kt_m[j]) * @as(f64, dko[j]);
+                }
+                try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * 1e-3), dkr[idx], 5e-3);
+            }
+        }
+
+        // GQA gated attention backward check (sliding causal, token=2).
+        const vv = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(vv);
+        const gv = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(gv);
+        const ao_p = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(ao_p);
+        const ao_m = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(ao_m);
+        const dv_o = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(dv_o);
+        const dg_o = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(dg_o);
+        for (vv) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (gv) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        @memcpy(qt_p, qr);
+        @memcpy(kt_p, kr);
+        qkPrepHeads(qt_p, kt_p, tok, 0, ROPE_THETA);
+        try causalGqaGatedAttnBackward(alloc, qt_p, kt_p, vv, gv, dqo, tok, 0, SLIDING_WINDOW, dqr, dkr, dv_o, dg_o);
+        const buf_q = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(buf_q);
+        const buf_k = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(buf_k);
+        const buf_v = try alloc.alloc(f32, tok * KV_DIM);
+        defer alloc.free(buf_v);
+        const buf_g = try alloc.alloc(f32, tok * Q_DIM);
+        defer alloc.free(buf_g);
+        const dotOut = struct {
+            fn f(a: []const f32, b: []const f32) f64 {
+                var s: f64 = 0.0;
+                for (a, b) |x, y| s += @as(f64, x) * @as(f64, y);
+                return s;
+            }
+        }.f;
+        const eps_fd: f64 = 1e-3;
+        for ([_]struct { kind: u8, idx: usize, want: f32 }{
+            .{ .kind = 0, .idx = Q_DIM + 7, .want = dqr[Q_DIM + 7] },
+            .{ .kind = 1, .idx = 13, .want = dkr[13] },
+            .{ .kind = 2, .idx = 13, .want = dv_o[13] },
+            .{ .kind = 3, .idx = Q_DIM + 7, .want = dg_o[Q_DIM + 7] },
+        }) |chk| {
+            @memcpy(buf_q, qt_p);
+            @memcpy(buf_k, kt_p);
+            @memcpy(buf_v, vv);
+            @memcpy(buf_g, gv);
+            switch (chk.kind) {
+                0 => buf_q[chk.idx] = @floatCast(@as(f64, buf_q[chk.idx]) + eps_fd),
+                1 => buf_k[chk.idx] = @floatCast(@as(f64, buf_k[chk.idx]) + eps_fd),
+                2 => buf_v[chk.idx] = @floatCast(@as(f64, buf_v[chk.idx]) + eps_fd),
+                else => buf_g[chk.idx] = @floatCast(@as(f64, buf_g[chk.idx]) + eps_fd),
+            }
+            try causalGqaGatedAttn(alloc, buf_q, buf_k, buf_v, buf_g, tok, 0, tok, SLIDING_WINDOW, ao_p);
+            @memcpy(buf_q, qt_p);
+            @memcpy(buf_k, kt_p);
+            @memcpy(buf_v, vv);
+            @memcpy(buf_g, gv);
+            switch (chk.kind) {
+                0 => buf_q[chk.idx] = @floatCast(@as(f64, buf_q[chk.idx]) - eps_fd),
+                1 => buf_k[chk.idx] = @floatCast(@as(f64, buf_k[chk.idx]) - eps_fd),
+                2 => buf_v[chk.idx] = @floatCast(@as(f64, buf_v[chk.idx]) - eps_fd),
+                else => buf_g[chk.idx] = @floatCast(@as(f64, buf_g[chk.idx]) - eps_fd),
+            }
+            try causalGqaGatedAttn(alloc, buf_q, buf_k, buf_v, buf_g, tok, 0, tok, SLIDING_WINDOW, ao_m);
+            const fd = (dotOut(ao_p, dqo) - dotOut(ao_m, dqo)) / (2.0 * eps_fd);
+            try std.testing.expectApproxEqAbs(fd, chk.want, 5e-3);
+        }
+    }
+
+    // 5. accumHessianBlocks matches pure-Zig eval_v7.accumHessianBlocksMt
+    {
+        var xm: [3 * 256]f32 = undefined;
+        for (&xm) |*v| v.* = rng.floatNorm(f32);
+        const h_amx = try accumHessianBlocks(alloc, &xm, 3, 256, 128);
+        defer alloc.free(h_amx);
+        const h_ref = try eval_v7.accumHessianBlocksMt(alloc, &xm, 3, 256, 128);
+        defer alloc.free(h_ref);
+        for (h_amx, h_ref) |a, b| try std.testing.expectApproxEqAbs(b, a, 1e-10);
+    }
 }
