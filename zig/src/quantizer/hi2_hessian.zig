@@ -70,6 +70,7 @@ pub fn inverseFactor(
 
     var attempt: u32 = 0;
     while (attempt < 6) : (attempt += 1) {
+        @memcpy(a, h);
         const d = damp * mean * std.math.pow(f64, 10, @floatFromInt(attempt));
         for (0..k) |i| a[i * k + i] = h[i * k + i] + d;
         if (choleskyLower(a, k)) {
@@ -228,6 +229,9 @@ pub const OutputFisher = struct {
     block_size: usize,
     diag: []f64,
     blocks: []f64,
+    diag_sum: []f64,
+    blocks_sum: []f64,
+    token_draws: usize,
     draws: usize,
 
     pub fn init(allocator: std.mem.Allocator, r: usize, block_size: usize) !OutputFisher {
@@ -238,46 +242,68 @@ pub const OutputFisher = struct {
         @memset(diag, 0.0);
         const n_blk: usize = if (block_size == 0) 0 else r / block_size;
         const blocks = try allocator.alloc(f64, n_blk * block_size * block_size);
+        errdefer allocator.free(blocks);
         @memset(blocks, 0.0);
-        return .{ .r = r, .block_size = block_size, .diag = diag, .blocks = blocks, .draws = 0 };
+        const diag_sum = try allocator.alloc(f64, r);
+        errdefer allocator.free(diag_sum);
+        @memset(diag_sum, 0.0);
+        const blocks_sum = try allocator.alloc(f64, n_blk * block_size * block_size);
+        @memset(blocks_sum, 0.0);
+        return .{
+            .r = r,
+            .block_size = block_size,
+            .diag = diag,
+            .blocks = blocks,
+            .diag_sum = diag_sum,
+            .blocks_sum = blocks_sum,
+            .token_draws = 0,
+            .draws = 0,
+        };
     }
 
     pub fn deinit(self: *OutputFisher, allocator: std.mem.Allocator) void {
         allocator.free(self.diag);
         allocator.free(self.blocks);
+        allocator.free(self.diag_sum);
+        allocator.free(self.blocks_sum);
     }
 
     /// Accumulates two independent MC output-gradient draws (`g0`, `g1`, each `[tokens, r]`).
+    /// Keeps raw sums internally and normalizes `diag`/`blocks` by cumulative `token_draws`
+    /// so uneven chunk sizes produce the exact token-weighted Fisher mean.
     pub fn accumulate2Draw(self: *OutputFisher, g0: []const f32, g1: []const f32, tokens: usize) !void {
         if (tokens == 0 or g0.len != tokens * self.r or g1.len != tokens * self.r) {
             return error.InvalidFisherShape;
         }
-        const inv_denom: f64 = 1.0 / @as(f64, @floatFromInt(2 * tokens));
         for (0..tokens) |t| {
             const r0 = g0[t * self.r ..][0..self.r];
             const r1 = g1[t * self.r ..][0..self.r];
             for (0..self.r) |i| {
                 const v0: f64 = r0[i];
                 const v1: f64 = r1[i];
-                self.diag[i] += (v0 * v0 + v1 * v1) * inv_denom;
+                self.diag_sum[i] += v0 * v0 + v1 * v1;
             }
             if (self.block_size > 0) {
                 const bs = self.block_size;
                 const n_blk = self.r / bs;
                 for (0..n_blk) |bi| {
                     const base = bi * bs;
-                    const blk = self.blocks[bi * bs * bs ..][0 .. bs * bs];
+                    const blk = self.blocks_sum[bi * bs * bs ..][0 .. bs * bs];
                     for (0..bs) |i| {
                         const a0: f64 = r0[base + i];
                         const a1: f64 = r1[base + i];
                         for (0..bs) |j| {
-                            blk[i * bs + j] += (a0 * @as(f64, r0[base + j]) + a1 * @as(f64, r1[base + j])) * inv_denom;
+                            blk[i * bs + j] += a0 * @as(f64, r0[base + j]) + a1 * @as(f64, r1[base + j]);
                         }
                     }
                 }
             }
         }
+        self.token_draws += 2 * tokens;
         self.draws += 2;
+        const inv_denom: f64 = 1.0 / @as(f64, @floatFromInt(self.token_draws));
+        for (0..self.r) |i| self.diag[i] = self.diag_sum[i] * inv_denom;
+        for (0..self.blocks.len) |i| self.blocks[i] = self.blocks_sum[i] * inv_denom;
     }
 
     /// Computes safe clamped `w[r]^0.5 = clamp(sqrt(diag[r] / mean), min_scale, max_scale)`
@@ -453,6 +479,53 @@ test "OutputFisher 2-draw MC curvature, safe pre-scale, and two-sided distortion
     try std.testing.expectApproxEqAbs(@as(f64, 1.0 * 2.0 + 7.0 * 8.0), d_diag, 1e-12);
     const d_blk = try twoSidedFisherDistortionBlocked(alloc, &w_ref, &w_q, &h_in, f.blocks, 2, 4, 2);
     try std.testing.expectApproxEqAbs(d_diag, d_blk, 1e-12);
+}
+
+test "OutputFisher weights uneven chunk sizes identically to one combined batch" {
+    const alloc = std.testing.allocator;
+    const g0 = [_]f32{
+        1.0, 2.0, 0.5, -1.0,
+        -2.0, 0.5, 1.5, 0.0,
+        0.5, -1.5, 2.0, 1.0,
+        4.0, 3.0, -1.0, 2.0,
+    };
+    const g1 = [_]f32{
+        -1.0, 1.0, -0.5, 2.0,
+        1.0, -0.5, 0.5, 1.5,
+        2.0, 0.5, -1.0, 0.5,
+        -3.0, 4.0, 2.0, -1.0,
+    };
+    var f_all = try OutputFisher.init(alloc, 4, 2);
+    defer f_all.deinit(alloc);
+    try f_all.accumulate2Draw(&g0, &g1, 4);
+
+    var f_split = try OutputFisher.init(alloc, 4, 2);
+    defer f_split.deinit(alloc);
+    try f_split.accumulate2Draw(g0[0..12], g1[0..12], 3);
+    try f_split.accumulate2Draw(g0[12..16], g1[12..16], 1);
+
+    try std.testing.expectEqual(f_all.token_draws, f_split.token_draws);
+    try std.testing.expectEqual(@as(usize, 8), f_split.token_draws);
+    for (f_all.diag, f_split.diag) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+    for (f_all.blocks, f_split.blocks) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+}
+
+test "inverseFactor restores input matrix across Cholesky damping retries" {
+    const alloc = std.testing.allocator;
+    // Indefinite H: mean(diag)=2.0; attempt 0 (d=0.1) fails Cholesky after corrupting `a`,
+    // attempt 1 (d=1.0) succeeds and must match `(H + 1.0 * I)^-1`.
+    const h = [_]f64{ 2.0, 2.5, 2.5, 2.0 };
+    var f = try inverseFactor(alloc, &h, 2, 0.05);
+    defer f.deinit(alloc);
+    const det = 3.0 * 3.0 - 2.5 * 2.5;
+    const expected = [4]f64{ 3.0 / det, -2.5 / det, -2.5 / det, 3.0 / det };
+    for (0..2) |i| {
+        for (0..2) |j| {
+            var s: f64 = 0.0;
+            for (0..2) |t| s += f.u[t * 2 + i] * f.u[t * 2 + j];
+            try std.testing.expectApproxEqAbs(expected[i * 2 + j], s, 1e-9);
+        }
+    }
 }
 
 test "detectDeadNeurons and harvestDeadNeuronNullspace zero inactive rows and cols" {

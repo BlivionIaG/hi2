@@ -1070,7 +1070,7 @@ fn runEncodePass(
                 for (0..v7.TILE_H_V7) |tr| {
                     const r = r_base + tr;
                     if (c.dead_rows[r]) continue;
-                    const rw = c.row_weight[r];
+                    const rw: f64 = if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
                     if (rw == 0.0) continue;
                     const we_row = w_eff[tr * c.cols ..][0..c.cols];
                     const q_row = c.q_mat_out[r * c.cols ..][0..c.cols];
@@ -1340,6 +1340,31 @@ pub fn quantizeMatrixV7(
             list[built] = try hess.blockLdlFactor(allocator, hob[built * bs * bs ..][0 .. bs * bs], bs, opts.damp);
         }
         h_out_ldls = list;
+        if (opts.h_out_diag == null) {
+            var sum_d: f64 = 0.0;
+            var act_r: usize = 0;
+            for (0..n_rb) |bi| {
+                for (0..bs) |tr| {
+                    const r = bi * bs + tr;
+                    if (dead_rows[r]) continue;
+                    const v = list[bi].d[tr];
+                    if (v > 0.0 and std.math.isFinite(v)) {
+                        sum_d += v;
+                        act_r += 1;
+                    }
+                }
+            }
+            const mean_d: f64 = if (act_r > 0) sum_d / @as(f64, @floatFromInt(act_r)) else 1.0;
+            for (0..n_rb) |bi| {
+                for (0..bs) |tr| {
+                    const r = bi * bs + tr;
+                    if (dead_rows[r]) continue;
+                    const v = list[bi].d[tr];
+                    row_weight[r] = v;
+                    row_prescale[r] = std.math.clamp(@sqrt(v / mean_d), 0.25, 4.0);
+                }
+            }
+        }
     }
 
     // Tier 1: sparse pre-FWHT outlier-channel strip.
@@ -2629,4 +2654,37 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     );
     try std.testing.expect(kl_res.updated_suh);
     try std.testing.expect(kl_res.final_kl < kl_res.init_kl * 0.25);
+
+    // 4. Verify runEncodePass includes h_out_block LDL pivots when h_out_diag is omitted.
+    const spec_w4 = try v7.codeSpecV7(v7.V7_W4NL_PERM_CODE_ID);
+    const blk_elems: usize = 16 * 128;
+    const work_f64 = try alloc.alloc(f64, blk_elems);
+    defer alloc.free(work_f64);
+    for (0..16) |r| {
+        const val: f64 = if (r == 5) 1.37 else 0.0;
+        for (0..128) |c| work_f64[r * 128 + c] = val;
+    }
+    var hob_unif: [16 * 16]f64 = @splat(0.0);
+    var hob_nonunif: [16 * 16]f64 = @splat(0.0);
+    for (0..16) |r| {
+        hob_unif[r * 16 + r] = 1.0;
+        hob_nonunif[r * 16 + r] = if (r == 5) 100.0 else 1.0;
+    }
+    var ldl_unif = [_]hess.LdlFactor{try hess.blockLdlFactor(alloc, &hob_unif, 16, 0.01)};
+    defer ldl_unif[0].deinit(alloc);
+    var ldl_nonunif = [_]hess.LdlFactor{try hess.blockLdlFactor(alloc, &hob_nonunif, 16, 0.01)};
+    defer ldl_nonunif[0].deinit(alloc);
+    const ones_r: [16]f64 = @splat(1.0);
+    const ones_c: [128]f64 = @splat(1.0);
+    const rs_r: [16]f32 = @splat(0.01);
+    const no_dead: [16]bool = @splat(false);
+    const no_exp: [0]u8 = .{};
+    const c_out = try alloc.alloc(u32, 8 * spec_w4.n_words);
+    defer alloc.free(c_out);
+    const q_out = try alloc.alloc(i8, blk_elems);
+    defer alloc.free(q_out);
+    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    try std.testing.expect(score_unif > 0.0);
+    try std.testing.expect(score_nonunif > score_unif * 50.0);
 }
