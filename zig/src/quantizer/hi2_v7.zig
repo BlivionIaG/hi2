@@ -1484,9 +1484,16 @@ pub fn quantizeMatrixV7(
     defer allocator.free(work);
     for (w_smoothed, 0..) |x, i| work[i] = x;
     if (opts.k_out > 0) {
+        // Subtract the dequantized int8 strip (not raw values) so the dense target
+        // carries the exact strip reconstruction residual:
+        // `W_dense_hat + W_strip_hat - W == W_dense_hat - work`.
         for (0..rows) |r| {
+            const sc = v6.f16BitsToF64(outliers.scale[r]);
             const row = work[r * cols ..][0..cols];
-            for (out_idx) |col| row[col] = 0.0;
+            const w_row = outliers.w[r * opts.k_out ..][0..opts.k_out];
+            for (out_idx, 0..) |col, j| {
+                row[col] -= @as(f64, @floatFromInt(w_row[j])) * sc;
+            }
         }
     }
 
@@ -3164,4 +3171,91 @@ test "h_in_diag matches dense diagonal Hessian and handles dead blocks cleanly" 
     const dq_wide = try dequantizeMatrixV7(alloc, enc_wide);
     defer alloc.free(dq_wide);
     for (dq_wide) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "k_out strip residual stays inside dense target and Hessian feedback" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const k_out: u16 = 4;
+
+    var prng = std.Random.DefaultPrng.init(0x5719_E001);
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    for (0..rows) |r| {
+        for (0..cols) |c| w[r * cols + c] = nextGaussian(&prng) * 0.25;
+        // One huge spike forces a coarse shared f16 outlier scale; the other 3
+        // outlier columns incur substantial nonzero int8 rounding error.
+        w[r * cols + 0] = 500.0;
+        w[r * cols + 1] = 2.5 + 0.3 * @as(f32, @floatFromInt(r % 3));
+        w[r * cols + 2] = 2.0 + 0.2 * @as(f32, @floatFromInt(r % 5));
+        w[r * cols + 3] = 1.9 + 0.1 * @as(f32, @floatFromInt(r % 7));
+    }
+
+    // Strongly correlated H_in coupling outlier cols {0..3} with dense cols {4..127}.
+    const h = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h);
+    @memset(h, 0.0);
+    for (0..cols) |i| {
+        for (0..cols) |j| {
+            h[i * cols + j] = if (i == j) 2.0 else 0.85;
+        }
+    }
+
+    // Verify exact identity: with residual subtraction, dequantized dense remainder
+    // alone compensates the nonzero strip residual along correlated columns.
+    const out_idx = try selectOutlierChannels(alloc, w, rows, cols, k_out, null);
+    defer alloc.free(out_idx);
+    var strip = try v7.OutlierStripOwned.extractFromRowMajor(alloc, w, rows, cols, out_idx);
+    defer strip.deinit(alloc);
+    var max_strip_err: f64 = 0.0;
+    for (0..rows) |r| {
+        const sc = v6.f16BitsToF64(strip.scale[r]);
+        for (out_idx, 0..) |col, j| {
+            const e = @as(f64, w[r * cols + col]) - @as(f64, @floatFromInt(strip.w[r * k_out + j])) * sc;
+            max_strip_err = @max(max_strip_err, @abs(e));
+        }
+    }
+    try std.testing.expect(max_strip_err > 0.5);
+
+    var enc_full = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .k_out = k_out,
+        .hessian = h,
+        .damp = 0.05,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 2,
+    }, rows, cols, w);
+    defer enc_full.deinit(alloc);
+    const dq_full = try dequantizeMatrixV7(alloc, enc_full);
+    defer alloc.free(dq_full);
+    const hm_full = try computeHessianProxyMetrics(w, dq_full, h, rows, cols);
+
+    // Compare against the old raw-zeroing behavior (quantizing w with out_idx zeroed,
+    // then adding the same int8 strip back).
+    const w_zero = try alloc.dupe(f32, w);
+    defer alloc.free(w_zero);
+    for (0..rows) |r| {
+        for (out_idx) |col| w_zero[r * cols + col] = 0.0;
+    }
+    var enc_old = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .k_out = 0,
+        .hessian = h,
+        .damp = 0.05,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 2,
+    }, rows, cols, w_zero);
+    defer enc_old.deinit(alloc);
+    const dq_old = try dequantizeMatrixV7(alloc, enc_old);
+    defer alloc.free(dq_old);
+    try strip.view().applyToRowMajor(dq_old, rows, cols);
+    const hm_old = try computeHessianProxyMetrics(w, dq_old, h, rows, cols);
+
+    try std.testing.expect(hm_full.tr_err < hm_old.tr_err);
+    try std.testing.expect(hm_full.proxy_sqnr_db > hm_old.proxy_sqnr_db);
 }
