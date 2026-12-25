@@ -287,6 +287,198 @@ pub fn appendEncodedFieldsV7(
     try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_uniform_cid", "U8", &.{1}, &meta_cid);
 }
 
+/// Result from chunked BLAS/AMX frozen-code head KL calibration.
+pub const FinalHeadKlResult = struct {
+    init_tr_kl: f64,
+    final_tr_kl: f64,
+    init_val_kl: f64,
+    best_val_kl: f64,
+    best_step: u32,
+    steps_run: u32,
+    applied: bool,
+};
+
+pub const FinalHeadKlConfig = struct {
+    steps: u32 = 40,
+    lr: f64 = 5e-3,
+    l2_reg: f64 = 1e-2,
+    val_frac: f64 = 0.20,
+    patience: u32 = 10,
+    chunk_tok: usize = 32,
+    eps: f32 = 1e-6,
+};
+
+/// Chunked BLAS/AMX frozen-code KL calibration for `lm_head` `row_scale` (`[rows]`)
+/// with optional `norm_w` (`[cols]`). Uses `O(chunk_tok * rows)` scratch memory so
+/// full `vocab = 248,320` calibration scales cleanly to `>= 262,144` real tokens.
+/// Strictly val-gated on the trailing `val_frac` slice with byte-exact rollback.
+pub fn calibrateFinalHeadKlChunked(
+    allocator: Allocator,
+    lm_head_f32: []const f32,
+    row_scale: []f32,
+    student_x: []const f32,
+    teacher_x: []const f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+    cfg: FinalHeadKlConfig,
+) !FinalHeadKlResult {
+    if (tokens < 2 or rows == 0 or cols == 0) return error.InvalidShape;
+    if (lm_head_f32.len != rows * cols or row_scale.len != rows or
+        student_x.len != tokens * cols or teacher_x.len != tokens * cols)
+    {
+        return error.LengthMismatch;
+    }
+
+    const n_val: usize = @max(@as(usize, 1), @min(tokens - 1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(tokens)) * cfg.val_frac)))));
+    const n_tr: usize = tokens - n_val;
+    const inv_tr: f64 = 1.0 / @as(f64, @floatFromInt(n_tr));
+    const inv_val: f64 = 1.0 / @as(f64, @floatFromInt(n_val));
+    const chunk: usize = @max(@as(usize, 1), cfg.chunk_tok);
+
+    const scale0 = try allocator.dupe(f32, row_scale);
+    defer allocator.free(scale0);
+    const best_scale = try allocator.dupe(f32, row_scale);
+    defer allocator.free(best_scale);
+
+    const g_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(g_rs);
+    const m_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(m_rs);
+    const v_rs = try allocator.alloc(f64, rows);
+    defer allocator.free(v_rs);
+    @memset(m_rs, 0.0);
+    @memset(v_rs, 0.0);
+
+    const t_logits = try allocator.alloc(f32, chunk * rows);
+    defer allocator.free(t_logits);
+    const s_dots = try allocator.alloc(f32, chunk * rows);
+    defer allocator.free(s_dots);
+    const p_t = try allocator.alloc(f64, rows);
+    defer allocator.free(p_t);
+    const log_pt = try allocator.alloc(f64, rows);
+    defer allocator.free(log_pt);
+    const p_s = try allocator.alloc(f64, rows);
+    defer allocator.free(p_s);
+
+    var init_tr_kl: f64 = 0.0;
+    var final_tr_kl: f64 = 0.0;
+    var init_val_kl: f64 = 0.0;
+    var best_val_kl: f64 = std.math.inf(f64);
+    var best_step: u32 = 0;
+    var steps_run: u32 = 0;
+    var stale: u32 = 0;
+
+    const b1: f64 = 0.9;
+    const b2: f64 = 0.999;
+    const adam_eps: f64 = 1e-8;
+    const total_evals: usize = @as(usize, cfg.steps) + 1;
+
+    for (0..total_evals) |step| {
+        @memset(g_rs, 0.0);
+        var tr_kl_sum: f64 = 0.0;
+        var val_kl_sum: f64 = 0.0;
+
+        var t0: usize = 0;
+        while (t0 < tokens) : (t0 += chunk) {
+            const m = @min(chunk, tokens - t0);
+            q4_ops.matmulNt(teacher_x[t0 * cols ..][0 .. m * cols], lm_head_f32, t_logits[0 .. m * rows], m, rows, cols);
+            q4_ops.matmulNt(student_x[t0 * cols ..][0 .. m * cols], lm_head_f32, s_dots[0 .. m * rows], m, rows, cols);
+
+            for (0..m) |li| {
+                const is_val = (t0 + li >= n_tr);
+                const tl = t_logits[li * rows ..][0..rows];
+                const sd = s_dots[li * rows ..][0..rows];
+
+                var mx_t: f64 = -std.math.inf(f64);
+                var mx_s: f64 = -std.math.inf(f64);
+                for (0..rows) |r| {
+                    mx_t = @max(mx_t, @as(f64, tl[r]));
+                    mx_s = @max(mx_s, @as(f64, sd[r]) * @as(f64, row_scale[r]));
+                }
+                var sum_t: f64 = 0.0;
+                var sum_s: f64 = 0.0;
+                for (0..rows) |r| {
+                    const et = @exp(@as(f64, tl[r]) - mx_t);
+                    const es = @exp(@as(f64, sd[r]) * @as(f64, row_scale[r]) - mx_s);
+                    p_t[r] = et;
+                    p_s[r] = es;
+                    sum_t += et;
+                    sum_s += es;
+                }
+                const lse_t = @log(sum_t);
+                const lse_s = @log(sum_s);
+                for (0..rows) |r| {
+                    const pt = p_t[r] / sum_t;
+                    const ps = p_s[r] / sum_s;
+                    const lpt = (@as(f64, tl[r]) - mx_t) - lse_t;
+                    const lps = (@as(f64, sd[r]) * @as(f64, row_scale[r]) - mx_s) - lse_s;
+                    log_pt[r] = lpt;
+                    if (pt > 0.0) {
+                        const kl_inc = pt * (lpt - lps);
+                        if (is_val) val_kl_sum += kl_inc else tr_kl_sum += kl_inc;
+                    }
+                    if (!is_val) {
+                        g_rs[r] += (ps - pt) * @as(f64, sd[r]) * inv_tr;
+                    }
+                }
+            }
+        }
+
+        const mean_tr = tr_kl_sum * inv_tr;
+        const mean_val = val_kl_sum * inv_val;
+        if (step == 0) {
+            init_tr_kl = mean_tr;
+            init_val_kl = mean_val;
+            best_val_kl = mean_val;
+            best_step = 0;
+        } else if (mean_val < best_val_kl - 1e-7) {
+            best_val_kl = mean_val;
+            best_step = @intCast(step);
+            stale = 0;
+            @memcpy(best_scale, row_scale);
+        } else {
+            stale += 1;
+        }
+        final_tr_kl = mean_tr;
+        steps_run = @intCast(step);
+        if (step == cfg.steps or (cfg.patience > 0 and stale >= cfg.patience)) break;
+
+        if (cfg.l2_reg > 0.0) {
+            for (0..rows) |r| {
+                const s0: f64 = scale0[r];
+                const denom = @max(s0 * s0, 1e-12);
+                g_rs[r] += cfg.l2_reg * (@as(f64, row_scale[r]) - s0) / denom;
+            }
+        }
+        const s1: f64 = @floatFromInt(step + 1);
+        const bc1 = 1.0 - std.math.pow(f64, b1, s1);
+        const bc2 = 1.0 - std.math.pow(f64, b2, s1);
+        for (0..rows) |r| {
+            m_rs[r] = b1 * m_rs[r] + (1.0 - b1) * g_rs[r];
+            v_rs[r] = b2 * v_rs[r] + (1.0 - b2) * g_rs[r] * g_rs[r];
+            const upd = cfg.lr * (m_rs[r] / bc1) / (@sqrt(v_rs[r] / bc2) + adam_eps);
+            row_scale[r] = @floatCast(std.math.clamp(@as(f64, row_scale[r]) - upd, @as(f64, scale0[r]) * 0.5, @as(f64, scale0[r]) * 2.0));
+        }
+    }
+
+    const applied = best_step > 0 and best_val_kl < init_val_kl - 1e-7;
+    if (applied) {
+        @memcpy(row_scale, best_scale);
+    } else {
+        @memcpy(row_scale, scale0);
+    }
+    return .{
+        .init_tr_kl = init_tr_kl,
+        .final_tr_kl = final_tr_kl,
+        .init_val_kl = init_val_kl,
+        .best_val_kl = best_val_kl,
+        .best_step = best_step,
+        .steps_run = steps_run,
+        .applied = applied,
+    };
+}
+
 /// Optional post-QAD whole-network frozen-code KL calibration over `final_hc.norm`
 /// + `lm_head` `row_scale` (val-gated, byte-exact rollback if val KL does not drop).
 pub fn runFinalKlCalibration(
@@ -318,6 +510,50 @@ pub fn runFinalKlCalibration(
             .val_frac = 0.20,
         },
     );
+}
+
+test "qad_qwen4_model calibrateFinalHeadKlChunked reduces KL and rolls back cleanly (unit math only)" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x71E2_3344);
+    const rng = prng.random();
+    const tokens: usize = 20;
+    const rows: usize = 16;
+    const cols: usize = 8;
+    const lm = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(lm);
+    const tx = try alloc.alloc(f32, tokens * cols);
+    defer alloc.free(tx);
+    const sx = try alloc.alloc(f32, tokens * cols);
+    defer alloc.free(sx);
+    const rs = try alloc.alloc(f32, rows);
+    defer alloc.free(rs);
+
+    for (lm) |*v| v.* = rng.floatNorm(f32) * 0.4;
+    for (tx, sx) |*tv, *sv| {
+        const g = rng.floatNorm(f32);
+        tv.* = g;
+        sv.* = g * 0.65; // scaled down student logits -> row_scale > 1 should recover KL!
+    }
+    @memset(rs, 1.0);
+
+    const res = try calibrateFinalHeadKlChunked(alloc, lm, rs, sx, tx, tokens, rows, cols, .{
+        .steps = 60,
+        .lr = 0.05,
+        .l2_reg = 0.0,
+        .chunk_tok = 6,
+    });
+    try std.testing.expect(res.applied);
+    try std.testing.expect(res.best_val_kl < res.init_val_kl - 1e-3);
+
+    // Exact match: rollback must leave row_scale untouched at 1.0.
+    @memset(rs, 1.0);
+    const res_id = try calibrateFinalHeadKlChunked(alloc, lm, rs, tx, tx, tokens, rows, cols, .{
+        .steps = 5,
+        .lr = 0.05,
+        .chunk_tok = 6,
+    });
+    try std.testing.expect(!res_id.applied);
+    for (rs) |v| try std.testing.expectEqual(@as(f32, 1.0), v);
 }
 
 test "qad_qwen4_model expert knapsack promotes top 1-2% to plain8 and honors recipe bounds (unit math only)" {

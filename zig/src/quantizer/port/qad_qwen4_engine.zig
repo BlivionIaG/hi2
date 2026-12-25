@@ -459,6 +459,8 @@ pub const RunConfig = struct {
     rfs_a: f64 = 0.06,
     l2_reg: f32 = 1e-2,
     eval_every: usize = 25,
+    final_kl: bool = false,
+    kl_seqs: usize = 32,
     beam_width: u16 = 128,
     damp: f64 = hi2_v7_quant.DEFAULT_DAMP,
     scale_iters: u8 = hi2_v7_quant.DEFAULT_SCALE_ITERS,
@@ -499,8 +501,9 @@ pub fn processLayerStreaming(
     const n_exp = cfg.num_experts;
     const top_k = cfg.num_experts_per_tok;
     const n_seqs = curr_store.num_seqs;
+    const n_train_seqs = if (rcfg.eval_seqs < n_seqs) n_seqs - rcfg.eval_seqs else n_seqs;
     const t_len = curr_store.seq_len;
-    const total_tok = n_seqs * t_len;
+    const total_tok = n_train_seqs * t_len;
     var kbuf: [256]u8 = undefined;
 
     // Load frozen prefix weights for this layer (1 layer resident at a time).
@@ -685,18 +688,21 @@ pub fn processLayerStreaming(
 
         try q4_ops.routerTopkForward(allocator, mhc.blk_in, router_gate, rids, rwts, t_len, h, n_exp, top_k, cfg.norm_topk_prob);
 
-        // Accumulate block-128 H_in for w13 + weighted routing energy per expert.
-        const hb_seq = try q4_model.accumInputHessianBlocks(allocator, mhc.blk_in, t_len, h, rot_in);
-        defer allocator.free(hb_seq);
-        for (0..h_in_w13.len) |i| h_in_w13[i] += hb_seq[i];
-        for (0..t_len) |t| {
-            var xsq: f64 = 0.0;
-            const xt = mhc.blk_in[t * h ..][0..h];
-            for (xt) |v| xsq += @as(f64, v) * @as(f64, v);
-            for (0..top_k) |kk| {
-                const eid = rids[t * top_k + kk];
-                const rw: f64 = rwts[t * top_k + kk];
-                expert_energies[eid] += rw * rw * xsq;
+        // Accumulate block-128 H_in for w13 + weighted routing energy ONLY from train split
+        // (strictly keeping the final 10% eval tail disjoint from PTQ/Fisher/knapsack).
+        if (si < n_train_seqs) {
+            const hb_seq = try q4_model.accumInputHessianBlocks(allocator, mhc.blk_in, t_len, h, rot_in);
+            defer allocator.free(hb_seq);
+            for (0..h_in_w13.len) |i| h_in_w13[i] += hb_seq[i];
+            for (0..t_len) |t| {
+                var xsq: f64 = 0.0;
+                const xt = mhc.blk_in[t * h ..][0..h];
+                for (xt) |v| xsq += @as(f64, v) * @as(f64, v);
+                for (0..top_k) |kk| {
+                    const eid = rids[t * top_k + kk];
+                    const rw: f64 = rwts[t * top_k + kk];
+                    expert_energies[eid] += rw * rw * xsq;
+                }
             }
         }
 
@@ -739,6 +745,8 @@ pub fn processLayerStreaming(
 
     // 3. Build single-pass CSR token routing table per expert (avoids E*N*T*K scan)
     //    and stream each BF16 expert once using batched AMX cblas_sgemm.
+    //    Only train sequences (`si < n_train_seqs`) feed `h_in_w2` so the eval tail stays disjoint.
+    const all_tok_pairs = n_seqs * t_len * top_k;
     const counts = try allocator.alloc(usize, n_exp);
     defer allocator.free(counts);
     @memset(counts, 0);
@@ -749,12 +757,13 @@ pub fn processLayerStreaming(
     defer allocator.free(offsets);
     offsets[0] = 0;
     for (0..n_exp) |ei| offsets[ei + 1] = offsets[ei] + counts[ei];
-    const csr_seq = try allocator.alloc(u32, total_tok * top_k);
+    const csr_seq = try allocator.alloc(u32, all_tok_pairs);
     defer allocator.free(csr_seq);
-    const csr_tok = try allocator.alloc(u32, total_tok * top_k);
+    const csr_tok = try allocator.alloc(u32, all_tok_pairs);
     defer allocator.free(csr_tok);
-    const csr_rw = try allocator.alloc(f32, total_tok * top_k);
+    const csr_rw = try allocator.alloc(f32, all_tok_pairs);
     defer allocator.free(csr_rw);
+    _ = total_tok;
     const cursors = try allocator.alloc(usize, n_exp);
     defer allocator.free(cursors);
     @memcpy(cursors, offsets[0..n_exp]);
@@ -845,11 +854,26 @@ pub fn processLayerStreaming(
                 const ys = prefix_seqs[si].y_star[t * h ..][0..h];
                 const ye = ye_chunk[i * h ..][0..h];
                 for (0..h) |d| ys[d] = @floatCast(@as(f64, ys[d]) + rw * @as(f64, ye[d]));
+                if (si < n_train_seqs) {
+                    const xr = mid_chunk[i * inter ..][0..inter];
+                    for (0..n_blk_w2) |b| {
+                        const xb = xr[b * rot_in ..][0..rot_in];
+                        const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+                        for (0..rot_in) |ii| {
+                            const xi: f64 = xb[ii];
+                            if (xi == 0.0) continue;
+                            for (ii..rot_in) |jj| hb[ii * rot_in + jj] += xi * @as(f64, xb[jj]);
+                        }
+                    }
+                }
             }
-            const hb_w2 = try q4_model.accumInputHessianBlocks(allocator, mid_chunk[0 .. m * inter], m, inter, rot_in);
-            defer allocator.free(hb_w2);
-            for (0..h_in_w2.len) |i| h_in_w2[i] += hb_w2[i];
             off += m;
+        }
+        for (0..n_blk_w2) |b| {
+            const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+            for (0..rot_in) |ii| {
+                for (0..ii) |jj| hb[ii * rot_in + jj] = hb[jj * rot_in + ii];
+            }
         }
 
         const cid = expert_cids[ei];
@@ -1046,8 +1070,9 @@ pub fn processLayerStreaming(
 }
 
 /// Quantizes static `embed_tokens` and `ple.ngram` shards (`row_i8` + `row_scale f16`)
-/// plus `final_hc.*` once into `out_dir/ple_static.safetensors` so `3.9` and `3.5 bpw`
-/// checkpoints share the `~20.48 GB` static shard via APFS `cp -c` CoW clone.
+/// once into `out_dir/ple_static.safetensors` so `3.9` and `3.5 bpw` checkpoints share
+/// the `~20.48 GB` static shard via APFS `cp -c` CoW clone without breaking CoW on
+/// `--final-kl` updates to `head.safetensors`.
 pub fn exportStaticPleAndHead(
     allocator: Allocator,
     io: std.Io,
@@ -1056,8 +1081,8 @@ pub fn exportStaticPleAndHead(
     out_dir: []const u8,
 ) !void {
     try std.Io.Dir.cwd().createDirPath(io, out_dir);
-    const out_path = try std.fs.path.join(allocator, &.{ out_dir, "ple_static.safetensors" });
-    defer allocator.free(out_path);
+    const ple_path = try std.fs.path.join(allocator, &.{ out_dir, "ple_static.safetensors" });
+    defer allocator.free(ple_path);
 
     var fields = std.ArrayList(sw.Field).empty;
     var owned = std.ArrayList([]u8).empty;
@@ -1116,6 +1141,29 @@ pub fn exportStaticPleAndHead(
             try pushRowI8(allocator, &fields, &owned, sr, sn, dp);
         }
     }
+    if (fields.items.len > 0) try sw.write(allocator, io, ple_path, fields.items);
+    try exportHeadShard(allocator, io, sr, out_dir, null);
+}
+
+/// Writes `head.safetensors` (`final_hc.{norm,down,up}` + `lm_head.weight`),
+/// optionally folding calibrated `lm_head_row_scale` directly into `lm_head.weight`
+/// rows (`0` extra bytes) without touching the CoW-shared `ple_static.safetensors`.
+pub fn exportHeadShard(
+    allocator: Allocator,
+    io: std.Io,
+    sr: *shards.SourceReader,
+    out_dir: []const u8,
+    lm_head_row_scale: ?[]const f32,
+) !void {
+    const out_path = try std.fs.path.join(allocator, &.{ out_dir, "head.safetensors" });
+    defer allocator.free(out_path);
+    var fields = std.ArrayList(sw.Field).empty;
+    var owned = std.ArrayList([]u8).empty;
+    defer {
+        for (owned.items) |b| allocator.free(b);
+        owned.deinit(allocator);
+        fields.deinit(allocator);
+    }
 
     const finals = [_]struct { src: []const u8, dst: []const u8 }{
         .{ .src = "model.language_model.hyper_connection_mixer.hc_norm.weight", .dst = "final_hc.norm" },
@@ -1139,13 +1187,346 @@ pub fn exportStaticPleAndHead(
         defer allocator.free(raw);
         const dn = try allocator.dupe(u8, "lm_head.weight");
         try owned.append(allocator, dn);
-        const dd = try allocator.dupe(u8, raw);
+        var dtype_out = lmf.dtype;
+        const dd = if (lm_head_row_scale) |rs| blk: {
+            const rows = lmf.shape[0];
+            const cols = lmf.shape[1];
+            if (rs.len != rows) return error.LengthMismatch;
+            const dec = try q4_model.decodeTensorToF32(allocator, lmf.dtype, raw);
+            defer allocator.free(dec);
+            const buf = try allocator.alloc(u8, rows * cols * 2);
+            for (0..rows) |r| {
+                const sc: f64 = rs[r];
+                for (0..cols) |c| {
+                    const idx = (r * cols + c) * 2;
+                    std.mem.writeInt(u16, buf[idx..][0..2], f32ToBf16(@floatCast(@as(f64, dec[r * cols + c]) * sc)), .little);
+                }
+            }
+            dtype_out = "BF16";
+            break :blk buf;
+        } else try allocator.dupe(u8, raw);
         try owned.append(allocator, dd);
         const ds = try allocator.dupe(usize, lmf.shape);
         try owned.append(allocator, std.mem.sliceAsBytes(ds));
-        try fields.append(allocator, .{ .name = dn, .dtype = lmf.dtype, .shape = ds, .data = dd });
+        try fields.append(allocator, .{ .name = dn, .dtype = dtype_out, .shape = ds, .data = dd });
     }
     if (fields.items.len > 0) try sw.write(allocator, io, out_path, fields.items);
+}
+
+fn copyOptionalMetadataFiles(allocator: Allocator, io: std.Io, src_dir: []const u8, dst_dir: []const u8) !void {
+    const names = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json" };
+    for (names) |nm| {
+        const sp = try std.fs.path.join(allocator, &.{ src_dir, nm });
+        defer allocator.free(sp);
+        const dp = try std.fs.path.join(allocator, &.{ dst_dir, nm });
+        defer allocator.free(dp);
+        q4_model.cloneStaticShard(allocator, io, sp, dp) catch {};
+    }
+}
+
+/// Runs a streaming 40L BF16 teacher forward pass over `n_kl_seqs` from the train
+/// pool (`[0, n_kl_seqs * seq_len)`) and returns collapsed post-`final_hc` hidden
+/// states (`[n_kl_seqs * seq_len, hidden]`) for whole-network `--final-kl`.
+fn captureTeacherFinalHidden(
+    allocator: Allocator,
+    io: std.Io,
+    sr: *shards.SourceReader,
+    cfg: q4_cfg.Config,
+    tokens: []const u32,
+    n_kl_seqs: usize,
+    seq_len: usize,
+    scratch_dir: []const u8,
+) ![]f32 {
+    const h = cfg.hidden_size;
+    const hc = cfg.hc_count;
+    const hch = cfg.hcHidden();
+    const r_hc = cfg.hc_lowrank;
+    const inter = cfg.moe_intermediate_size;
+    const n_exp = cfg.num_experts;
+    const top_k = cfg.num_experts_per_tok;
+
+    const sa_p = try std.fs.path.join(allocator, &.{ scratch_dir, "qwen4-teacher-a.bf16" });
+    defer allocator.free(sa_p);
+    const sb_p = try std.fs.path.join(allocator, &.{ scratch_dir, "qwen4-teacher-b.bf16" });
+    defer allocator.free(sb_p);
+    var sta = try Bf16CalibStore.initFile(allocator, io, sa_p, n_kl_seqs, seq_len, hch);
+    defer sta.deinit();
+    var stb = try Bf16CalibStore.initFile(allocator, io, sb_p, n_kl_seqs, seq_len, hch);
+    defer stb.deinit();
+    defer {
+        std.Io.Dir.cwd().deleteFile(io, sa_p) catch {};
+        std.Io.Dir.cwd().deleteFile(io, sb_p) catch {};
+    }
+    try populateInitialStreams(allocator, sr, cfg, tokens, n_kl_seqs, seq_len, &sta);
+
+    var curr: *Bf16CalibStore = &sta;
+    var next: *Bf16CalibStore = &stb;
+    var kbuf: [256]u8 = undefined;
+    const s_buf = try allocator.alloc(f32, seq_len * hch);
+    defer allocator.free(s_buf);
+    const attn_out = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(attn_out);
+    const rids = try allocator.alloc(u16, seq_len * top_k);
+    defer allocator.free(rids);
+    const rwts = try allocator.alloc(f32, seq_len * top_k);
+    defer allocator.free(rwts);
+
+    for (0..cfg.num_hidden_layers) |l| {
+        const attn_hc_norm = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{l}));
+        defer allocator.free(attn_hc_norm);
+        const attn_hc_down = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_down.weight", .{l}));
+        defer allocator.free(attn_hc_down);
+        const attn_hc_up = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_up.weight", .{l}));
+        defer allocator.free(attn_hc_up);
+        const attn_hc_inj = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.attn_hyper_connection.block_inject_weight.weight", .{l}));
+        defer allocator.free(attn_hc_inj);
+        const mlp_hc_norm = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.hc_norm.weight", .{l}));
+        defer allocator.free(mlp_hc_norm);
+        const mlp_hc_down = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_down.weight", .{l}));
+        defer allocator.free(mlp_hc_down);
+        const mlp_hc_up = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_up.weight", .{l}));
+        defer allocator.free(mlp_hc_up);
+        const mlp_hc_inj = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{l}));
+        defer allocator.free(mlp_hc_inj);
+        const router_gate = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.gate.weight", .{l}));
+        defer allocator.free(router_gate);
+        const sh_gate_w = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}));
+        defer allocator.free(sh_gate_w);
+        const sh_gate = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{l}));
+        defer allocator.free(sh_gate);
+        const sh_up = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{l}));
+        defer allocator.free(sh_up);
+        const sh_down = try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}));
+        defer allocator.free(sh_down);
+
+        const is_qsa = cfg.isFullAttnLayer(l);
+        const is_ple = cfg.isPleLayer(l);
+        const gdn_qkv = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l})) else null;
+        defer if (gdn_qkv) |p| allocator.free(p);
+        const gdn_z = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l})) else null;
+        defer if (gdn_z) |p| allocator.free(p);
+        const gdn_out = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l})) else null;
+        defer if (gdn_out) |p| allocator.free(p);
+        const gdn_a = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l})) else null;
+        defer if (gdn_a) |p| allocator.free(p);
+        const gdn_b = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l})) else null;
+        defer if (gdn_b) |p| allocator.free(p);
+        const gdn_conv = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l})) else null;
+        defer if (gdn_conv) |p| allocator.free(p);
+        const gdn_alog = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.A_log", .{l})) else null;
+        defer if (gdn_alog) |p| allocator.free(p);
+        const gdn_dt = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l})) else null;
+        defer if (gdn_dt) |p| allocator.free(p);
+        const gdn_norm = if (!is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l})) else null;
+        defer if (gdn_norm) |p| allocator.free(p);
+
+        const qsa_q = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l})) else null;
+        defer if (qsa_q) |p| allocator.free(p);
+        const qsa_k = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l})) else null;
+        defer if (qsa_k) |p| allocator.free(p);
+        const qsa_v = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l})) else null;
+        defer if (qsa_v) |p| allocator.free(p);
+        const qsa_o = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l})) else null;
+        defer if (qsa_o) |p| allocator.free(p);
+        const qsa_qn = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l})) else null;
+        defer if (qsa_qn) |p| allocator.free(p);
+        const qsa_kn = if (is_qsa) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l})) else null;
+        defer if (qsa_kn) |p| allocator.free(p);
+
+        const ple_kp = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.key_proj.weight", .{l})) else null;
+        defer if (ple_kp) |p| allocator.free(p);
+        const ple_vp = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.value_proj.weight", .{l})) else null;
+        defer if (ple_vp) |p| allocator.free(p);
+        const ple_nk = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.norm_key.weight", .{l})) else null;
+        defer if (ple_nk) |p| allocator.free(p);
+        const ple_nq = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.norm_query.weight", .{l})) else null;
+        defer if (ple_nq) |p| allocator.free(p);
+        const ple_nc = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.norm_conv.weight", .{l})) else null;
+        defer if (ple_nc) |p| allocator.free(p);
+        const ple_cw = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.conv1d.weight", .{l})) else null;
+        defer if (ple_cw) |p| allocator.free(p);
+
+        const gu_name = try std.fmt.allocPrint(allocator, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{l});
+        defer allocator.free(gu_name);
+        const dn_name = try std.fmt.allocPrint(allocator, "model.language_model.layers.{d}.mlp.experts.down_proj", .{l});
+        defer allocator.free(dn_name);
+
+        const blk_ins = try allocator.alloc(f32, n_kl_seqs * seq_len * h);
+        defer allocator.free(blk_ins);
+        const all_rids = try allocator.alloc(u16, n_kl_seqs * seq_len * top_k);
+        defer allocator.free(all_rids);
+        const all_rwts = try allocator.alloc(f32, n_kl_seqs * seq_len * top_k);
+        defer allocator.free(all_rwts);
+        const mlp_injs = try allocator.alloc(f32, n_kl_seqs * seq_len * hc);
+        defer allocator.free(mlp_injs);
+        const r_sums = try allocator.alloc(f32, n_kl_seqs * seq_len * h);
+        defer allocator.free(r_sums);
+        @memset(r_sums, 0.0);
+
+        for (0..n_kl_seqs) |si| {
+            try curr.readSeqInto(si, s_buf);
+            var ahc = try q4_ops.hcSublayerIn(allocator, s_buf, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
+            defer ahc.deinit();
+            if (is_ple) {
+                const ple_e = try gatherPleEmbeddingF32(allocator, sr, l, cfg, tokens[si * seq_len ..][0..seq_len]);
+                defer allocator.free(ple_e);
+                try q4_ops.pleForwardInplace(allocator, s_buf, ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, seq_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
+            }
+            if (!is_qsa) {
+                const c_gdn = cfg.gdnConvDim();
+                const vdim = cfg.gdnVDim();
+                const qkv_b = try allocator.alloc(f32, seq_len * c_gdn);
+                defer allocator.free(qkv_b);
+                const z_b = try allocator.alloc(f32, seq_len * vdim);
+                defer allocator.free(z_b);
+                const a_b = try allocator.alloc(f32, seq_len * cfg.linear_num_value_heads);
+                defer allocator.free(a_b);
+                const b_b = try allocator.alloc(f32, seq_len * cfg.linear_num_value_heads);
+                defer allocator.free(b_b);
+                const gv_b = try allocator.alloc(f32, seq_len * vdim);
+                defer allocator.free(gv_b);
+                q4_ops.matmulNt(ahc.blk_in, gdn_qkv.?, qkv_b, seq_len, c_gdn, h);
+                q4_ops.matmulNt(ahc.blk_in, gdn_z.?, z_b, seq_len, vdim, h);
+                q4_ops.matmulNt(ahc.blk_in, gdn_a.?, a_b, seq_len, cfg.linear_num_value_heads, h);
+                q4_ops.matmulNt(ahc.blk_in, gdn_b.?, b_b, seq_len, cfg.linear_num_value_heads, h);
+                try q4_ops.gdnForward(allocator, qkv_b, z_b, a_b, b_b, gdn_conv.?, gdn_alog.?, gdn_dt.?, gdn_norm.?, gv_b, seq_len, cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_conv_kernel_dim, cfg.output_gate_is_silu, cfg.rms_norm_eps);
+                q4_ops.matmulNt(gv_b, gdn_out.?, attn_out, seq_len, h, vdim);
+            } else {
+                const qdim2 = cfg.num_attention_heads * 2 * cfg.head_dim;
+                const kvdim = cfg.num_key_value_heads * cfg.head_dim;
+                const q_b = try allocator.alloc(f32, seq_len * qdim2);
+                defer allocator.free(q_b);
+                const k_b = try allocator.alloc(f32, seq_len * kvdim);
+                defer allocator.free(k_b);
+                const v_b = try allocator.alloc(f32, seq_len * kvdim);
+                defer allocator.free(v_b);
+                const ao_b = try allocator.alloc(f32, seq_len * cfg.num_attention_heads * cfg.head_dim);
+                defer allocator.free(ao_b);
+                q4_ops.matmulNt(ahc.blk_in, qsa_q.?, q_b, seq_len, qdim2, h);
+                q4_ops.matmulNt(ahc.blk_in, qsa_k.?, k_b, seq_len, kvdim, h);
+                q4_ops.matmulNt(ahc.blk_in, qsa_v.?, v_b, seq_len, kvdim, h);
+                try q4_ops.qsaAttnForward(allocator, q_b, k_b, v_b, qsa_qn.?, qsa_kn.?, ao_b, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps);
+                q4_ops.matmulNt(ao_b, qsa_o.?, attn_out, seq_len, h, cfg.num_attention_heads * cfg.head_dim);
+            }
+            q4_ops.hcCombineInplace(s_buf, attn_out, ahc.inj_alpha, seq_len, h, hc);
+            var mhc = try q4_ops.hcSublayerIn(allocator, s_buf, mlp_hc_norm, mlp_hc_down, mlp_hc_up, mlp_hc_inj, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
+            defer mhc.deinit();
+
+            const sh_inter = cfg.shared_expert_intermediate_size;
+            const sh_g = try allocator.alloc(f32, seq_len * sh_inter);
+            defer allocator.free(sh_g);
+            const sh_u = try allocator.alloc(f32, seq_len * sh_inter);
+            defer allocator.free(sh_u);
+            const sh_o = try allocator.alloc(f32, seq_len * h);
+            defer allocator.free(sh_o);
+            q4_ops.matmulNt(mhc.blk_in, sh_gate, sh_g, seq_len, sh_inter, h);
+            q4_ops.matmulNt(mhc.blk_in, sh_up, sh_u, seq_len, sh_inter, h);
+            for (0..seq_len * sh_inter) |ii| sh_g[ii] = @floatCast(q4_ops.siluF64(sh_g[ii]) * @as(f64, sh_u[ii]));
+            q4_ops.matmulNt(sh_g, sh_down, sh_o, seq_len, h, sh_inter);
+            for (0..seq_len) |t| {
+                var dot: f64 = 0.0;
+                for (0..h) |d| dot += @as(f64, mhc.blk_in[t * h + d]) * @as(f64, sh_gate_w[d]);
+                const sg = q4_ops.sigmoidF64(dot);
+                for (0..h) |d| sh_o[t * h + d] = @floatCast(@as(f64, sh_o[t * h + d]) * sg);
+            }
+            q4_ops.hcCombineInplace(s_buf, sh_o, mhc.inj_alpha, seq_len, h, hc);
+            try next.writeSeq(si, s_buf);
+            try q4_ops.routerTopkForward(allocator, mhc.blk_in, router_gate, rids, rwts, seq_len, h, n_exp, top_k, cfg.norm_topk_prob);
+            @memcpy(blk_ins[si * seq_len * h ..][0 .. seq_len * h], mhc.blk_in);
+            @memcpy(all_rids[si * seq_len * top_k ..][0 .. seq_len * top_k], rids);
+            @memcpy(all_rwts[si * seq_len * top_k ..][0 .. seq_len * top_k], rwts);
+            @memcpy(mlp_injs[si * seq_len * hc ..][0 .. seq_len * hc], mhc.inj_alpha);
+        }
+
+        // Stream each BF16 expert once across all kl tokens using CSR routing.
+        const counts = try allocator.alloc(usize, n_exp);
+        defer allocator.free(counts);
+        @memset(counts, 0);
+        for (all_rids) |eid| counts[eid] += 1;
+        const offsets = try allocator.alloc(usize, n_exp + 1);
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+        for (0..n_exp) |ei| offsets[ei + 1] = offsets[ei] + counts[ei];
+        const total_pairs = n_kl_seqs * seq_len * top_k;
+        const csr_tok = try allocator.alloc(u32, total_pairs);
+        defer allocator.free(csr_tok);
+        const csr_rw = try allocator.alloc(f32, total_pairs);
+        defer allocator.free(csr_rw);
+        const cursors = try allocator.alloc(usize, n_exp);
+        defer allocator.free(cursors);
+        @memcpy(cursors, offsets[0..n_exp]);
+        for (0..n_kl_seqs * seq_len) |gt| {
+            for (0..top_k) |kk| {
+                const p = gt * top_k + kk;
+                const ei = all_rids[p];
+                const dst = cursors[ei];
+                cursors[ei] = dst + 1;
+                csr_tok[dst] = @intCast(gt);
+                csr_rw[dst] = all_rwts[p];
+            }
+        }
+        var max_cnt: usize = 0;
+        for (counts) |c| max_cnt = @max(max_cnt, c);
+        if (max_cnt > 0) {
+            const x_e = try allocator.alloc(f32, max_cnt * h);
+            defer allocator.free(x_e);
+            const gu_e = try allocator.alloc(f32, max_cnt * 2 * inter);
+            defer allocator.free(gu_e);
+            const mid_e = try allocator.alloc(f32, max_cnt * inter);
+            defer allocator.free(mid_e);
+            const y_e = try allocator.alloc(f32, max_cnt * h);
+            defer allocator.free(y_e);
+            for (0..n_exp) |ei| {
+                const m = counts[ei];
+                if (m == 0) continue;
+                const w13_f = try readStackedExpertF32(allocator, sr, gu_name, ei, 2 * inter, h);
+                defer allocator.free(w13_f);
+                const w2_f = try readStackedExpertF32(allocator, sr, dn_name, ei, h, inter);
+                defer allocator.free(w2_f);
+                const s0 = offsets[ei];
+                for (0..m) |i| @memcpy(x_e[i * h ..][0..h], blk_ins[csr_tok[s0 + i] * h ..][0..h]);
+                q4_ops.matmulNt(x_e[0 .. m * h], w13_f, gu_e[0 .. m * 2 * inter], m, 2 * inter, h);
+                for (0..m) |i| {
+                    const g = gu_e[i * 2 * inter ..][0..inter];
+                    const u = gu_e[i * 2 * inter + inter ..][0..inter];
+                    const md = mid_e[i * inter ..][0..inter];
+                    for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                }
+                q4_ops.matmulNt(mid_e[0 .. m * inter], w2_f, y_e[0 .. m * h], m, h, inter);
+                for (0..m) |i| {
+                    const gt = csr_tok[s0 + i];
+                    const rw: f64 = csr_rw[s0 + i];
+                    const dst = r_sums[gt * h ..][0..h];
+                    const src = y_e[i * h ..][0..h];
+                    for (0..h) |d| dst[d] = @floatCast(@as(f64, dst[d]) + rw * @as(f64, src[d]));
+                }
+            }
+        }
+        for (0..n_kl_seqs) |si| {
+            try next.readSeqInto(si, s_buf);
+            q4_ops.hcCombineInplace(s_buf, r_sums[si * seq_len * h ..][0 .. seq_len * h], mlp_injs[si * seq_len * hc ..][0 .. seq_len * hc], seq_len, h, hc);
+            try next.writeSeq(si, s_buf);
+        }
+        const tmp = curr;
+        curr = next;
+        next = tmp;
+    }
+
+    const final_norm = try readF32Field(allocator, sr, "model.language_model.hyper_connection_mixer.hc_norm.weight");
+    defer allocator.free(final_norm);
+    const final_down = try readF32Field(allocator, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
+    defer allocator.free(final_down);
+    const final_up = try readF32Field(allocator, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
+    defer allocator.free(final_up);
+    const out_x = try allocator.alloc(f32, n_kl_seqs * seq_len * h);
+    errdefer allocator.free(out_x);
+    for (0..n_kl_seqs) |si| {
+        try curr.readSeqInto(si, s_buf);
+        var fhc = try q4_ops.hcSublayerIn(allocator, s_buf, final_norm, final_down, final_up, null, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
+        defer fhc.deinit();
+        @memcpy(out_x[si * seq_len * h ..][0 .. seq_len * h], fhc.blk_in);
+    }
+    return out_x;
 }
 
 /// Executes the full streaming Qwen4-35B-A3B HI2 v7 PTQ + `FrozenPrefixCache`
@@ -1190,9 +1571,11 @@ pub fn runFullQwen4Pipeline(
         const ple_src = try std.fs.path.join(allocator, &.{ src_dir, "ple_static.safetensors" });
         defer allocator.free(ple_src);
         try q4_model.cloneStaticShard(allocator, io, ple_src, ple_dst);
+        try exportHeadShard(allocator, io, &sr, out_dir, null);
     } else {
         try exportStaticPleAndHead(allocator, io, &sr, cfg, out_dir);
     }
+    try copyOptionalMetadataFiles(allocator, io, model_dir, out_dir);
 
     const total_seqs = n_train + n_eval;
     const all_tokens = try allocator.alloc(u32, total_seqs * seq_len);
@@ -1241,16 +1624,74 @@ pub fn runFullQwen4Pipeline(
         next_ptr = tmp;
     }
 
+    var final_kl_res: ?q4_model.FinalHeadKlResult = null;
+    if (rcfg.final_kl) {
+        const kl_n = @min(n_train, rcfg.kl_seqs);
+        if (kl_n >= 1) {
+            std.debug.print("qad-qwen4: running val-gated --final-kl on {d}x{d}={d} train-pool tokens...\n", .{ kl_n, seq_len, kl_n * seq_len });
+            const teacher_x = try captureTeacherFinalHidden(allocator, io, &sr, cfg, splits.train_tokens, kl_n, seq_len, scratch_dir);
+            defer allocator.free(teacher_x);
+
+            const final_norm = try readF32Field(allocator, &sr, "model.language_model.hyper_connection_mixer.hc_norm.weight");
+            defer allocator.free(final_norm);
+            const final_down = try readF32Field(allocator, &sr, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight");
+            defer allocator.free(final_down);
+            const final_up = try readF32Field(allocator, &sr, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
+            defer allocator.free(final_up);
+            const s_buf = try allocator.alloc(f32, seq_len * cfg.hcHidden());
+            defer allocator.free(s_buf);
+            const student_x = try allocator.alloc(f32, kl_n * seq_len * cfg.hidden_size);
+            defer allocator.free(student_x);
+            for (0..kl_n) |si| {
+                try curr_ptr.readSeqInto(si, s_buf);
+                var fhc = try q4_ops.hcSublayerIn(allocator, s_buf, final_norm, final_down, final_up, null, seq_len, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank, cfg.rms_norm_eps);
+                defer fhc.deinit();
+                @memcpy(student_x[si * seq_len * cfg.hidden_size ..][0 .. seq_len * cfg.hidden_size], fhc.blk_in);
+            }
+
+            if (sr.getField("lm_head.weight")) |lmf| {
+                const lm_f32 = try readF32Field(allocator, &sr, "lm_head.weight");
+                defer allocator.free(lm_f32);
+                const rs = try allocator.alloc(f32, lmf.shape[0]);
+                defer allocator.free(rs);
+                @memset(rs, 1.0);
+                const res = try q4_model.calibrateFinalHeadKlChunked(
+                    allocator,
+                    lm_f32,
+                    rs,
+                    student_x,
+                    teacher_x,
+                    kl_n * seq_len,
+                    lmf.shape[0],
+                    lmf.shape[1],
+                    .{},
+                );
+                final_kl_res = res;
+                if (res.applied) try exportHeadShard(allocator, io, &sr, out_dir, rs);
+                std.debug.print(
+                    "qad-qwen4: final-kl init_val={d:.5} best_val={d:.5} best_step={d} applied={}\n",
+                    .{ res.init_val_kl, res.best_val_kl, res.best_step, res.applied },
+                );
+            }
+        }
+    }
+
     const rpath = report_path_opt orelse try std.fs.path.join(allocator, &.{ out_dir, "qad.json" });
     defer if (report_path_opt == null) allocator.free(rpath);
     var jbuf = std.Io.Writer.Allocating.init(allocator);
     defer jbuf.deinit();
     const w = &jbuf.writer;
     try w.print(
-        "{{\"schema\":\"qad_qwen4_run_v1\",\"recipe\":\"{s}\",\"layers\":{d},\"steps\":{d},\"batch\":{d},\"seq_len\":{d},\"rfs_a\":{d:.3},\"l2_reg\":{e:.3},\"eval_every\":{d},\"provenance\":",
-        .{ rcfg.recipe.name(), cfg.num_hidden_layers, rcfg.steps, rcfg.batch, seq_len, rcfg.rfs_a, rcfg.l2_reg, rcfg.eval_every },
+        "{{\"schema\":\"qad_qwen4_run_v1\",\"recipe\":\"{s}\",\"layers\":{d},\"steps\":{d},\"batch\":{d},\"seq_len\":{d},\"rfs_a\":{d:.3},\"l2_reg\":{e:.3},\"eval_every\":{d},\"final_kl_enabled\":{},\"provenance\":",
+        .{ rcfg.recipe.name(), cfg.num_hidden_layers, rcfg.steps, rcfg.batch, seq_len, rcfg.rfs_a, rcfg.l2_reg, rcfg.eval_every, rcfg.final_kl },
     );
     try calib_m.writeProvenanceJson(w, manifest_sha, &splits.per_cat_train_tokens, &splits.per_cat_eval_tokens);
+    if (final_kl_res) |fkl| {
+        try w.print(
+            ",\"final_kl\":{{\"init_tr_kl\":{d:.6},\"final_tr_kl\":{d:.6},\"init_val_kl\":{d:.6},\"best_val_kl\":{d:.6},\"best_step\":{d},\"steps_run\":{d},\"applied\":{}}}",
+            .{ fkl.init_tr_kl, fkl.final_tr_kl, fkl.init_val_kl, fkl.best_val_kl, fkl.best_step, fkl.steps_run, fkl.applied },
+        );
+    }
     try w.writeAll(",\"layer_reports\":[");
     for (summaries, 0..) |sm, idx| {
         if (idx > 0) try w.writeAll(",");

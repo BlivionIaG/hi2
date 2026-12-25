@@ -242,6 +242,7 @@ pub fn runCliWithEncoder(
                 .rfs_a = opts.rfs_a,
                 .l2_reg = opts.l2_reg,
                 .eval_every = opts.eval_every,
+                .final_kl = opts.final_kl,
                 .trellis_batch_fn = trellis_batch_fn,
                 .trellis_batch_ctx = trellis_batch_ctx,
             },
