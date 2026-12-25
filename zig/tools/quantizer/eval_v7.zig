@@ -435,10 +435,10 @@ const Lfm3Weights = struct {
 fn lfm3LayerKinds() [24]LayerKind {
     // Matches /Users/kletorch/models/LFM3-1.7B/config.json verbatim.
     return .{
-        .conv, .conv, .full_attention,    .conv, .sliding_attention, .conv,
-        .full_attention, .conv, .sliding_attention, .conv, .full_attention, .conv,
-        .sliding_attention, .conv, .full_attention, .conv, .sliding_attention, .conv,
-        .full_attention, .conv, .sliding_attention, .conv, .full_attention, .conv,
+        .conv,              .conv, .full_attention,    .conv, .sliding_attention, .conv,
+        .full_attention,    .conv, .sliding_attention, .conv, .full_attention,    .conv,
+        .sliding_attention, .conv, .full_attention,    .conv, .sliding_attention, .conv,
+        .full_attention,    .conv, .sliding_attention, .conv, .full_attention,    .conv,
     };
 }
 
@@ -849,13 +849,21 @@ fn evalDraftU2LmHead(
         var ridx: usize = 0;
         var qidx: usize = 0;
         for (rl, ql, 0..) |rv, qv, vi| {
-            if (rv > rmax) { rmax = rv; ridx = vi; }
-            if (qv > qmax) { qmax = qv; qidx = vi; }
+            if (rv > rmax) {
+                rmax = rv;
+                ridx = vi;
+            }
+            if (qv > qmax) {
+                qmax = qv;
+                qidx = vi;
+            }
         }
         if (ridx == qidx) top1_ok += 1;
         var higher: usize = 0;
         const qr = ql[ridx];
-        for (ql) |qv| { if (qv > qr) higher += 1; }
+        for (ql) |qv| {
+            if (qv > qr) higher += 1;
+        }
         if (higher < 5) top5_ok += 1;
         var rse: f64 = 0.0;
         var qse: f64 = 0.0;
@@ -1068,31 +1076,64 @@ fn runSweep(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             };
             for (ladder_cids) |lc| {
                 const m_base = try evalLayerConfig(alloc, .{
-                    .cid = lc.cid, .use_ldlq = false, .hessian_weighted = false, .beam_width = 128, .scale_grid_init = false, .scale_iters = 0,
+                    .cid = lc.cid,
+                    .use_ldlq = false,
+                    .hessian_weighted = false,
+                    .beam_width = 128,
+                    .scale_grid_init = false,
+                    .scale_iters = 0,
                 }, rows, k_eval, w_full, h_mat);
                 std.debug.print("  [2A {s}] v6.2_base         : proxy={d:.2} dB w_sqnr={d:.2} dB bpw={d:.4}\n", .{ lc.name, m_base.proxy_sqnr, m_base.w_sqnr, m_base.bpw });
                 if (lc.cid == 2 or lc.cid == 1) {
                     for ([_]f64{ 1e-3, 1e-2, 5e-2 }) |dp| {
                         const md = try evalLayerConfig(alloc, .{
-                            .cid = lc.cid, .hessian = h_mat, .damp = dp, .use_ldlq = true, .hessian_weighted = false, .beam_width = 128, .scale_grid_init = false, .scale_iters = 0,
+                            .cid = lc.cid,
+                            .hessian = h_mat,
+                            .damp = dp,
+                            .use_ldlq = true,
+                            .hessian_weighted = false,
+                            .beam_width = 128,
+                            .scale_grid_init = false,
+                            .scale_iters = 0,
                         }, rows, k_eval, w_full, h_mat);
                         std.debug.print("  [2A {s}] +ldlq damp={d:.3} : proxy={d:.2} dB ({d:.2})\n", .{ lc.name, dp, md.proxy_sqnr, md.proxy_sqnr - m_base.proxy_sqnr });
                     }
                     for ([_]u16{ 128, 256, 512 }) |bw| {
                         const mb = try evalLayerConfig(alloc, .{
-                            .cid = lc.cid, .hessian = h_mat, .damp = 0.01, .use_ldlq = true, .hessian_weighted = true, .beam_width = bw, .scale_grid_init = false, .scale_iters = 0,
+                            .cid = lc.cid,
+                            .hessian = h_mat,
+                            .damp = 0.01,
+                            .use_ldlq = true,
+                            .hessian_weighted = true,
+                            .beam_width = bw,
+                            .scale_grid_init = false,
+                            .scale_iters = 0,
                         }, rows, k_eval, w_full, h_mat);
                         std.debug.print("  [2A {s}] +D[k] B={d:<3}      : proxy={d:.2} dB ({d:.2})\n", .{ lc.name, bw, mb.proxy_sqnr, mb.proxy_sqnr - m_base.proxy_sqnr });
                     }
                     for ([_]u8{ 1, 2, 3 }) |it| {
                         const mi = try evalLayerConfig(alloc, .{
-                            .cid = lc.cid, .hessian = h_mat, .damp = 0.01, .use_ldlq = true, .hessian_weighted = true, .beam_width = 256, .scale_grid_init = true, .scale_iters = it,
+                            .cid = lc.cid,
+                            .hessian = h_mat,
+                            .damp = 0.01,
+                            .use_ldlq = true,
+                            .hessian_weighted = true,
+                            .beam_width = 256,
+                            .scale_grid_init = true,
+                            .scale_iters = it,
                         }, rows, k_eval, w_full, h_mat);
                         std.debug.print("  [2A {s}] +scale_iters={d}  : proxy={d:.2} dB ({d:.2})\n", .{ lc.name, it, mi.proxy_sqnr, mi.proxy_sqnr - m_base.proxy_sqnr });
                     }
                 } else {
                     const mv7 = try evalLayerConfig(alloc, .{
-                        .cid = lc.cid, .hessian = h_mat, .damp = 0.01, .use_ldlq = true, .hessian_weighted = true, .beam_width = 256, .scale_grid_init = true, .scale_iters = 2,
+                        .cid = lc.cid,
+                        .hessian = h_mat,
+                        .damp = 0.01,
+                        .use_ldlq = true,
+                        .hessian_weighted = true,
+                        .beam_width = 256,
+                        .scale_grid_init = true,
+                        .scale_iters = 2,
                     }, rows, k_eval, w_full, h_mat);
                     std.debug.print("  [2A {s}] v7_ldlq_B256_it2  : proxy={d:.2} dB ({d:.2}) w_sqnr={d:.2} dB bpw={d:.4}\n", .{ lc.name, mv7.proxy_sqnr, mv7.proxy_sqnr - m_base.proxy_sqnr, mv7.w_sqnr, mv7.bpw });
                 }
@@ -1121,13 +1162,29 @@ fn runSweep(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             }
             for ([_]u16{ 0, 4, 8, 16 }) |ko| {
                 const mk = try evalLayerConfig(alloc, .{
-                    .cid = 2, .k_out = ko, .hessian = h_mat, .damp = 0.01, .use_ldlq = true, .hessian_weighted = true, .beam_width = 128, .scale_grid_init = true, .scale_iters = 1,
+                    .cid = 2,
+                    .k_out = ko,
+                    .hessian = h_mat,
+                    .damp = 0.01,
+                    .use_ldlq = true,
+                    .hessian_weighted = true,
+                    .beam_width = 128,
+                    .scale_grid_init = true,
+                    .scale_iters = 1,
                 }, rows, k_eval, w_full, h_mat);
                 std.debug.print("  [2B strip ] k_out={d:<2}           : proxy={d:.2} dB w_sqnr={d:.2} dB bpw={d:.4}\n", .{ ko, mk.proxy_sqnr, mk.w_sqnr, mk.bpw });
             }
             for ([_]u32{ 0, 64, 32 }) |bk| {
                 const mbk = try evalLayerConfig(alloc, .{
-                    .cid = 2, .blk_k = bk, .hessian = h_mat, .damp = 0.01, .use_ldlq = true, .hessian_weighted = true, .beam_width = 128, .scale_grid_init = true, .scale_iters = 1,
+                    .cid = 2,
+                    .blk_k = bk,
+                    .hessian = h_mat,
+                    .damp = 0.01,
+                    .use_ldlq = true,
+                    .hessian_weighted = true,
+                    .beam_width = 128,
+                    .scale_grid_init = true,
+                    .scale_iters = 1,
                 }, rows, k_eval, w_full, h_mat);
                 std.debug.print("  [2B u4exp ] blk_k={d:<2}           : proxy={d:.2} dB w_sqnr={d:.2} dB bpw={d:.4}\n", .{ bk, mbk.proxy_sqnr, mbk.w_sqnr, mbk.bpw });
             }
@@ -1581,50 +1638,108 @@ fn bf16MatmulTransposeAccum(raw_w: []const u8, g: []const f32, vocab: usize, hid
     }
 }
 
-/// Computes exact 2-draw Rademacher MC residual-stream output Fisher curvature
-/// `H_out_diag[hidden]` from the real BF16 teacher's `lm_head` (`E[(z*sqrt(p))(z*sqrt(p))^T] = diag(p)`).
-fn computeLfm3FinalResidualFisher2Draw(
+/// Centers one Rademacher MC draw for the exact softmax KL Fisher `diag(p) - p p^T`:
+/// `v_j = sqrt(p_j) * z_j - p_j * sum_k sqrt(p_k) * z_k`.
+/// Proof: `sum_j v_j == 0` (nulls constant logit shifts) and `E[v v^T] == diag(p) - p p^T`.
+pub fn centerSoftmaxFisherDraw(probs: []const f64, draw_signs: []const f64, out: []f32) void {
+    std.debug.assert(probs.len == draw_signs.len and probs.len == out.len);
+    var s: f64 = 0.0;
+    for (probs, draw_signs) |p, z| s += @sqrt(p) * z;
+    for (probs, draw_signs, out) |p, z, *dst| {
+        dst.* = @floatCast(@sqrt(p) * z - p * s);
+    }
+}
+
+/// Exact RMSNorm input Jacobian backward: `d_x = J_RMSNorm(x, nw)^T @ d_out`.
+pub fn rmsNormBackwardVec(x: []const f32, nw: []const f32, d_out: []const f32, eps: f32, d_x: []f32) void {
+    std.debug.assert(x.len == nw.len and x.len == d_out.len and x.len == d_x.len);
+    const hd_f: f64 = @floatFromInt(x.len);
+    var ss: f64 = 0.0;
+    for (x) |v| ss += @as(f64, v) * @as(f64, v);
+    const inv_rms = 1.0 / @sqrt(ss / hd_f + @as(f64, eps));
+    var dot: f64 = 0.0;
+    for (x, nw, d_out) |xv, wv, dv| {
+        const xn = @as(f64, xv) * inv_rms;
+        dot += (@as(f64, dv) * @as(f64, wv)) * xn;
+    }
+    const coeff = dot / hd_f;
+    for (x, nw, d_out, d_x) |xv, wv, dv, *dx| {
+        const xn = @as(f64, xv) * inv_rms;
+        const dg = @as(f64, dv) * @as(f64, wv);
+        dx.* = @floatCast((dg - xn * coeff) * inv_rms);
+    }
+}
+
+/// Computes exact layer-local 2-draw Rademacher MC output Fisher curvature
+/// `H_out_diag[hidden]` at `L23.w2` by pulling centered softmax KL draws
+/// (`E[v v^T] = diag(p) - p p^T`) back through `lm_head`, `embed_norm`, residual
+/// identity, and `L23.post_ffn_norm`.
+fn computeLfm3L23W2LocalFisher2Draw(
     alloc: std.mem.Allocator,
     embed_raw: []const u8,
-    h_final_normed_bf16: []const f32,
+    embed_norm: []const f32,
+    post_ffn_nw: []const f32,
+    h_pre_norm_bf16: []const f32,
+    w2_out_bf16: []const f32,
     n_tokens: usize,
     hidden: usize,
     vocab: usize,
+    eps: f32,
 ) !hess.OutputFisher {
     var fisher = try hess.OutputFisher.init(alloc, hidden, 0);
     errdefer fisher.deinit(alloc);
+    var fn_res = try ops.rmsNormForward(alloc, h_pre_norm_bf16, embed_norm, n_tokens, hidden, eps);
+    defer fn_res.deinit();
 
     const g0_mat = try alloc.alloc(f32, n_tokens * hidden);
     defer alloc.free(g0_mat);
     const g1_mat = try alloc.alloc(f32, n_tokens * hidden);
     defer alloc.free(g1_mat);
+    const g_lm = try alloc.alloc(f32, hidden);
+    defer alloc.free(g_lm);
+    const g_h24 = try alloc.alloc(f32, hidden);
+    defer alloc.free(g_h24);
     const logits = try alloc.alloc(f32, vocab);
     defer alloc.free(logits);
-    const p_vec = try alloc.alloc(f32, vocab);
-    defer alloc.free(p_vec);
+    const probs = try alloc.alloc(f64, vocab);
+    defer alloc.free(probs);
+    const signs0 = try alloc.alloc(f64, vocab);
+    defer alloc.free(signs0);
+    const signs1 = try alloc.alloc(f64, vocab);
+    defer alloc.free(signs1);
     const gp0 = try alloc.alloc(f32, vocab);
     defer alloc.free(gp0);
     const gp1 = try alloc.alloc(f32, vocab);
     defer alloc.free(gp1);
 
     for (0..n_tokens) |t| {
-        bf16MatmulMt(embed_raw, h_final_normed_bf16[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
+        bf16MatmulMt(embed_raw, fn_res.out[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
         var mx: f64 = -std.math.inf(f64);
         for (logits) |lv| mx = @max(mx, @as(f64, lv));
         var s: f64 = 0.0;
         for (logits, 0..) |lv, vi| {
             const e = @exp(@as(f64, lv) - mx);
-            p_vec[vi] = @floatCast(e);
+            probs[vi] = e;
             s += e;
         }
         const inv_s: f64 = 1.0 / s;
         for (0..vocab) |vi| {
-            const sp = @sqrt(@as(f64, p_vec[vi]) * inv_s);
-            gp0[vi] = @floatCast(sp * hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 0, vi));
-            gp1[vi] = @floatCast(sp * hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 1, vi));
+            probs[vi] *= inv_s;
+            signs0[vi] = hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 0, vi);
+            signs1[vi] = hess.sampleRademacherSign(0x4B464337 ^ @as(u64, t), 1, vi);
         }
-        bf16MatmulTransposeAccum(embed_raw, gp0, vocab, hidden, g0_mat[t * hidden ..][0..hidden]);
-        bf16MatmulTransposeAccum(embed_raw, gp1, vocab, hidden, g1_mat[t * hidden ..][0..hidden]);
+        centerSoftmaxFisherDraw(probs, signs0, gp0);
+        centerSoftmaxFisherDraw(probs, signs1, gp1);
+
+        const h_row = h_pre_norm_bf16[t * hidden ..][0..hidden];
+        const w2_row = w2_out_bf16[t * hidden ..][0..hidden];
+        bf16MatmulTransposeAccum(embed_raw, gp0, vocab, hidden, g_lm);
+        rmsNormBackwardVec(h_row, embed_norm, g_lm, eps, g_h24);
+        rmsNormBackwardVec(w2_row, post_ffn_nw, g_h24, eps, g0_mat[t * hidden ..][0..hidden]);
+
+        bf16MatmulTransposeAccum(embed_raw, gp1, vocab, hidden, g_lm);
+        rmsNormBackwardVec(h_row, embed_norm, g_lm, eps, g_h24);
+        rmsNormBackwardVec(w2_row, post_ffn_nw, g_h24, eps, g1_mat[t * hidden ..][0..hidden]);
     }
     try fisher.accumulate2Draw(g0_mat, g1_mat, n_tokens);
     return fisher;
@@ -1916,11 +2031,16 @@ fn runLfm3SingleSeqLogits(
                 const gw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
                 bf16MatmulMt(gw, op_n.out, T, n_q, hidden, g_o);
                 const core = try ops.lfm3AttnCoreForward(a, q_o, k_o, v_o, g_o, qn, kn, .{
-                    .tokens = T, .n_q = n_q, .n_kv = n_kv, .head_dim = hd, .causal = true,
+                    .tokens = T,
+                    .n_q = n_q,
+                    .n_kv = n_kv,
+                    .head_dim = hd,
+                    .causal = true,
                     .window = if (kinds[li] == .sliding_attention) 256 else 0,
                     .rope_angles = if (kinds[li] == .sliding_attention) 64 else 32,
                     .rope_theta = if (kinds[li] == .sliding_attention) 10000.0 else 1e6,
-                    .eps = eps, .positions = pos,
+                    .eps = eps,
+                    .positions = pos,
                 });
                 if (arm_lw) |lw| {
                     f32MatmulMt(lw[li].o_proj.?, core.out, T, hidden, hidden, op_out);
@@ -1952,7 +2072,9 @@ fn runLfm3SingleSeqLogits(
             f32MatmulMt(lw[li].w2.?, sw.out, T, hidden, inter, w2_o);
             if (li == 23) {
                 if (w2_last_mult) |wm| {
-                    for (0..T) |t| for (0..hidden) |r| { w2_o[t * hidden + r] *= wm[r]; };
+                    for (0..T) |t| for (0..hidden) |r| {
+                        w2_o[t * hidden + r] *= wm[r];
+                    };
                 }
             }
         } else {
@@ -2022,24 +2144,13 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         alloc.free(h_ev[ai]);
     };
 
-    // Real 2-draw MC output Fisher curvature (`H_out_diag`) from BF16 teacher `lm_head` -> residual stream.
     const n_fisher = @min(n_tr_tok, cfg.kfc_fisher_tokens);
-    var empty_caps = std.ArrayList(CapturedLayer).empty;
-    defer empty_caps.deinit(alloc);
-    const tr_slices = try alloc.alloc([]const u32, splits.train_windows.len);
-    defer alloc.free(tr_slices);
-    for (splits.train_windows, 0..) |w, i| tr_slices[i] = w;
-    var bf16_tr_final: []f32 = undefined;
-    var fwd_state = Lfm3ForwardState{ .alloc = alloc, .sf = &sf, .embed = embed_raw, .embed_norm = embed_norm, .kinds = kinds };
-    std.debug.print("[KFC] Computing real 2-draw MC H_out Fisher ({d} real train tok) from BF16 teacher lm_head...\n", .{n_fisher});
-    try runLfm3ForwardCapture(alloc, &fwd_state, tr_slices, false, &empty_caps, &bf16_tr_final, null, null);
-    defer alloc.free(bf16_tr_final);
-    var res_fisher = try computeLfm3FinalResidualFisher2Draw(alloc, embed_raw, bf16_tr_final[0 .. n_fisher * hidden], n_fisher, hidden, 128000);
-    defer res_fisher.deinit(alloc);
 
     const store_weights = (cfg.gen_prompts > 0);
     var saved_lw: [3][24]ArmLayerWeights = undefined;
-    for (0..3) |si| for (0..24) |li| { saved_lw[si][li] = .{}; };
+    for (0..3) |si| for (0..24) |li| {
+        saved_lw[si][li] = .{};
+    };
     defer if (store_weights) {
         for (0..3) |si| for (0..24) |li| saved_lw[si][li].deinit(alloc);
     };
@@ -2140,7 +2251,9 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const dq62 = try decodeV62MatrixF32(al, v62_cid_p, rows_p, cols_p, enc62);
             f32MatmulMt(dq62, x_tr_in[1], n_tr_t, rows_p, cols_p, y_tr_out[1]);
             f32MatmulMt(dq62, x_ev_in[1], n_ev_t, rows_p, cols_p, y_ev_out[1]);
-            if (save_slots) |ss| { ss[0].* = dq62; } else al.free(dq62);
+            if (save_slots) |ss| {
+                ss[0].* = dq62;
+            } else al.free(dq62);
 
             // Arm 2: v7_base_ptq (single-sided H_in Block-LDLQ + D[k] Viterbi + w_eff scale refine).
             const base_opts = v7q.QuantizeOptionsV7{
@@ -2264,7 +2377,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const out_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li});
                 const out_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].out_proj, &saved_lw[1][li].out_proj, &saved_lw[2][li].out_proj } else null;
-                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
+                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
             },
             .full_attention, .sliding_attention => {
                 const qn = try loadBf16TensorF32(a, &sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
@@ -2317,11 +2430,16 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                             qn,
                             kn,
                             .{
-                                .tokens = T, .n_q = n_q, .n_kv = n_kv, .head_dim = hd, .causal = true,
+                                .tokens = T,
+                                .n_q = n_q,
+                                .n_kv = n_kv,
+                                .head_dim = hd,
+                                .causal = true,
                                 .window = if (kind == .sliding_attention) 256 else 0,
                                 .rope_angles = if (kind == .sliding_attention) 64 else 32,
                                 .rope_theta = if (kind == .sliding_attention) 10000.0 else 1e6,
-                                .eps = eps, .positions = pos,
+                                .eps = eps,
+                                .positions = pos,
                             },
                         );
                         @memcpy(atr[wi * T * hidden ..][0 .. T * hidden], core.out);
@@ -2337,11 +2455,16 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                             qn,
                             kn,
                             .{
-                                .tokens = T, .n_q = n_q, .n_kv = n_kv, .head_dim = hd, .causal = true,
+                                .tokens = T,
+                                .n_q = n_q,
+                                .n_kv = n_kv,
+                                .head_dim = hd,
+                                .causal = true,
                                 .window = if (kind == .sliding_attention) 256 else 0,
                                 .rope_angles = if (kind == .sliding_attention) 64 else 32,
                                 .rope_theta = if (kind == .sliding_attention) 10000.0 else 1e6,
-                                .eps = eps, .positions = pos,
+                                .eps = eps,
+                                .positions = pos,
                             },
                         );
                         @memcpy(aev[wi * T * hidden ..][0 .. T * hidden], core.out);
@@ -2351,7 +2474,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const o_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li});
                 const o_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].o_proj, &saved_lw[1][li].o_proj, &saved_lw[2][li].o_proj } else null;
-                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
+                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
             },
         }
         for (0..arms.len) |ai| {
@@ -2394,7 +2517,33 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         }
         const w2_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li});
         const w2_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w2, &saved_lw[1][li].w2, &saved_lw[2][li].w2 } else null;
-        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, res_fisher.diag, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
+        // Exact layer-local centered softmax KL Fisher (`diag(p) - p p^T` pulled back through
+        // `lm_head`, `embed_norm`, residual identity, and `L23.post_ffn_norm`) strictly at `L23.w2`.
+        var l23_fisher_opt: ?hess.OutputFisher = null;
+        defer if (l23_fisher_opt) |*lf| lf.deinit(alloc);
+        if (li == 23) {
+            const w2_raw_bf16 = sf.data(sf.get(w2_nm).?);
+            const w2_bf16_tr = try a.alloc(f32, n_fisher * hidden);
+            bf16MatmulMt(w2_raw_bf16, sw_tr[0][0 .. n_fisher * inter], n_fisher, hidden, inter, w2_bf16_tr);
+            const pf_bf16 = (try ops.rmsNormForward(a, w2_bf16_tr, post_ffn_nw, n_fisher, hidden, eps)).out;
+            const h24_bf16 = try a.alloc(f32, n_fisher * hidden);
+            for (0..n_fisher * hidden) |k| h24_bf16[k] = h_tr[0][k] + pf_bf16[k];
+            std.debug.print("[KFC] Computing exact layer-local centered 2-draw MC H_out Fisher at L23.w2 ({d} real train tok)...\n", .{n_fisher});
+            l23_fisher_opt = try computeLfm3L23W2LocalFisher2Draw(
+                alloc,
+                embed_raw,
+                embed_norm,
+                post_ffn_nw,
+                h24_bf16,
+                w2_bf16_tr,
+                n_fisher,
+                hidden,
+                128000,
+                eps,
+            );
+        }
+        const h_out_local: ?[]const f64 = if (l23_fisher_opt) |lf| lf.diag else null;
+        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, h_out_local, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
         if (li == 23) {
             const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
             last_pre_ffn_tr = try alloc.dupe(f32, h_tr[3][0 .. n_kl * hidden]);
@@ -2442,7 +2591,9 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     {
         const w2_s_ev = try alloc.alloc(f32, n_ev_tok * hidden);
         defer alloc.free(w2_s_ev);
-        for (0..n_ev_tok) |t| for (0..hidden) |r| { w2_s_ev[t * hidden + r] = last_w2_ev.?[t * hidden + r] * kfc_w2_mult[r]; };
+        for (0..n_ev_tok) |t| for (0..hidden) |r| {
+            w2_s_ev[t * hidden + r] = last_w2_ev.?[t * hidden + r] * kfc_w2_mult[r];
+        };
         var pf_ev = try ops.rmsNormForward(alloc, w2_s_ev, last_post_ffn_nw.?, n_ev_tok, hidden, eps);
         defer pf_ev.deinit();
         for (0..n_ev_tok * hidden) |k| h_ev_kfc[k] = last_pre_ffn_ev.?[k] + pf_ev.out[k];
@@ -2494,11 +2645,9 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         std.debug.print(
             "  [{s}] bpw={d:.4} PPL={d:6.2} NLL={d:.4} MeanKLD={d:.5} MedKLD={d:.5} PostKLD(p>={d})={d:.5} Top1={d:5.2}% Top5={d:5.2}% ConfFlip={d:5.2}%({d}/{d}) HMFlip={d:5.2}%({d}/{d}) HPFlip={d:5.2}%({d}/{d})\n",
             .{
-                out_labels[oi], out_bpw[oi], m.ppl, m.nll, m.mean_kl, m.median_kl, post_pos, m.post_window_kl,
-                m.top1_pct, m.top5_pct,
-                m.conf_flip_pct, m.conf_flips, m.conf_eligible,
-                m.hm_flip_pct, m.hm_flips, m.hm_eligible,
-                m.hp_flip_pct, m.hp_flips, m.hp_eligible,
+                out_labels[oi], out_bpw[oi], m.ppl,           m.nll,        m.mean_kl,       m.median_kl,   post_pos,   m.post_window_kl,
+                m.top1_pct,     m.top5_pct,  m.conf_flip_pct, m.conf_flips, m.conf_eligible, m.hm_flip_pct, m.hm_flips, m.hm_eligible,
+                m.hp_flip_pct,  m.hp_flips,  m.hp_eligible,
             },
         );
     }
@@ -2557,7 +2706,10 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 var exp_eos = false;
                 for (bf16_gens[pi]) |id| {
-                    if (id == cfg.eos_token_id) { exp_eos = true; break; }
+                    if (id == cfg.eos_token_id) {
+                        exp_eos = true;
+                        break;
+                    }
                 }
                 const dm = try evaluateNgramDegeneration(alloc, gen_slice, cfg.eos_token_id, exp_eos);
                 r3_sum += dm.ngram3_repeat_pct;
@@ -2671,4 +2823,80 @@ test "6-pillar verification helpers: logit tail flips, post-window KLD, router f
     const dm_clean = try evaluateNgramDegeneration(alloc, &clean_seq, 99, true);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), dm_clean.ngram3_repeat_pct, 1e-12);
     try std.testing.expect(dm_clean.eos_stopped and dm_clean.eos_match);
+}
+
+test "centerSoftmaxFisherDraw matches exact diag(p)-pp^T covariance and rmsNormBackwardVec matches finite diff" {
+    const logits = [_]f64{ 2.0, 0.5, -1.0, 0.2 };
+    const shift = 13.7;
+    var probs: [4]f64 = undefined;
+    var probs_s: [4]f64 = undefined;
+    var mx: f64 = -std.math.inf(f64);
+    var mx_s: f64 = -std.math.inf(f64);
+    for (logits) |lv| {
+        mx = @max(mx, lv);
+        mx_s = @max(mx_s, lv + shift);
+    }
+    var sum: f64 = 0.0;
+    var sum_s: f64 = 0.0;
+    for (logits, 0..) |lv, i| {
+        probs[i] = @exp(lv - mx);
+        probs_s[i] = @exp((lv + shift) - mx_s);
+        sum += probs[i];
+        sum_s += probs_s[i];
+    }
+    for (0..4) |i| {
+        probs[i] /= sum;
+        probs_s[i] /= sum_s;
+    }
+
+    // Enumerate all 2^4 = 16 Rademacher vectors: exact E[v v^T] == diag(p) - p p^T.
+    var cov: [4][4]f64 = @splat(@splat(0.0));
+    var signs: [4]f64 = undefined;
+    var v: [4]f32 = undefined;
+    var vs: [4]f32 = undefined;
+    for (0..16) |mask| {
+        for (0..4) |i| signs[i] = if (((mask >> @intCast(i)) & 1) == 0) 1.0 else -1.0;
+        centerSoftmaxFisherDraw(&probs, &signs, &v);
+        centerSoftmaxFisherDraw(&probs_s, &signs, &vs);
+        var s_v: f64 = 0.0;
+        for (0..4) |i| {
+            s_v += v[i];
+            try std.testing.expectApproxEqAbs(@as(f64, v[i]), @as(f64, vs[i]), 1e-6);
+            for (0..4) |j| cov[i][j] += @as(f64, v[i]) * @as(f64, v[j]) / 16.0;
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), s_v, 1e-6);
+    }
+    for (0..4) |i| {
+        for (0..4) |j| {
+            const want = (if (i == j) probs[i] else @as(f64, 0.0)) - probs[i] * probs[j];
+            try std.testing.expectApproxEqAbs(want, cov[i][j], 1e-6);
+        }
+    }
+
+    // Finite-difference check for rmsNormBackwardVec.
+    const x = [_]f32{ 0.5, -1.2, 0.8, 0.3, -0.4, 1.1, -0.7, 0.9 };
+    const nw = [_]f32{ 1.0, 0.8, 1.2, 0.9, 1.1, 0.7, 1.3, 0.6 };
+    const d_out = [_]f32{ 0.2, -0.5, 0.4, 0.1, -0.3, 0.6, -0.2, 0.3 };
+    const eps: f32 = 1e-5;
+    var dx: [8]f32 = undefined;
+    rmsNormBackwardVec(&x, &nw, &d_out, eps, &dx);
+    const lossFn = struct {
+        fn eval(xv: [8]f32, nwv: [8]f32, dov: [8]f32, e: f32) f64 {
+            var ss: f64 = 0.0;
+            for (xv) |a| ss += @as(f64, a) * @as(f64, a);
+            const ir = 1.0 / @sqrt(ss / 8.0 + @as(f64, e));
+            var out: f64 = 0.0;
+            for (xv, nwv, dov) |a, wv, dv| out += (@as(f64, a) * ir * @as(f64, wv)) * @as(f64, dv);
+            return out;
+        }
+    }.eval;
+    const h: f64 = 1e-4;
+    for (0..8) |i| {
+        var xp = x;
+        var xm = x;
+        xp[i] = @floatCast(@as(f64, x[i]) + h);
+        xm[i] = @floatCast(@as(f64, x[i]) - h);
+        const fd = (lossFn(xp, nw, d_out, eps) - lossFn(xm, nw, d_out, eps)) / (2.0 * h);
+        try std.testing.expectApproxEqAbs(fd, @as(f64, dx[i]), 5e-4);
+    }
 }
