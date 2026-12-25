@@ -491,6 +491,9 @@ pub fn build(b: *std.Build) void {
     eval_v7_mod.addImport("safetensors_portable", sfp);
     eval_v7_mod.addImport("tokenizer", tokenizer_mod);
     eval_v7_mod.addImport("port_mod", port_mod);
+    if (is_macos) {
+        eval_v7_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
     const fitq2_quantize_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/fitq2_quantize.zig"),
         .target = target,

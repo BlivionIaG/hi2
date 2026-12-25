@@ -128,10 +128,10 @@ fn gemmBackwardX(d_y: []const f32, w: []const f32, m: usize, n: usize, k: usize,
 /// Exact block-diagonal FP64 Hessian `H_b = X_b^T X_b` (`[cols/blk_k, blk_k, blk_k]`).
 fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, cols: usize, blk_k: usize) ![]f64 {
     if (blk_k == 0 or (cols % blk_k) != 0 or x.len != tokens * cols) return error.InvalidHessianShape;
-    const n_blk = cols / blk_k;
-    const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
-    errdefer alloc.free(out);
     if (builtin.os.tag == .macos) {
+        const n_blk = cols / blk_k;
+        const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
+        errdefer alloc.free(out);
         const xb = try alloc.alloc(f64, tokens * blk_k);
         defer alloc.free(xb);
         for (0..n_blk) |bi| {
