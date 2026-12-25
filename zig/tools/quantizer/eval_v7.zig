@@ -2928,15 +2928,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const w_f32 = try loadBf16TensorF32(al, sf_p, tname);
             defer al.free(w_f32);
 
-            const use_full_h = (cols_p <= 2048);
-            const h_opt: ?[]f64 = if (use_full_h) try accumHessianMt(al, x_tr_in[0], n_tr_t, cols_p) else null;
-            defer if (h_opt) |hm| al.free(hm);
-
-            // Real per-column activation RMS (and exact block-128 H_in = X_b^T X_b for wide cols_p > 2048
-            // so wide projections capture full intra-FWHT correlations and harvest dead-input columns).
+            // Use exact block-128 H_in = X_b^T X_b (`h_in_blocks`) across all projections
+            // (matches `glimmer_eval.zig` H_out x H_in_blk128 and enables 8-launch parallel Metal LDLQ).
+            const h_opt: ?[]f64 = null;
             const act_rms = try al.alloc(f64, cols_p);
             defer al.free(act_rms);
-            const h_in_blocks_opt: ?[]f64 = if (!use_full_h and (cols_p % 128) == 0)
+            const h_in_blocks_opt: ?[]f64 = if ((cols_p % 128) == 0)
                 try accumHessianBlocksMt(al, x_tr_in[0], n_tr_t, cols_p, 128)
             else
                 null;

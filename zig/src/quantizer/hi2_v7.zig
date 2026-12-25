@@ -1083,105 +1083,275 @@ fn runEncodePass(
                 }
             }
 
-            var kt: usize = n_kt;
-            while (kt > 0) {
-                kt -= 1;
-                const c0 = kt * v7.TILE_W_V7;
-                const c1 = c0 + v7.TILE_W_V7;
-                const blk_idx = c0 / rot_in;
-                const b_start = blk_idx * rot_in;
-                const b_end = b_start + rot_in;
+            if (ldl_opt == null and h_in_ldls != null) {
+                // Fast block-diagonal GPU path: all `n_in_blk` FWHT blocks are mutually
+                // independent, so dispatch `local_kt = (rot_in/16)-1 .. 0` (just 8 GPU
+                // launches for `rot_in=128`), packing all `n_in_blk * n_rt` tiles per launch.
+                const in_ldls = h_in_ldls.?;
+                const n_in_blk: usize = cols / rot_in;
+                const local_nkt: usize = rot_in / v7.TILE_W_V7;
+                const batch_tiles: usize = n_in_blk * n_rt;
+                const b_targets = try allocator.alloc(f32, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_targets);
+                const b_weights = try allocator.alloc(f32, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_weights);
+                const b_q = try allocator.alloc(i8, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_q);
+                const b_words = try allocator.alloc(u32, batch_tiles * n_words);
+                defer allocator.free(b_words);
 
-                for (0..n_rt) |rt| {
-                    const r_base = rt * v7.TILE_H_V7;
-                    if (ldl_opt) |ldl| {
-                        if (c1 < cols) {
-                            for (0..v7.TILE_H_V7) |tr| {
-                                const r = r_base + tr;
-                                if (dead_rows[r]) continue;
-                                const we_row = w_eff_all[r * cols ..][0..cols];
-                                const er_row = err_all[r * cols ..][0..cols];
-                                for (c0..c1) |col| {
-                                    var corr: f64 = 0.0;
-                                    for (c1..cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
-                                    we_row[col] += corr;
+                var lkt: usize = local_nkt;
+                while (lkt > 0) {
+                    lkt -= 1;
+                    const PackCtx = struct {
+                        work_orig: []const f64,
+                        w_eff_all: []f64,
+                        err_all: []const f64,
+                        cols: usize,
+                        rot_in: usize,
+                        n_rt: usize,
+                        blk_k: u32,
+                        n_blk: usize,
+                        exp_u4: []const u8,
+                        row_scale: []const f32,
+                        diag_w: []const f64,
+                        row_weight: []const f64,
+                        dead_rows: []const bool,
+                        in_ldls: []const hess.LdlFactor,
+                        h_out_ldls: ?[]const hess.LdlFactor,
+                        lkt: usize,
+                        b_targets: []f32,
+                        b_weights: []f32,
+
+                        fn run(pc: @This(), cursor: *std.atomic.Value(usize), total: usize) void {
+                            while (true) {
+                                const bi = cursor.fetchAdd(1, .monotonic);
+                                if (bi >= total) break;
+                                const b_start = bi * pc.rot_in;
+                                const b_end = b_start + pc.rot_in;
+                                const c0 = b_start + pc.lkt * v7.TILE_W_V7;
+                                const c1 = c0 + v7.TILE_W_V7;
+                                const ldl_b = &pc.in_ldls[bi];
+                                for (0..pc.n_rt) |rt| {
+                                    const r_base = rt * v7.TILE_H_V7;
+                                    if (c1 < b_end) {
+                                        for (0..v7.TILE_H_V7) |tr| {
+                                            const r = r_base + tr;
+                                            if (pc.dead_rows[r]) continue;
+                                            const we_row = pc.w_eff_all[r * pc.cols ..][0..pc.cols];
+                                            const er_row = pc.err_all[r * pc.cols ..][0..pc.cols];
+                                            for (c0..c1) |col| {
+                                                var corr: f64 = 0.0;
+                                                const lc = col - b_start;
+                                                for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + lc];
+                                                we_row[col] += corr;
+                                            }
+                                        }
+                                    }
+                                    const t_base = (bi * pc.n_rt + rt) * v7.TILE_ELEMS_V7;
+                                    var max_tw: f64 = 0.0;
+                                    for (0..v7.TILE_H_V7) |tr| {
+                                        const r = r_base + tr;
+                                        const rs: f64 = if (pc.dead_rows[r]) 0.0 else pc.row_scale[r];
+                                        const rw_raw: f64 = if (pc.dead_rows[r]) 0.0 else if (pc.h_out_ldls) |ol| ol[rt].d[tr] else pc.row_weight[r];
+                                        const row_exp: ?[]const u8 = if (pc.blk_k > 0) pc.exp_u4[r * (pc.n_blk / 2) ..][0 .. pc.n_blk / 2] else null;
+                                        for (0..v7.TILE_W_V7) |tc| {
+                                            const col = c0 + tc;
+                                            const eff: f64 = if (row_exp) |eb|
+                                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
+                                            else
+                                                rs;
+                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                            pc.b_targets[idx] = if (eff > 0.0) @floatCast(pc.w_eff_all[r * pc.cols + col] / eff) else 0.0;
+                                            const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
+                                            max_tw = @max(max_tw, tw);
+                                        }
+                                    }
+                                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
+                                    for (0..v7.TILE_H_V7) |tr| {
+                                        const r = r_base + tr;
+                                        const rs: f64 = if (pc.dead_rows[r]) 0.0 else pc.row_scale[r];
+                                        const rw_raw: f64 = if (pc.dead_rows[r]) 0.0 else if (pc.h_out_ldls) |ol| ol[rt].d[tr] else pc.row_weight[r];
+                                        const row_exp: ?[]const u8 = if (pc.blk_k > 0) pc.exp_u4[r * (pc.n_blk / 2) ..][0 .. pc.n_blk / 2] else null;
+                                        for (0..v7.TILE_W_V7) |tc| {
+                                            const col = c0 + tc;
+                                            const eff: f64 = if (row_exp) |eb|
+                                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
+                                            else
+                                                rs;
+                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                            const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
+                                            pc.b_weights[idx] = @floatCast(tw * inv_max_tw);
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else if (h_in_ldls) |in_ldls| {
-                        if (c1 < b_end) {
-                            const ldl_b = &in_ldls[blk_idx];
-                            for (0..v7.TILE_H_V7) |tr| {
-                                const r = r_base + tr;
-                                if (dead_rows[r]) continue;
-                                const we_row = w_eff_all[r * cols ..][0..cols];
-                                const er_row = err_all[r * cols ..][0..cols];
-                                for (c0..c1) |col| {
-                                    var corr: f64 = 0.0;
-                                    for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + (col - b_start)];
-                                    we_row[col] += corr;
-                                }
-                            }
+                    };
+                    const pctx = PackCtx{
+                        .work_orig = work_orig,
+                        .w_eff_all = w_eff_all,
+                        .err_all = err_all,
+                        .cols = cols,
+                        .rot_in = rot_in,
+                        .n_rt = n_rt,
+                        .blk_k = blk_k,
+                        .n_blk = n_blk,
+                        .exp_u4 = exp_u4,
+                        .row_scale = row_scale,
+                        .diag_w = diag_w,
+                        .row_weight = row_weight,
+                        .dead_rows = dead_rows,
+                        .in_ldls = in_ldls,
+                        .h_out_ldls = h_out_ldls,
+                        .lkt = lkt,
+                        .b_targets = b_targets,
+                        .b_weights = b_weights,
+                    };
+                    var cur_p = std.atomic.Value(usize).init(0);
+                    const npw: usize = if (n_in_blk < 2) 1 else @min(n_in_blk, @min(@as(usize, 16), std.Thread.getCpuCount() catch 1));
+                    if (npw <= 1) {
+                        PackCtx.run(pctx, &cur_p, n_in_blk);
+                    } else {
+                        var ths: [15]std.Thread = undefined;
+                        var sp: usize = 0;
+                        while (sp < npw - 1) : (sp += 1) {
+                            ths[sp] = std.Thread.spawn(.{}, PackCtx.run, .{ pctx, &cur_p, n_in_blk }) catch break;
                         }
+                        PackCtx.run(pctx, &cur_p, n_in_blk);
+                        for (0..sp) |i| ths[i].join();
                     }
 
-                    var max_tw: f64 = 0.0;
-                    const t_base = rt * v7.TILE_ELEMS_V7;
-                    for (0..v7.TILE_H_V7) |tr| {
-                        const r = r_base + tr;
-                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
-                        const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
-                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-                        for (0..v7.TILE_W_V7) |tc| {
-                            const col = c0 + tc;
-                            const eff: f64 = if (row_exp) |eb|
-                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
-                            else
-                                rs;
-                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
-                            all_targets[idx] = if (eff > 0.0) @floatCast(w_eff_all[r * cols + col] / eff) else 0.0;
-                            const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
-                            max_tw = @max(max_tw, tw);
-                        }
-                    }
-                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
-                    for (0..v7.TILE_H_V7) |tr| {
-                        const r = r_base + tr;
-                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
-                        const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
-                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-                        for (0..v7.TILE_W_V7) |tc| {
-                            const col = c0 + tc;
-                            const eff: f64 = if (row_exp) |eb|
-                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
-                            else
-                                rs;
-                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
-                            const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
-                            all_weights[idx] = @floatCast(tw * inv_max_tw);
+                    try batch_fn(trellis_batch_ctx, spec.code_id, b_targets, b_weights, @intCast(batch_tiles), b_q, b_words);
+
+                    for (0..n_in_blk) |bi| {
+                        const kt = bi * local_nkt + lkt;
+                        const c0 = kt * v7.TILE_W_V7;
+                        const dst_kt = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
+                        const src_bi = b_words[bi * n_rt * n_words ..][0 .. n_rt * n_words];
+                        @memcpy(dst_kt, src_bi);
+                        for (0..n_rt) |rt| {
+                            const r_base = rt * v7.TILE_H_V7;
+                            const t_base = (bi * n_rt + rt) * v7.TILE_ELEMS_V7;
+                            for (0..v7.TILE_H_V7) |tr| {
+                                const r = r_base + tr;
+                                const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                                const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                                for (0..v7.TILE_W_V7) |tc| {
+                                    const col = c0 + tc;
+                                    const eff: f64 = if (row_exp) |eb|
+                                        v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                    else
+                                        rs;
+                                    const q: i8 = if (dead_rows[r]) 0 else b_q[t_base + tr * v7.TILE_W_V7 + tc];
+                                    q_mat_out[r * cols + col] = q;
+                                    err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                var kt: usize = n_kt;
+                while (kt > 0) {
+                    kt -= 1;
+                    const c0 = kt * v7.TILE_W_V7;
+                    const c1 = c0 + v7.TILE_W_V7;
+                    const blk_idx = c0 / rot_in;
+                    const b_start = blk_idx * rot_in;
+                    const b_end = b_start + rot_in;
 
-                const kt_words = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
-                try batch_fn(trellis_batch_ctx, spec.code_id, all_targets, all_weights, @intCast(n_rt), all_q, kt_words);
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        if (ldl_opt) |ldl| {
+                            if (c1 < cols) {
+                                for (0..v7.TILE_H_V7) |tr| {
+                                    const r = r_base + tr;
+                                    if (dead_rows[r]) continue;
+                                    const we_row = w_eff_all[r * cols ..][0..cols];
+                                    const er_row = err_all[r * cols ..][0..cols];
+                                    for (c0..c1) |col| {
+                                        var corr: f64 = 0.0;
+                                        for (c1..cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
+                                        we_row[col] += corr;
+                                    }
+                                }
+                            }
+                        } else if (h_in_ldls) |in_ldls| {
+                            if (c1 < b_end) {
+                                const ldl_b = &in_ldls[blk_idx];
+                                for (0..v7.TILE_H_V7) |tr| {
+                                    const r = r_base + tr;
+                                    if (dead_rows[r]) continue;
+                                    const we_row = w_eff_all[r * cols ..][0..cols];
+                                    const er_row = err_all[r * cols ..][0..cols];
+                                    for (c0..c1) |col| {
+                                        var corr: f64 = 0.0;
+                                        for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + (col - b_start)];
+                                        we_row[col] += corr;
+                                    }
+                                }
+                            }
+                        }
 
-                for (0..n_rt) |rt| {
-                    const r_base = rt * v7.TILE_H_V7;
-                    const t_base = rt * v7.TILE_ELEMS_V7;
-                    for (0..v7.TILE_H_V7) |tr| {
-                        const r = r_base + tr;
-                        const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
-                        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
-                        for (0..v7.TILE_W_V7) |tc| {
-                            const col = c0 + tc;
-                            const eff: f64 = if (row_exp) |eb|
-                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
-                            else
-                                rs;
-                            const q: i8 = if (dead_rows[r]) 0 else all_q[t_base + tr * v7.TILE_W_V7 + tc];
-                            q_mat_out[r * cols + col] = q;
-                            err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                        var max_tw: f64 = 0.0;
+                        const t_base = rt * v7.TILE_ELEMS_V7;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                all_targets[idx] = if (eff > 0.0) @floatCast(w_eff_all[r * cols + col] / eff) else 0.0;
+                                const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                                max_tw = @max(max_tw, tw);
+                            }
+                        }
+                        const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                                all_weights[idx] = @floatCast(tw * inv_max_tw);
+                            }
+                        }
+                    }
+
+                    const kt_words = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
+                    try batch_fn(trellis_batch_ctx, spec.code_id, all_targets, all_weights, @intCast(n_rt), all_q, kt_words);
+
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        const t_base = rt * v7.TILE_ELEMS_V7;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const q: i8 = if (dead_rows[r]) 0 else all_q[t_base + tr * v7.TILE_W_V7 + tc];
+                                q_mat_out[r * cols + col] = q;
+                                err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                            }
                         }
                     }
                 }
