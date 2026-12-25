@@ -21,7 +21,9 @@ pub const DEFAULT_BEAM_WIDTH: u16 = 256;
 pub const MAX_BEAM_WIDTH: u16 = 512;
 pub const MIN_BEAM_WIDTH: u16 = 16;
 /// M5U real-layer empirically tuned defaults (`corpus-curated-real.txt` on `LFM3-1.7B`).
-pub const DEFAULT_DAMP: f64 = 0.05;
+/// `damp=1.00` stabilizes `h_in_blocks` LDLQ under heavy-tailed activations (`+0.76..+4.14 dB`
+/// held-out output SQNR vs `v6.2` on `L0`, preserving `w_sqnr` ~12.3 dB).
+pub const DEFAULT_DAMP: f64 = 1.00;
 pub const DEFAULT_SCALE_ITERS: u8 = 1;
 pub const DEFAULT_SMOOTH_ALPHA: f64 = 0.0;
 pub const EXTREME_ACT_KURT_THRESHOLD: f64 = 500.0;
@@ -2264,7 +2266,10 @@ pub fn quantizeMatrixV7(
     );
     errdefer me.deinit(allocator);
 
-    if (opts.scale_grid_init) {
+    // `scalarProxyQuant` models uniform scalar rounding, which mis-scores
+    // rate-constrained trellis codebooks (e.g. `cid=38` biased to 1.30x, `cid=33`
+    // regressed -0.04..-0.27 dB on real LFM3-1.7B layers); restrict to non-trellis.
+    if (opts.scale_grid_init and (spec.fam == v6.FAM_PLAIN8 or spec.fam == v7.FAM_V7_W4NL_PERM)) {
         refineRowScalesGrid(spec, work, rows, cols, opts.blk_k, me.exp_u4, diag_w, lut, me.row_scale);
     }
     for (dead_rows, 0..) |is_dead, r| {
