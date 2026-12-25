@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const v6 = @import("hi2_v6");
+const v62 = @import("hi2_v62");
 const v7 = @import("hi2_v7");
 const v7q = @import("hi2_v7_quant");
 const hess = @import("hi2_hessian");
@@ -31,7 +32,8 @@ const Config = struct {
     seq_len: usize = 128,
     lm_head_tokens: usize = 64,
     // Tunable v7 knobs for Stage 3 e2e validation (defaulting to M5U Stage 2 winners):
-    e2e_cid: u8 = 40, // v7_w4nl_perm (4.00 bpw) or 1 (u24_tri_k2 2.00 bpw)
+    // v6.2 arms always run an actual matched-bpw v6.2 codec via `hi2_v62.encodeMatrix`.
+    e2e_cid: u8 = 40, // v7_w4nl_perm (4.00 bpw) -> v6.2 cid 9 (u24_tri_f2_k4_d2)
     v7_damp: f64 = 0.05,
     v7_beam: u16 = 256,
     v7_scale_iters: u8 = 1,
@@ -1178,6 +1180,63 @@ fn fitRowScaleMultQad(
     }
 }
 
+/// Resolves the actual HI2 v6.2 codec used by the `v6.2_ptq`/`v6.2_qad` arms
+/// so v7-only codec IDs (`40..43`) are never reported as a v6.2 baseline.
+pub fn v62BaselineCidFor(cid: u8) !u8 {
+    const spec = try v7.codeSpecV7(cid);
+    const v62_cid: u8 = switch (spec.code_id) {
+        v7.V7_W4NL_PERM_CODE_ID => 9, // u24_tri_f2_k4_d2 (4.00 bpw)
+        v7.V7_MXFP_E2M1_K2_CODE_ID => 1, // u24_tri_k2 (2.00 bpw)
+        v7.V7_MXFP_E2M1_K3_CODE_ID => 6, // u24_tri_f1_k3_d3 (3.00 bpw)
+        v7.V7_DRAFT_U2_CODE_ID => 1, // u24_tri_k2 (2.00 bpw)
+        else => spec.code_id,
+    };
+    const v62_spec = try v6.codeSpec(v62_cid);
+    if (!v62.codecSupported(v62_cid)) return error.UnsupportedCodec;
+    if (v62_spec.bpw_x100 != spec.bpw_x100) return error.MismatchedBaselineBpw;
+    return v62_cid;
+}
+
+fn decodeV62MatrixF32(
+    alloc: std.mem.Allocator,
+    cid: u8,
+    rows: usize,
+    cols: usize,
+    enc: v62.MatrixEncoded,
+) ![]f32 {
+    const spec = try v6.codeSpec(cid);
+    const n_rt = rows / v6.TILE_H_V6;
+    const n_kt = cols / v6.TILE_W_V6;
+    const n_words: usize = spec.n_words;
+    const out = try alloc.alloc(f32, rows * cols);
+    errdefer alloc.free(out);
+    var tile_i8: [v6.TILE_ELEMS_V6]i8 = undefined;
+    const row_f64 = try alloc.alloc(f64, cols);
+    defer alloc.free(row_f64);
+    for (0..n_rt) |rt| {
+        for (0..n_kt) |kt| {
+            const tid = rt * n_kt + kt;
+            try v6.decodeTileV6(cid, enc.codes[tid * n_words ..][0..n_words], null, null, false, &tile_i8);
+            for (0..v6.TILE_H_V6) |tr| {
+                const r = rt * v6.TILE_H_V6 + tr;
+                const sc = enc.row_scale[r];
+                const dst = out[r * cols + kt * v6.TILE_W_V6 ..][0..v6.TILE_W_V6];
+                for (0..v6.TILE_W_V6) |tc| {
+                    dst[tc] = @as(f32, @floatFromInt(tile_i8[tr * v6.TILE_W_V6 + tc])) * sc;
+                }
+            }
+        }
+        for (0..v6.TILE_H_V6) |tr| {
+            const r = rt * v6.TILE_H_V6 + tr;
+            const dst = out[r * cols ..][0..cols];
+            for (0..cols) |c| row_f64[c] = dst[c];
+            v6.fwhtTileInplaceF64(row_f64, 128);
+            for (0..cols) |c| dst[c] = @floatCast(row_f64[c] * v6.pwSgnF64(@intCast(c), v6.SEED_COL));
+        }
+    }
+    return out;
+}
+
 fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, cfg.tok_path);
     var tok_mut = tok;
@@ -1234,9 +1293,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     var total_elems: f64 = 0.0;
     var nbuf: [160]u8 = undefined;
 
+    const v62_cid = try v62BaselineCidFor(cfg.e2e_cid);
+    const v62_spec = try v6.codeSpec(v62_cid);
+    const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
     std.debug.print(
-        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B REAL-TEXT E2E (cid={d}, v7: damp={d}, B={d}, it={d}, alpha={d}, k_out={d}, blk_k={d}, probe={}) ===\n",
-        .{ cfg.e2e_cid, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.v7_smooth_alpha, cfg.v7_k_out, cfg.v7_blk_k, cfg.v7_probe_blk },
+        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B REAL-TEXT E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, v7: damp={d}, B={d}, it={d}, alpha={d}, k_out={d}, blk_k={d}, probe={}) ===\n",
+        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.v7_smooth_alpha, cfg.v7_k_out, cfg.v7_blk_k, cfg.v7_probe_blk },
     );
 
     const runProjAllArms = struct {
@@ -1253,6 +1315,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             n_tr_t: usize,
             n_ev_t: usize,
             c_cfg: Config,
+            v62_cid_p: u8,
             v62_b: *f64,
             v7_b: *f64,
             tot_e: *f64,
@@ -1284,25 +1347,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const aa_opt: ?[]f32 = if (eff_alpha > 0.0) try computeActAmax(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (aa_opt) |aa| al.free(aa);
 
-            // v6.2 PTQ (unweighted B=128, no LDLQ, no outlier strip).
-            var enc62 = try v7q.quantizeMatrixV7(al, .{
-                .cid = c_cfg.e2e_cid,
-                .rot_in = 128,
-                .k_out = 0,
-                .blk_k = 0,
-                .use_ldlq = false,
-                .hessian_weighted = false,
-                .beam_width = 128,
-                .scale_grid_init = false,
-                .scale_iters = 0,
-            }, @intCast(rows_p), @intCast(cols_p), w_f32);
+            // Actual v6.2 PTQ path on a matched-bpw v6.2 codec (`hi2_v62.encodeMatrix`).
+            var enc62 = try v62.encodeMatrix(al, v62_cid_p, rows_p, cols_p, w_f32);
             defer enc62.deinit(al);
-            v62_b.* += (try enc62.effectiveBpw()) * @as(f64, @floatFromInt(rows_p * cols_p));
-            const dq62_f64 = try v7q.dequantizeMatrixV7(al, enc62);
-            defer al.free(dq62_f64);
-            const dq62 = try al.alloc(f32, rows_p * cols_p);
+            v62_b.* += @floatFromInt(enc62.codes.len * 32 + enc62.row_scale.len * 32 + enc62.tile_code_id.len * 8);
+            const dq62 = try decodeV62MatrixF32(al, v62_cid_p, rows_p, cols_p, enc62);
             defer al.free(dq62);
-            for (dq62_f64, 0..) |v, idx| dq62[idx] = @floatCast(v);
 
             f32MatmulMt(dq62, x_tr_in[1], n_tr_t, rows_p, cols_p, y_tr_out[1]);
             f32MatmulMt(dq62, x_ev_in[1], n_ev_t, rows_p, cols_p, y_ev_out[1]);
@@ -1400,7 +1450,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     in_ev[ai] = try a.alloc(f32, n_ev_tok * 3 * hidden);
                 }
                 const in_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
                 var co_tr: [arms.len][]const f32 = undefined;
                 var co_ev: [arms.len][]const f32 = undefined;
                 for (0..arms.len) |ai| {
@@ -1418,7 +1468,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     co_ev[ai] = cev;
                 }
                 const out_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
             },
             .full_attention, .sliding_attention => {
                 const qn = try loadBf16TensorF32(a, &sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
@@ -1442,11 +1492,11 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     g_ev[ai] = try a.alloc(f32, n_ev_tok * n_q);
                 }
                 const q_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
                 const k_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
                 const v_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
                 const g_w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
                 for (0..arms.len) |ai| {
                     bf16MatmulMt(g_w, op_n_tr[ai], n_tr_tok, n_q, hidden, g_tr[ai]);
@@ -1501,7 +1551,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                     ac_ev[ai] = aev;
                 }
                 const o_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li});
-                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
             },
         }
         for (0..arms.len) |ai| {
@@ -1533,15 +1583,15 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             w2_ev[ai] = try a.alloc(f32, n_ev_tok * hidden);
         }
         const w1_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li});
-        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
         const w3_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li});
-        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
         for (0..arms.len) |ai| {
             sw_tr[ai] = (try ops.swigluForward(a, w1_tr[ai], w3_tr[ai])).out;
             sw_ev[ai] = (try ops.swigluForward(a, w1_ev[ai], w3_ev[ai])).out;
         }
         const w2_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li});
-        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, &v62_bits, &v7_bits, &total_elems);
+        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, &v62_bits, &v7_bits, &total_elems);
         for (0..arms.len) |ai| {
             const p_tr = (try ops.rmsNormForward(a, w2_tr[ai], post_ffn_nw, n_tr_tok, hidden, eps)).out;
             const p_ev = (try ops.rmsNormForward(a, w2_ev[ai], post_ffn_nw, n_ev_tok, hidden, eps)).out;
@@ -1565,7 +1615,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         bf16MatmulMt(embed_raw, bf16_fn.out[t * hidden ..][0..hidden], 1, 128000, hidden, ref_logits[t]);
     }
     const labels = [_][]const u8{ "bf16_ref", "v6.2_ptq", "v6.2_qad", "v7_ptq  ", "v7_qad  " };
-    std.debug.print("\n=== STAGE 3 RESULTS (24 layers, {d} disjoint real held-out tok, v6.2_bpw={d:.4}, v7_bpw={d:.4}) ===\n", .{ n_ev_tok, v62_bits / total_elems, v7_bits / total_elems });
+    std.debug.print("\n=== STAGE 3 RESULTS (24 layers, {d} disjoint real held-out tok, v6.2[{s}]_bpw={d:.4}, v7[{s}]_bpw={d:.4}) ===\n", .{ n_ev_tok, v62_spec.name, v62_bits / total_elems, v7_spec.name, v7_bits / total_elems });
     for (0..arms.len) |ai| {
         var fn_arm = try ops.rmsNormForward(alloc, h_ev[ai], embed_norm, n_ev_tok, hidden, eps);
         defer fn_arm.deinit();
@@ -1601,4 +1651,38 @@ pub fn runCli(alloc_in: std.mem.Allocator, io: std.Io, raw_args: []const []const
             try runE2eCompare(alloc, io, cfg);
         },
     }
+}
+
+test "v62BaselineCidFor maps v7-only codecs to matched-bpw v6.2 codecs" {
+    try std.testing.expectEqual(@as(u8, 9), try v62BaselineCidFor(v7.V7_W4NL_PERM_CODE_ID));
+    try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(v7.V7_MXFP_E2M1_K2_CODE_ID));
+    try std.testing.expectEqual(@as(u8, 6), try v62BaselineCidFor(v7.V7_MXFP_E2M1_K3_CODE_ID));
+    try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(v7.V7_DRAFT_U2_CODE_ID));
+    try std.testing.expectEqual(@as(u8, 1), try v62BaselineCidFor(1));
+    try std.testing.expectEqual(@as(u8, 9), try v62BaselineCidFor(9));
+    try std.testing.expectError(error.RemovedPlainCodec, v62BaselineCidFor(v7.REMOVED_PLAIN6_CODE_ID));
+
+    // Verify the actual hi2_v62 encode + decodeV62MatrixF32 path round-trips cleanly.
+    const alloc = std.testing.allocator;
+    const rows: usize = 16;
+    const cols: usize = 128;
+    const w = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(w);
+    var prng = std.Random.DefaultPrng.init(0xC0DEC062);
+    const rng = prng.random();
+    for (w) |*x| x.* = rng.floatNorm(f32);
+    const cid = try v62BaselineCidFor(v7.V7_W4NL_PERM_CODE_ID);
+    var enc = try v62.encodeMatrix(alloc, cid, rows, cols, w);
+    defer enc.deinit(alloc);
+    const dq = try decodeV62MatrixF32(alloc, cid, rows, cols, enc);
+    defer alloc.free(dq);
+    var sig: f64 = 0.0;
+    var err: f64 = 0.0;
+    for (w, dq) |a, b| {
+        const d: f64 = @as(f64, a) - @as(f64, b);
+        sig += @as(f64, a) * @as(f64, a);
+        err += d * d;
+    }
+    const sqnr_db = 10.0 * @log10(sig / err);
+    try std.testing.expect(std.math.isFinite(sqnr_db) and sqnr_db > 15.0);
 }

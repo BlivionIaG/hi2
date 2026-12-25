@@ -484,6 +484,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = is_macos or is_linux,
     });
     eval_v7_mod.addImport("hi2_v6", v6);
+    eval_v7_mod.addImport("hi2_v62", quant);
     eval_v7_mod.addImport("hi2_v7", v7_loader_exe);
     eval_v7_mod.addImport("hi2_v7_quant", v7_quant_exe);
     eval_v7_mod.addImport("hi2_hessian", hess);
@@ -645,6 +646,9 @@ pub fn build(b: *std.Build) void {
     v7_quant.addImport("hi2_hessian", hess);
     const v7_quant_tests = b.addTest(.{ .root_module = v7_quant });
     test_step.dependOn(&b.addRunArtifact(v7_quant_tests).step);
+
+    const eval_v7_tests = b.addTest(.{ .root_module = eval_v7_mod });
+    test_step.dependOn(&b.addRunArtifact(eval_v7_tests).step);
 
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),

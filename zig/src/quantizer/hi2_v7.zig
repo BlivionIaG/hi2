@@ -895,6 +895,7 @@ fn runEncodePass(
     w4nl_lut: [16]i8,
     codes_out: []u32,
     q_mat_out: []i8,
+    w_eff_out: ?[]f64,
 ) !f64 {
     const n_rt: usize = rows / v7.TILE_H_V7;
     const n_kt: usize = cols / v7.TILE_W_V7;
@@ -927,6 +928,7 @@ fn runEncodePass(
         w4nl_lut: [16]i8,
         codes_out: []u32,
         q_mat_out: []i8,
+        w_eff_out: ?[]f64,
         strip_err: []f64,
 
         fn work(c: @This(), cursor: *std.atomic.Value(usize)) anyerror!void {
@@ -1033,6 +1035,9 @@ fn runEncodePass(
                         err_acc += c.diag_w[col] * e * e;
                     }
                 }
+                if (c.w_eff_out) |dst| {
+                    @memcpy(dst[r_base * c.cols ..][0..strip_elems], w_eff);
+                }
                 c.strip_err[rt] = err_acc;
             }
         }
@@ -1057,6 +1062,7 @@ fn runEncodePass(
         .w4nl_lut = w4nl_lut,
         .codes_out = codes_out,
         .q_mat_out = q_mat_out,
+        .w_eff_out = w_eff_out,
         .strip_err = StripErr,
     };
 
@@ -1092,8 +1098,11 @@ fn runEncodePass(
 }
 
 /// Closed-form Hessian-optimal per-row scale update for fixed integer codes.
+/// Caller supplies `target_weights` = LDLQ feedback-adjusted `w_eff` when
+/// `use_ldlq` is enabled (or `work_orig` otherwise) so the scale fit optimizes
+/// the exact same weighted objective as the encoding pass.
 fn updateClosedFormRowScales(
-    work_orig: []const f64,
+    target_weights: []const f64,
     q_mat: []const i8,
     rows: u32,
     cols: u32,
@@ -1104,7 +1113,7 @@ fn updateClosedFormRowScales(
 ) void {
     const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
     for (0..rows) |r| {
-        const w_row = work_orig[r * cols ..][0..cols];
+        const w_row = target_weights[r * cols ..][0..cols];
         const q_row = q_mat[r * cols ..][0..cols];
         const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
         var num: f64 = 0.0;
@@ -1314,6 +1323,11 @@ pub fn quantizeMatrixV7(
 
     const n_passes: usize = @as(usize, opts.scale_iters) + 1;
     const ldl_ptr: ?*const hess.LdlFactor = if (ldl_opt) |*lf| lf else null;
+    const w_eff_mat: ?[]f64 = if (n_passes > 1 and ldl_ptr != null)
+        try allocator.alloc(f64, data.len)
+    else
+        null;
+    defer if (w_eff_mat) |wm| allocator.free(wm);
     for (0..n_passes) |p| {
         const pass_err = try runEncodePass(
             allocator,
@@ -1330,6 +1344,7 @@ pub fn quantizeMatrixV7(
             lut,
             codes,
             q_mat,
+            w_eff_mat,
         );
         if (pass_err < best_err) {
             best_err = pass_err;
@@ -1337,7 +1352,8 @@ pub fn quantizeMatrixV7(
             @memcpy(best_scales, me.row_scale);
         }
         if (p + 1 < n_passes) {
-            updateClosedFormRowScales(work, q_mat, rows, cols, opts.blk_k, me.exp_u4, diag_w, me.row_scale);
+            const fit_weights = w_eff_mat orelse work;
+            updateClosedFormRowScales(fit_weights, q_mat, rows, cols, opts.blk_k, me.exp_u4, diag_w, me.row_scale);
         }
     }
     @memcpy(codes, best_codes);
@@ -1590,6 +1606,11 @@ pub fn allocateRatesKnapsack(
 
     const n_f: f64 = @floatFromInt(experts.len);
     const eps: f64 = 1e-9;
+    if (bpw_sum / n_f > mean_bpw_target + eps) return error.MeanBpwBudgetExceeded;
+    if (routing_bpw_cap) |cap| {
+        if (!std.math.isFinite(cap) or cap <= 0.0) return error.InvalidTargetBpw;
+        if (rbpw_sum > cap + eps) return error.RoutingBpwBudgetExceeded;
+    }
     while (true) {
         var best_ei: ?usize = null;
         var best_pi: usize = 0;
@@ -1835,6 +1856,22 @@ test "exact equal-bpw Block-LDLQ + D[k]-weighted Viterbi beats unweighted v6.2 o
     defer alloc.free(dq_base);
     const hm_base = try computeHessianProxyMetrics(w, dq_base, hs.h, rows, cols);
 
+    var enc_v7_it0 = try quantizeMatrixV7(alloc, .{
+        .cid = 1,
+        .k_out = 0,
+        .blk_k = 0,
+        .hessian = hs.h,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .beam_width = 256,
+        .scale_grid_init = true,
+        .scale_iters = 0,
+    }, rows, cols, w);
+    defer enc_v7_it0.deinit(alloc);
+    const dq_v7_it0 = try dequantizeMatrixV7(alloc, enc_v7_it0);
+    defer alloc.free(dq_v7_it0);
+    const hm_v7_it0 = try computeHessianProxyMetrics(w, dq_v7_it0, hs.h, rows, cols);
+
     var enc_v7 = try quantizeMatrixV7(alloc, .{
         .cid = 1,
         .k_out = 0,
@@ -1852,11 +1889,12 @@ test "exact equal-bpw Block-LDLQ + D[k]-weighted Viterbi beats unweighted v6.2 o
     const hm_v7 = try computeHessianProxyMetrics(w, dq_v7, hs.h, rows, cols);
 
     std.debug.print(
-        "[HI2 v7 Equal-BPW]     v6.2_base={d:.2} dB (bpw={d:.3}) vs v7_ldlq_b256={d:.2} dB (bpw={d:.3})\n",
-        .{ hm_base.proxy_sqnr_db, try enc_base.effectiveBpw(), hm_v7.proxy_sqnr_db, try enc_v7.effectiveBpw() },
+        "[HI2 v7 Equal-BPW]     v6.2_base={d:.2} dB (bpw={d:.3}) vs v7_it0={d:.2} dB vs v7_ldlq_b256={d:.2} dB (bpw={d:.3})\n",
+        .{ hm_base.proxy_sqnr_db, try enc_base.effectiveBpw(), hm_v7_it0.proxy_sqnr_db, hm_v7.proxy_sqnr_db, try enc_v7.effectiveBpw() },
     );
     try std.testing.expectApproxEqAbs(try enc_base.effectiveBpw(), try enc_v7.effectiveBpw(), 1e-12);
     try std.testing.expect(hm_v7.proxy_sqnr_db > hm_base.proxy_sqnr_db);
+    try std.testing.expect(hm_v7.proxy_sqnr_db >= hm_v7_it0.proxy_sqnr_db - 1e-9);
 }
 
 test "probeMicroExpGain disables blk_k on clean Gaussian and enables on multi-block burst" {
@@ -1969,6 +2007,11 @@ test "allocateRatesKnapsack honors mean bpw, routing cap, and plain8 outlier pro
     try std.testing.expectEqual(@as(u8, 1), res.chosen_cid[3]);
     try std.testing.expect(res.mean_bpw <= 3.75 + 1e-9);
     try std.testing.expect(res.routing_weighted_bpw <= 4.65 + 1e-9);
+
+    // Mandatory plain8 promotion pushes mean to 3.50 and routing-weighted bpw to 4.40;
+    // reject infeasible caps instead of silently returning an over-budget plan.
+    try std.testing.expectError(error.MeanBpwBudgetExceeded, allocateRatesKnapsack(alloc, &experts, 3.00, 5.00, 0.25));
+    try std.testing.expectError(error.RoutingBpwBudgetExceeded, allocateRatesKnapsack(alloc, &experts, 4.00, 4.30, 0.25));
 }
 
 test "rotateHessianFwht preserves quadratic form tr(W H W^T)" {
