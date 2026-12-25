@@ -202,7 +202,8 @@ const Config = struct {
     gen_steps: usize = 32,
     eos_token_id: u32 = 124900, // LFM3-1.7B config.json
     kfc_kl_steps: u32 = 20,
-    kfc_kl_tokens: usize = 64,
+    kfc_kl_tokens: usize = 256,
+    kfc_kl_l2_reg: f64 = 1e-2,
     kfc_fisher_tokens: usize = 128,
     kfc_dead_thresh: f64 = 1e-4,
 };
@@ -291,6 +292,8 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.kfc_kl_steps = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-kl-tokens")) {
             cfg.kfc_kl_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-kl-l2-reg")) {
+            cfg.kfc_kl_l2_reg = try std.fmt.parseFloat(f64, try need(args, &i));
         } else if (std.mem.eql(u8, a, "--kfc-fisher-tokens")) {
             cfg.kfc_fisher_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-dead-thresh")) {
@@ -2318,12 +2321,24 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     vocab: usize,
     eps: f32,
     steps: u32,
+    l2_reg: f64,
     embed_norm_out: []f32,
     w2_mult_out: []f32,
-) !struct { init_kl: f64, final_kl: f64 } {
+) !struct { init_kl: f64, final_kl: f64, init_val_kl: f64, best_val_kl: f64, best_step: u32 } {
     @memcpy(embed_norm_out, base_embed_norm);
     @memset(w2_mult_out, 1.0);
-    if (steps == 0 or n_kl == 0) return .{ .init_kl = 0.0, .final_kl = 0.0 };
+    if (steps == 0 or n_kl == 0) return .{ .init_kl = 0.0, .final_kl = 0.0, .init_val_kl = 0.0, .best_val_kl = 0.0, .best_step = 0 };
+
+    const n_val: usize = if (n_kl >= 5) @max(@as(usize, 1), n_kl / 5) else 0;
+    const n_tr: usize = n_kl - n_val;
+    const inv_tr: f64 = 1.0 / @as(f64, @floatFromInt(n_tr));
+    const inv_val: f64 = if (n_val > 0) 1.0 / @as(f64, @floatFromInt(n_val)) else inv_tr;
+
+    const best_en = try alloc.dupe(f32, base_embed_norm);
+    defer alloc.free(best_en);
+    const best_wm = try alloc.alloc(f32, hidden);
+    defer alloc.free(best_wm);
+    @memset(best_wm, 1.0);
 
     // Precompute BF16 teacher probabilities on train slice only.
     var fn_t = try ops.rmsNormForward(alloc, h_bf16_tr, base_embed_norm, n_kl, hidden, eps);
@@ -2386,7 +2401,6 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     const d_pf = try alloc.alloc(f64, hidden);
     defer alloc.free(d_pf);
 
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(n_kl));
     const hd_f: f64 = @floatFromInt(hidden);
     const lr: f64 = 5e-3;
     const b1: f64 = 0.9;
@@ -2394,6 +2408,10 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     const aeps: f64 = 1e-8;
     var init_kl: f64 = 0.0;
     var final_kl: f64 = 0.0;
+    var init_val_kl: f64 = 0.0;
+    var best_val_kl: f64 = std.math.inf(f64);
+    var best_step: u32 = 0;
+    var stale: u32 = 0;
 
     for (0..@as(usize, steps) + 1) |step| {
         @memset(g_en, 0.0);
@@ -2407,8 +2425,10 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
         var en_res = try ops.rmsNormForward(alloc, h_s, embed_norm_out, n_kl, hidden, eps);
         defer en_res.deinit();
 
-        var kl_sum: f64 = 0.0;
+        var tr_kl_sum: f64 = 0.0;
+        var val_kl_sum: f64 = 0.0;
         for (0..n_kl) |t| {
+            const is_val = (t >= n_tr);
             bf16MatmulMt(embed_raw, en_res.out[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
             var mx: f64 = -std.math.inf(f64);
             for (logits) |lv| mx = @max(mx, @as(f64, lv));
@@ -2422,9 +2442,13 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
                 const lq = @as(f64, logits[vi]) - s_lse;
                 const ps_v = @exp(lq);
                 if (pt_v > 1e-12) kl_t += pt_v * (@log(pt_v) - lq);
-                dlogits[vi] = @floatCast((ps_v - pt_v) * inv_t);
+                dlogits[vi] = @floatCast((ps_v - pt_v) * inv_tr);
             }
-            kl_sum += kl_t;
+            if (is_val) {
+                val_kl_sum += kl_t;
+                continue;
+            }
+            tr_kl_sum += kl_t;
             if (step == steps) continue;
 
             bf16MatmulTransposeAccum(embed_raw, dlogits, vocab, hidden, d_en_out);
@@ -2465,10 +2489,34 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
                 g_wm[c] += d_pf[c] * @as(f64, w2_out_tr[t * hidden + c]);
             }
         }
-        const mean_kl = kl_sum * inv_t;
-        if (step == 0) init_kl = mean_kl;
-        final_kl = mean_kl;
-        if (step == steps) break;
+        const mean_tr_kl = tr_kl_sum * inv_tr;
+        const mean_val_kl = if (n_val > 0) val_kl_sum * inv_val else mean_tr_kl;
+        if (step == 0) {
+            init_kl = mean_tr_kl;
+            init_val_kl = mean_val_kl;
+            best_val_kl = mean_val_kl;
+            best_step = 0;
+        } else if (mean_val_kl < best_val_kl - 1e-6) {
+            best_val_kl = mean_val_kl;
+            best_step = @intCast(step);
+            stale = 0;
+            @memcpy(best_en, embed_norm_out);
+            @memcpy(best_wm, w2_mult_out);
+        } else {
+            stale += 1;
+        }
+        final_kl = mean_tr_kl;
+        if (step == steps or stale >= 6) break;
+
+        // L2 trust-region regularization around PTQ init (`embed_norm`, `w2_mult=1.0`).
+        if (l2_reg > 0.0) {
+            for (0..hidden) |c| {
+                const bn = base_embed_norm[c];
+                const denom = @max(@as(f64, bn) * @as(f64, bn), 1e-12);
+                g_en[c] += l2_reg * (@as(f64, embed_norm_out[c]) - @as(f64, bn)) / denom;
+                g_wm[c] += l2_reg * (@as(f64, w2_mult_out[c]) - 1.0);
+            }
+        }
 
         const sf1: f64 = @floatFromInt(step + 1);
         const bc1 = 1.0 - std.math.pow(f64, b1, sf1);
@@ -2487,7 +2535,9 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
             w2_mult_out[c] = @floatCast(std.math.clamp(@as(f64, w2_mult_out[c]) - uw, 0.5, 2.0));
         }
     }
-    return .{ .init_kl = init_kl, .final_kl = final_kl };
+    @memcpy(embed_norm_out, best_en);
+    @memcpy(w2_mult_out, best_wm);
+    return .{ .init_kl = init_kl, .final_kl = final_kl, .init_val_kl = init_val_kl, .best_val_kl = best_val_kl, .best_step = best_step };
 }
 
 const ArmLayerWeights = struct {
@@ -3151,10 +3201,11 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         128000,
         eps,
         cfg.kfc_kl_steps,
+        cfg.kfc_kl_l2_reg,
         kfc_embed_norm,
         kfc_w2_mult,
     );
-    std.debug.print("[KFC] Train full-vocab KL: {d:.5} -> {d:.5} (0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl });
+    std.debug.print("[KFC] Train full-vocab KL: tr {d:.5} -> {d:.5} | val {d:.5} -> {d:.5} (best_step={d}, l2_reg={e:.1}, 0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl, kl_cal.init_val_kl, kl_cal.best_val_kl, kl_cal.best_step, cfg.kfc_kl_l2_reg });
 
     const h_ev_kfc = try alloc.alloc(f32, n_ev_tok * hidden);
     defer alloc.free(h_ev_kfc);
