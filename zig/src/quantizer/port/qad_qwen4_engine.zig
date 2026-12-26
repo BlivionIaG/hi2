@@ -1146,23 +1146,32 @@ pub fn processLayerStreaming(
     defer allocator.free(params);
     const Ctx = struct {
         alloc: Allocator,
+        io: std.Io,
+        layer_idx: usize,
+        t_qad0: std.Io.Clock.Timestamp,
         pairs: []q4_layer.QuantExpertPair,
         seqs: []const q4_layer.FrozenPrefixSeq,
         rfs_a: f64,
+        last_step_printed: usize = 0,
 
         fn evalLoss(ptr: ?*anyopaque, seq_index: usize) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
             return @floatCast(try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[seq_index], c.rfs_a, 1.0, false));
         }
 
-        fn microbatch(ptr: ?*anyopaque, _: usize, _: usize, idxs: []const usize, loss_scale: f32) anyerror!f32 {
+        fn microbatch(ptr: ?*anyopaque, step: usize, _: usize, idxs: []const usize, loss_scale: f32) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
             var sum: f64 = 0.0;
             for (idxs) |si| sum += try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[si], c.rfs_a, loss_scale, true);
+            if ((step + 1) % 50 == 0 and step + 1 != c.last_step_printed) {
+                c.last_step_printed = step + 1;
+                const dt_s = @as(f64, @floatFromInt(c.t_qad0.durationTo(std.Io.Clock.Timestamp.now(c.io, .awake)).raw.nanoseconds)) * 1e-9;
+                std.debug.print("  [L{d:0>2}] qad step {d} ({d:.1}s)\n", .{ c.layer_idx, step + 1, dt_s });
+            }
             return @floatCast(sum);
         }
     };
-    var lctx = Ctx{ .alloc = allocator, .pairs = pairs, .seqs = prefix_seqs, .rfs_a = rcfg.rfs_a };
+    var lctx = Ctx{ .alloc = allocator, .io = io, .layer_idx = layer_idx, .t_qad0 = t_after_exp, .pairs = pairs, .seqs = prefix_seqs, .rfs_a = rcfg.rfs_a };
     const report = try layerwise.runLayer(allocator, .{
         .layer_index = layer_idx,
         .steps = rcfg.steps,
