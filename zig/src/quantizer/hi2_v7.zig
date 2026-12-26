@@ -2507,6 +2507,7 @@ pub fn quantizeMatrixV7(
             .rows = rows,
             .cols = cols,
             .rot_in = opts.rot_in,
+            .rot_out = opts.rot_out,
             .codes = codes,
             .row_scale = row_scale,
             .exp_u4 = exp_u4,
@@ -3605,6 +3606,31 @@ test "exact round-trip parity for v7_w4nl_perm, v7_mxfp_e2m1_k2/k3, and v7_draft
     const dec_d2 = try dequantizeMatrixV7(alloc, enc_d2);
     defer alloc.free(dec_d2);
     try std.testing.expect((try computeErrorMetrics(mat, dec_d2)).sqnr_db > 4.0);
+}
+
+test "V7_DRAFT_U2_CODE_ID preserves rot_out=128 and round-trips in unrotated row basis" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const mat = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(mat);
+    var prng = std.Random.DefaultPrng.init(0xD4AF_7128);
+    const rng = prng.random();
+    for (mat) |*v| v.* = rng.floatNorm(f32) * 0.5;
+
+    var enc = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_DRAFT_U2_CODE_ID,
+        .rot_in = 128,
+        .rot_out = 128,
+        .k_out = 0,
+        .blk_k = 0,
+    }, rows, cols, mat);
+    defer enc.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 128), enc.rot_out);
+
+    const dec = try dequantizeMatrixV7(alloc, enc);
+    defer alloc.free(dec);
+    try std.testing.expect((try computeErrorMetrics(mat, dec)).sqnr_db > 4.0);
 }
 
 test "allocateRatesKnapsack honors mean bpw, routing cap, and plain8 outlier promotion" {

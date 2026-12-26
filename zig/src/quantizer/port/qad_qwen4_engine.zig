@@ -136,6 +136,7 @@ pub const RealDomainSplits = struct {
     pub fn deinit(self: *RealDomainSplits) void {
         self.allocator.free(self.train_tokens);
         self.allocator.free(self.eval_tokens);
+        self.provenance.deinit(self.allocator);
         self.* = undefined;
     }
 };
@@ -168,8 +169,8 @@ pub fn loadRealDomainSplits(
 
     var paths = try calib_m.resolveCorpusPaths(allocator, corpus_path);
     defer paths.deinit(allocator);
-    const cat_dir = paths.cat_dir;
-    const provenance = try calib_m.verifyCorpusBundle(allocator, io, corpus_path, paths, manifest_sha);
+    var provenance = try calib_m.verifyCorpusBundle(allocator, io, corpus_path, paths, manifest_sha);
+    errdefer provenance.deinit(allocator);
 
     var train_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
     var eval_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
@@ -187,10 +188,8 @@ pub fn loadRealDomainSplits(
     var ev_cursor: usize = 0;
     const chunk_bytes_cap: usize = @max(@as(usize, 16384), seq_len * 10);
 
-    for (calib_m.DOMAIN_WEIGHTS, 0..) |dw, ci| {
-        const fname = try std.fmt.allocPrint(allocator, "{s}.txt", .{dw.name});
-        defer allocator.free(fname);
-        const fpath = try std.fs.path.join(allocator, &.{ cat_dir, fname });
+    for (calib_m.DOMAIN_WEIGHTS, 0..) |_, ci| {
+        const fpath = try provenance.categoryFilePath(allocator, paths, ci);
         defer allocator.free(fpath);
         const f = try openFileFlex(io, fpath, .{});
         const st = f.stat(io) catch |err| {

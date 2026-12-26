@@ -289,7 +289,8 @@ pub fn runCliWithEncoder(
     );
     var plan_paths = try calib_m.resolveCorpusPaths(allocator, opts.corpus_path);
     defer plan_paths.deinit(allocator);
-    const plan_prov = try calib_m.verifyCorpusBundle(allocator, io, opts.corpus_path, plan_paths, opts.manifest_sha);
+    var plan_prov = try calib_m.verifyCorpusBundle(allocator, io, opts.corpus_path, plan_paths, opts.manifest_sha);
+    defer plan_prov.deinit(allocator);
     try calib_m.writeProvenanceJson(w, &plan_prov, &train_toks, &eval_toks);
     try w.writeAll("}\n");
 

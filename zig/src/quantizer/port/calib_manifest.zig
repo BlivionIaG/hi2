@@ -47,9 +47,28 @@ pub const Provenance = struct {
     has_manifest_sha: bool = false,
     real_text_only: ?bool = null,
     synthetic_tokens: ?u64 = null,
+    cat_files: [DOMAIN_WEIGHTS.len]?[]u8 = @splat(null),
 
     pub fn unverified() Provenance {
         return .{};
+    }
+
+    pub fn deinit(self: *Provenance, allocator: std.mem.Allocator) void {
+        for (&self.cat_files) |*slot| {
+            if (slot.*) |p| {
+                allocator.free(p);
+                slot.* = null;
+            }
+        }
+    }
+
+    /// Returns the manifest-declared category path when verified, or falls back
+    /// to `<paths.cat_dir>/<domain>.txt` when unverified (single source of truth).
+    pub fn categoryFilePath(self: *const Provenance, allocator: std.mem.Allocator, paths: CorpusPaths, ci: usize) ![]u8 {
+        if (self.cat_files[ci]) |p| return allocator.dupe(u8, p);
+        const fname = try std.fmt.allocPrint(allocator, "{s}.txt", .{DOMAIN_WEIGHTS[ci].name});
+        defer allocator.free(fname);
+        return std.fs.path.join(allocator, &.{ paths.cat_dir, fname });
     }
 
     pub fn bundleId(self: *const Provenance) []const u8 {
@@ -156,6 +175,7 @@ pub fn verifyCorpusBundle(
     expected_manifest_sha: []const u8,
 ) !Provenance {
     var prov = Provenance.unverified();
+    errdefer prov.deinit(allocator);
     if (std.mem.endsWith(u8, corpus_path, ".txt")) {
         if (sha256FileHex(io, corpus_path, &prov.corpus_sha256)) |_| {
             prov.has_corpus_sha = true;
@@ -199,7 +219,7 @@ pub fn verifyCorpusBundle(
     const cats_v = root.get("categories") orelse return error.InvalidCorpusManifest;
     if (cats_v != .array) return error.InvalidCorpusManifest;
     var got_cat: [64]u8 = undefined;
-    for (DOMAIN_WEIGHTS) |dw| {
+    for (DOMAIN_WEIGHTS, 0..) |dw, ci| {
         var found = false;
         for (cats_v.array.items) |entry| {
             if (entry != .object) continue;
@@ -218,9 +238,10 @@ pub fn verifyCorpusBundle(
                 defer allocator.free(fn_cat);
                 break :blk try std.fs.path.join(allocator, &.{ paths.cat_dir, fn_cat });
             };
-            defer allocator.free(fpath);
+            errdefer allocator.free(fpath);
             try sha256FileHex(io, fpath, &got_cat);
             if (!std.ascii.eqlIgnoreCase(&got_cat, sha_v.string)) return error.CorpusHashMismatch;
+            prov.cat_files[ci] = fpath;
             found = true;
             break;
         }
@@ -435,7 +456,8 @@ test "dynamic manifest verification reports unverified-local, passes matching bu
     try std.testing.expect(std.mem.indexOf(u8, unv_s, "\"synthetic_tokens\":null") != null);
 
     // 2. Matching manifest + all 15 category files succeeds and emits manifest metadata.
-    const ver = try verifyCorpusBundle(alloc, io, corp_p, paths, &man_hex);
+    var ver = try verifyCorpusBundle(alloc, io, corp_p, paths, &man_hex);
+    defer ver.deinit(alloc);
     try std.testing.expect(ver.verified);
     var jb_ver = std.Io.Writer.Allocating.init(alloc);
     defer jb_ver.deinit();
@@ -459,4 +481,48 @@ test "dynamic manifest verification reports unverified-local, passes matching bu
         try f.writeStreamingAll(io, "tampered synthetic data\n");
     }
     try std.testing.expectError(error.CorpusHashMismatch, verifyCorpusBundle(alloc, io, corp_p, paths, &man_hex));
+
+    // 5. Non-default manifest-declared category filename is preserved via categoryFilePath.
+    const custom_dir = try std.fs.path.join(alloc, &.{ root, "custom" });
+    defer alloc.free(custom_dir);
+    try std.Io.Dir.cwd().createDirPath(io, custom_dir);
+    const custom_eng = try std.fs.path.join(alloc, &.{ custom_dir, "eng_override.txt" });
+    defer alloc.free(custom_eng);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, custom_eng, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "english custom path");
+    }
+    var custom_hex: [64]u8 = undefined;
+    try sha256FileHex(io, custom_eng, &custom_hex);
+    var m2 = std.Io.Writer.Allocating.init(alloc);
+    defer m2.deinit();
+    try m2.writer.print("{{\"bundle_id\":\"custom-path-v1\",\"real_text_only\":true,\"synthetic_tokens\":0,\"corpus\":{{\"sha256\":\"{s}\"}},\"categories\":[", .{&corp_hex});
+    for (DOMAIN_WEIGHTS, 0..) |dw, idx| {
+        if (idx > 0) try m2.writer.writeAll(",");
+        if (idx == 0) {
+            try m2.writer.print("{{\"name\":\"{s}\",\"file\":\"custom/eng_override.txt\",\"sha256\":\"{s}\"}}", .{ dw.name, &custom_hex });
+        } else {
+            const fn_cat = try std.fmt.allocPrint(alloc, "{s}.txt", .{dw.name});
+            defer alloc.free(fn_cat);
+            const p_cat = try std.fs.path.join(alloc, &.{ cat_dir, fn_cat });
+            defer alloc.free(p_cat);
+            var ch: [64]u8 = undefined;
+            try sha256FileHex(io, p_cat, &ch);
+            try m2.writer.print("{{\"name\":\"{s}\",\"file\":\"categories/{s}.txt\",\"sha256\":\"{s}\"}}", .{ dw.name, dw.name, &ch });
+        }
+    }
+    try m2.writer.writeAll("]}");
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, m2.written());
+    }
+    var m2_hex: [64]u8 = undefined;
+    try sha256FileHex(io, man_p, &m2_hex);
+    var prov2 = try verifyCorpusBundle(alloc, io, corp_p, paths, &m2_hex);
+    defer prov2.deinit(alloc);
+    const resolved_eng = try prov2.categoryFilePath(alloc, paths, 0);
+    defer alloc.free(resolved_eng);
+    try std.testing.expectEqualStrings(custom_eng, resolved_eng);
 }
