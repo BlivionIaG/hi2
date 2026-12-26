@@ -340,7 +340,7 @@ def parse_unified_diff_to_items(
                     hard_labels=[0.0] + f_labels,
                     source_id=f"{source_id}:{fname}" if source_id else fname,
                     timestamp=timestamp,
-                    meta={"file": fname},
+                    meta={"file": fname, **({"commit_id": source_id} if source_id else {})},
                 )
             )
     return out
@@ -527,19 +527,57 @@ def load_jsonl_examples(path: str | Path) -> list[SpotlightExample]:
     return examples
 
 
+def _split_group_key(ex: SpotlightExample, fallback_idx: int) -> tuple[str, str]:
+    """Returns a stable grouping key so multi-file commits/patches never split across train/eval."""
+    commit_id = ex.meta.get("commit_id") or ex.meta.get("commit_sha")
+    if commit_id:
+        return ("commit", str(commit_id))
+    if "@" in ex.source_id and ":" in ex.source_id:
+        return ("commit", ex.source_id.split(":", 1)[0])
+    if ex.source_id:
+        return ("example", ex.source_id)
+    return ("index", str(fallback_idx))
+
+
 def chronological_split(
     examples: Sequence[SpotlightExample],
     eval_frac: float = 0.25,
 ) -> tuple[list[SpotlightExample], list[SpotlightExample]]:
-    """Splits examples chronologically (oldest -> train, newest -> eval) with zero future leakage."""
-    ordered = list(examples)
-    if any(ex.timestamp != 0 for ex in ordered):
-        ordered.sort(key=lambda ex: (ex.timestamp, ex.source_id))
-    if len(ordered) < 2:
-        return ordered, list(ordered)
-    n_eval = max(1, min(len(ordered) - 1, round(len(ordered) * eval_frac)))
-    split_at = len(ordered) - n_eval
-    return ordered[:split_at], ordered[split_at:]
+    """Splits example groups chronologically (oldest -> train, newest -> eval) with zero future leakage.
+
+    Multi-file examples sharing a commit/patch ID are always kept together in the same split.
+    Raises `ValueError` when fewer than 2 distinct groups are provided instead of duplicating
+    a training example/commit into held-out evaluation.
+    """
+    if not examples:
+        raise ValueError("Cannot split empty example list into train and eval.")
+
+    has_timestamps = any(ex.timestamp != 0 for ex in examples)
+    groups_map: dict[tuple[str, str], list[SpotlightExample]] = {}
+    group_order: list[tuple[str, str]] = []
+    for idx, ex in enumerate(examples):
+        gkey = _split_group_key(ex, idx)
+        if gkey not in groups_map:
+            groups_map[gkey] = []
+            group_order.append(gkey)
+        groups_map[gkey].append(ex)
+
+    if len(group_order) < 2:
+        raise ValueError(
+            "Need at least 2 distinct examples/commits for a leak-free train/eval split; "
+            f"got {len(group_order)} group ({len(examples)} example(s))."
+        )
+
+    if has_timestamps:
+        group_order.sort(key=lambda gk: (min(ex.timestamp for ex in groups_map[gk]), gk))
+        for gk in group_order:
+            groups_map[gk].sort(key=lambda ex: (ex.timestamp, ex.source_id))
+
+    n_eval_groups = max(1, min(len(group_order) - 1, round(len(group_order) * eval_frac)))
+    split_at = len(group_order) - n_eval_groups
+    train_out = [ex for gk in group_order[:split_at] for ex in groups_map[gk]]
+    eval_out = [ex for gk in group_order[split_at:] for ex in groups_map[gk]]
+    return train_out, eval_out
 
 
 def generate_synthetic_examples(

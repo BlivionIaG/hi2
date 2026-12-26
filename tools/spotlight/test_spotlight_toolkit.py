@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -22,6 +23,10 @@ if str(_SCRIPT_DIR) not in sys.path:
 import eval_spotlight  # noqa: E402
 import model_card  # noqa: E402
 import train_adapter  # noqa: E402
+
+
+def _has_zstd_compressor() -> bool:
+    return shutil.which("zstd") is not None or importlib.util.find_spec("zstandard") is not None
 
 
 def _decompress_zstd(data: bytes) -> bytes:
@@ -358,7 +363,10 @@ class SpotlightToolkitTests(unittest.TestCase):
                 self.assertTrue(checks["options_cors"]["ok"])
                 self.assertTrue(checks["post_identity_32q"]["ok"])
                 self.assertTrue(checks["post_zstd"]["ok"])
-                self.assertFalse(checks["post_zstd"].get("skipped", False))
+                if _has_zstd_compressor():
+                    self.assertFalse(checks["post_zstd"].get("skipped", False))
+                else:
+                    self.assertTrue(checks["post_zstd"].get("skipped", False))
                 self.assertTrue(checks["concurrent_chat"]["ok"])
                 self.assertEqual(ev["adapter"]["niah"]["skipped_lengths"], [65536])
                 self.assertEqual(ev["adapter"]["niah"]["overall_rank_1_rate"], 1.0)
@@ -413,13 +421,78 @@ class SpotlightToolkitTests(unittest.TestCase):
                     env={**env, "GIT_AUTHOR_DATE": str(ts), "GIT_COMMITTER_DATE": str(ts)},
                 )
 
+            # Add a multi-file commit touching 3 files at the newest timestamp so a flat split
+            # would cut inside one commit while grouped splitting keeps all 3 files together.
+            ts_multi = 1_700_000_400
+            for mf in ("alpha.py", "beta.py", "gamma.py"):
+                p = repo / mf
+                content = p.read_text(encoding="utf-8") + f"# multi-file bump {mf}\n"
+                p.write_text(content, encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", mf], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-m", "Multi-file refactor"],
+                check=True,
+                capture_output=True,
+                env={**env, "GIT_AUTHOR_DATE": str(ts_multi), "GIT_COMMITTER_DATE": str(ts_multi)},
+            )
+
             exs = train_adapter.extract_git_repo_examples([repo], max_commits_per_repo=20, max_items=64, seed=7)
-            self.assertGreaterEqual(len(exs), 3)
+            self.assertGreaterEqual(len(exs), 6)
             # Chronological ordering verified (zero future leakage).
             ts_list = [e.timestamp for e in exs]
             self.assertEqual(ts_list, sorted(ts_list))
             tr, ev = train_adapter.chronological_split(exs, eval_frac=0.33)
-            self.assertLessEqual(max(e.timestamp for e in tr), min(e.timestamp for e in ev))
+            self.assertLess(max(e.timestamp for e in tr), min(e.timestamp for e in ev))
+            tr_commits = {e.meta["commit_id"] for e in tr}
+            ev_commits = {e.meta["commit_id"] for e in ev}
+            self.assertEqual(tr_commits & ev_commits, set())
+            multi_evs = [e for e in ev if e.timestamp == ts_multi]
+            self.assertEqual(len(multi_evs), 3)
+
+    def test_chronological_split_groups_commits_and_rejects_singleton(self) -> None:
+        with self.assertRaises(ValueError):
+            train_adapter.chronological_split([])
+
+        singleton = train_adapter.SpotlightExample(
+            query="only one",
+            items=["a", "b"],
+            hard_labels=[1.0, 0.0],
+            source_id="repo@aaa1111:a.py",
+            timestamp=1_700_000_100,
+            meta={"commit_id": "repo@aaa1111"},
+        )
+        with self.assertRaises(ValueError):
+            train_adapter.chronological_split([singleton])
+
+        # Multiple files from the same single commit still represent only 1 group.
+        same_commit_second = train_adapter.SpotlightExample(
+            query="only one",
+            items=["c", "d"],
+            hard_labels=[0.0, 1.0],
+            source_id="repo@aaa1111:b.py",
+            timestamp=1_700_000_100,
+            meta={"commit_id": "repo@aaa1111"},
+        )
+        with self.assertRaises(ValueError):
+            train_adapter.chronological_split([singleton, same_commit_second])
+
+        # With 2 commits where commit 2 has 3 files, all 3 files stay in eval.
+        c2_files = [
+            train_adapter.SpotlightExample(
+                query="second commit",
+                items=[f"line_{i}", "ctx"],
+                hard_labels=[1.0, 0.0],
+                source_id=f"repo@bbb2222:f{i}.py",
+                timestamp=1_700_000_200,
+                meta={"commit_id": "repo@bbb2222"},
+            )
+            for i in range(3)
+        ]
+        tr, ev = train_adapter.chronological_split([singleton, same_commit_second, *c2_files], eval_frac=0.25)
+        self.assertEqual({e.meta["commit_id"] for e in tr}, {"repo@aaa1111"})
+        self.assertEqual({e.meta["commit_id"] for e in ev}, {"repo@bbb2222"})
+        self.assertEqual(len(tr), 2)
+        self.assertEqual(len(ev), 3)
 
 
 if __name__ == "__main__":
