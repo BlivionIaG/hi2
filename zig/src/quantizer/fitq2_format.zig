@@ -975,6 +975,22 @@ const WrittenShard = struct {
     payload_bytes: u64,
 };
 
+fn ensureZeroSlice(
+    allocator: Allocator,
+    zero_buf: []const u8,
+    extra_zeros: *?[]u8,
+    len: usize,
+) ![]const u8 {
+    if (len <= zero_buf.len) return zero_buf[0..len];
+    if (extra_zeros.* == null or extra_zeros.*.?.len < len) {
+        if (extra_zeros.*) |ez| allocator.free(ez);
+        const buf = try allocator.alloc(u8, len);
+        @memset(buf, 0);
+        extra_zeros.* = buf;
+    }
+    return extra_zeros.*.?.ptr[0..len];
+}
+
 fn writeSingleShard(
     allocator: Allocator,
     io: Io,
@@ -1083,6 +1099,8 @@ fn writeSingleShard(
     var final_hdr: []u8 = undefined;
     var spad_final: usize = 0;
     var shard_pad_shape: [1]usize = .{0};
+    var extra_zeros: ?[]u8 = null;
+    defer if (extra_zeros) |ez| allocator.free(ez);
     if (tot0 % align_shard == 0) {
         final_hdr = try allocator.dupe(u8, hdr0);
     } else {
@@ -1095,11 +1113,12 @@ fn writeSingleShard(
             while (iter < 8) : (iter += 1) {
                 shard_pad_shape[0] = spad;
                 const prev_len = placed.items.len;
+                const zslice = try ensureZeroSlice(allocator, zero_buf, &extra_zeros, spad);
                 try placed.append(allocator, .{
                     .st_name = shard_pad_name,
                     .dtype = "U8",
                     .shape = &shard_pad_shape,
-                    .bytes = zero_buf[0..spad],
+                    .bytes = zslice,
                     .data_start = data_end,
                     .data_end = data_end + spad,
                     .is_pad = true,
@@ -1860,6 +1879,8 @@ pub fn writeCheckpoint(
         var final_hdr: []u8 = undefined;
         var spad_final: usize = 0;
         var shard_pad_shape: [1]usize = .{0};
+        var extra_zeros: ?[]u8 = null;
+        defer if (extra_zeros) |ez| allocator.free(ez);
         if (tot0 % align_shard == 0) {
             final_hdr = try allocator.dupe(u8, hdr0);
         } else {
@@ -1872,11 +1893,12 @@ pub fn writeCheckpoint(
                 while (iter < 8) : (iter += 1) {
                     shard_pad_shape[0] = spad;
                     const prev_len = placed.items.len;
+                    const zslice = try ensureZeroSlice(allocator, zero_buf, &extra_zeros, spad);
                     try placed.append(allocator, .{
                         .st_name = shard_pad_name,
                         .dtype = "U8",
                         .shape = &shard_pad_shape,
-                        .bytes = zero_buf[0..spad],
+                        .bytes = zslice,
                         .data_start = data_end,
                         .data_end = data_end + spad,
                         .is_pad = true,
@@ -2496,4 +2518,25 @@ test "padding shapes stay valid across many alignment gaps (no dangling ArrayLis
         }
         try std.testing.expectEqual(n_gaps - 1, pad_seen);
     }
+}
+
+test "ensureZeroSlice grows cleanly for extra tail-padding pages (> align_shard)" {
+    const alloc = std.testing.allocator;
+    const base_zeros = try alloc.alloc(u8, align_shard);
+    defer alloc.free(base_zeros);
+    @memset(base_zeros, 0);
+    var extra_zeros: ?[]u8 = null;
+    defer if (extra_zeros) |ez| alloc.free(ez);
+
+    const s0 = try ensureZeroSlice(alloc, base_zeros, &extra_zeros, align_shard);
+    try std.testing.expectEqual(align_shard, s0.len);
+    try std.testing.expect(extra_zeros == null);
+
+    const s1 = try ensureZeroSlice(alloc, base_zeros, &extra_zeros, align_shard + 256);
+    try std.testing.expectEqual(align_shard + 256, s1.len);
+    for (s1) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    const s2 = try ensureZeroSlice(alloc, base_zeros, &extra_zeros, 2 * align_shard + 512);
+    try std.testing.expectEqual(2 * align_shard + 512, s2.len);
+    for (s2) |b| try std.testing.expectEqual(@as(u8, 0), b);
 }
