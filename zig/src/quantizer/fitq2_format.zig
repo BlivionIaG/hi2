@@ -968,6 +968,666 @@ fn encodePaddedStHeader(allocator: Allocator, parts: []const PlacedPart, snapsho
     return out;
 }
 
+const WrittenShard = struct {
+    bytes: u64,
+    data_offset: u64,
+    sha256_hex: [64]u8,
+    payload_bytes: u64,
+};
+
+fn writeSingleShard(
+    allocator: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    fname: []const u8,
+    entries: []const TensorEntry,
+    entry_idxs: []const usize,
+    snapshot: []const u8,
+    zero_buf: []const u8,
+    out_st_names: ?*std.ArrayList([]const u8),
+) !WrittenShard {
+    var raw_parts: std.ArrayList(PartData) = .empty;
+    defer raw_parts.deinit(allocator);
+    for (entry_idxs) |ix| {
+        for (entries[ix].parts) |p| try raw_parts.append(allocator, p);
+    }
+
+    // 3-bucket deterministic alignment layout (matches fitq/format/safetensors_v2.py).
+    var b1: std.ArrayList(PartData) = .empty;
+    var b2: std.ArrayList(PartData) = .empty;
+    var b3: std.ArrayList(PartData) = .empty;
+    defer b1.deinit(allocator);
+    defer b2.deinit(allocator);
+    defer b3.deinit(allocator);
+    for (raw_parts.items) |p| {
+        if (p.bytes.len % align_tensor == 0) {
+            try b1.append(allocator, p);
+        } else if (needsAlign256(p.st_name, p.bytes.len, p.force_align_256)) {
+            try b2.append(allocator, p);
+        } else {
+            try b3.append(allocator, p);
+        }
+    }
+    const byName = struct {
+        fn less(_: void, a: PartData, b: PartData) bool {
+            return std.mem.order(u8, a.st_name, b.st_name) == .lt;
+        }
+    }.less;
+    std.mem.sort(PartData, b1.items, {}, byName);
+    std.mem.sort(PartData, b2.items, {}, byName);
+    std.mem.sort(PartData, b3.items, {}, byName);
+
+    var placed: std.ArrayList(PlacedPart) = .empty;
+    defer placed.deinit(allocator);
+    var pad_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pad_names.items) |pn| allocator.free(pn);
+        pad_names.deinit(allocator);
+    }
+    var pad_shapes: std.ArrayList([1]usize) = .empty;
+    defer pad_shapes.deinit(allocator);
+
+    var pos: usize = 0;
+    var pad_idx: usize = 0;
+    var payload_bytes: u64 = 0;
+    const buckets = [_]struct { items: []const PartData, req_align: bool }{
+        .{ .items = b1.items, .req_align = true },
+        .{ .items = b2.items, .req_align = true },
+        .{ .items = b3.items, .req_align = false },
+    };
+    for (buckets) |bk| {
+        for (bk.items) |p| {
+            if (bk.req_align and (pos % align_tensor) != 0) {
+                const pad_n = align_tensor - (pos % align_tensor);
+                const pname = try std.fmt.allocPrint(allocator, "{s}{d}", .{ pad_prefix, pad_idx });
+                pad_idx += 1;
+                try pad_names.append(allocator, pname);
+                try pad_shapes.append(allocator, .{pad_n});
+                try placed.append(allocator, .{
+                    .st_name = pname,
+                    .dtype = "U8",
+                    .shape = &pad_shapes.items[pad_shapes.items.len - 1],
+                    .bytes = zero_buf[0..pad_n],
+                    .data_start = pos,
+                    .data_end = pos + pad_n,
+                    .is_pad = true,
+                });
+                pos += pad_n;
+            }
+            try placed.append(allocator, .{
+                .st_name = p.st_name,
+                .dtype = p.dtype,
+                .shape = p.shape,
+                .bytes = p.bytes,
+                .data_start = pos,
+                .data_end = pos + p.bytes.len,
+                .is_pad = false,
+            });
+            if (out_st_names) |osn| try osn.append(allocator, p.st_name);
+            pos += p.bytes.len;
+            payload_bytes += p.bytes.len;
+        }
+    }
+    const data_end = pos;
+
+    // Solve fixed-point 16 KiB shard tail padding.
+    const hdr0 = try encodePaddedStHeader(allocator, placed.items, snapshot);
+    defer allocator.free(hdr0);
+    const tot0 = 8 + hdr0.len + data_end;
+    var final_hdr: []u8 = undefined;
+    var spad_final: usize = 0;
+    var shard_pad_shape: [1]usize = .{0};
+    if (tot0 % align_shard == 0) {
+        final_hdr = try allocator.dupe(u8, hdr0);
+    } else {
+        var solved = false;
+        var extra_pages: usize = 0;
+        outer: while (extra_pages < 3) : (extra_pages += 1) {
+            var spad = ((align_shard - (tot0 % align_shard)) % align_shard) + extra_pages * align_shard;
+            if (spad == 0) spad = align_shard;
+            var iter: usize = 0;
+            while (iter < 8) : (iter += 1) {
+                shard_pad_shape[0] = spad;
+                const prev_len = placed.items.len;
+                try placed.append(allocator, .{
+                    .st_name = shard_pad_name,
+                    .dtype = "U8",
+                    .shape = &shard_pad_shape,
+                    .bytes = zero_buf[0..spad],
+                    .data_start = data_end,
+                    .data_end = data_end + spad,
+                    .is_pad = true,
+                });
+                const hb = try encodePaddedStHeader(allocator, placed.items, snapshot);
+                const tot = 8 + hb.len + data_end + spad;
+                if (tot % align_shard == 0) {
+                    final_hdr = hb;
+                    spad_final = spad;
+                    solved = true;
+                    break :outer;
+                }
+                placed.items.len = prev_len;
+                const rem = (8 + hb.len + data_end) % align_shard;
+                var next = ((align_shard - rem) % align_shard) + extra_pages * align_shard;
+                if (next == 0) next = align_shard;
+                allocator.free(hb);
+                if (next == spad) break;
+                spad = next;
+            }
+        }
+        if (!solved) return error.AlignmentFailed;
+    }
+    defer allocator.free(final_hdr);
+
+    const data_offset: u64 = 8 + @as(u64, final_hdr.len);
+    const total_bytes: u64 = data_offset + @as(u64, data_end) + @as(u64, spad_final);
+    std.debug.assert(data_offset % align_tensor == 0);
+    std.debug.assert(total_bytes % align_shard == 0);
+
+    const f = try dir.createFile(io, fname, .{});
+    defer f.close(io);
+    var sha = Sha256.init(.{});
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(final_hdr.len), .little);
+    try f.writeStreamingAll(io, &len_buf);
+    sha.update(&len_buf);
+    try f.writeStreamingAll(io, final_hdr);
+    sha.update(final_hdr);
+    for (placed.items) |pp| {
+        var off: usize = 0;
+        while (off < pp.bytes.len) {
+            const n = @min(pp.bytes.len - off, align_shard);
+            const chunk = pp.bytes[off .. off + n];
+            try f.writeStreamingAll(io, chunk);
+            sha.update(chunk);
+            off += n;
+        }
+    }
+    return .{
+        .bytes = total_bytes,
+        .data_offset = data_offset,
+        .sha256_hex = hexLower64(sha.finalResult()),
+        .payload_bytes = payload_bytes,
+    };
+}
+
+/// Streaming FITQ 2.0 checkpoint writer that bounds resident payload RAM by
+/// `opts.shard_bytes`: each completed single-group shard is written immediately
+/// to a temporary `.safetensors` file and its payload buffers are freed before
+/// continuing; `finish()` renames the shards into final order (zero 2x copy)
+/// and writes `model.safetensors.index.json` + `fitq_manifest.json`.
+pub const StreamingWriter = struct {
+    const GroupBuf = struct {
+        arena: std.heap.ArenaAllocator,
+        entries: std.ArrayList(TensorEntry) = .empty,
+        bytes: u64 = 0,
+    };
+    const TmpShard = struct {
+        tmp_name: []u8,
+        group: []const u8,
+        first_layer: i64,
+        first_name: []const u8,
+        bytes: u64,
+        data_offset: u64,
+        sha256_hex: [64]u8,
+    };
+    const WeightMapTmp = struct {
+        st_name: []const u8,
+        tmp_shard_idx: usize,
+    };
+
+    allocator: Allocator,
+    io: Io,
+    out_dir: []u8,
+    dir: Io.Dir,
+    opts: WriteOptions,
+    meta_arena: std.heap.ArenaAllocator,
+    zero_buf: []u8,
+    groups: std.StringHashMapUnmanaged(GroupBuf) = .empty,
+    pending_bytes: u64 = 0,
+    shards: std.ArrayList(TmpShard) = .empty,
+    records: std.ArrayList(TensorEntry) = .empty,
+    record_shas: std.ArrayList([64]u8) = .empty,
+    record_tmp_shards: std.ArrayList(usize) = .empty,
+    weight_map: std.ArrayList(WeightMapTmp) = .empty,
+    total_payload_bytes: u64 = 0,
+    total_shard_bytes: u64 = 0,
+    finished: bool = false,
+
+    pub fn init(allocator: Allocator, io: Io, out_dir: []const u8, opts: WriteOptions) !StreamingWriter {
+        if (!std.mem.eql(u8, opts.snapshot, "2.0") and !std.mem.eql(u8, opts.snapshot, "2.0-dev")) {
+            return error.BadSnapshot;
+        }
+        try Io.Dir.cwd().createDirPath(io, out_dir);
+        var dir = if (std.fs.path.isAbsolute(out_dir))
+            try Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true })
+        else
+            try Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
+        errdefer dir.close(io);
+        if (!opts.allow_overwrite) {
+            var it = dir.iterate();
+            if ((try it.next(io)) != null) return error.RefuseOverwrite;
+        }
+        const zero_buf = try allocator.alloc(u8, align_shard);
+        errdefer allocator.free(zero_buf);
+        @memset(zero_buf, 0);
+        const out_copy = try allocator.dupe(u8, out_dir);
+        errdefer allocator.free(out_copy);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .out_dir = out_copy,
+            .dir = dir,
+            .opts = opts,
+            .meta_arena = .init(allocator),
+            .zero_buf = zero_buf,
+        };
+    }
+
+    pub fn deinit(self: *StreamingWriter) void {
+        var git = self.groups.iterator();
+        while (git.next()) |e| {
+            e.value_ptr.entries.deinit(self.allocator);
+            e.value_ptr.arena.deinit();
+        }
+        self.groups.deinit(self.allocator);
+        for (self.shards.items) |sd| {
+            if (!self.finished) self.dir.deleteFile(self.io, sd.tmp_name) catch {};
+            self.allocator.free(sd.tmp_name);
+        }
+        self.shards.deinit(self.allocator);
+        self.records.deinit(self.allocator);
+        self.record_shas.deinit(self.allocator);
+        self.record_tmp_shards.deinit(self.allocator);
+        self.weight_map.deinit(self.allocator);
+        self.meta_arena.deinit();
+        self.allocator.free(self.zero_buf);
+        self.allocator.free(self.out_dir);
+        self.dir.close(self.io);
+    }
+
+    fn flushGroup(self: *StreamingWriter, grp_key: []const u8) !void {
+        const gb = self.groups.getPtr(grp_key) orelse return;
+        if (gb.entries.items.len == 0) return;
+        const n_e = gb.entries.items.len;
+        const idxs = try self.allocator.alloc(usize, n_e);
+        defer self.allocator.free(idxs);
+        for (idxs, 0..) |*ix, i| ix.* = i;
+        std.mem.sort(usize, idxs, gb.entries.items, struct {
+            fn less(ctx: []const TensorEntry, a: usize, b: usize) bool {
+                if (ctx[a].layer != ctx[b].layer) return ctx[a].layer < ctx[b].layer;
+                return std.mem.order(u8, ctx[a].name, ctx[b].name) == .lt;
+            }
+        }.less);
+        const first_e = &gb.entries.items[idxs[0]];
+        const tmp_idx = self.shards.items.len;
+        const tmp_name = try std.fmt.allocPrint(self.allocator, ".fitq2_tmp_shard_{d:0>5}.safetensors", .{tmp_idx});
+        errdefer self.allocator.free(tmp_name);
+
+        var st_names: std.ArrayList([]const u8) = .empty;
+        defer st_names.deinit(self.allocator);
+        const ws = try writeSingleShard(
+            self.allocator,
+            self.io,
+            self.dir,
+            tmp_name,
+            gb.entries.items,
+            idxs,
+            self.opts.snapshot,
+            self.zero_buf,
+            &st_names,
+        );
+        const ma = self.meta_arena.allocator();
+        for (st_names.items) |sn| {
+            try self.weight_map.append(self.allocator, .{
+                .st_name = try ma.dupe(u8, sn),
+                .tmp_shard_idx = tmp_idx,
+            });
+        }
+        const g_copy = try ma.dupe(u8, grp_key);
+        const fn_copy = try ma.dupe(u8, first_e.name);
+        try self.shards.append(self.allocator, .{
+            .tmp_name = tmp_name,
+            .group = g_copy,
+            .first_layer = first_e.layer,
+            .first_name = fn_copy,
+            .bytes = ws.bytes,
+            .data_offset = ws.data_offset,
+            .sha256_hex = ws.sha256_hex,
+        });
+        for (idxs) |ix| {
+            const e = &gb.entries.items[ix];
+            const meta_parts = try ma.alloc(PartData, e.parts.len);
+            for (e.parts, 0..) |p, pi| {
+                meta_parts[pi] = .{
+                    .logical = try ma.dupe(u8, p.logical),
+                    .st_name = try ma.dupe(u8, p.st_name),
+                    .dtype = try ma.dupe(u8, p.dtype),
+                    .shape = try ma.dupe(usize, p.shape),
+                    .bytes = &.{},
+                    .force_align_256 = p.force_align_256,
+                };
+            }
+            const meta_e: TensorEntry = .{
+                .name = try ma.dupe(u8, e.name),
+                .kind = e.kind,
+                .layer = e.layer,
+                .role = try ma.dupe(u8, e.role),
+                .shape = try ma.dupe(usize, e.shape),
+                .group = g_copy,
+                .code = e.code,
+                .effort = try ma.dupe(u8, e.effort),
+                .unit_bits = e.unit_bits,
+                .rot_in = e.rot_in,
+                .rot_out = e.rot_out,
+                .sign_in = if (e.sign_in) |sn| try ma.dupe(u8, sn) else null,
+                .emit_null_sign_in = e.emit_null_sign_in,
+                .dtype = if (e.dtype) |dt| try ma.dupe(u8, dt) else null,
+                .block = e.block,
+                .n = e.n,
+                .parts = meta_parts,
+            };
+            try self.records.append(self.allocator, meta_e);
+            try self.record_shas.append(self.allocator, try hashTensorParts(self.allocator, e.parts));
+            try self.record_tmp_shards.append(self.allocator, tmp_idx);
+        }
+        self.total_payload_bytes += ws.payload_bytes;
+        self.total_shard_bytes += ws.bytes;
+        self.pending_bytes -= gb.bytes;
+        gb.bytes = 0;
+        gb.entries.clearAndFree(self.allocator);
+        _ = gb.arena.reset(.free_all);
+    }
+
+    pub fn addEntry(self: *StreamingWriter, e: TensorEntry) !void {
+        if ((e.kind == .@"packed" or e.kind == .packedrow) and
+            (e.code == null or !isNormalPositiveF32(e.unit_bits)))
+        {
+            return error.InvalidPackedEntry;
+        }
+        var tb: u64 = 0;
+        for (e.parts) |p| {
+            const esz = dtypeByteSize(p.dtype) orelse return error.UnsupportedDType;
+            var numel: usize = 1;
+            for (p.shape) |d| numel = std.math.mul(usize, numel, d) catch return error.InvalidPartSize;
+            if (numel * esz != p.bytes.len) return error.InvalidPartSize;
+            tb += p.bytes.len;
+        }
+
+        const grp_key = if (self.opts.shard_bytes == 0)
+            "core"
+        else if (self.opts.split_groups)
+            e.group
+        else
+            "shard";
+
+        if (self.opts.shard_bytes > 0) {
+            if (self.groups.getPtr(grp_key)) |gb| {
+                if (gb.entries.items.len > 0 and gb.bytes + tb > self.opts.shard_bytes) {
+                    try self.flushGroup(grp_key);
+                }
+            }
+        }
+
+        const gop = try self.groups.getOrPut(self.allocator, grp_key);
+        if (!gop.found_existing) {
+            const ma = self.meta_arena.allocator();
+            gop.key_ptr.* = try ma.dupe(u8, grp_key);
+            gop.value_ptr.* = .{ .arena = .init(self.allocator) };
+        }
+        const ga = gop.value_ptr.arena.allocator();
+        const parts_copy = try ga.alloc(PartData, e.parts.len);
+        for (e.parts, 0..) |p, pi| {
+            parts_copy[pi] = .{
+                .logical = try ga.dupe(u8, p.logical),
+                .st_name = try ga.dupe(u8, p.st_name),
+                .dtype = try ga.dupe(u8, p.dtype),
+                .shape = try ga.dupe(usize, p.shape),
+                .bytes = try ga.dupe(u8, p.bytes),
+                .force_align_256 = p.force_align_256,
+            };
+        }
+        const e_copy: TensorEntry = .{
+            .name = try ga.dupe(u8, e.name),
+            .kind = e.kind,
+            .layer = e.layer,
+            .role = try ga.dupe(u8, e.role),
+            .shape = try ga.dupe(usize, e.shape),
+            .group = gop.key_ptr.*,
+            .code = e.code,
+            .effort = try ga.dupe(u8, e.effort),
+            .unit_bits = e.unit_bits,
+            .rot_in = e.rot_in,
+            .rot_out = e.rot_out,
+            .sign_in = if (e.sign_in) |sn| try ga.dupe(u8, sn) else null,
+            .emit_null_sign_in = e.emit_null_sign_in,
+            .dtype = if (e.dtype) |dt| try ga.dupe(u8, dt) else null,
+            .block = e.block,
+            .n = e.n,
+            .parts = parts_copy,
+        };
+        try gop.value_ptr.entries.append(self.allocator, e_copy);
+        gop.value_ptr.bytes += tb;
+        self.pending_bytes += tb;
+
+        // Enforce aggregate RAM ceiling across all pending groups.
+        while (self.opts.shard_bytes > 0 and self.pending_bytes > self.opts.shard_bytes) {
+            var best_key: ?[]const u8 = null;
+            var best_bytes: u64 = 0;
+            var git = self.groups.iterator();
+            while (git.next()) |ge| {
+                if (ge.value_ptr.entries.items.len > 0 and ge.value_ptr.bytes > best_bytes) {
+                    best_bytes = ge.value_ptr.bytes;
+                    best_key = ge.key_ptr.*;
+                }
+            }
+            if (best_key) |bk| {
+                try self.flushGroup(bk);
+            } else break;
+        }
+    }
+
+    pub fn finish(self: *StreamingWriter) !WriteReceipt {
+        var pending_keys: std.ArrayList([]const u8) = .empty;
+        defer pending_keys.deinit(self.allocator);
+        var git = self.groups.iterator();
+        while (git.next()) |ge| {
+            if (ge.value_ptr.entries.items.len > 0) try pending_keys.append(self.allocator, ge.key_ptr.*);
+        }
+        std.mem.sort([]const u8, pending_keys.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                const ra = groupRank(a);
+                const rb = groupRank(b);
+                if (ra != rb) return ra < rb;
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.less);
+        for (pending_keys.items) |k| try self.flushGroup(k);
+        if (self.records.items.len == 0) return error.EmptyCheckpoint;
+
+        const n_shards = self.shards.items.len;
+        const shard_order = try self.allocator.alloc(usize, n_shards);
+        defer self.allocator.free(shard_order);
+        for (shard_order, 0..) |*ix, i| ix.* = i;
+        std.mem.sort(usize, shard_order, self.shards.items, struct {
+            fn less(ctx: []const TmpShard, a: usize, b: usize) bool {
+                const sa = &ctx[a];
+                const sb = &ctx[b];
+                const ra = groupRank(sa.group);
+                const rb = groupRank(sb.group);
+                if (ra != rb) return ra < rb;
+                const go = std.mem.order(u8, sa.group, sb.group);
+                if (go != .eq) return go == .lt;
+                if (sa.first_layer != sb.first_layer) return sa.first_layer < sb.first_layer;
+                return std.mem.order(u8, sa.first_name, sb.first_name) == .lt;
+            }
+        }.less);
+
+        const tmp_to_final = try self.allocator.alloc(usize, n_shards);
+        defer self.allocator.free(tmp_to_final);
+        const shard_descs = try self.allocator.alloc(ShardDescriptor, n_shards);
+        defer {
+            for (shard_descs) |sd| self.allocator.free(sd.file);
+            self.allocator.free(shard_descs);
+        }
+        for (shard_order, 0..) |tmp_i, final_i| {
+            tmp_to_final[tmp_i] = final_i;
+            const fname = if (n_shards == 1)
+                try std.fmt.allocPrint(self.allocator, "{s}.safetensors", .{self.opts.stem})
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}-{d:0>5}-of-{d:0>5}.safetensors", .{ self.opts.stem, final_i + 1, n_shards });
+            try self.dir.rename(self.shards.items[tmp_i].tmp_name, self.dir, fname, self.io);
+            const ts = &self.shards.items[tmp_i];
+            shard_descs[final_i] = .{
+                .file = fname,
+                .bytes = ts.bytes,
+                .data_offset = ts.data_offset,
+                .sha256_hex = ts.sha256_hex,
+                .group = ts.group,
+            };
+        }
+        self.finished = true;
+
+        // Write `model.safetensors.index.json`.
+        const WMFinal = struct { st_name: []const u8, file: []const u8 };
+        const wm_final = try self.allocator.alloc(WMFinal, self.weight_map.items.len);
+        defer self.allocator.free(wm_final);
+        for (self.weight_map.items, 0..) |wm, i| {
+            wm_final[i] = .{
+                .st_name = wm.st_name,
+                .file = shard_descs[tmp_to_final[wm.tmp_shard_idx]].file,
+            };
+        }
+        std.mem.sort(WMFinal, wm_final, {}, struct {
+            fn less(_: void, a: WMFinal, b: WMFinal) bool {
+                return std.mem.order(u8, a.st_name, b.st_name) == .lt;
+            }
+        }.less);
+        {
+            var idx_aw: std.Io.Writer.Allocating = .init(self.allocator);
+            defer idx_aw.deinit();
+            const iw = &idx_aw.writer;
+            try iw.print(
+                "{{\n  \"metadata\": {{\n    \"format\": \"fitq\",\n    \"tile_order\": \"{s}\",\n    \"total_size\": {d},\n    \"version\": \"{s}\"\n  }},\n  \"weight_map\": {{\n",
+                .{ tile_order, self.total_payload_bytes, self.opts.snapshot },
+            );
+            for (wm_final, 0..) |wm, i| {
+                try iw.writeAll("    ");
+                try writeJsonString(iw, wm.st_name);
+                try iw.writeAll(": ");
+                try writeJsonString(iw, wm.file);
+                if (i + 1 < wm_final.len) try iw.writeByte(',');
+                try iw.writeByte('\n');
+            }
+            try iw.writeAll("  }\n}\n");
+            const idx_name = try std.fmt.allocPrint(self.allocator, "{s}.safetensors.index.json", .{self.opts.stem});
+            defer self.allocator.free(idx_name);
+            try self.dir.writeFile(self.io, .{ .sub_path = idx_name, .data = idx_aw.written() });
+        }
+
+        // Compute float-free `weights_sha256` from cached per-tensor SHA-256 digests.
+        const sorted = try self.allocator.alloc(usize, self.records.items.len);
+        defer self.allocator.free(sorted);
+        for (sorted, 0..) |*ix, i| ix.* = i;
+        std.mem.sort(usize, sorted, self.records.items, struct {
+            fn less(ctx: []const TensorEntry, a: usize, b: usize) bool {
+                return std.mem.order(u8, ctx[a].name, ctx[b].name) == .lt;
+            }
+        }.less);
+
+        var tsha_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer tsha_aw.deinit();
+        try tsha_aw.writer.writeByte('{');
+        for (sorted, 0..) |ix, pos| {
+            if (pos > 0) try tsha_aw.writer.writeByte(',');
+            try writeJsonString(&tsha_aw.writer, self.records.items[ix].name);
+            try tsha_aw.writer.writeAll(":\"");
+            try tsha_aw.writer.writeAll(&self.record_shas.items[ix]);
+            try tsha_aw.writer.writeByte('"');
+        }
+        try tsha_aw.writer.writeByte('}');
+
+        var wsha_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer wsha_aw.deinit();
+        try wsha_aw.writer.writeAll("{\"tensor_sha256\":");
+        try wsha_aw.writer.writeAll(tsha_aw.written());
+        try wsha_aw.writer.writeAll(",\"tensors\":{");
+        for (sorted, 0..) |ix, pos| {
+            if (pos > 0) try wsha_aw.writer.writeByte(',');
+            try writeJsonString(&wsha_aw.writer, self.records.items[ix].name);
+            try wsha_aw.writer.writeByte(':');
+            try writeTensorRecordJson(self.allocator, &wsha_aw.writer, &self.records.items[ix], tmp_to_final[self.record_tmp_shards.items[ix]], true);
+        }
+        try wsha_aw.writer.writeAll("}}");
+        var wh = Sha256.init(.{});
+        wh.update(wsha_aw.written());
+        const weights_sha_hex = hexLower64(wh.finalResult());
+
+        var man_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer man_aw.deinit();
+        const mw = &man_aw.writer;
+        try mw.writeAll("{\"format\":\"FITQ\",\"meta\":{");
+        if (self.opts.a8_block_size) |a8| {
+            try mw.print("\"a8_block_size\":{d},", .{a8});
+        }
+        try mw.writeAll("\"model\":{\"config_sha256\":\"");
+        try mw.writeAll(&self.opts.config_sha256);
+        try mw.writeAll("\",\"model_type\":");
+        try writeJsonString(mw, self.opts.model_type);
+        try mw.writeAll("},\"names\":{\"embedding\":");
+        try writeJsonString(mw, self.opts.names.embedding);
+        try mw.writeAll(",\"experts\":");
+        try writeJsonString(mw, self.opts.names.experts);
+        try mw.writeAll(",\"head\":");
+        try writeJsonString(mw, self.opts.names.head);
+        try mw.writeAll(",\"layers\":");
+        try writeJsonString(mw, self.opts.names.layers);
+        try mw.writeAll("},\"partial\":null,\"shards\":[");
+        for (shard_descs, 0..) |sd, si| {
+            if (si > 0) try mw.writeByte(',');
+            try mw.print("{{\"bytes\":{d},\"data_offset\":{d},\"file\":", .{ sd.bytes, sd.data_offset });
+            try writeJsonString(mw, sd.file);
+            try mw.writeAll(",\"group\":");
+            try writeJsonString(mw, sd.group);
+            try mw.writeAll(",\"sha256\":\"");
+            try mw.writeAll(&sd.sha256_hex);
+            try mw.writeAll("\"}");
+        }
+        try mw.writeAll("],\"signature\":\"");
+        const sig_offset = man_aw.written().len;
+        try mw.writeAll("0000000000000000000000000000000000000000000000000000000000000000");
+        try mw.writeAll("\",\"snapshot\":");
+        try writeJsonString(mw, self.opts.snapshot);
+        try mw.writeAll(",\"tensor_sha256\":");
+        try mw.writeAll(tsha_aw.written());
+        try mw.writeAll(",\"weights_sha256\":\"");
+        try mw.writeAll(&weights_sha_hex);
+        try mw.writeAll("\"},\"tensors\":{");
+        for (sorted, 0..) |ix, pos| {
+            if (pos > 0) try mw.writeByte(',');
+            try writeJsonString(mw, self.records.items[ix].name);
+            try mw.writeByte(':');
+            try writeTensorRecordJson(self.allocator, mw, &self.records.items[ix], tmp_to_final[self.record_tmp_shards.items[ix]], false);
+        }
+        try mw.writeAll("},\"tile_order\":\"input_major\",\"version\":2}");
+
+        const man_bytes = man_aw.written();
+        var sh = Sha256.init(.{});
+        sh.update(man_bytes);
+        const sig_hex = hexLower64(sh.finalResult());
+        @memcpy(man_bytes[sig_offset .. sig_offset + 64], &sig_hex);
+        try self.dir.writeFile(self.io, .{ .sub_path = manifest_filename, .data = man_bytes });
+
+        return .{
+            .weights_sha256 = weights_sha_hex,
+            .signature = sig_hex,
+            .n_shards = n_shards,
+            .total_shard_bytes = self.total_shard_bytes,
+            .total_payload_bytes = self.total_payload_bytes,
+        };
+    }
+};
+
 /// Writes a complete FITQ 2.0 sharded safetensors checkpoint directory:
 /// - `model.safetensors` or `model-0000k-of-0000n.safetensors` (256 B tensor align, 16 KiB shard align)
 /// - `model.safetensors.index.json`
@@ -1726,4 +2386,16 @@ test "writeCheckpoint preserves single-vs-multi-shard weights_sha256 and alignme
     const r_ow = try writeCheckpoint(alloc, io, dir_hf, &entries, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0, .allow_overwrite = true });
     try std.testing.expectEqual(@as(usize, 1), r_ow.n_shards);
     try std.testing.expectEqualStrings(&r1.weights_sha256, &r_ow.weights_sha256);
+
+    // StreamingWriter produces identical weights_sha256 and flushes multi-shard output incrementally.
+    const dir_stream = try std.fs.path.join(alloc, &.{ root, "streamed" });
+    defer alloc.free(dir_stream);
+    var sw_out = try StreamingWriter.init(alloc, io, dir_stream, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 16 });
+    defer sw_out.deinit();
+    for (entries) |e| try sw_out.addEntry(e);
+    try std.testing.expect(sw_out.shards.items.len >= 1);
+    const rs = try sw_out.finish();
+    try std.testing.expectEqual(r2.n_shards, rs.n_shards);
+    try std.testing.expectEqualStrings(&r1.weights_sha256, &rs.weights_sha256);
+    try std.testing.expectEqual(@as(u64, 0), rs.total_shard_bytes % align_shard);
 }

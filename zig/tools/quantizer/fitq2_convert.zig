@@ -517,8 +517,21 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
         }
     }
 
-    var out_entries: std.ArrayList(fmt.TensorEntry) = .empty;
-    defer out_entries.deinit(allocator);
+    var writer = try fmt.StreamingWriter.init(allocator, io, opts.output_dir, .{
+        .snapshot = opts.snapshot,
+        .model_type = minfo.model_type,
+        .config_sha256 = minfo.config_sha256,
+        .names = meta_names,
+        .a8_block_size = fmt.default_a8_block_size,
+        .shard_bytes = opts.shard_bytes,
+        .split_groups = true,
+        .allow_overwrite = opts.allow_overwrite,
+    });
+    defer writer.deinit();
+
+    // Per-tensor scratch arena: freed after every tensor so conversion RAM stays bounded by --shard-gb.
+    var t_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer t_arena.deinit();
 
     var cached_hout_layer: i64 = -1;
     var cached_hout: ?hout_mod.LayerHout = null;
@@ -528,10 +541,11 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
     var cached_hin: ?hout_mod.LayerHout = null;
     defer if (cached_hin) |*ch| ch.deinit();
 
-    // Reusable grow-only quantizer scratch & per-layer shared H_in Cholesky cache.
+    // Reusable grow-only quantizer scratch & layer-scoped H_in Cholesky cache (evicted on layer switch).
     var ws: fq.QuantWorkspace = .{};
     defer ws.deinit(allocator);
     const CachedPreIn = struct { h_in: []f64, pre: fq.PrecomputedIn };
+    var pre_in_layer: i64 = -1;
     var pre_in_cache: std.StringHashMapUnmanaged(CachedPreIn) = .empty;
     defer {
         var pit = pre_in_cache.iterator();
@@ -548,6 +562,8 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
     var saw_any_layer = false;
 
     for (refs.items) |sr| {
+        defer _ = t_arena.reset(.free_all);
+        const ta = t_arena.allocator();
         const tm = sr.meta;
         const sf = &shards[sr.shard_idx];
         const pl_opt = parseLayerAndLocal(tm.name, minfo.prefix);
@@ -556,6 +572,16 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             if (!saw_any_layer or pl.layer > max_layer_seen) {
                 saw_any_layer = true;
                 max_layer_seen = pl.layer;
+            }
+            if (pre_in_layer != pl.layer) {
+                var pit = pre_in_cache.iterator();
+                while (pit.next()) |e| {
+                    allocator.free(e.key_ptr.*);
+                    e.value_ptr.pre.deinit(allocator);
+                    allocator.free(e.value_ptr.h_in);
+                }
+                pre_in_cache.clearRetainingCapacity();
+                pre_in_layer = pl.layer;
             }
         }
         const layer_idx: i64 = if (pl_opt) |pl| pl.layer else -1;
@@ -568,12 +594,10 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             defer allocator.free(ef);
             var i8r = try fq.quantizeInt8Row(allocator, ef, r_n, k_n);
             defer i8r.deinit(allocator);
-            const u8_copy = try aa.dupe(u8, i8r.u8_data);
-            const sc_copy = try aa.dupe(u8, std.mem.sliceAsBytes(i8r.scales_f16));
-            const parts = try aa.alloc(fmt.PartData, 2);
-            parts[0] = .{ .logical = "scale", .st_name = try std.fmt.allocPrint(aa, "{s}.scales", .{tm.name}), .dtype = "F16", .shape = try aa.dupe(usize, &.{r_n}), .bytes = sc_copy, .force_align_256 = true };
-            parts[1] = .{ .logical = "u8", .st_name = try std.fmt.allocPrint(aa, "{s}.q", .{tm.name}), .dtype = "U8", .shape = try aa.dupe(usize, &.{ r_n, k_n }), .bytes = u8_copy, .force_align_256 = true };
-            try out_entries.append(allocator, .{
+            const parts = try ta.alloc(fmt.PartData, 2);
+            parts[0] = .{ .logical = "scale", .st_name = try std.fmt.allocPrint(ta, "{s}.scales", .{tm.name}), .dtype = "F16", .shape = try ta.dupe(usize, &.{r_n}), .bytes = std.mem.sliceAsBytes(i8r.scales_f16), .force_align_256 = true };
+            parts[1] = .{ .logical = "u8", .st_name = try std.fmt.allocPrint(ta, "{s}.q", .{tm.name}), .dtype = "U8", .shape = try ta.dupe(usize, &.{ r_n, k_n }), .bytes = i8r.u8_data, .force_align_256 = true };
+            try writer.addEntry(.{
                 .name = tm.name,
                 .kind = .int8row,
                 .layer = -1,
@@ -593,10 +617,10 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             defer allocator.free(wf);
             var p8 = try fq.quantizePlain8(allocator, wf, r_n, k_n);
             defer p8.deinit(allocator);
-            const parts = try aa.alloc(fmt.PartData, 2);
-            parts[0] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(aa, "{s}.s_row", .{tm.name}), .dtype = "F32", .shape = try aa.dupe(usize, &.{r_n}), .bytes = try aa.dupe(u8, std.mem.sliceAsBytes(p8.s_row)), .force_align_256 = true };
-            parts[1] = .{ .logical = "u8", .st_name = try std.fmt.allocPrint(aa, "{s}.q", .{tm.name}), .dtype = "U8", .shape = try aa.dupe(usize, &.{ r_n, k_n }), .bytes = try aa.dupe(u8, p8.u8_data), .force_align_256 = true };
-            try out_entries.append(allocator, .{
+            const parts = try ta.alloc(fmt.PartData, 2);
+            parts[0] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(ta, "{s}.s_row", .{tm.name}), .dtype = "F32", .shape = try ta.dupe(usize, &.{r_n}), .bytes = std.mem.sliceAsBytes(p8.s_row), .force_align_256 = true };
+            parts[1] = .{ .logical = "u8", .st_name = try std.fmt.allocPrint(ta, "{s}.q", .{tm.name}), .dtype = "U8", .shape = try ta.dupe(usize, &.{ r_n, k_n }), .bytes = p8.u8_data, .force_align_256 = true };
+            try writer.addEntry(.{
                 .name = tm.name,
                 .kind = .plain8,
                 .layer = -1,
@@ -624,16 +648,16 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             const rot_in: usize = if (opts.rot_in == 0) fmt.largestPow2Divisor(k_in, 16384) else fmt.largestPow2Divisor(k_in, opts.rot_in);
             const rot_out: usize = if (opts.rot_out <= 1) 1 else fmt.largestPow2Divisor(n_out, @min(opts.rot_out, 128));
             const s_name_in = if (rot_in > 1)
-                try std.fmt.allocPrint(aa, "L{d}.in.{s}", .{ pl.layer, expert_stem })
+                try std.fmt.allocPrint(ta, "L{d}.in.{s}", .{ pl.layer, expert_stem })
             else
                 null;
             var sin_words: ?[]u32 = null;
             if (s_name_in) |sn| {
-                const sw = try fmt.generateSigns(aa, opts.seed, sn, k_in);
+                const sw = try fmt.generateSigns(ta, opts.seed, sn, k_in);
                 sin_words = sw;
-                const sparts = try aa.alloc(fmt.PartData, 1);
-                sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(aa, "{s}.signs", .{sn}), .dtype = "U32", .shape = try aa.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
-                try out_entries.append(allocator, .{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try aa.dupe(usize, &.{k_in}), .group = "experts", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
+                const sparts = try ta.alloc(fmt.PartData, 1);
+                sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(ta, "{s}.signs", .{sn}), .dtype = "U32", .shape = try ta.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
+                try writer.addEntry(.{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try ta.dupe(usize, &.{k_in}), .group = "experts", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
             }
             // Stream per-layer H_in if provided.
             if (hin_reader) |*hr| {
@@ -702,8 +726,8 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                         for (dst, tmp64) |*d, v| d.* = @floatCast(v);
                     }
                     if (rot_out > 1) {
-                        const sk = try std.fmt.allocPrint(aa, "L{d}.out.mlp.experts.{d}.{s}", .{ pl.layer, e0 + bi, if (is_gu) "gate_up" else "down" });
-                        const sout_w = try fmt.generateSigns(aa, opts.seed, sk, n_out);
+                        const sk = try std.fmt.allocPrint(ta, "L{d}.out.mlp.experts.{d}.{s}", .{ pl.layer, e0 + bi, if (is_gu) "gate_up" else "down" });
+                        const sout_w = try fmt.generateSigns(ta, opts.seed, sk, n_out);
                         if (metal_ctx != null and rot_out <= 128) {
                             try metal_ctx.?.fwhtCols(dst, n_out, k_in, rot_out, sout_w, false);
                         } else {
@@ -741,25 +765,25 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                 );
                 for (0..cnt) |bi| {
                     const ei = e0 + bi;
-                    const ename = try std.fmt.allocPrint(aa, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ minfo.prefix, pl.layer, ei, if (is_gu) "gate_up" else "down" });
+                    const ename = try std.fmt.allocPrint(ta, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ minfo.prefix, pl.layer, ei, if (is_gu) "gate_up" else "down" });
                     const n_parts: usize = if (rot_out > 1) 3 else 2;
-                    const parts = try aa.alloc(fmt.PartData, n_parts);
+                    const parts = try ta.alloc(fmt.PartData, n_parts);
                     var pi: usize = 0;
                     if (rot_out > 1) {
-                        const sk = try std.fmt.allocPrint(aa, "L{d}.out.mlp.experts.{d}.{s}", .{ pl.layer, ei, if (is_gu) "gate_up" else "down" });
-                        const sout_w = try fmt.generateSigns(aa, opts.seed, sk, n_out);
-                        parts[pi] = .{ .logical = "out_signs", .st_name = try std.fmt.allocPrint(aa, "{s}.out_signs", .{ename}), .dtype = "U32", .shape = try aa.dupe(usize, &.{(n_out + 31) / 32}), .bytes = std.mem.sliceAsBytes(sout_w) };
+                        const sk = try std.fmt.allocPrint(ta, "L{d}.out.mlp.experts.{d}.{s}", .{ pl.layer, ei, if (is_gu) "gate_up" else "down" });
+                        const sout_w = try fmt.generateSigns(ta, opts.seed, sk, n_out);
+                        parts[pi] = .{ .logical = "out_signs", .st_name = try std.fmt.allocPrint(ta, "{s}.out_signs", .{ename}), .dtype = "U32", .shape = try ta.dupe(usize, &.{(n_out + 31) / 32}), .bytes = std.mem.sliceAsBytes(sout_w) };
                         pi += 1;
                     }
-                    parts[pi] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(aa, "{s}.s_row", .{ename}), .dtype = "F32", .shape = try aa.dupe(usize, &.{n_out}), .bytes = try aa.dupe(u8, std.mem.sliceAsBytes(s_batch[bi * n_out ..][0..n_out])), .force_align_256 = true };
+                    parts[pi] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(ta, "{s}.s_row", .{ename}), .dtype = "F32", .shape = try ta.dupe(usize, &.{n_out}), .bytes = std.mem.sliceAsBytes(s_batch[bi * n_out ..][0..n_out]), .force_align_256 = true };
                     pi += 1;
-                    parts[pi] = .{ .logical = "streams", .st_name = try std.fmt.allocPrint(aa, "{s}.streams", .{ename}), .dtype = "U32", .shape = try aa.dupe(usize, &.{ k_in / 16, n_out / 16, code.spec().W }), .bytes = try aa.dupe(u8, std.mem.sliceAsBytes(streams_batch[bi * st_words_per_exp ..][0..st_words_per_exp])), .force_align_256 = true };
-                    try out_entries.append(allocator, .{
+                    parts[pi] = .{ .logical = "streams", .st_name = try std.fmt.allocPrint(ta, "{s}.streams", .{ename}), .dtype = "U32", .shape = try ta.dupe(usize, &.{ k_in / 16, n_out / 16, code.spec().W }), .bytes = std.mem.sliceAsBytes(streams_batch[bi * st_words_per_exp ..][0..st_words_per_exp]), .force_align_256 = true };
+                    try writer.addEntry(.{
                         .name = ename,
                         .kind = .@"packed",
                         .layer = pl.layer,
                         .role = "experts",
-                        .shape = try aa.dupe(usize, &.{ n_out, k_in }),
+                        .shape = try ta.dupe(usize, &.{ n_out, k_in }),
                         .group = "experts",
                         .code = code,
                         .effort = opts.effort,
@@ -792,21 +816,21 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             const rot_out: usize = if (opts.rot_out <= 1) 1 else fmt.largestPow2Divisor(n_out, @min(opts.rot_out, 128));
             const stem = localStemNoWeight(pl.local);
             const s_name_in = if (rot_in > 1)
-                try std.fmt.allocPrint(aa, "L{d}.in.{s}", .{ pl.layer, stem })
+                try std.fmt.allocPrint(ta, "L{d}.in.{s}", .{ pl.layer, stem })
             else
                 null;
             var sin_words: ?[]u32 = null;
             if (s_name_in) |sn| {
-                const sw = try fmt.generateSigns(aa, opts.seed, sn, k_in);
+                const sw = try fmt.generateSigns(ta, opts.seed, sn, k_in);
                 sin_words = sw;
-                const sparts = try aa.alloc(fmt.PartData, 1);
-                sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(aa, "{s}.signs", .{sn}), .dtype = "U32", .shape = try aa.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
-                try out_entries.append(allocator, .{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try aa.dupe(usize, &.{k_in}), .group = "core", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
+                const sparts = try ta.alloc(fmt.PartData, 1);
+                sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(ta, "{s}.signs", .{sn}), .dtype = "U32", .shape = try ta.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
+                try writer.addEntry(.{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try ta.dupe(usize, &.{k_in}), .group = "core", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
             }
             var sout_words: ?[]u32 = null;
             if (rot_out > 1) {
-                const sk = try std.fmt.allocPrint(aa, "L{d}.out.{s}", .{ pl.layer, stem });
-                sout_words = try fmt.generateSigns(aa, opts.seed, sk, n_out);
+                const sk = try std.fmt.allocPrint(ta, "L{d}.out.{s}", .{ pl.layer, stem });
+                sout_words = try fmt.generateSigns(ta, opts.seed, sk, n_out);
             }
 
             // Stream per-layer H_out / H_in if provided.
@@ -894,16 +918,16 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             defer pr.deinit(allocator);
 
             const n_parts: usize = if (rot_out > 1) 3 else 2;
-            const parts = try aa.alloc(fmt.PartData, n_parts);
+            const parts = try ta.alloc(fmt.PartData, n_parts);
             var pi: usize = 0;
             if (rot_out > 1) {
-                parts[pi] = .{ .logical = "out_signs", .st_name = try std.fmt.allocPrint(aa, "{s}.out_signs", .{tm.name}), .dtype = "U32", .shape = try aa.dupe(usize, &.{(n_out + 31) / 32}), .bytes = std.mem.sliceAsBytes(sout_words.?) };
+                parts[pi] = .{ .logical = "out_signs", .st_name = try std.fmt.allocPrint(ta, "{s}.out_signs", .{tm.name}), .dtype = "U32", .shape = try ta.dupe(usize, &.{(n_out + 31) / 32}), .bytes = std.mem.sliceAsBytes(sout_words.?) };
                 pi += 1;
             }
-            parts[pi] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(aa, "{s}.s_row", .{tm.name}), .dtype = "F32", .shape = try aa.dupe(usize, &.{n_out}), .bytes = try aa.dupe(u8, std.mem.sliceAsBytes(pr.s_row)), .force_align_256 = true };
+            parts[pi] = .{ .logical = "s_row", .st_name = try std.fmt.allocPrint(ta, "{s}.s_row", .{tm.name}), .dtype = "F32", .shape = try ta.dupe(usize, &.{n_out}), .bytes = std.mem.sliceAsBytes(pr.s_row), .force_align_256 = true };
             pi += 1;
-            parts[pi] = .{ .logical = "streams", .st_name = try std.fmt.allocPrint(aa, "{s}.streams", .{tm.name}), .dtype = "U32", .shape = try aa.dupe(usize, &.{ k_in / 16, n_out / 16, code.spec().W }), .bytes = try aa.dupe(u8, std.mem.sliceAsBytes(pr.streams)), .force_align_256 = true };
-            try out_entries.append(allocator, .{
+            parts[pi] = .{ .logical = "streams", .st_name = try std.fmt.allocPrint(ta, "{s}.streams", .{tm.name}), .dtype = "U32", .shape = try ta.dupe(usize, &.{ k_in / 16, n_out / 16, code.spec().W }), .bytes = std.mem.sliceAsBytes(pr.streams), .force_align_256 = true };
+            try writer.addEntry(.{
                 .name = tm.name,
                 .kind = .@"packed",
                 .layer = pl.layer,
@@ -929,7 +953,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
         else
             "native";
         const role: []const u8 = if (pl_opt) |pl| roleForLocal(pl.local) else "exact_misc";
-        const parts = try aa.alloc(fmt.PartData, 1);
+        const parts = try ta.alloc(fmt.PartData, 1);
         parts[0] = .{
             .logical = "data",
             .st_name = tm.name,
@@ -937,7 +961,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             .shape = tm.shapeSlice(),
             .bytes = sf.data(tm),
         };
-        try out_entries.append(allocator, .{
+        try writer.addEntry(.{
             .name = tm.name,
             .kind = .exact,
             .layer = layer_idx,
@@ -949,16 +973,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
         });
     }
 
-    const receipt = try fmt.writeCheckpoint(allocator, io, opts.output_dir, out_entries.items, .{
-        .snapshot = opts.snapshot,
-        .model_type = minfo.model_type,
-        .config_sha256 = minfo.config_sha256,
-        .names = meta_names,
-        .a8_block_size = fmt.default_a8_block_size,
-        .shard_bytes = opts.shard_bytes,
-        .split_groups = true,
-        .allow_overwrite = opts.allow_overwrite,
-    });
+    const receipt = try writer.finish();
 
     const cfg_out = try fmt.injectQuantizationConfig(allocator, minfo.config_raw, opts.snapshot);
     defer allocator.free(cfg_out);
