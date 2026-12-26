@@ -58,6 +58,8 @@ pub const PreFactoredInHessian = struct {
     rot_in: u16,
     ldls: []hess.LdlFactor,
     diag_w: []f64,
+    n_dead_cols: usize = 0,
+    dead_cols_enabled: bool = false,
 
     pub fn deinit(self: *PreFactoredInHessian, allocator: std.mem.Allocator) void {
         for (self.ldls) |*lf| lf.deinit(allocator);
@@ -77,16 +79,56 @@ pub fn factorInBlocks(
     rot_in: u16,
     damp: f64,
 ) !PreFactoredInHessian {
+    return factorInBlocksWithDeadCols(allocator, h_in_blocks, cols, rot_in, damp, null, 0.0);
+}
+
+/// Rotates and LDL-factors block-diagonal `[cols / rot_in, rot_in, rot_in]` input
+/// Hessian with optional dead-neuron nullspace harvesting, live-only damping, and
+/// `blockLdlFactorPsd` (matching `quantizeMatrixV7`'s `h_in_blocks` path exactly).
+pub fn factorInBlocksWithDeadCols(
+    allocator: std.mem.Allocator,
+    h_in_blocks: []const f64,
+    cols: u32,
+    rot_in: u16,
+    damp: f64,
+    act_rms: ?[]const f64,
+    dead_neuron_rms_thresh: f64,
+) !PreFactoredInHessian {
     if (rot_in == 0 or (cols % rot_in) != 0) return error.InvalidRotationTile;
     const blk_k: usize = rot_in;
     const n_in_blk: usize = @as(usize, cols) / blk_k;
     if (h_in_blocks.len != n_in_blk * blk_k * blk_k) return error.InvalidHessianShape;
+
+    var dead_cols: ?[]bool = null;
+    defer if (dead_cols) |dc| allocator.free(dc);
+    var n_dead_cols: usize = 0;
+    const use_dead = (dead_neuron_rms_thresh > 0.0 and act_rms != null);
+    if (use_dead) {
+        const arms = act_rms.?;
+        if (arms.len != cols) return error.LengthMismatch;
+        const dc = try allocator.alloc(bool, cols);
+        dead_cols = dc;
+        n_dead_cols = hess.detectDeadNeurons(arms, dead_neuron_rms_thresh, dc);
+    }
+
     var global_diag_sum: f64 = 0.0;
+    var live_diag_sum: f64 = 0.0;
+    var live_count: usize = 0;
     for (0..n_in_blk) |bi| {
+        const b0 = bi * blk_k;
         const src_b = h_in_blocks[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
-        for (0..blk_k) |i| global_diag_sum += src_b[i * blk_k + i];
+        for (0..blk_k) |i| {
+            const d_ii = src_b[i * blk_k + i];
+            global_diag_sum += d_ii;
+            if (dead_cols == null or !dead_cols.?[b0 + i]) {
+                live_diag_sum += d_ii;
+                live_count += 1;
+            }
+        }
     }
     const global_mean_d = @max(global_diag_sum / @as(f64, @floatFromInt(cols)), 1e-12);
+    const global_mean_live_d = if (live_count > 0) @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12) else 1e-12;
+
     const ldls = try allocator.alloc(hess.LdlFactor, n_in_blk);
     var built: usize = 0;
     errdefer {
@@ -99,13 +141,46 @@ pub fn factorInBlocks(
     defer allocator.free(hs_b);
     while (built < n_in_blk) : (built += 1) {
         const b0 = built * blk_k;
-        @memcpy(hs_b, h_in_blocks[built * blk_k * blk_k ..][0 .. blk_k * blk_k]);
-        const hr_b = try rotateHessianBlockFwht(allocator, hs_b, rot_in, rot_in, b0);
-        defer allocator.free(hr_b);
-        ldls[built] = try hess.blockLdlFactorAbs(allocator, hr_b, blk_k, damp * global_mean_d);
+        var blk_dead: usize = 0;
+        if (dead_cols) |dc| {
+            for (dc[b0..][0..blk_k]) |is_dead| {
+                if (is_dead) blk_dead += 1;
+            }
+        }
+        ldls[built] = if (blk_dead == blk_k) zero_blk: {
+            const l = try allocator.alloc(f64, blk_k * blk_k);
+            errdefer allocator.free(l);
+            const d = try allocator.alloc(f64, blk_k);
+            @memset(l, 0.0);
+            @memset(d, 0.0);
+            break :zero_blk .{ .k = blk_k, .l = l, .d = d };
+        } else live_blk: {
+            @memcpy(hs_b, h_in_blocks[built * blk_k * blk_k ..][0 .. blk_k * blk_k]);
+            if (blk_dead > 0) {
+                _ = hess.harvestDeadNeuronNullspace(hs_b, blk_k, dead_cols.?[b0..][0..blk_k]);
+                break :live_blk try factorHessianFwhtWithNullspaceOffset(allocator, hs_b, dead_cols.?[b0..][0..blk_k], rot_in, rot_in, damp, b0, global_mean_live_d);
+            }
+            if (n_dead_cols > 0) {
+                const d_add = damp * global_mean_live_d;
+                for (0..blk_k) |i| hs_b[i * blk_k + i] += d_add;
+                const hr_d = try rotateHessianBlockFwht(allocator, hs_b, rot_in, rot_in, b0);
+                defer allocator.free(hr_d);
+                break :live_blk try hess.blockLdlFactorPsd(allocator, hr_d, blk_k, 1e-11);
+            }
+            const hr_b = try rotateHessianBlockFwht(allocator, hs_b, rot_in, rot_in, b0);
+            defer allocator.free(hr_b);
+            break :live_blk try hess.blockLdlFactorAbs(allocator, hr_b, blk_k, damp * global_mean_d);
+        };
         @memcpy(diag_w[b0..][0..blk_k], ldls[built].d);
     }
-    return .{ .cols = cols, .rot_in = rot_in, .ldls = ldls, .diag_w = diag_w };
+    return .{
+        .cols = cols,
+        .rot_in = rot_in,
+        .ldls = ldls,
+        .diag_w = diag_w,
+        .n_dead_cols = n_dead_cols,
+        .dead_cols_enabled = use_dead,
+    };
 }
 
 pub const QuantizeOptionsV7 = struct {
@@ -1995,7 +2070,8 @@ pub fn quantizeMatrixV7(
         @as(u8, @intFromBool(opts.pre_h_in != null));
     if (h_mode_count > 1) return error.InvalidHessianShape;
     if (opts.pre_h_in) |pre| {
-        if (opts.act_amax != null or opts.dead_neuron_rms_thresh > 0.0) return error.InvalidHessianShape;
+        if (opts.act_amax != null) return error.InvalidHessianShape;
+        if (opts.dead_neuron_rms_thresh > 0.0 and !pre.dead_cols_enabled) return error.InvalidHessianShape;
         if (pre.cols != cols or pre.rot_in != opts.rot_in) return error.InvalidHessianShape;
     }
     var h_smooth: ?[]f64 = null;
@@ -2253,6 +2329,7 @@ pub fn quantizeMatrixV7(
     if (opts.pre_h_in) |pre| {
         if (opts.hessian_weighted) @memcpy(diag_w, pre.diag_w);
         if (opts.use_ldlq) h_in_ldls = pre.ldls;
+        n_dead_cols = pre.n_dead_cols;
     } else if (h_smooth) |hs| {
         if (opts.use_ldlq or opts.hessian_weighted) {
             if (n_dead_cols == cols) {

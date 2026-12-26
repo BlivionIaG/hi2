@@ -20,7 +20,7 @@ const shards = @import("safetensors_shards");
 
 pub const usage =
     \\usage: hi2-zig qad-qwen4 <bf16_model_dir> <corpus_curated_real_txt> <out_dir> [options]
-    \\  --recipe 3.9|3.5       target HI2 v7 recipe (default: 3.9)
+    \\  --recipe 3.9|3.5|2.75  target HI2 v7 recipe (default: 3.9)
     \\  --steps N              layerwise QAD steps per layer (default: 200)
     \\  --batch N              sequences per micro-batch (default: 4)
     \\  --seq-len N            calibration window length (default: 2048)
@@ -328,4 +328,18 @@ test "qad_qwen4_run parses recipes and enforces mandatory 524,288 real-token MoE
         "--seq-len",
         "2048",
     }));
+
+    const ok_275 = try parseArgs(&.{
+        "/models/Qwen4-35B-A3B",
+        "/data/corpus-curated-real.txt",
+        "/out/qwen4-2.75",
+        "--recipe",
+        "2.75",
+        "--train-seqs",
+        "256",
+        "--seq-len",
+        "2048",
+    });
+    try std.testing.expectEqual(q4_cfg.Recipe.bpw_275, ok_275.options.?.recipe);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.55), ok_275.options.?.recipe.routedMeanTargetBpw(), 1e-9);
 }

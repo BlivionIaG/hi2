@@ -360,20 +360,36 @@ pub const FinalHeadKlResult = struct {
     applied: bool,
 };
 
+pub const FinalHcKlCtx = struct {
+    /// Post-L39 4-stream residual states (`[tokens, hc_count * hidden]`).
+    student_s: []const f32,
+    /// Mutable `final_hc.norm` (`[hc_count * hidden]`), updated jointly with
+    /// `lm_head` `row_scale` and rolled back byte-exact if val KL does not improve.
+    norm_w: []f32,
+    w_down: []const f32,
+    w_up: []const f32,
+    hc_count: usize,
+    r_hc: usize,
+    eps: f32,
+};
+
 pub const FinalHeadKlConfig = struct {
     steps: u32 = 40,
     lr: f64 = 5e-3,
+    lr_norm: f64 = 1e-3,
     l2_reg: f64 = 1e-2,
     val_frac: f64 = 0.20,
     patience: u32 = 10,
     chunk_tok: usize = 32,
     eps: f32 = 1e-6,
+    final_hc: ?FinalHcKlCtx = null,
 };
 
 /// Chunked BLAS/AMX frozen-code KL calibration for `lm_head` `row_scale` (`[rows]`)
-/// with optional `norm_w` (`[cols]`). Uses `O(chunk_tok * rows)` scratch memory so
-/// full `vocab = 248,320` calibration scales cleanly to `>= 262,144` real tokens.
-/// Strictly val-gated on the trailing `val_frac` slice with byte-exact rollback.
+/// and optional `final_hc.norm` (`[hc_count * cols]`). Uses `O(chunk_tok * rows)`
+/// scratch memory so full `vocab = 248,320` calibration scales cleanly to `>= 65K`
+/// stratified real tokens. Strictly val-gated on the trailing `val_frac` slice
+/// (or caller-stratified token layout) with byte-exact rollback of both parameters.
 pub fn calibrateFinalHeadKlChunked(
     allocator: Allocator,
     lm_head_f32: []const f32,
@@ -391,6 +407,15 @@ pub fn calibrateFinalHeadKlChunked(
     {
         return error.LengthMismatch;
     }
+    const hc_opt = cfg.final_hc;
+    const hch: usize = if (hc_opt) |hc| hc.hc_count * cols else 0;
+    if (hc_opt) |hc| {
+        if (hc.student_s.len != tokens * hch or hc.norm_w.len != hch or
+            hc.w_down.len != hc.r_hc * hch or hc.w_up.len != hch * hc.r_hc)
+        {
+            return error.LengthMismatch;
+        }
+    }
 
     const n_val: usize = @max(@as(usize, 1), @min(tokens - 1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(tokens)) * cfg.val_frac)))));
     const n_tr: usize = tokens - n_val;
@@ -403,6 +428,11 @@ pub fn calibrateFinalHeadKlChunked(
     const best_scale = try allocator.dupe(f32, row_scale);
     defer allocator.free(best_scale);
 
+    const norm0 = if (hc_opt) |hc| try allocator.dupe(f32, hc.norm_w) else null;
+    defer if (norm0) |n0| allocator.free(n0);
+    const best_norm = if (hc_opt) |hc| try allocator.dupe(f32, hc.norm_w) else null;
+    defer if (best_norm) |bn| allocator.free(bn);
+
     const g_rs = try allocator.alloc(f64, rows);
     defer allocator.free(g_rs);
     const m_rs = try allocator.alloc(f64, rows);
@@ -412,10 +442,25 @@ pub fn calibrateFinalHeadKlChunked(
     @memset(m_rs, 0.0);
     @memset(v_rs, 0.0);
 
+    const g_nw = if (hc_opt != null) try allocator.alloc(f32, hch) else null;
+    defer if (g_nw) |p| allocator.free(p);
+    const m_nw = if (hc_opt != null) try allocator.alloc(f64, hch) else null;
+    defer if (m_nw) |p| allocator.free(p);
+    const v_nw = if (hc_opt != null) try allocator.alloc(f64, hch) else null;
+    defer if (v_nw) |p| allocator.free(p);
+    if (m_nw) |p| @memset(p, 0.0);
+    if (v_nw) |p| @memset(p, 0.0);
+
     const t_logits = try allocator.alloc(f32, chunk * rows);
     defer allocator.free(t_logits);
     const s_dots = try allocator.alloc(f32, chunk * rows);
     defer allocator.free(s_dots);
+    const d_logits = if (hc_opt != null) try allocator.alloc(f32, chunk * rows) else null;
+    defer if (d_logits) |p| allocator.free(p);
+    const d_x_chunk = if (hc_opt != null) try allocator.alloc(f32, chunk * cols) else null;
+    defer if (d_x_chunk) |p| allocator.free(p);
+    const d_s_chunk = if (hc_opt != null) try allocator.alloc(f32, chunk * hch) else null;
+    defer if (d_s_chunk) |p| allocator.free(p);
     const p_t = try allocator.alloc(f64, rows);
     defer allocator.free(p_t);
     const log_pt = try allocator.alloc(f64, rows);
@@ -438,6 +483,7 @@ pub fn calibrateFinalHeadKlChunked(
 
     for (0..total_evals) |step| {
         @memset(g_rs, 0.0);
+        if (g_nw) |p| @memset(p, 0.0);
         var tr_kl_sum: f64 = 0.0;
         var val_kl_sum: f64 = 0.0;
 
@@ -445,8 +491,28 @@ pub fn calibrateFinalHeadKlChunked(
         while (t0 < tokens) : (t0 += chunk) {
             const m = @min(chunk, tokens - t0);
             q4_ops.matmulNt(teacher_x[t0 * cols ..][0 .. m * cols], lm_head_f32, t_logits[0 .. m * rows], m, rows, cols);
-            q4_ops.matmulNt(student_x[t0 * cols ..][0 .. m * cols], lm_head_f32, s_dots[0 .. m * rows], m, rows, cols);
+            if (hc_opt) |hc| {
+                var fhc = try q4_ops.hcSublayerIn(
+                    allocator,
+                    hc.student_s[t0 * hch ..][0 .. m * hch],
+                    hc.norm_w,
+                    hc.w_down,
+                    hc.w_up,
+                    null,
+                    m,
+                    cols,
+                    hc.hc_count,
+                    hc.r_hc,
+                    hc.eps,
+                );
+                defer fhc.deinit();
+                q4_ops.matmulNt(fhc.blk_in, lm_head_f32, s_dots[0 .. m * rows], m, rows, cols);
+            } else {
+                q4_ops.matmulNt(student_x[t0 * cols ..][0 .. m * cols], lm_head_f32, s_dots[0 .. m * rows], m, rows, cols);
+            }
 
+            if (d_logits) |dl| @memset(dl[0 .. m * rows], 0.0);
+            var chunk_has_tr = false;
             for (0..m) |li| {
                 const is_val = (t0 + li >= n_tr);
                 const tl = t_logits[li * rows ..][0..rows];
@@ -481,8 +547,34 @@ pub fn calibrateFinalHeadKlChunked(
                         if (is_val) val_kl_sum += kl_inc else tr_kl_sum += kl_inc;
                     }
                     if (!is_val) {
-                        g_rs[r] += (ps - pt) * @as(f64, sd[r]) * inv_tr;
+                        chunk_has_tr = true;
+                        const diff = (ps - pt) * inv_tr;
+                        g_rs[r] += diff * @as(f64, sd[r]);
+                        if (d_logits) |dl| dl[li * rows + r] = @floatCast(diff * @as(f64, row_scale[r]));
                     }
+                }
+            }
+            if (hc_opt) |hc| {
+                if (chunk_has_tr) {
+                    q4_ops.matmulNn(d_logits.?[0 .. m * rows], lm_head_f32, d_x_chunk.?[0 .. m * cols], m, cols, rows);
+                    @memset(d_s_chunk.?[0 .. m * hch], 0.0);
+                    try q4_ops.hcSublayerInBackward(
+                        allocator,
+                        hc.student_s[t0 * hch ..][0 .. m * hch],
+                        hc.norm_w,
+                        hc.w_down,
+                        hc.w_up,
+                        null,
+                        d_x_chunk.?[0 .. m * cols],
+                        null,
+                        d_s_chunk.?[0 .. m * hch],
+                        g_nw.?,
+                        m,
+                        cols,
+                        hc.hc_count,
+                        hc.r_hc,
+                        hc.eps,
+                    );
                 }
             }
         }
@@ -499,6 +591,7 @@ pub fn calibrateFinalHeadKlChunked(
             best_step = @intCast(step);
             stale = 0;
             @memcpy(best_scale, row_scale);
+            if (hc_opt) |hc| @memcpy(best_norm.?, hc.norm_w);
         } else {
             stale += 1;
         }
@@ -522,13 +615,28 @@ pub fn calibrateFinalHeadKlChunked(
             const upd = cfg.lr * (m_rs[r] / bc1) / (@sqrt(v_rs[r] / bc2) + adam_eps);
             row_scale[r] = @floatCast(std.math.clamp(@as(f64, row_scale[r]) - upd, @as(f64, scale0[r]) * 0.5, @as(f64, scale0[r]) * 2.0));
         }
+        if (hc_opt) |hc| {
+            const gn = g_nw.?;
+            const mn = m_nw.?;
+            const vn = v_nw.?;
+            const n0 = norm0.?;
+            for (0..hch) |i| {
+                const g_i = @as(f64, gn[i]) + cfg.l2_reg * (@as(f64, hc.norm_w[i]) - @as(f64, n0[i]));
+                mn[i] = b1 * mn[i] + (1.0 - b1) * g_i;
+                vn[i] = b2 * vn[i] + (1.0 - b2) * g_i * g_i;
+                const upd = cfg.lr_norm * (mn[i] / bc1) / (@sqrt(vn[i] / bc2) + adam_eps);
+                hc.norm_w[i] = @floatCast(std.math.clamp(@as(f64, hc.norm_w[i]) - upd, @as(f64, n0[i]) - 0.5, @as(f64, n0[i]) + 0.5));
+            }
+        }
     }
 
     const applied = best_step > 0 and best_val_kl < init_val_kl - 1e-7;
     if (applied) {
         @memcpy(row_scale, best_scale);
+        if (hc_opt) |hc| @memcpy(hc.norm_w, best_norm.?);
     } else {
         @memcpy(row_scale, scale0);
+        if (hc_opt) |hc| @memcpy(hc.norm_w, norm0.?);
     }
     return .{
         .init_tr_kl = init_tr_kl,
@@ -616,6 +724,51 @@ test "qad_qwen4_model calibrateFinalHeadKlChunked reduces KL and rolls back clea
     });
     try std.testing.expect(!res_id.applied);
     for (rs) |v| try std.testing.expectEqual(@as(f32, 1.0), v);
+
+    // Joint final_hc.norm + lm_head row_scale optimization check.
+    const hc: usize = 2;
+    const r_hc: usize = 4;
+    const hch = hc * cols;
+    const stu_s = try alloc.alloc(f32, tokens * hch);
+    defer alloc.free(stu_s);
+    const nw_t = try alloc.alloc(f32, hch);
+    defer alloc.free(nw_t);
+    const nw_s = try alloc.alloc(f32, hch);
+    defer alloc.free(nw_s);
+    const wd = try alloc.alloc(f32, r_hc * hch);
+    defer alloc.free(wd);
+    const wu = try alloc.alloc(f32, hch * r_hc);
+    defer alloc.free(wu);
+    for (stu_s) |*v| v.* = rng.floatNorm(f32);
+    for (nw_t, nw_s) |*a, *b| {
+        a.* = rng.floatNorm(f32) * 0.25;
+        b.* = a.* + 0.2;
+    }
+    for (wd) |*v| v.* = rng.floatNorm(f32) * 0.3;
+    for (wu) |*v| v.* = rng.floatNorm(f32) * 0.3;
+    var tfhc = try q4_ops.hcSublayerIn(alloc, stu_s, nw_t, wd, wu, null, tokens, cols, hc, r_hc, 1e-6);
+    defer tfhc.deinit();
+    var sfhc = try q4_ops.hcSublayerIn(alloc, stu_s, nw_s, wd, wu, null, tokens, cols, hc, r_hc, 1e-6);
+    defer sfhc.deinit();
+    @memset(rs, 1.0);
+    const res_hc = try calibrateFinalHeadKlChunked(alloc, lm, rs, sfhc.blk_in, tfhc.blk_in, tokens, rows, cols, .{
+        .steps = 40,
+        .lr = 0.02,
+        .lr_norm = 0.03,
+        .l2_reg = 0.0,
+        .chunk_tok = 6,
+        .final_hc = .{
+            .student_s = stu_s,
+            .norm_w = nw_s,
+            .w_down = wd,
+            .w_up = wu,
+            .hc_count = hc,
+            .r_hc = r_hc,
+            .eps = 1e-6,
+        },
+    });
+    try std.testing.expect(res_hc.applied);
+    try std.testing.expect(res_hc.best_val_kl < res_hc.init_val_kl - 1e-4);
 }
 
 test "qad_qwen4_model expert knapsack promotes top 1-2% to plain8 and honors recipe bounds (unit math only)" {

@@ -6,6 +6,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const CID_U24_TRI_K2: u8 = 1;
+pub const CID_U24_TRI_K2P25: u8 = 33;
+pub const CID_U24_TRI_K2P5: u8 = 2;
 pub const CID_U24_TRI_K2P75: u8 = 5;
 pub const CID_U24_TRI_K3: u8 = 6;
 pub const CID_U24_TRI_K4: u8 = 9;
@@ -38,13 +41,27 @@ pub const LADDER_350 = [_]u8{
     CID_PLAIN8,
 };
 
+/// Routed-expert uniform codec ladder for the `2.75 bpw` HI2 v7 recipe
+/// (target knapsack mean `2.55` code bpw; top 1% outlier experts -> `plain8`).
+pub const LADDER_275 = [_]u8{
+    CID_U24_TRI_K2,
+    CID_U24_TRI_K2P25,
+    CID_U24_TRI_K2P5,
+    CID_U24_TRI_K2P75,
+    CID_U24_TRI_K3,
+    CID_U24_P3SUM_K3P25,
+    CID_PLAIN8,
+};
+
 pub const Recipe = enum {
     bpw_390,
     bpw_350,
+    bpw_275,
 
     pub fn parse(s: []const u8) !Recipe {
         if (std.mem.eql(u8, s, "3.9") or std.mem.eql(u8, s, "3.90") or std.mem.eql(u8, s, "390")) return .bpw_390;
         if (std.mem.eql(u8, s, "3.5") or std.mem.eql(u8, s, "3.50") or std.mem.eql(u8, s, "350")) return .bpw_350;
+        if (std.mem.eql(u8, s, "2.75") or std.mem.eql(u8, s, "275")) return .bpw_275;
         return error.UnsupportedQwen4Recipe;
     }
 
@@ -52,6 +69,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => "3.9bpw",
             .bpw_350 => "3.5bpw",
+            .bpw_275 => "2.75bpw",
         };
     }
 
@@ -59,6 +77,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => &LADDER_390,
             .bpw_350 => &LADDER_350,
+            .bpw_275 => &LADDER_275,
         };
     }
 
@@ -66,6 +85,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => 3.69,
             .bpw_350 => 3.27,
+            .bpw_275 => 2.55,
         };
     }
 
@@ -73,6 +93,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => 0.015, // top 1-2% outlier experts -> plain8
             .bpw_350 => 0.010, // top 1% outlier experts -> plain8
+            .bpw_275 => 0.010, // top 1% outlier experts -> plain8
         };
     }
 
@@ -80,6 +101,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => 5e-5,
             .bpw_350 => 1e-4,
+            .bpw_275 => 1.5e-4,
         };
     }
 
@@ -87,6 +109,7 @@ pub const Recipe = enum {
         return switch (self) {
             .bpw_390 => 5e-3,
             .bpw_350 => 1e-2,
+            .bpw_275 => 1.5e-2,
         };
     }
 };
@@ -98,6 +121,7 @@ pub fn lrForCodec(cid: u8, bpw_x100: u16, recipe: Recipe) f32 {
     return switch (recipe) {
         .bpw_390 => if (bpw_x100 >= 400) 5e-5 else 1e-4,
         .bpw_350 => if (bpw_x100 >= 300) 1e-4 else 3e-4,
+        .bpw_275 => if (bpw_x100 >= 275) 1.5e-4 else 4e-4,
     };
 }
 

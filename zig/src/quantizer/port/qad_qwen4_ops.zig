@@ -943,6 +943,718 @@ pub fn swigluExpertBackward(
     }
 }
 
+/// Backward for Plain RMSNorm accumulating into `grad_x`.
+pub fn plainRmsNormBackward(
+    x: []const f32,
+    w: []const f32,
+    grad_out: []const f32,
+    grad_x: []f32,
+    eps: f32,
+) void {
+    const n = x.len;
+    std.debug.assert(n == w.len and n == grad_out.len and n == grad_x.len and n > 0);
+    var sq: f64 = 0.0;
+    for (x) |v| sq += @as(f64, v) * @as(f64, v);
+    const inv = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(n)) + @as(f64, eps));
+    const inv3_n = (inv * inv * inv) / @as(f64, @floatFromInt(n));
+    var dot_gx_w: f64 = 0.0;
+    for (0..n) |i| dot_gx_w += @as(f64, grad_out[i]) * @as(f64, w[i]) * @as(f64, x[i]);
+    for (0..n) |i| {
+        grad_x[i] += @floatCast(@as(f64, grad_out[i]) * @as(f64, w[i]) * inv - @as(f64, x[i]) * dot_gx_w * inv3_n);
+    }
+}
+
+/// Exact inverse/transpose of `partialNeoxRopeInplace` (negates sin).
+pub fn partialNeoxRopeBackwardInplace(x: []f32, pos: usize, rotary_dim: usize, rope_theta: f32) void {
+    const half = rotary_dim / 2;
+    const pf: f64 = @floatFromInt(pos);
+    const rdf: f64 = @floatFromInt(rotary_dim);
+    const th: f64 = rope_theta;
+    for (0..half) |j| {
+        const freq = std.math.pow(f64, th, -2.0 * @as(f64, @floatFromInt(j)) / rdf);
+        const ang = pf * freq;
+        const cs = @cos(ang);
+        const sn = @sin(ang);
+        const da: f64 = x[j];
+        const db: f64 = x[j + half];
+        x[j] = @floatCast(da * cs + db * sn);
+        x[j + half] = @floatCast(-da * sn + db * cs);
+    }
+}
+
+/// Exact backward through `hcSublayerIn`: propagates `d_blk_in` (`[m, h]`) and optional
+/// `d_inj_alpha` (`[m, hc]`) into `d_s` (`[m, hc*h]`, accumulated) and optional
+/// `d_norm_w` (`[hc*h]`, accumulated).
+pub fn hcSublayerInBackward(
+    allocator: Allocator,
+    s: []const f32,
+    norm_w: []const f32,
+    w_down: []const f32,
+    w_up: []const f32,
+    w_inj: ?[]const f32,
+    d_blk_in: []const f32,
+    d_inj_alpha: ?[]const f32,
+    d_s: []f32,
+    d_norm_w: ?[]f32,
+    m: usize,
+    hidden: usize,
+    hc_count: usize,
+    r_hc: usize,
+    eps: f32,
+) !void {
+    const hch = hc_count * hidden;
+    const inv_hc: f64 = 1.0 / @as(f64, @floatFromInt(hc_count));
+    const s_hat = try allocator.alloc(f32, m * hch);
+    defer allocator.free(s_hat);
+    for (0..m) |t| {
+        for (0..hc_count) |c| {
+            const off = (t * hc_count + c) * hidden;
+            gemmaRmsNorm(s[off..][0..hidden], norm_w[c * hidden ..][0..hidden], s_hat[off..][0..hidden], eps);
+        }
+    }
+    const u_pre = try allocator.alloc(f32, m * r_hc);
+    defer allocator.free(u_pre);
+    const u = try allocator.alloc(f32, m * r_hc);
+    defer allocator.free(u);
+    matmulNt(s_hat, w_down, u_pre, m, r_hc, hch);
+    for (0..m * r_hc) |i| u[i] = @floatCast(siluF64(@as(f64, u_pre[i]) * inv_hc));
+
+    const g_log = try allocator.alloc(f32, m * hch);
+    defer allocator.free(g_log);
+    matmulNt(u, w_up, g_log, m, hch, r_hc);
+
+    const d_s_hat = try allocator.alloc(f32, m * hch);
+    defer allocator.free(d_s_hat);
+    const d_g_log = try allocator.alloc(f32, m * hch);
+    defer allocator.free(d_g_log);
+    @memset(d_s_hat, 0.0);
+    for (0..m) |t| {
+        for (0..hidden) |i| {
+            const dbi = @as(f64, d_blk_in[t * hidden + i]) * inv_hc;
+            for (0..hc_count) |c| {
+                const idx = (t * hc_count + c) * hidden + i;
+                const sig = sigmoidF64(g_log[idx]);
+                d_s_hat[idx] = @floatCast(dbi * sig);
+                d_g_log[idx] = @floatCast(dbi * @as(f64, s_hat[idx]) * sig * (1.0 - sig));
+            }
+        }
+    }
+    const d_u = try allocator.alloc(f32, m * r_hc);
+    defer allocator.free(d_u);
+    matmulNn(d_g_log, w_up, d_u, m, r_hc, hch);
+    for (0..m * r_hc) |i| {
+        d_u[i] = @floatCast(@as(f64, d_u[i]) * siluGradF64(@as(f64, u_pre[i]) * inv_hc) * inv_hc);
+    }
+    const d_sh_add = try allocator.alloc(f32, m * hch);
+    defer allocator.free(d_sh_add);
+    matmulNn(d_u, w_down, d_sh_add, m, hch, r_hc);
+    for (0..m * hch) |i| d_s_hat[i] += d_sh_add[i];
+
+    if (w_inj != null and d_inj_alpha != null) {
+        const wi = w_inj.?;
+        const dia = d_inj_alpha.?;
+        const inj_log = try allocator.alloc(f32, m * hc_count);
+        defer allocator.free(inj_log);
+        matmulNt(s_hat, wi, inj_log, m, hc_count, hch);
+        const d_inj_log = try allocator.alloc(f32, m * hc_count);
+        defer allocator.free(d_inj_log);
+        for (0..m * hc_count) |i| {
+            const sg = sigmoidF64(@as(f64, inj_log[i]) * inv_hc);
+            d_inj_log[i] = @floatCast(@as(f64, dia[i]) * 2.0 * sg * (1.0 - sg) * inv_hc);
+        }
+        matmulNn(d_inj_log, wi, d_sh_add, m, hch, hc_count);
+        for (0..m * hch) |i| d_s_hat[i] += d_sh_add[i];
+    }
+
+    for (0..m) |t| {
+        for (0..hc_count) |c| {
+            const off = (t * hc_count + c) * hidden;
+            const dnw_opt: ?[]f32 = if (d_norm_w) |dnw| dnw[c * hidden ..][0..hidden] else null;
+            gemmaRmsNormBackward(s[off..][0..hidden], norm_w[c * hidden ..][0..hidden], d_s_hat[off..][0..hidden], d_s[off..][0..hidden], dnw_opt, eps);
+        }
+    }
+}
+
+/// Backward for `hcCombineInplace`: accumulates into `d_sub_out` and `d_inj_alpha`.
+pub fn hcCombineBackward(
+    sub_out: []const f32,
+    inj_alpha: []const f32,
+    d_s: []const f32,
+    d_sub_out: []f32,
+    d_inj_alpha: []f32,
+    m: usize,
+    hidden: usize,
+    hc_count: usize,
+) void {
+    @memset(d_sub_out, 0.0);
+    @memset(d_inj_alpha, 0.0);
+    for (0..m) |t| {
+        const sr = sub_out[t * hidden ..][0..hidden];
+        const dsr = d_sub_out[t * hidden ..][0..hidden];
+        for (0..hc_count) |c| {
+            const a: f64 = inj_alpha[t * hc_count + c];
+            const ds = d_s[(t * hc_count + c) * hidden ..][0..hidden];
+            var dot: f64 = 0.0;
+            for (0..hidden) |i| {
+                dsr[i] = @floatCast(@as(f64, dsr[i]) + a * @as(f64, ds[i]));
+                dot += @as(f64, sr[i]) * @as(f64, ds[i]);
+            }
+            d_inj_alpha[t * hc_count + c] = @floatCast(dot);
+        }
+    }
+}
+
+/// Backward through `pleForwardInplace` (accumulates input gradient into `d_h_io` which
+/// starts as `d_h_out` and leaves with `d_h_in`).
+pub fn pleBackwardInplace(
+    allocator: Allocator,
+    h_in: []const f32,
+    ple_e: []const f32,
+    key_proj: []const f32,
+    val_proj: []const f32,
+    norm_key: []const f32,
+    norm_query: []const f32,
+    norm_conv: []const f32,
+    conv_w: []const f32,
+    d_h_io: []f32,
+    m: usize,
+    hidden: usize,
+    hc_count: usize,
+    ple_dim: usize,
+    k_conv: usize,
+    dilation: usize,
+    eps: f32,
+) !void {
+    const hch = hc_count * hidden;
+    const keys = try allocator.alloc(f32, m * hch);
+    defer allocator.free(keys);
+    const vals = try allocator.alloc(f32, m * hidden);
+    defer allocator.free(vals);
+    matmulNt(ple_e, key_proj, keys, m, hch, ple_dim);
+    matmulNt(ple_e, val_proj, vals, m, hidden, ple_dim);
+
+    const gated = try allocator.alloc(f32, m * hch);
+    defer allocator.free(gated);
+    const cin = try allocator.alloc(f32, m * hch);
+    defer allocator.free(cin);
+    const kn = try allocator.alloc(f32, m * hch);
+    defer allocator.free(kn);
+    const qn = try allocator.alloc(f32, m * hch);
+    defer allocator.free(qn);
+    const d_raw = try allocator.alloc(f64, m * hc_count);
+    defer allocator.free(d_raw);
+    const g_val = try allocator.alloc(f64, m * hc_count);
+    defer allocator.free(g_val);
+    const inv_sqrt_h = 1.0 / @sqrt(@as(f64, @floatFromInt(hidden)));
+
+    for (0..m) |t| {
+        for (0..hc_count) |c| {
+            const off = (t * hc_count + c) * hidden;
+            gemmaRmsNorm(keys[off..][0..hidden], norm_key[c * hidden ..][0..hidden], kn[off..][0..hidden], eps);
+            gemmaRmsNorm(h_in[off..][0..hidden], norm_query[c * hidden ..][0..hidden], qn[off..][0..hidden], eps);
+            var dot: f64 = 0.0;
+            for (0..hidden) |i| dot += @as(f64, kn[off + i]) * @as(f64, qn[off + i]);
+            const d = dot * inv_sqrt_h;
+            const sgn: f64 = if (d > 0.0) 1.0 else if (d < 0.0) -1.0 else 0.0;
+            const g = sigmoidF64(sgn * @sqrt(@max(@abs(d), 1.0e-6)));
+            d_raw[t * hc_count + c] = d;
+            g_val[t * hc_count + c] = g;
+            for (0..hidden) |i| gated[off + i] = @floatCast(g * @as(f64, vals[t * hidden + i]));
+            gemmaRmsNorm(gated[off..][0..hidden], norm_conv[c * hidden ..][0..hidden], cin[off..][0..hidden], eps);
+        }
+    }
+
+    const d_cin = try allocator.alloc(f32, m * hch);
+    defer allocator.free(d_cin);
+    @memset(d_cin, 0.0);
+    for (0..m) |t| {
+        for (0..hch) |ch| {
+            var y: f64 = 0.0;
+            for (0..k_conv) |kk| {
+                const lag = (k_conv - 1 - kk) * dilation;
+                if (t >= lag) y += @as(f64, conv_w[ch * k_conv + kk]) * @as(f64, cin[(t - lag) * hch + ch]);
+            }
+            const dy = @as(f64, d_h_io[t * hch + ch]) * siluGradF64(y);
+            for (0..k_conv) |kk| {
+                const lag = (k_conv - 1 - kk) * dilation;
+                if (t >= lag) {
+                    d_cin[(t - lag) * hch + ch] += @floatCast(dy * @as(f64, conv_w[ch * k_conv + kk]));
+                }
+            }
+        }
+    }
+
+    const d_gated = try allocator.alloc(f32, m * hch);
+    defer allocator.free(d_gated);
+    @memcpy(d_gated, d_h_io);
+    const d_qn = try allocator.alloc(f32, hidden);
+    defer allocator.free(d_qn);
+    for (0..m) |t| {
+        for (0..hc_count) |c| {
+            const off = (t * hc_count + c) * hidden;
+            gemmaRmsNormBackward(gated[off..][0..hidden], norm_conv[c * hidden ..][0..hidden], d_cin[off..][0..hidden], d_gated[off..][0..hidden], null, eps);
+            var d_g: f64 = 0.0;
+            for (0..hidden) |i| d_g += @as(f64, d_gated[off + i]) * @as(f64, vals[t * hidden + i]);
+            const d = d_raw[t * hc_count + c];
+            const g = g_val[t * hc_count + c];
+            const d_z = d_g * g * (1.0 - g);
+            // d/dd [sgn(d)*sqrt(max(|d|,1e-6))] = 0.5 / sqrt(|d|) for |d| > 1e-6, else 0.
+            const d_d = if (@abs(d) > 1.0e-6) d_z * 0.5 / @sqrt(@abs(d)) else 0.0;
+            const d_dot = d_d * inv_sqrt_h;
+            for (0..hidden) |i| d_qn[i] = @floatCast(d_dot * @as(f64, kn[off + i]));
+            gemmaRmsNormBackward(h_in[off..][0..hidden], norm_query[c * hidden ..][0..hidden], d_qn, d_h_io[off..][0..hidden], null, eps);
+        }
+    }
+}
+
+/// Exact backward through `gdnForward` w.r.t. `(qkv_in, z_in, a_in, b_in)`.
+pub fn gdnBackward(
+    allocator: Allocator,
+    qkv_in: []const f32,
+    z_in: []const f32,
+    a_in: []const f32,
+    b_in: []const f32,
+    conv_w: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_w: []const f32,
+    d_out_v: []const f32,
+    d_qkv_in: []f32,
+    d_z_in: []f32,
+    d_a_in: []f32,
+    d_b_in: []f32,
+    m: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    head_dim: usize,
+    k_conv: usize,
+    gate_is_silu: bool,
+    eps: f32,
+) !void {
+    const kdim = n_k_heads * head_dim;
+    const vdim = n_v_heads * head_dim;
+    const c_tot = 2 * kdim + vdim;
+    const g_ratio = n_v_heads / n_k_heads;
+    const inv_sqrt_d = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+
+    const qkv_conv_pre = try allocator.alloc(f32, m * c_tot);
+    defer allocator.free(qkv_conv_pre);
+    const qkv_conv = try allocator.alloc(f32, m * c_tot);
+    defer allocator.free(qkv_conv);
+    for (0..m) |t| {
+        for (0..c_tot) |ch| {
+            var y: f64 = 0.0;
+            for (0..k_conv) |kk| {
+                const lag = k_conv - 1 - kk;
+                if (t >= lag) y += @as(f64, conv_w[ch * k_conv + kk]) * @as(f64, qkv_in[(t - lag) * c_tot + ch]);
+            }
+            qkv_conv_pre[t * c_tot + ch] = @floatCast(y);
+            qkv_conv[t * c_tot + ch] = @floatCast(siluF64(y));
+        }
+    }
+
+    const d_qkv_conv = try allocator.alloc(f32, m * c_tot);
+    defer allocator.free(d_qkv_conv);
+    @memset(d_qkv_conv, 0.0);
+    @memset(d_z_in, 0.0);
+    @memset(d_a_in, 0.0);
+    @memset(d_b_in, 0.0);
+
+    const dd = head_dim * head_dim;
+    const s_hist = try allocator.alloc(f32, m * dd); // post-decay state before delta update
+    defer allocator.free(s_hist);
+    const s_post_hist = try allocator.alloc(f32, m * dd);
+    defer allocator.free(s_post_hist);
+    const qh_hist = try allocator.alloc(f32, m * head_dim);
+    defer allocator.free(qh_hist);
+    const kh_hist = try allocator.alloc(f32, m * head_dim);
+    defer allocator.free(kh_hist);
+    const iq_hist = try allocator.alloc(f64, m);
+    defer allocator.free(iq_hist);
+    const ik_hist = try allocator.alloc(f64, m);
+    defer allocator.free(ik_hist);
+    const dec_hist = try allocator.alloc(f64, m);
+    defer allocator.free(dec_hist);
+    const beta_hist = try allocator.alloc(f64, m);
+    defer allocator.free(beta_hist);
+    const yv_hist = try allocator.alloc(f32, m * head_dim);
+    defer allocator.free(yv_hist);
+    const diff_hist = try allocator.alloc(f32, m * head_dim);
+    defer allocator.free(diff_hist);
+    const state = try allocator.alloc(f32, dd);
+    defer allocator.free(state);
+    const s_prev_buf = try allocator.alloc(f32, dd);
+    defer allocator.free(s_prev_buf);
+    const d_state = try allocator.alloc(f64, dd);
+    defer allocator.free(d_state);
+    const yn = try allocator.alloc(f32, head_dim);
+    defer allocator.free(yn);
+    const d_yn = try allocator.alloc(f32, head_dim);
+    defer allocator.free(d_yn);
+    const d_yv = try allocator.alloc(f32, head_dim);
+    defer allocator.free(d_yv);
+    const d_qh = try allocator.alloc(f64, head_dim);
+    defer allocator.free(d_qh);
+    const d_kh = try allocator.alloc(f64, head_dim);
+    defer allocator.free(d_kh);
+    const d_delta = try allocator.alloc(f64, head_dim);
+    defer allocator.free(d_delta);
+    const V8 = @Vector(8, f32);
+
+    for (0..n_v_heads) |hv| {
+        const hk = hv / g_ratio;
+        const neg_exp_a = -@exp(@as(f64, a_log[hv]));
+        const dtb: f64 = dt_bias[hv];
+        @memset(state, 0.0);
+
+        // Replay forward for this head caching `s_post` & `s_dec`.
+        for (0..m) |t| {
+            const q_src = qkv_conv[t * c_tot + hk * head_dim ..][0..head_dim];
+            const k_src = qkv_conv[t * c_tot + kdim + hk * head_dim ..][0..head_dim];
+            var sq_q: f64 = 0.0;
+            var sq_k: f64 = 0.0;
+            for (0..head_dim) |i| {
+                sq_q += @as(f64, q_src[i]) * @as(f64, q_src[i]);
+                sq_k += @as(f64, k_src[i]) * @as(f64, k_src[i]);
+            }
+            const iq = inv_sqrt_d / @sqrt(sq_q + @as(f64, eps));
+            const ik = 1.0 / @sqrt(sq_k + @as(f64, eps));
+            iq_hist[t] = iq;
+            ik_hist[t] = ik;
+            const qh = qh_hist[t * head_dim ..][0..head_dim];
+            const kh = kh_hist[t * head_dim ..][0..head_dim];
+            for (0..head_dim) |i| {
+                qh[i] = @floatCast(@as(f64, q_src[i]) * iq);
+                kh[i] = @floatCast(@as(f64, k_src[i]) * ik);
+            }
+            const x_dt = @as(f64, a_in[t * n_v_heads + hv]) + dtb;
+            const sp = if (x_dt > 20.0) x_dt else std.math.log1p(@exp(x_dt));
+            const decay = @exp(neg_exp_a * sp);
+            const beta = sigmoidF64(b_in[t * n_v_heads + hv]);
+            dec_hist[t] = decay;
+            beta_hist[t] = beta;
+            const dec_f32: f32 = @floatCast(decay);
+            const d_vec: V8 = @splat(dec_f32);
+            const beta_f32: f32 = @floatCast(beta);
+            const v_src = qkv_conv[t * c_tot + 2 * kdim + hv * head_dim ..][0..head_dim];
+            const sd_t = s_hist[t * dd ..][0..dd];
+            const sp_t = s_post_hist[t * dd ..][0..dd];
+            const yv_t = yv_hist[t * head_dim ..][0..head_dim];
+            const df_t = diff_hist[t * head_dim ..][0..head_dim];
+            for (0..head_dim) |j| {
+                const row = state[j * head_dim ..][0..head_dim];
+                const sd_row = sd_t[j * head_dim ..][0..head_dim];
+                const sp_row = sp_t[j * head_dim ..][0..head_dim];
+                var col: usize = 0;
+                var vp_v: V8 = @splat(0.0);
+                while (col + 8 <= head_dim) : (col += 8) {
+                    const scaled = @as(V8, row[col..][0..8].*) * d_vec;
+                    sd_row[col..][0..8].* = scaled;
+                    vp_v += scaled * @as(V8, kh[col..][0..8].*);
+                }
+                var vp: f32 = @reduce(.Add, vp_v);
+                while (col < head_dim) : (col += 1) {
+                    const scaled = row[col] * dec_f32;
+                    sd_row[col] = scaled;
+                    vp += scaled * kh[col];
+                }
+                const diff = v_src[j] - vp;
+                df_t[j] = diff;
+                const dl = beta_f32 * diff;
+                const dl_v: V8 = @splat(dl);
+                col = 0;
+                var yj_v: V8 = @splat(0.0);
+                while (col + 8 <= head_dim) : (col += 8) {
+                    const upd = @as(V8, sd_row[col..][0..8].*) + dl_v * @as(V8, kh[col..][0..8].*);
+                    row[col..][0..8].* = upd;
+                    sp_row[col..][0..8].* = upd;
+                    yj_v += upd * @as(V8, qh[col..][0..8].*);
+                }
+                var yj: f32 = @reduce(.Add, yj_v);
+                while (col < head_dim) : (col += 1) {
+                    const upd = sd_row[col] + dl * kh[col];
+                    row[col] = upd;
+                    sp_row[col] = upd;
+                    yj += upd * qh[col];
+                }
+                yv_t[j] = yj;
+            }
+        }
+
+        // Reverse recurrence `t = m-1 -> 0`.
+        @memset(d_state, 0.0);
+        var ti: usize = m;
+        while (ti > 0) {
+            ti -= 1;
+            const t = ti;
+            const yv_t = yv_hist[t * head_dim ..][0..head_dim];
+            plainRmsNorm(yv_t, norm_w, yn, eps);
+            const z_src = z_in[t * vdim + hv * head_dim ..][0..head_dim];
+            const do_src = d_out_v[t * vdim + hv * head_dim ..][0..head_dim];
+            const dz_dst = d_z_in[t * vdim + hv * head_dim ..][0..head_dim];
+            for (0..head_dim) |i| {
+                const zv: f64 = z_src[i];
+                const gate = if (gate_is_silu) siluF64(zv) else sigmoidF64(zv);
+                const dgate = if (gate_is_silu) siluGradF64(zv) else gate * (1.0 - gate);
+                d_yn[i] = @floatCast(@as(f64, do_src[i]) * gate);
+                dz_dst[i] = @floatCast(@as(f64, do_src[i]) * @as(f64, yn[i]) * dgate);
+            }
+            @memset(d_yv, 0.0);
+            plainRmsNormBackward(yv_t, norm_w, d_yn, d_yv, eps);
+
+            const qh = qh_hist[t * head_dim ..][0..head_dim];
+            const kh = kh_hist[t * head_dim ..][0..head_dim];
+            const sd_t = s_hist[t * dd ..][0..dd];
+            const sp_t = s_post_hist[t * dd ..][0..dd];
+            const df_t = diff_hist[t * head_dim ..][0..head_dim];
+            const beta = beta_hist[t];
+            const decay = dec_hist[t];
+
+            @memset(d_qh, 0.0);
+            @memset(d_kh, 0.0);
+            @memset(d_delta, 0.0);
+
+            // y[j] = sum_c s_post[j, c] * qh[c]
+            for (0..head_dim) |j| {
+                const dyj: f64 = d_yv[j];
+                const sp_row = sp_t[j * head_dim ..][0..head_dim];
+                const ds_row = d_state[j * head_dim ..][0..head_dim];
+                for (0..head_dim) |c| {
+                    ds_row[c] += dyj * @as(f64, qh[c]);
+                    d_qh[c] += dyj * @as(f64, sp_row[c]);
+                }
+            }
+            // s_post[j, c] = s_dec[j, c] + delta[j] * kh[c]
+            for (0..head_dim) |j| {
+                const ds_row = d_state[j * head_dim ..][0..head_dim];
+                const dl_j = beta * @as(f64, df_t[j]);
+                var acc_dl: f64 = 0.0;
+                for (0..head_dim) |c| {
+                    acc_dl += ds_row[c] * @as(f64, kh[c]);
+                    d_kh[c] += ds_row[c] * dl_j;
+                }
+                d_delta[j] = acc_dl;
+            }
+            // delta[j] = beta * (v[j] - sum_c s_dec[j, c] * kh[c])
+            var d_beta: f64 = 0.0;
+            const dv_dst = d_qkv_conv[t * c_tot + 2 * kdim + hv * head_dim ..][0..head_dim];
+            for (0..head_dim) |j| {
+                d_beta += d_delta[j] * @as(f64, df_t[j]);
+                const d_diff = d_delta[j] * beta;
+                dv_dst[j] += @floatCast(d_diff);
+                const ds_row = d_state[j * head_dim ..][0..head_dim];
+                const sd_row = sd_t[j * head_dim ..][0..head_dim];
+                for (0..head_dim) |c| {
+                    ds_row[c] -= d_diff * @as(f64, kh[c]);
+                    d_kh[c] -= d_diff * @as(f64, sd_row[c]);
+                }
+            }
+            d_b_in[t * n_v_heads + hv] += @floatCast(d_beta * beta * (1.0 - beta));
+
+            // s_dec = decay * s_prev
+            if (t > 0) {
+                @memcpy(s_prev_buf, s_post_hist[(t - 1) * dd ..][0..dd]);
+            } else {
+                @memset(s_prev_buf, 0.0);
+            }
+            var d_decay: f64 = 0.0;
+            for (0..dd) |i| {
+                d_decay += d_state[i] * @as(f64, s_prev_buf[i]);
+                d_state[i] *= decay;
+            }
+            const x_dt = @as(f64, a_in[t * n_v_heads + hv]) + dtb;
+            const sp_prime = sigmoidF64(x_dt);
+            d_a_in[t * n_v_heads + hv] += @floatCast(d_decay * decay * neg_exp_a * sp_prime);
+
+            // L2 norm backward for q and k.
+            const q_src = qkv_conv[t * c_tot + hk * head_dim ..][0..head_dim];
+            const k_src = qkv_conv[t * c_tot + kdim + hk * head_dim ..][0..head_dim];
+            const dq_dst = d_qkv_conv[t * c_tot + hk * head_dim ..][0..head_dim];
+            const dk_dst = d_qkv_conv[t * c_tot + kdim + hk * head_dim ..][0..head_dim];
+            var dot_q: f64 = 0.0;
+            var dot_k: f64 = 0.0;
+            const iq = iq_hist[t];
+            const ik = ik_hist[t];
+            for (0..head_dim) |i| {
+                dot_q += d_qh[i] * @as(f64, qh[i]);
+                dot_k += d_kh[i] * @as(f64, kh[i]);
+            }
+            const q_den = (iq * iq) / (inv_sqrt_d * inv_sqrt_d);
+            const k_den = ik * ik;
+            for (0..head_dim) |i| {
+                dq_dst[i] += @floatCast(iq * d_qh[i] - q_den * @as(f64, q_src[i]) * dot_q);
+                dk_dst[i] += @floatCast(ik * d_kh[i] - k_den * @as(f64, k_src[i]) * dot_k);
+            }
+        }
+    }
+
+    // Backprop through causal depthwise conv1d + SiLU.
+    @memset(d_qkv_in, 0.0);
+    for (0..m) |t| {
+        for (0..c_tot) |ch| {
+            const dy = @as(f64, d_qkv_conv[t * c_tot + ch]) * siluGradF64(qkv_conv_pre[t * c_tot + ch]);
+            for (0..k_conv) |kk| {
+                const lag = k_conv - 1 - kk;
+                if (t >= lag) {
+                    d_qkv_in[(t - lag) * c_tot + ch] += @floatCast(dy * @as(f64, conv_w[ch * k_conv + kk]));
+                }
+            }
+        }
+    }
+}
+
+/// Exact backward through `qsaAttnForward` w.r.t. `(q_gate, k_in, v_in)`.
+pub fn qsaAttnBackward(
+    allocator: Allocator,
+    q_gate: []const f32,
+    k_in: []const f32,
+    v_in: []const f32,
+    q_norm: []const f32,
+    k_norm: []const f32,
+    d_out: []const f32,
+    d_q_gate: []f32,
+    d_k_in: []f32,
+    d_v_in: []f32,
+    m: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    eps: f32,
+) !void {
+    if (m == 0) return;
+    const g_ratio = n_q_heads / n_kv_heads;
+    const inv_sqrt_d: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim))));
+
+    const q_hm = try allocator.alloc(f32, n_q_heads * m * head_dim);
+    defer allocator.free(q_hm);
+    const k_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(k_hm);
+    const v_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(v_hm);
+    const dq_hm = try allocator.alloc(f32, n_q_heads * m * head_dim);
+    defer allocator.free(dq_hm);
+    const dk_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(dk_hm);
+    const dv_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(dv_hm);
+    @memset(dq_hm, 0.0);
+    @memset(dk_hm, 0.0);
+    @memset(dv_hm, 0.0);
+    @memset(d_q_gate, 0.0);
+    @memset(d_k_in, 0.0);
+    @memset(d_v_in, 0.0);
+
+    for (0..m) |t| {
+        for (0..n_q_heads) |h| {
+            const q_src = q_gate[(t * n_q_heads + h) * 2 * head_dim ..][0..head_dim];
+            const q_dst = q_hm[(h * m + t) * head_dim ..][0..head_dim];
+            gemmaRmsNorm(q_src, q_norm, q_dst, eps);
+            partialNeoxRopeInplace(q_dst, t, rotary_dim, rope_theta);
+        }
+        for (0..n_kv_heads) |h| {
+            const k_src = k_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
+            const k_dst = k_hm[(h * m + t) * head_dim ..][0..head_dim];
+            gemmaRmsNorm(k_src, k_norm, k_dst, eps);
+            partialNeoxRopeInplace(k_dst, t, rotary_dim, rope_theta);
+            @memcpy(v_hm[(h * m + t) * head_dim ..][0..head_dim], v_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim]);
+        }
+    }
+
+    const p_row = try allocator.alloc(f64, m);
+    defer allocator.free(p_row);
+    const dp_row = try allocator.alloc(f64, m);
+    defer allocator.free(dp_row);
+    const o_row = try allocator.alloc(f64, head_dim);
+    defer allocator.free(o_row);
+    const da_row = try allocator.alloc(f64, head_dim);
+    defer allocator.free(da_row);
+
+    for (0..n_q_heads) |h| {
+        const hk = h / g_ratio;
+        const q_h = q_hm[h * m * head_dim ..][0 .. m * head_dim];
+        const k_h = k_hm[hk * m * head_dim ..][0 .. m * head_dim];
+        const v_h = v_hm[hk * m * head_dim ..][0 .. m * head_dim];
+        const dq_h = dq_hm[h * m * head_dim ..][0 .. m * head_dim];
+        const dk_h = dk_hm[hk * m * head_dim ..][0 .. m * head_dim];
+        const dv_h = dv_hm[hk * m * head_dim ..][0 .. m * head_dim];
+
+        for (0..m) |t| {
+            const qv = q_h[t * head_dim ..][0..head_dim];
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..t + 1) |sp| {
+                const kv = k_h[sp * head_dim ..][0..head_dim];
+                var dot: f64 = 0.0;
+                for (0..head_dim) |d| dot += @as(f64, qv[d]) * @as(f64, kv[d]);
+                p_row[sp] = dot * @as(f64, inv_sqrt_d);
+                max_s = @max(max_s, p_row[sp]);
+            }
+            var sum_e: f64 = 0.0;
+            for (0..t + 1) |sp| {
+                p_row[sp] = @exp(p_row[sp] - max_s);
+                sum_e += p_row[sp];
+            }
+            const inv_e = 1.0 / sum_e;
+            for (0..t + 1) |sp| p_row[sp] *= inv_e;
+
+            @memset(o_row, 0.0);
+            for (0..t + 1) |sp| {
+                const vv = v_h[sp * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| o_row[d] += p_row[sp] * @as(f64, vv[d]);
+            }
+            const gs = q_gate[((t * n_q_heads + h) * 2 + 1) * head_dim ..][0..head_dim];
+            const dgs = d_q_gate[((t * n_q_heads + h) * 2 + 1) * head_dim ..][0..head_dim];
+            const do_r = d_out[(t * n_q_heads + h) * head_dim ..][0..head_dim];
+            for (0..head_dim) |d| {
+                const sg = sigmoidF64(gs[d]);
+                da_row[d] = @as(f64, do_r[d]) * sg;
+                dgs[d] += @floatCast(@as(f64, do_r[d]) * o_row[d] * sg * (1.0 - sg));
+            }
+            var dot_p_dp: f64 = 0.0;
+            for (0..t + 1) |sp| {
+                const vv = v_h[sp * head_dim ..][0..head_dim];
+                const dvv = dv_h[sp * head_dim ..][0..head_dim];
+                var dp: f64 = 0.0;
+                for (0..head_dim) |d| {
+                    dvv[d] += @floatCast(p_row[sp] * da_row[d]);
+                    dp += da_row[d] * @as(f64, vv[d]);
+                }
+                dp_row[sp] = dp;
+                dot_p_dp += p_row[sp] * dp;
+            }
+            const dqv = dq_h[t * head_dim ..][0..head_dim];
+            for (0..t + 1) |sp| {
+                const ds = p_row[sp] * (dp_row[sp] - dot_p_dp) * @as(f64, inv_sqrt_d);
+                const kv = k_h[sp * head_dim ..][0..head_dim];
+                const dkv = dk_h[sp * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| {
+                    dqv[d] += @floatCast(ds * @as(f64, kv[d]));
+                    dkv[d] += @floatCast(ds * @as(f64, qv[d]));
+                }
+            }
+        }
+    }
+
+    for (0..m) |t| {
+        for (0..n_q_heads) |h| {
+            const dqv = dq_hm[(h * m + t) * head_dim ..][0..head_dim];
+            partialNeoxRopeBackwardInplace(dqv, t, rotary_dim, rope_theta);
+            const q_src = q_gate[(t * n_q_heads + h) * 2 * head_dim ..][0..head_dim];
+            const dq_dst = d_q_gate[(t * n_q_heads + h) * 2 * head_dim ..][0..head_dim];
+            gemmaRmsNormBackward(q_src, q_norm, dqv, dq_dst, null, eps);
+        }
+        for (0..n_kv_heads) |h| {
+            const dkv = dk_hm[(h * m + t) * head_dim ..][0..head_dim];
+            partialNeoxRopeBackwardInplace(dkv, t, rotary_dim, rope_theta);
+            const k_src = k_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
+            const dk_dst = d_k_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
+            gemmaRmsNormBackward(k_src, k_norm, dkv, dk_dst, null, eps);
+            @memcpy(d_v_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim], dv_hm[(h * m + t) * head_dim ..][0..head_dim]);
+        }
+    }
+}
+
 test "qad_qwen4_ops collapsed HC target identity and SwiGLU finite-diff (unit math only)" {
     const alloc = std.testing.allocator;
     // Verify collapsed HC target identity: exact equality to full HC MSE.
@@ -1114,4 +1826,209 @@ test "qsaAttnForward tiled cblas_sgemm matches scalar f64 reference" {
     var max_err: f32 = 0.0;
     for (out_ref, out_fast) |a, b| max_err = @max(max_err, @abs(a - b));
     try std.testing.expect(max_err < 1e-5);
+}
+
+test "qad_qwen4_ops backward finite-diff parity for hcSublayerIn, gdn, qsa, and ple (unit math only)" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xBADC_0FFE);
+    const rng = prng.random();
+    const eps_fd: f32 = 1e-3;
+    const norm_eps: f32 = 1e-6;
+
+    // 1. hcSublayerInBackward w.r.t. s and norm_w.
+    {
+        const m: usize = 2;
+        const h: usize = 4;
+        const hc: usize = 2;
+        const r_hc: usize = 3;
+        const hch = hc * h;
+        var s: [m * hch]f32 = undefined;
+        var nw: [hch]f32 = undefined;
+        var wd: [r_hc * hch]f32 = undefined;
+        var wu: [hch * r_hc]f32 = undefined;
+        var wi: [hc * hch]f32 = undefined;
+        var d_bi: [m * h]f32 = undefined;
+        var d_ia: [m * hc]f32 = undefined;
+        for (&s) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (&nw) |*v| v.* = rng.floatNorm(f32) * 0.2;
+        for (&wd) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (&wu) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (&wi) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (&d_bi) |*v| v.* = rng.floatNorm(f32) * 0.5;
+        for (&d_ia) |*v| v.* = rng.floatNorm(f32) * 0.5;
+
+        var d_s: [m * hch]f32 = @splat(0.0);
+        var d_nw: [hch]f32 = @splat(0.0);
+        try hcSublayerInBackward(alloc, &s, &nw, &wd, &wu, &wi, &d_bi, &d_ia, &d_s, &d_nw, m, h, hc, r_hc, norm_eps);
+
+        for (0..s.len) |idx| {
+            const orig = s[idx];
+            s[idx] = orig + eps_fd;
+            var op = try hcSublayerIn(alloc, &s, &nw, &wd, &wu, &wi, m, h, hc, r_hc, norm_eps);
+            defer op.deinit();
+            var lp: f64 = 0.0;
+            for (op.blk_in, d_bi) |a, b| lp += @as(f64, a) * @as(f64, b);
+            for (op.inj_alpha, d_ia) |a, b| lp += @as(f64, a) * @as(f64, b);
+            s[idx] = orig - eps_fd;
+            var om = try hcSublayerIn(alloc, &s, &nw, &wd, &wu, &wi, m, h, hc, r_hc, norm_eps);
+            defer om.deinit();
+            var lm: f64 = 0.0;
+            for (om.blk_in, d_bi) |a, b| lm += @as(f64, a) * @as(f64, b);
+            for (om.inj_alpha, d_ia) |a, b| lm += @as(f64, a) * @as(f64, b);
+            s[idx] = orig;
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps_fd), @as(f64, d_s[idx]), 2e-3);
+        }
+        for (0..nw.len) |idx| {
+            const orig = nw[idx];
+            nw[idx] = orig + eps_fd;
+            var op = try hcSublayerIn(alloc, &s, &nw, &wd, &wu, &wi, m, h, hc, r_hc, norm_eps);
+            defer op.deinit();
+            var lp: f64 = 0.0;
+            for (op.blk_in, d_bi) |a, b| lp += @as(f64, a) * @as(f64, b);
+            for (op.inj_alpha, d_ia) |a, b| lp += @as(f64, a) * @as(f64, b);
+            nw[idx] = orig - eps_fd;
+            var om = try hcSublayerIn(alloc, &s, &nw, &wd, &wu, &wi, m, h, hc, r_hc, norm_eps);
+            defer om.deinit();
+            var lm: f64 = 0.0;
+            for (om.blk_in, d_bi) |a, b| lm += @as(f64, a) * @as(f64, b);
+            for (om.inj_alpha, d_ia) |a, b| lm += @as(f64, a) * @as(f64, b);
+            nw[idx] = orig;
+            try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps_fd), @as(f64, d_nw[idx]), 2e-3);
+        }
+    }
+
+    // 2. gdnBackward w.r.t. qkv_in, z_in, a_in, b_in.
+    {
+        const m: usize = 3;
+        const nkh: usize = 1;
+        const nvh: usize = 2;
+        const hd: usize = 4;
+        const kc: usize = 2;
+        const kdim = nkh * hd;
+        const vdim = nvh * hd;
+        const c_tot = 2 * kdim + vdim;
+        var qkv: [m * c_tot]f32 = undefined;
+        var z: [m * vdim]f32 = undefined;
+        var a_in: [m * nvh]f32 = undefined;
+        var b_in: [m * nvh]f32 = undefined;
+        var cw: [c_tot * kc]f32 = undefined;
+        var al: [nvh]f32 = undefined;
+        var dtb: [nvh]f32 = undefined;
+        var nw: [hd]f32 = undefined;
+        var dout: [m * vdim]f32 = undefined;
+        for (&qkv) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&z) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&a_in) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (&b_in) |*v| v.* = rng.floatNorm(f32) * 0.3;
+        for (&cw) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&al) |*v| v.* = -1.0 + rng.float(f32) * 0.5;
+        for (&dtb) |*v| v.* = rng.floatNorm(f32) * 0.2;
+        for (&nw) |*v| v.* = 0.8 + rng.float(f32) * 0.4;
+        for (&dout) |*v| v.* = rng.floatNorm(f32) * 0.5;
+
+        var dqkv: [m * c_tot]f32 = undefined;
+        var dz: [m * vdim]f32 = undefined;
+        var da: [m * nvh]f32 = undefined;
+        var db: [m * nvh]f32 = undefined;
+        try gdnBackward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &dout, &dqkv, &dz, &da, &db, m, nkh, nvh, hd, kc, true, norm_eps);
+
+        var op: [m * vdim]f32 = undefined;
+        var om: [m * vdim]f32 = undefined;
+        for (0..qkv.len) |idx| {
+            const orig = qkv[idx];
+            qkv[idx] = orig + eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &op, m, nkh, nvh, hd, kc, true, norm_eps);
+            qkv[idx] = orig - eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &om, m, nkh, nvh, hd, kc, true, norm_eps);
+            qkv[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            const fd = diff / (2.0 * eps_fd);
+            try std.testing.expectApproxEqAbs(fd, @as(f64, dqkv[idx]), @max(@as(f64, 5e-3), 1e-2 * @abs(fd)));
+        }
+        for (0..a_in.len) |idx| {
+            const orig = a_in[idx];
+            a_in[idx] = orig + eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &op, m, nkh, nvh, hd, kc, true, norm_eps);
+            a_in[idx] = orig - eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &om, m, nkh, nvh, hd, kc, true, norm_eps);
+            a_in[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            try std.testing.expectApproxEqAbs(diff / (2.0 * eps_fd), @as(f64, da[idx]), 3e-3);
+        }
+        for (0..b_in.len) |idx| {
+            const orig = b_in[idx];
+            b_in[idx] = orig + eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &op, m, nkh, nvh, hd, kc, true, norm_eps);
+            b_in[idx] = orig - eps_fd;
+            try gdnForward(alloc, &qkv, &z, &a_in, &b_in, &cw, &al, &dtb, &nw, &om, m, nkh, nvh, hd, kc, true, norm_eps);
+            b_in[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            try std.testing.expectApproxEqAbs(diff / (2.0 * eps_fd), @as(f64, db[idx]), 3e-3);
+        }
+    }
+
+    // 3. qsaAttnBackward w.r.t. q_gate, k_in, v_in.
+    {
+        const m: usize = 3;
+        const nqh: usize = 2;
+        const nkvh: usize = 1;
+        const hd: usize = 4;
+        const rot: usize = 2;
+        var qg: [m * nqh * 2 * hd]f32 = undefined;
+        var ki: [m * nkvh * hd]f32 = undefined;
+        var vi: [m * nkvh * hd]f32 = undefined;
+        var qn: [hd]f32 = undefined;
+        var kn: [hd]f32 = undefined;
+        var dout: [m * nqh * hd]f32 = undefined;
+        for (&qg) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&ki) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&vi) |*v| v.* = rng.floatNorm(f32) * 0.4;
+        for (&qn) |*v| v.* = rng.floatNorm(f32) * 0.2;
+        for (&kn) |*v| v.* = rng.floatNorm(f32) * 0.2;
+        for (&dout) |*v| v.* = rng.floatNorm(f32) * 0.5;
+
+        var dqg: [m * nqh * 2 * hd]f32 = undefined;
+        var dki: [m * nkvh * hd]f32 = undefined;
+        var dvi: [m * nkvh * hd]f32 = undefined;
+        try qsaAttnBackward(alloc, &qg, &ki, &vi, &qn, &kn, &dout, &dqg, &dki, &dvi, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+
+        var op: [m * nqh * hd]f32 = undefined;
+        var om: [m * nqh * hd]f32 = undefined;
+        for (0..qg.len) |idx| {
+            const orig = qg[idx];
+            qg[idx] = orig + eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &op, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            qg[idx] = orig - eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &om, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            qg[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            try std.testing.expectApproxEqAbs(diff / (2.0 * eps_fd), @as(f64, dqg[idx]), 3e-3);
+        }
+        for (0..ki.len) |idx| {
+            const orig = ki[idx];
+            ki[idx] = orig + eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &op, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            ki[idx] = orig - eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &om, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            ki[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            try std.testing.expectApproxEqAbs(diff / (2.0 * eps_fd), @as(f64, dki[idx]), 3e-3);
+        }
+        for (0..vi.len) |idx| {
+            const orig = vi[idx];
+            vi[idx] = orig + eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &op, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            vi[idx] = orig - eps_fd;
+            try qsaAttnForward(alloc, &qg, &ki, &vi, &qn, &kn, &om, m, nqh, nkvh, hd, rot, 10000.0, norm_eps);
+            vi[idx] = orig;
+            var diff: f64 = 0.0;
+            for (op, om, dout) |p, qv, g| diff += (@as(f64, p) - @as(f64, qv)) * @as(f64, g);
+            try std.testing.expectApproxEqAbs(diff / (2.0 * eps_fd), @as(f64, dvi[idx]), 3e-3);
+        }
+    }
 }
