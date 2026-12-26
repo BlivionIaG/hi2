@@ -6096,6 +6096,7 @@ pub fn main(init: std.process.Init) !void {
         if (comptime build_options.metal_available) {
             if (eval_v7.resolveGenericMetalMslPath(qad_alloc, init.io)) |msl| {
                 defer qad_alloc.free(msl);
+                std.debug.print("qad-qwen4: metal_viterbi=ON ({s})\n", .{msl});
                 var mc = eval_v7.MetalV7Ctx{ .msl_path = msl };
                 try port.qad_qwen4_run.runCliWithEncoder(
                     qad_alloc,
@@ -6106,6 +6107,7 @@ pub fn main(init: std.process.Init) !void {
                 );
                 return;
             }
+            std.debug.print("qad-qwen4: WARNING metal_viterbi=OFF (viterbi_u24_generic.metal not found; falling back to CPU)\n", .{});
         }
         try port.qad_qwen4_run.runCli(qad_alloc, init.io, raw_args.items);
         return;

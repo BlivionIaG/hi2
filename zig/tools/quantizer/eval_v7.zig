@@ -58,7 +58,36 @@ pub fn resolveGenericMetalMslPath(alloc: std.mem.Allocator, io: std.Io) ?[:0]u8 
             return alloc.dupeSentinel(u8, p, 0) catch null;
         } else |_| {}
     }
+    // Also resolve relative to the executable directory so launching `bin/hi2`
+    // from outside the repository root never silently falls back to CPU Viterbi.
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
+        const exe_dir = dir_buf[0..dir_len];
+        const exe_rels = [_][]const u8{
+            "../../../../kernels/metal/quant/viterbi_u24_generic.metal",
+            "../../../kernels/metal/quant/viterbi_u24_generic.metal",
+            "../../kernels/metal/quant/viterbi_u24_generic.metal",
+            "../kernels/metal/quant/viterbi_u24_generic.metal",
+            "../zig/kernels/metal/quant/viterbi_u24_generic.metal",
+        };
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        for (exe_rels) |rel| {
+            const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ exe_dir, rel }) catch continue;
+            if (std.Io.Dir.accessAbsolute(io, joined, .{})) |_| {
+                return alloc.dupeSentinel(u8, joined, 0) catch null;
+            } else |_| {}
+        }
+    } else |_| {}
     return null;
+}
+
+test "resolveGenericMetalMslPath resolves viterbi_u24_generic.metal independent of CWD on macOS" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const p = resolveGenericMetalMslPath(alloc, io) orelse return error.MetalMslNotFound;
+    defer alloc.free(p);
+    try std.testing.expect(std.mem.endsWith(u8, p, "viterbi_u24_generic.metal"));
 }
 
 pub fn metalUnweightedBatchEncode(
