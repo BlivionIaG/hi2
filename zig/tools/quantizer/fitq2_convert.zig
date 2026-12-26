@@ -673,12 +673,19 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                 sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(ta, "{s}.signs", .{sn}), .dtype = "U32", .shape = try ta.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
                 try writer.addEntry(.{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try ta.dupe(usize, &.{k_in}), .group = "experts", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
             }
-            // Stream per-layer H_in if provided.
+            // Stream per-layer H_in / H_out if provided.
             if (hin_reader) |*hr| {
                 if (cached_hin_layer != pl.layer) {
                     if (cached_hin) |*ch| ch.deinit();
                     cached_hin = try hr.loadLayer(io, @intCast(pl.layer));
                     cached_hin_layer = pl.layer;
+                }
+            }
+            if (hout_reader) |*hr| {
+                if (cached_hout_layer != pl.layer) {
+                    if (cached_hout) |*ch| ch.deinit();
+                    cached_hout = try hr.loadLayer(io, @intCast(pl.layer));
+                    cached_hout_layer = pl.layer;
                 }
             }
             const has_specific_hin = cached_hin != null and cached_hin.?.get(expert_stem) != null;
@@ -773,31 +780,71 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                         }
                     }
                 }
-                // ONE mega Metal 4 dispatch per column slab across all `cnt * (n_out/16)` tiles!
-                try fq.quantizePackedOneSidedBatch(
-                    allocator,
-                    &ws,
-                    pre_ptr,
-                    w_batch[0 .. cnt * n_out * k_in],
-                    cnt,
-                    n_out,
-                    k_in,
-                    .{
-                        .code = code,
-                        .keep = keep,
-                        .starts = opts.starts,
-                        .damp = opts.damp,
-                        .rot_in = rot_in,
-                        .rot_out = rot_out,
-                        .heal = opts.heal,
-                        .heal_steps = opts.heal_steps,
-                        .energy_preserve = opts.energy_preserve,
-                        .metal = metal_ctx,
-                    },
-                    streams_batch[0 .. cnt * st_words_per_exp],
-                    s_batch[0 .. cnt * n_out],
-                    null,
-                );
+                const qcfg_exp: fq.QuantConfig = .{
+                    .code = code,
+                    .keep = keep,
+                    .starts = opts.starts,
+                    .damp = opts.damp,
+                    .damp_out = opts.damp_out,
+                    .rot_in = rot_in,
+                    .rot_out = rot_out,
+                    .heal = opts.heal,
+                    .heal_steps = opts.heal_steps,
+                    .energy_preserve = opts.energy_preserve,
+                    .metal = metal_ctx,
+                };
+                var chunk_has_hout = cached_hout != null and cached_hout.?.get(expert_stem) != null;
+                if (!chunk_has_hout and cached_hout != null) {
+                    for (0..cnt) |bi| {
+                        const ei = e0 + bi;
+                        const ek1 = try std.fmt.allocPrint(ta, "mlp.experts.{d}.{s}", .{ ei, if (is_gu) "gate_up" else "down" });
+                        const ek2 = try std.fmt.allocPrint(ta, "mlp.experts.{d}.{s}", .{ ei, if (is_gu) "gate_up_proj" else "down_proj" });
+                        if (cached_hout.?.get(ek1) != null or cached_hout.?.get(ek2) != null) {
+                            chunk_has_hout = true;
+                            break;
+                        }
+                    }
+                }
+                if (chunk_has_hout) {
+                    const ch = &cached_hout.?;
+                    for (0..cnt) |bi| {
+                        const ei = e0 + bi;
+                        const dst = w_batch[bi * n_out * k_in ..][0 .. n_out * k_in];
+                        const ek1 = try std.fmt.allocPrint(ta, "mlp.experts.{d}.{s}", .{ ei, if (is_gu) "gate_up" else "down" });
+                        const ek2 = try std.fmt.allocPrint(ta, "mlp.experts.{d}.{s}", .{ ei, if (is_gu) "gate_up_proj" else "down_proj" });
+                        const h_opt = ch.get(ek1) orelse ch.get(ek2) orelse ch.get(expert_stem);
+                        var pr = if (h_opt) |hsrc| hblk: {
+                            if (hsrc.dim != n_out) return error.DimensionMismatch;
+                            const ho = try allocator.dupe(f64, hsrc.data);
+                            defer allocator.free(ho);
+                            if (rot_out > 1) {
+                                const sk = try std.fmt.allocPrint(ta, "L{d}.out.mlp.experts.{d}.{s}", .{ pl.layer, ei, if (is_gu) "gate_up" else "down" });
+                                const sout_w = try fmt.generateSigns(ta, opts.seed, sk, n_out);
+                                hess.rotateHessianInPlace(ho, n_out, rot_out, sout_w);
+                            }
+                            _ = try hess.prepareHout(ho, n_out, opts.damp_out);
+                            break :hblk try fq.quantizePackedTwoSidedWithPre(allocator, &ws, pre_ptr, dst, ho, n_out, k_in, qcfg_exp);
+                        } else try fq.quantizePackedOneSidedWithPre(allocator, &ws, pre_ptr, dst, n_out, k_in, qcfg_exp);
+                        defer pr.deinit(allocator);
+                        @memcpy(streams_batch[bi * st_words_per_exp ..][0..st_words_per_exp], pr.streams);
+                        @memcpy(s_batch[bi * n_out ..][0..n_out], pr.s_row);
+                    }
+                } else {
+                    // ONE mega Metal 4 dispatch per column slab across all `cnt * (n_out/16)` tiles!
+                    try fq.quantizePackedOneSidedBatch(
+                        allocator,
+                        &ws,
+                        pre_ptr,
+                        w_batch[0 .. cnt * n_out * k_in],
+                        cnt,
+                        n_out,
+                        k_in,
+                        qcfg_exp,
+                        streams_batch[0 .. cnt * st_words_per_exp],
+                        s_batch[0 .. cnt * n_out],
+                        null,
+                    );
+                }
                 for (0..cnt) |bi| {
                     const ei = e0 + bi;
                     const ename = try std.fmt.allocPrint(ta, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ minfo.prefix, pl.layer, ei, if (is_gu) "gate_up" else "down" });
@@ -1503,4 +1550,102 @@ test "fitq2-convert includes fused experts in --budget-bpw and masks dead H_in c
         .use_metal = false,
     });
     try std.testing.expectEqualStrings(&r_zeroed.weights_sha256, &r_dead.weights_sha256);
+}
+
+test "fitq2-convert honors --hout for fused MoE experts" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..rlen];
+
+    const in_dir = try std.fs.path.join(alloc, &.{ root, "in_moe_hout" });
+    defer alloc.free(in_dir);
+    const hout_dir = try std.fs.path.join(alloc, &.{ root, "hout_moe" });
+    defer alloc.free(hout_dir);
+    const out_no = try std.fs.path.join(alloc, &.{ root, "out_no_hout" });
+    defer alloc.free(out_no);
+    const out_yes = try std.fs.path.join(alloc, &.{ root, "out_with_hout" });
+    defer alloc.free(out_yes);
+    try Io.Dir.cwd().createDirPath(io, in_dir);
+    try Io.Dir.cwd().createDirPath(io, hout_dir);
+
+    const cfg_path = try std.fs.path.join(alloc, &.{ in_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":1,\"hidden_size\":16,\"vocab_size\":16}" });
+
+    const sw = @import("safetensors_write");
+    var prng = std.Random.DefaultPrng.init(0x2026_1230);
+    const rng = prng.random();
+    const e_cnt: usize = 2;
+    const n_gu: usize = 32;
+    const k_in: usize = 32;
+    const gu_f32 = try alloc.alloc(f32, e_cnt * n_gu * k_in);
+    defer alloc.free(gu_f32);
+    for (gu_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const in_st = try std.fs.path.join(alloc, &.{ in_dir, "model.safetensors" });
+    defer alloc.free(in_st);
+    const gu_sh = [_]usize{ e_cnt, n_gu, k_in };
+    try sw.write(alloc, io, in_st, &.{
+        .{ .name = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight", .dtype = "F32", .shape = &gu_sh, .data = std.mem.sliceAsBytes(gu_f32) },
+    });
+
+    // Write strongly correlated SPD H2HT H_out for mlp.experts.gate_up_proj (32x32, crossing tile boundary 15<->16).
+    const hname = "mlp.experts.gate_up_proj";
+    const triu_len = (n_gu * (n_gu + 1)) / 2;
+    const triu = try alloc.alloc(f32, triu_len);
+    defer alloc.free(triu);
+    var ti: usize = 0;
+    for (0..n_gu) |i| {
+        for (i..n_gu) |j| {
+            triu[ti] = if (i == j)
+                10.0
+            else if (j == i + 16)
+                7.0
+            else
+                0.0;
+            ti += 1;
+        }
+    }
+    var haw: std.Io.Writer.Allocating = .init(alloc);
+    defer haw.deinit();
+    try haw.writer.writeAll("H2HT");
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, hname.len, .little);
+    try haw.writer.writeInt(u32, n_gu, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeAll(hname);
+    try haw.writer.writeAll(std.mem.sliceAsBytes(triu));
+    const hbin_path = try std.fs.path.join(alloc, &.{ hout_dir, "layer000.bin" });
+    defer alloc.free(hbin_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hbin_path, .data = haw.written() });
+    const hman_path = try std.fs.path.join(alloc, &.{ hout_dir, "manifest.json" });
+    defer alloc.free(hman_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hman_path, .data = "{\"files\":{\"layer000.bin\":\"\"}}" });
+
+    const r_no = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_no,
+        .code = .fq2,
+        .keep = 4,
+        .rot_in = 1,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    const r_yes = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_yes,
+        .code = .fq2,
+        .keep = 4,
+        .hout_dir = hout_dir,
+        .rot_in = 1,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    try std.testing.expect(!std.mem.eql(u8, &r_no.weights_sha256, &r_yes.weights_sha256));
 }
