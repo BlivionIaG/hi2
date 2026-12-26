@@ -1,6 +1,6 @@
 # HI2 design notes: rotation, and where it stands against GGUF and EXL3
 
-Historical background to [`format-spec-v4.md`](format-spec-v4.md) (the current v4.1 spec) and [`../README.md`](../README.md) (the
+Historical background to `format-spec-v4.md` (the current v4.1 spec) and [`../README.md`](../README.md) (the
 quantizer). Everything measured here was recorded on the earlier HI2 v3.2 design (`Qwen2.5-0.5B-Instruct` / `Qwen3.5-0.8B` held-out runs) prior to HI2 v4.1's mandatory `1D FWHT-128` + `gauss_lm` redesign.
 
 ## 1. What HI2 is

@@ -31,7 +31,7 @@ quality, native-runtime, or accelerator qualification.
 | Historical gfx1030 V620 experiments | Not fully recorded in the study | 2.12 (study notation, not an exact wheel pin) | Exact version not recorded; MoE notes refer to Transformers 5 | Not recorded | [QAD dtype study](qad.md#the-half-precision-math-measured-2026-10-28) records ROCm 7.14 and Torch 2.12; it is not a reproducible dependency lock or a new GPU qualification. |
 
 Packaging requires Python >=3.10 and declares `torch`, `transformers`,
-`safetensors` and `regex` ([pyproject.toml](../pyproject.toml)). Unconstrained
+`safetensors` and `regex` (`pyproject.toml`). Unconstrained
 requirements do not establish that every version combination works. Record the
 actual repository revision, package versions and backend with any published run;
 do not use the CPU versions above as a validated ROCm/CUDA lock.
@@ -92,7 +92,7 @@ This adds the pinned `mcp==2.3.0` software development kit (SDK), not a native
 inference runtime. Contributors should use the combined `.[test,mcp]` setup
 [below](#contributor-tests-and-checks) to include the optional protocol tests.
 For benchmarks, use the separate `bench` extra and setup in
-[bench/README.md](../bench/README.md). There is no installed `hi2 bench` command.
+`bench/README.md`. There is no installed `hi2 bench` command.
 
 ## Backend boundaries
 

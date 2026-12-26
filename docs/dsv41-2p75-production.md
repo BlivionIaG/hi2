@@ -15,7 +15,7 @@ M5U Metal. The PTQ encode is followed by the layer-wise `qad-dsv41` pass; the
 
 - Model: `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 - M5U HF cache snapshot (read-only, populated with body shards only):
-  `/Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522`
+  `<hf-snapshot>`
 - Shards present: `model-00001-of-00048.safetensors` through
   `model-00046-of-00048.safetensors` (46 shards, 286.114 GiB / 307.213 GB
   tensor payload in the filtered body index).
@@ -93,8 +93,8 @@ in the full index) is deferred and never enters the body source view.
 
 ```bash
 python3 tools/dsv41/prepare_body_source.py \
-  --source /Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --dest /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
+  --source <hf-snapshot> \
+  --dest <models>/DeepSeek-V4.1-Flash-1214-body-source \
   --mode symlink
 ```
 
@@ -118,8 +118,8 @@ Verification (idempotent; also run automatically by the recipe):
 
 ```bash
 python3 tools/dsv41/prepare_body_source.py \
-  --source /Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --dest /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
+  --source <hf-snapshot> \
+  --dest <models>/DeepSeek-V4.1-Flash-1214-body-source \
   --verify
 ```
 
@@ -140,14 +140,14 @@ Prerequisites on the M5U (Zig 0.17.1, Darwin arm64). Build the quantizer binary
 once:
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration/zig/tools/quantizer
-/Users/kletorch/Apps/zig-aarch64-macos-0.17.1/zig build
+cd <repo>/zig/tools/quantizer
+zig build
 ```
 
 Run the recipe (defaults already point at the real snapshot and `~/models`):
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration
+cd <repo>
 tools/dsv41/run_2p75_m5u.sh
 ```
 
@@ -155,9 +155,9 @@ Explicit equivalent:
 
 ```bash
 tools/dsv41/run_2p75_m5u.sh \
-  --snapshot /Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --body-source /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
-  --output /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U \
+  --snapshot <hf-snapshot> \
+  --body-source <models>/DeepSeek-V4.1-Flash-1214-body-source \
+  --output <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U \
   --shard-bytes 8589934592
 ```
 
@@ -166,15 +166,15 @@ quantizer is invoked from `zig/tools/quantizer` so the generic plain8 shader
 also resolves from the repo):
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration/zig/tools/quantizer
+cd <repo>/zig/tools/quantizer
 HI2_METAL=1 \
 HI2_METAL_MSL=../../kernels/metal/quant/viterbi_u24_f1_k2p75.metal \
 HI2_METAL_PREPROCESS_MSL=../../kernels/metal/quant/preprocess_rows.metal \
 ./zig-out/bin/hi2-zig quantize-model \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source/config.json \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial/config.json \
+  <models>/DeepSeek-V4.1-Flash-1214-body-source \
+  <models>/DeepSeek-V4.1-Flash-1214-body-source/config.json \
+  <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial \
+  <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U.partial/config.json \
   --format v6.2 --target-bpw 2.75 --qad 0 --allow-nonproduction --blk-k 0 \
   --eight-bit-roles --shard-bytes 8589934592 --exclude-tensors '^mtp\.'
 ```
@@ -187,13 +187,13 @@ sharded `model-*.safetensors`, and tokenizer files.
 After PTQ, run the exact layer-wise QAD on the PTQ checkpoint:
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration/zig/tools/quantizer
+cd <repo>/zig/tools/quantizer
 ./zig-out/bin/hi2-zig qad-dsv41 \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U \
-  /Users/kletorch/models/dsv41-calib/corpus.txt \
-  /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad \
+  <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U \
+  <models>/dsv41-calib/corpus.txt \
+  <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad \
   --steps 200 --seq-len 2048 --eval-seqs 8 --target-bpw 2.75 \
-  --report /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad/qad.json
+  --report <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-qad/qad.json
 ```
 
 The encode command above is the **PTQ stage only**. A checkpoint produced by
