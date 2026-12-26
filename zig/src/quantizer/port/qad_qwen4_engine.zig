@@ -1214,11 +1214,11 @@ pub fn exportHeadShard(
 }
 
 fn copyOptionalMetadataFiles(allocator: Allocator, io: std.Io, src_dir: []const u8, dst_dir: []const u8) !void {
-    const names = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json" };
+    const names = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer-compat/tokenizer.json", "tokenizer_config.json", "generation_config.json" };
     for (names) |nm| {
         const sp = try std.fs.path.join(allocator, &.{ src_dir, nm });
         defer allocator.free(sp);
-        const dp = try std.fs.path.join(allocator, &.{ dst_dir, nm });
+        const dp = try std.fs.path.join(allocator, &.{ dst_dir, std.fs.path.basename(nm) });
         defer allocator.free(dp);
         q4_model.cloneStaticShard(allocator, io, sp, dp) catch {};
     }
