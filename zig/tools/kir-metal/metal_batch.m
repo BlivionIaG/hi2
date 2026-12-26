@@ -58,6 +58,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
+
+static pthread_mutex_t g_metal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void set_error(char *buf, size_t cap, NSString *msg) {
     if (buf == NULL || cap == 0) return;
@@ -630,10 +633,12 @@ static int encode_batch_impl(const char *msl_path,
                              int8_t *q, uint32_t *words,
                              char *err, size_t err_cap) {
     @autoreleasepool {
+        pthread_mutex_lock(&g_metal_lock);
         const bool weighted = (weights != NULL);
         BatchCache *c = cache_get(msl_path, spec, weighted, err, err_cap);
         if (c == NULL) {
             if (g_session.active) session_clear();
+            pthread_mutex_unlock(&g_metal_lock);
             return 2;
         }
         const bool in_session = g_session.active;
@@ -653,6 +658,7 @@ static int encode_batch_impl(const char *msl_path,
             bs = shared_buffer(src_bytes, src, false, err, err_cap);
             if (bs == nil) {
                 if (in_session) session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
             if (in_session) {
@@ -660,6 +666,7 @@ static int encode_batch_impl(const char *msl_path,
                     pool_release(bs);
                     set_error(err, err_cap, @"Metal session buffer table is full");
                     session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
                     return 3;
                 }
             } else {
@@ -671,6 +678,7 @@ static int encode_batch_impl(const char *msl_path,
         if (bq == nil) {
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 3;
         }
         if (in_session) {
@@ -678,6 +686,7 @@ static int encode_batch_impl(const char *msl_path,
                 pool_release(bq);
                 set_error(err, err_cap, @"Metal session buffer table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
         } else {
@@ -687,6 +696,7 @@ static int encode_batch_impl(const char *msl_path,
         if (bw == nil) {
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 3;
         }
         int iw = -1;
@@ -696,6 +706,7 @@ static int encode_batch_impl(const char *msl_path,
                 pool_release(bw);
                 set_error(err, err_cap, @"Metal session buffer table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
         } else {
@@ -717,6 +728,7 @@ static int encode_batch_impl(const char *msl_path,
             if (bbt == nil) {
                 if (in_session) session_clear();
                 call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
             if (in_session) {
@@ -724,6 +736,7 @@ static int encode_batch_impl(const char *msl_path,
                     pool_release(bbt);
                     set_error(err, err_cap, @"Metal session buffer table is full");
                     session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
                     return 3;
                 }
             } else {
@@ -737,6 +750,7 @@ static int encode_batch_impl(const char *msl_path,
             if (bwt == nil) {
                 if (in_session) session_clear();
                 call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
             if (in_session) {
@@ -744,6 +758,7 @@ static int encode_batch_impl(const char *msl_path,
                     pool_release(bwt);
                     set_error(err, err_cap, @"Metal session buffer table is full");
                     session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
                     return 3;
                 }
             } else {
@@ -755,6 +770,7 @@ static int encode_batch_impl(const char *msl_path,
             set_error(err, err_cap, @"failed to create command buffer");
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 4;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -762,6 +778,7 @@ static int encode_batch_impl(const char *msl_path,
             set_error(err, err_cap, @"failed to create compute encoder");
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 4;
         }
         [enc setComputePipelineState:c->pipeline];
@@ -783,23 +800,32 @@ static int encode_batch_impl(const char *msl_path,
             if (session_add_copy(words, w_bytes, iw, false) != 0) {
                 set_error(err, err_cap, @"Metal session table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
+            pthread_mutex_unlock(&g_metal_lock);
             return 0;
         }
         [cb commit];
-        const double t0 = metal_trace() ? CACurrentMediaTime() : 0.0;
+        const bool trace = metal_trace();
+        pthread_mutex_unlock(&g_metal_lock);
+        const double t0 = trace ? CACurrentMediaTime() : 0.0;
         [cb waitUntilCompleted];
-        trace_cb("encode", cb, metal_trace() ? CACurrentMediaTime() - t0 : 0.0);
-        g_wait_count++;
+        if (trace) trace_cb("encode", cb, CACurrentMediaTime() - t0);
         if (cb.status != MTLCommandBufferStatusCompleted) {
+            pthread_mutex_lock(&g_metal_lock);
+            g_wait_count++;
             set_error(err, err_cap, cb.error != nil ? cb.error.localizedDescription : @"command buffer failed");
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 5;
         }
         memcpy(q, [bq contents], q_bytes);
         memcpy(words, [bw contents], w_bytes);
+        pthread_mutex_lock(&g_metal_lock);
+        g_wait_count++;
         call_release(&held);
+        pthread_mutex_unlock(&g_metal_lock);
     }
     return 0;
 }

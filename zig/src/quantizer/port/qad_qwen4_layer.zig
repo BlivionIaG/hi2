@@ -467,6 +467,412 @@ pub const FrozenPrefixSeq = struct {
     }
 };
 
+/// Reusable scratch arena for `evalRoutedMoeMicrobatch`, eliminating per-step
+/// allocations, page-fault zeroing, and repeated `r_locs` buffers across all
+/// QAD steps and validation checkpoints of one MoE layer.
+pub const QadWorkspace = struct {
+    counts: []usize = &.{},
+    offsets: []usize = &.{},
+    cursors: []usize = &.{},
+    tok_idx: []u32 = &.{},
+    pair_rw: []f32 = &.{},
+    r_sum: []f32 = &.{},
+    g_rs: []f32 = &.{},
+    gu_save: []f32 = &.{},
+    gu_raw_save: []f32 = &.{},
+    y_raw_save: []f32 = &.{},
+    mid_g_save: []f32 = &.{},
+    tok_locks: [1024]std.atomic.Value(u8) = blk: {
+        @setEvalBranchQuota(4000);
+        var arr: [1024]std.atomic.Value(u8) = undefined;
+        for (&arr) |*v| v.* = .init(0);
+        break :blk arr;
+    },
+
+    pub fn deinit(self: *QadWorkspace, allocator: Allocator) void {
+        if (self.counts.len > 0) allocator.free(self.counts);
+        if (self.offsets.len > 0) allocator.free(self.offsets);
+        if (self.cursors.len > 0) allocator.free(self.cursors);
+        if (self.tok_idx.len > 0) allocator.free(self.tok_idx);
+        if (self.pair_rw.len > 0) allocator.free(self.pair_rw);
+        if (self.r_sum.len > 0) allocator.free(self.r_sum);
+        if (self.g_rs.len > 0) allocator.free(self.g_rs);
+        if (self.gu_save.len > 0) allocator.free(self.gu_save);
+        if (self.gu_raw_save.len > 0) allocator.free(self.gu_raw_save);
+        if (self.y_raw_save.len > 0) allocator.free(self.y_raw_save);
+        if (self.mid_g_save.len > 0) allocator.free(self.mid_g_save);
+        self.* = .{};
+    }
+
+    fn ensureSlice(comptime T: type, allocator: Allocator, slot: *[]T, need: usize) !void {
+        if (slot.len >= need) return;
+        if (slot.len > 0) allocator.free(slot.*);
+        slot.* = try allocator.alloc(T, need);
+    }
+
+    fn ensureCapacity(
+        self: *QadWorkspace,
+        allocator: Allocator,
+        n_exp: usize,
+        total_tok: usize,
+        total_pairs: usize,
+        h: usize,
+        inter: usize,
+        compute_grad: bool,
+    ) !void {
+        try ensureSlice(usize, allocator, &self.counts, n_exp);
+        try ensureSlice(usize, allocator, &self.offsets, n_exp + 1);
+        try ensureSlice(usize, allocator, &self.cursors, n_exp);
+        try ensureSlice(u32, allocator, &self.tok_idx, total_pairs);
+        try ensureSlice(f32, allocator, &self.pair_rw, total_pairs);
+        try ensureSlice(f32, allocator, &self.r_sum, total_tok * h);
+        try ensureSlice(f32, allocator, &self.g_rs, total_tok * h);
+        if (compute_grad) {
+            try ensureSlice(f32, allocator, &self.gu_save, total_pairs * 2 * inter);
+            try ensureSlice(f32, allocator, &self.gu_raw_save, total_pairs * 2 * inter);
+            try ensureSlice(f32, allocator, &self.y_raw_save, total_pairs * h);
+            try ensureSlice(f32, allocator, &self.mid_g_save, total_pairs * inter);
+        }
+    }
+};
+
+/// Fused multi-sequence routed MoE forward + collapsed HC MSE + optional
+/// `row_scale` backward across `idxs` in a single CSR expert pass (reusing `ws`
+/// with zero per-call workspace thrash, striped atomic spinlocks on `r_sum`,
+/// single-pass forward, and skipping unused `w13` backward GEMM).
+/// Returns the sum of per-sequence losses multiplied by `loss_scale`.
+pub fn evalRoutedMoeMicrobatch(
+    allocator: Allocator,
+    ws: *QadWorkspace,
+    experts: []QuantExpertPair,
+    seqs: []const FrozenPrefixSeq,
+    idxs: []const usize,
+    rfs_a: f64,
+    loss_scale: f64,
+    compute_grad: bool,
+) !f64 {
+    if (idxs.len == 0) return 0.0;
+    const n_exp = experts.len;
+    const s_first = &seqs[idxs[0]];
+    const h = s_first.hidden;
+    const top_k = s_first.top_k;
+    const t_len = s_first.seq_len;
+    const inter = experts[0].w2.cols;
+
+    var total_tok: usize = 0;
+    for (idxs) |si| {
+        const s = &seqs[si];
+        if (s.hidden != h or s.top_k != top_k or s.seq_len != t_len) return error.InvalidInputShape;
+        total_tok += s.seq_len;
+    }
+    const total_pairs = total_tok * top_k;
+    try ws.ensureCapacity(allocator, n_exp, total_tok, total_pairs, h, inter, compute_grad);
+
+    const counts = ws.counts[0..n_exp];
+    const offsets = ws.offsets[0 .. n_exp + 1];
+    const cursors = ws.cursors[0..n_exp];
+    const tok_idx = ws.tok_idx[0..total_pairs];
+    const pair_rw = ws.pair_rw[0..total_pairs];
+    const r_sum = ws.r_sum[0 .. total_tok * h];
+    const g_rs = ws.g_rs[0 .. total_tok * h];
+
+    @memset(counts, 0);
+    for (idxs) |si| {
+        for (seqs[si].route_ids) |eid| counts[eid] += 1;
+    }
+    offsets[0] = 0;
+    for (0..n_exp) |e| offsets[e + 1] = offsets[e] + counts[e];
+    @memcpy(cursors, offsets[0..n_exp]);
+
+    for (idxs, 0..) |si, bi| {
+        const s = &seqs[si];
+        const base_tok = bi * t_len;
+        for (0..t_len) |t| {
+            const flat_t: u32 = @intCast(base_tok + t);
+            for (0..top_k) |kk| {
+                const p = t * top_k + kk;
+                const e = s.route_ids[p];
+                const dst = cursors[e];
+                cursors[e] = dst + 1;
+                tok_idx[dst] = flat_t;
+                pair_rw[dst] = s.route_weights[p];
+            }
+        }
+    }
+
+    @memset(r_sum, 0.0);
+    var max_cnt: usize = 0;
+    for (counts) |cnt| max_cnt = @max(max_cnt, cnt);
+    if (max_cnt == 0) return 0.0;
+
+    const n_workers: usize = if (n_exp >= 16 and total_tok >= 64) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+    var empty_f32: [0]f32 = .{};
+    const gu_save: []f32 = if (compute_grad) ws.gu_save[0 .. total_pairs * 2 * inter] else empty_f32[0..];
+    const gu_raw_save: []f32 = if (compute_grad) ws.gu_raw_save[0 .. total_pairs * 2 * inter] else empty_f32[0..];
+    const y_raw_save: []f32 = if (compute_grad) ws.y_raw_save[0 .. total_pairs * h] else empty_f32[0..];
+    const mid_g_save: []f32 = if (compute_grad) ws.mid_g_save[0 .. total_pairs * inter] else empty_f32[0..];
+
+    const chunk_cap: usize = @min(max_cnt, @as(usize, 512));
+
+    const FwdCtx = struct {
+        alloc: Allocator,
+        experts: []QuantExpertPair,
+        seqs: []const FrozenPrefixSeq,
+        idxs: []const usize,
+        counts: []const usize,
+        offsets: []const usize,
+        tok_idx: []const u32,
+        pair_rw: []const f32,
+        r_sum: []f32,
+        tok_locks: *[1024]std.atomic.Value(u8),
+        rfs_a: f64,
+        h: usize,
+        inter: usize,
+        t_len: usize,
+        chunk_cap: usize,
+        compute_grad: bool,
+        gu_save: []f32,
+        gu_raw_save: []f32,
+        y_raw_save: []f32,
+        mid_g_save: []f32,
+        next_exp: std.atomic.Value(usize) = .init(0),
+        err_flag: std.atomic.Value(bool) = .init(false),
+        first_err: ?anyerror = null,
+
+        fn recordErr(self: *@This(), e: anyerror) void {
+            if (!self.err_flag.swap(true, .acq_rel)) self.first_err = e;
+        }
+
+        fn run(self: *@This()) void {
+            const a = self.alloc;
+            const hh = self.h;
+            const ii = self.inter;
+            const cap = self.chunk_cap;
+            const x_e = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(x_e);
+            var empty_gu: [0]f32 = .{};
+            const gu_tmp: []f32 = if (!self.compute_grad) a.alloc(f32, cap * 2 * ii) catch |e| return self.recordErr(e) else empty_gu[0..];
+            defer if (!self.compute_grad) a.free(gu_tmp);
+            const mid_e = a.alloc(f32, cap * ii) catch |e| return self.recordErr(e);
+            defer a.free(mid_e);
+            const y_e = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(y_e);
+
+            while (true) {
+                const e = self.next_exp.fetchAdd(1, .monotonic);
+                if (e >= self.experts.len or self.err_flag.load(.acquire)) break;
+                const total_e = self.counts[e];
+                if (total_e == 0) continue;
+                const s0 = self.offsets[e];
+                const ep = &self.experts[e];
+                var off: usize = 0;
+                while (off < total_e) {
+                    const m = @min(cap, total_e - off);
+                    const p0 = s0 + off;
+                    for (0..m) |i| {
+                        const flat_t = self.tok_idx[p0 + i];
+                        const bi = flat_t / self.t_len;
+                        const t = flat_t % self.t_len;
+                        @memcpy(x_e[i * hh ..][0..hh], self.seqs[self.idxs[bi]].blk_in[t * hh ..][0..hh]);
+                    }
+                    const gu_out = if (self.compute_grad) self.gu_save[p0 * 2 * ii ..][0 .. m * 2 * ii] else gu_tmp[0 .. m * 2 * ii];
+                    const gu_raw_opt: ?[]f32 = if (self.compute_grad) self.gu_raw_save[p0 * 2 * ii ..][0 .. m * 2 * ii] else null;
+                    ep.w13.forwardBatch(a, x_e[0 .. m * hh], m, gu_out, gu_raw_opt, null, self.rfs_a) catch |err| return self.recordErr(err);
+                    for (0..m) |i| {
+                        const g = gu_out[i * 2 * ii ..][0..ii];
+                        const u = gu_out[i * 2 * ii + ii ..][0..ii];
+                        const md = mid_e[i * ii ..][0..ii];
+                        for (0..ii) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                    }
+                    const y_raw_opt: ?[]f32 = if (self.compute_grad) self.y_raw_save[p0 * hh ..][0 .. m * hh] else null;
+                    const mid_g_opt: ?[]f32 = if (self.compute_grad) self.mid_g_save[p0 * ii ..][0 .. m * ii] else null;
+                    ep.w2.forwardBatch(a, mid_e[0 .. m * ii], m, y_e[0 .. m * hh], y_raw_opt, mid_g_opt, self.rfs_a) catch |err| return self.recordErr(err);
+                    for (0..m) |i| {
+                        const flat_t = self.tok_idx[p0 + i];
+                        const rw: f32 = self.pair_rw[p0 + i];
+                        const src = y_e[i * hh ..][0..hh];
+                        const dst = self.r_sum[flat_t * hh ..][0..hh];
+                        const lk = &self.tok_locks[flat_t & 1023];
+                        while (lk.swap(1, .acquire) != 0) std.atomic.spinLoopHint();
+                        defer lk.store(0, .release);
+                        for (0..hh) |d| dst[d] += rw * src[d];
+                    }
+                    off += m;
+                }
+            }
+        }
+    };
+
+    var fctx = FwdCtx{
+        .alloc = allocator,
+        .experts = experts,
+        .seqs = seqs,
+        .idxs = idxs,
+        .counts = counts,
+        .offsets = offsets,
+        .tok_idx = tok_idx,
+        .pair_rw = pair_rw,
+        .r_sum = r_sum,
+        .tok_locks = &ws.tok_locks,
+        .rfs_a = rfs_a,
+        .h = h,
+        .inter = inter,
+        .t_len = t_len,
+        .chunk_cap = chunk_cap,
+        .compute_grad = compute_grad,
+        .gu_save = gu_save,
+        .gu_raw_save = gu_raw_save,
+        .y_raw_save = y_raw_save,
+        .mid_g_save = mid_g_save,
+    };
+    if (n_workers == 1) {
+        fctx.run();
+    } else {
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |th| th.join();
+        for (0..n_workers) |wi| {
+            threads[wi] = try std.Thread.spawn(.{}, FwdCtx.run, .{&fctx});
+            spawned += 1;
+        }
+        for (threads) |th| th.join();
+        spawned = 0;
+    }
+    if (fctx.first_err) |e| return e;
+
+    var total_loss: f64 = 0.0;
+    const inv_tok: f64 = 1.0 / @as(f64, @floatFromInt(t_len * h));
+    for (idxs, 0..) |si, bi| {
+        const s = &seqs[si];
+        const base_tok = bi * t_len;
+        for (0..t_len) |t| {
+            const flat_t = base_tok + t;
+            const asum: f64 = s.alpha_sum[t];
+            const rs = r_sum[flat_t * h ..][0..h];
+            const ys = s.y_star[t * h ..][0..h];
+            const gr = g_rs[flat_t * h ..][0..h];
+            for (0..h) |d| {
+                const diff = @as(f64, rs[d]) - @as(f64, ys[d]);
+                total_loss += asum * diff * diff * inv_tok;
+                gr[d] = @floatCast(2.0 * asum * diff * inv_tok * loss_scale);
+            }
+        }
+    }
+    if (!compute_grad) return total_loss * loss_scale;
+
+    const BwdCtx = struct {
+        alloc: Allocator,
+        experts: []QuantExpertPair,
+        counts: []const usize,
+        offsets: []const usize,
+        tok_idx: []const u32,
+        pair_rw: []const f32,
+        g_rs: []const f32,
+        h: usize,
+        inter: usize,
+        chunk_cap: usize,
+        gu_save: []const f32,
+        gu_raw_save: []const f32,
+        y_raw_save: []const f32,
+        mid_g_save: []const f32,
+        next_exp: std.atomic.Value(usize) = .init(0),
+        err_flag: std.atomic.Value(bool) = .init(false),
+        first_err: ?anyerror = null,
+
+        fn recordErr(self: *@This(), e: anyerror) void {
+            if (!self.err_flag.swap(true, .acq_rel)) self.first_err = e;
+        }
+
+        fn run(self: *@This()) void {
+            const a = self.alloc;
+            const hh = self.h;
+            const ii = self.inter;
+            const cap = self.chunk_cap;
+            const g_ye = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(g_ye);
+            const g_mid = a.alloc(f32, cap * ii) catch |e| return self.recordErr(e);
+            defer a.free(g_mid);
+            const g_gu = a.alloc(f32, cap * 2 * ii) catch |e| return self.recordErr(e);
+            defer a.free(g_gu);
+
+            while (true) {
+                const e = self.next_exp.fetchAdd(1, .monotonic);
+                if (e >= self.experts.len or self.err_flag.load(.acquire)) break;
+                const total_e = self.counts[e];
+                if (total_e == 0) continue;
+                const ep = &self.experts[e];
+                const need_w13 = ep.w13.isTrainable();
+                if (!need_w13 and !ep.w2.isTrainable()) continue;
+                const s0 = self.offsets[e];
+                var off: usize = 0;
+                while (off < total_e) {
+                    const m = @min(cap, total_e - off);
+                    const p0 = s0 + off;
+                    for (0..m) |i| {
+                        const flat_t = self.tok_idx[p0 + i];
+                        const rw: f32 = self.pair_rw[p0 + i];
+                        const gr = self.g_rs[flat_t * hh ..][0..hh];
+                        const gy = g_ye[i * hh ..][0..hh];
+                        for (0..hh) |d| gy[d] = rw * gr[d];
+                    }
+                    const g_mid_opt: ?[]f32 = if (need_w13) g_mid[0 .. m * ii] else null;
+                    const mid_g_opt: ?[]const f32 = if (need_w13) self.mid_g_save[p0 * ii ..][0 .. m * ii] else null;
+                    ep.w2.backwardBatch(a, g_ye[0 .. m * hh], m, self.y_raw_save[p0 * hh ..][0 .. m * hh], mid_g_opt, g_mid_opt) catch |err| return self.recordErr(err);
+                    if (need_w13) {
+                        const gu_e = self.gu_save[p0 * 2 * ii ..][0 .. m * 2 * ii];
+                        for (0..m) |i| {
+                            const g = gu_e[i * 2 * ii ..][0..ii];
+                            const u = gu_e[i * 2 * ii + ii ..][0..ii];
+                            const gm = g_mid[i * ii ..][0..ii];
+                            const gg = g_gu[i * 2 * ii ..][0 .. 2 * ii];
+                            for (0..ii) |j| {
+                                gg[j] = @floatCast(@as(f64, gm[j]) * @as(f64, u[j]) * q4_ops.siluGradF64(g[j]));
+                                gg[ii + j] = @floatCast(@as(f64, gm[j]) * q4_ops.siluF64(g[j]));
+                            }
+                        }
+                        ep.w13.backwardBatch(a, g_gu[0 .. m * 2 * ii], m, self.gu_raw_save[p0 * 2 * ii ..][0 .. m * 2 * ii], null, null) catch |err| return self.recordErr(err);
+                    }
+                    off += m;
+                }
+            }
+        }
+    };
+
+    var bctx = BwdCtx{
+        .alloc = allocator,
+        .experts = experts,
+        .counts = counts,
+        .offsets = offsets,
+        .tok_idx = tok_idx,
+        .pair_rw = pair_rw,
+        .g_rs = g_rs,
+        .h = h,
+        .inter = inter,
+        .chunk_cap = chunk_cap,
+        .gu_save = gu_save,
+        .gu_raw_save = gu_raw_save,
+        .y_raw_save = y_raw_save,
+        .mid_g_save = mid_g_save,
+    };
+    if (n_workers == 1) {
+        bctx.run();
+    } else {
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |th| th.join();
+        for (0..n_workers) |wi| {
+            threads[wi] = try std.Thread.spawn(.{}, BwdCtx.run, .{&bctx});
+            spawned += 1;
+        }
+        for (threads) |th| th.join();
+        spawned = 0;
+    }
+    if (bctx.first_err) |e| return e;
+    return total_loss * loss_scale;
+}
+
 /// Evaluates routed MoE forward + collapsed HC MSE (and optionally accumulates
 /// `row_scale` gradients across all selected experts in `seq`).
 pub fn evalRoutedMoeCollapsed(
@@ -1114,4 +1520,56 @@ test "qad-qwen4 evalRoutedMoeBatched multi-worker parity with single-token refer
         try std.testing.expect(max_g13 <= g13_tol);
         try std.testing.expect(max_g2 <= 1e-5);
     }
+
+    // Verify fused multi-sequence `evalRoutedMoeMicrobatch` matches serial `evalRoutedMoeCollapsed` sum.
+    var seqs_mb: [4]FrozenPrefixSeq = undefined;
+    var rids_mb: [4][]u16 = undefined;
+    defer for (rids_mb) |b| alloc.free(b);
+    for (0..4) |bi| {
+        rids_mb[bi] = try alloc.dupe(u16, rids);
+        for (rids_mb[bi]) |*rid| rid.* = @intCast((rid.* + bi * 3) % n_exp);
+        seqs_mb[bi] = .{
+            .seq_len = n_tok,
+            .hidden = h,
+            .top_k = 2,
+            .blk_in = x,
+            .route_ids = rids_mb[bi],
+            .route_weights = rwts,
+            .y_star = y_star,
+            .alpha_sum = asum,
+            .c_const = 0.0,
+        };
+    }
+    const idxs_mb = [_]usize{ 0, 1, 2, 3 };
+    for (experts) |*ep| {
+        @memset(ep.w13.grad_row_scale, 0.0);
+        @memset(ep.w2.grad_row_scale, 0.0);
+    }
+    var ref_mb_loss: f64 = 0.0;
+    for (idxs_mb) |si| ref_mb_loss += try evalRoutedMoeCollapsed(alloc, experts, &seqs_mb[si], 0.0, 1.5, true);
+    const saved_mb_g13 = try alloc.alloc(f32, n_exp * 2 * inter);
+    defer alloc.free(saved_mb_g13);
+    const saved_mb_g2 = try alloc.alloc(f32, n_exp * h);
+    defer alloc.free(saved_mb_g2);
+    for (experts, 0..) |*ep, e| {
+        @memcpy(saved_mb_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale);
+        @memcpy(saved_mb_g2[e * h ..][0..h], ep.w2.grad_row_scale);
+        @memset(ep.w13.grad_row_scale, 0.0);
+        @memset(ep.w2.grad_row_scale, 0.0);
+    }
+    var ws = QadWorkspace{};
+    defer ws.deinit(alloc);
+    const fused_mb_loss = try evalRoutedMoeMicrobatch(alloc, &ws, experts, &seqs_mb, &idxs_mb, 0.0, 1.5, true);
+    try std.testing.expectApproxEqAbs(ref_mb_loss, fused_mb_loss, 1e-4);
+    for (experts, 0..) |*ep, e| {
+        for (saved_mb_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale) |a, b| {
+            try std.testing.expectApproxEqAbs(a, b, 1e-4);
+        }
+        for (saved_mb_g2[e * h ..][0..h], ep.w2.grad_row_scale) |a, b| {
+            try std.testing.expectApproxEqAbs(a, b, 1e-4);
+        }
+    }
+    // Verify no-grad fused eval matches `compute_grad=true` loss with zero workspace re-alloc errors.
+    const fused_eval_loss = try evalRoutedMoeMicrobatch(alloc, &ws, experts, &seqs_mb, &idxs_mb, 0.0, 1.0, false);
+    try std.testing.expectApproxEqAbs(ref_mb_loss / 1.5, fused_eval_loss, 1e-4);
 }
