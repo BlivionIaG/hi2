@@ -69,8 +69,27 @@ pub fn decodeTensorToF32(allocator: Allocator, dtype: []const u8, bytes: []const
     return error.UnsupportedTensorDType;
 }
 
+const cblas_use_dsyrk = (builtin.os.tag == .macos);
+const CblasRowMajor: c_int = 101;
+const CblasUpper: c_int = 121;
+const CblasTrans: c_int = 112;
+
+extern fn cblas_dsyrk(
+    order: c_int,
+    uplo: c_int,
+    trans: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f64,
+    a: [*]const f64,
+    lda: c_int,
+    beta: f64,
+    c: [*]f64,
+    ldc: c_int,
+) void;
+
 /// Accumulates exact intra-FWHT block-`rot_in` input Hessians `[n_blk, rot_in, rot_in]`
-/// from row-major activations `x` (`[tokens, cols]`).
+/// from row-major activations `x` (`[tokens, cols]`) using Accelerate `cblas_dsyrk` on macOS.
 pub fn accumInputHessianBlocks(
     allocator: Allocator,
     x: []const f32,
@@ -84,6 +103,24 @@ pub fn accumInputHessianBlocks(
     const n_blk = cols / rot_in;
     const h_blk = try allocator.alloc(f64, n_blk * rot_in * rot_in);
     @memset(h_blk, 0.0);
+    if (tokens == 0) return h_blk;
+    if (comptime cblas_use_dsyrk) {
+        const blk_buf = try allocator.alloc(f64, tokens * rot_in);
+        defer allocator.free(blk_buf);
+        for (0..n_blk) |b| {
+            for (0..tokens) |t| {
+                const src = x[t * cols + b * rot_in ..][0..rot_in];
+                const dst = blk_buf[t * rot_in ..][0..rot_in];
+                for (0..rot_in) |i| dst[i] = @as(f64, src[i]);
+            }
+            const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+            cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans, @intCast(rot_in), @intCast(tokens), 1.0, blk_buf.ptr, @intCast(rot_in), 0.0, hb.ptr, @intCast(rot_in));
+            for (0..rot_in) |i| {
+                for (0..i) |j| hb[i * rot_in + j] = hb[j * rot_in + i];
+            }
+        }
+        return h_blk;
+    }
     for (0..tokens) |t| {
         const xr = x[t * cols ..][0..cols];
         for (0..n_blk) |b| {

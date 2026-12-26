@@ -605,133 +605,363 @@ pub fn processLayerStreaming(
     defer allocator.free(expert_energies);
     @memset(expert_energies, 0.0);
 
+    const t_layer0 = std.Io.Clock.Timestamp.now(io, .awake);
     const rot_in: usize = cfg.hi2_rot_in;
     const n_blk_w13 = h / rot_in;
     const h_in_w13 = try allocator.alloc(f64, n_blk_w13 * rot_in * rot_in);
     defer allocator.free(h_in_w13);
     @memset(h_in_w13, 0.0);
 
-    for (0..n_seqs) |si| {
-        try curr_store.readSeqInto(si, s_buf);
-        var ahc = try q4_ops.hcSublayerIn(allocator, s_buf, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, t_len, h, hc, r_hc, cfg.rms_norm_eps);
-        defer ahc.deinit();
+    // Parallelize the independent frozen-prefix pass across sequences (16 workers on M5U,
+    // single worker on small unit runs). `io_mutex` serializes shared `bf16_buf` / PLE reads.
+    const n_workers: usize = if (n_seqs >= 16) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+    var io_mutex = std.Io.Mutex.init;
+    const PrefixCtx = struct {
+        alloc: Allocator,
+        io: std.Io,
+        sr: *shards.SourceReader,
+        cfg: q4_cfg.Config,
+        layer_idx: usize,
+        all_tokens: []const u32,
+        curr_store: *Bf16CalibStore,
+        next_store: *Bf16CalibStore,
+        io_mutex: *std.Io.Mutex,
+        is_qsa: bool,
+        is_ple: bool,
+        t_len: usize,
+        h: usize,
+        hc: usize,
+        hch: usize,
+        r_hc: usize,
+        n_exp: usize,
+        top_k: usize,
+        rot_in: usize,
+        n_train_seqs: usize,
+        n_seqs: usize,
+        t_layer0: std.Io.Clock.Timestamp,
+        attn_hc_norm: []const f32,
+        attn_hc_down: []const f32,
+        attn_hc_up: []const f32,
+        attn_hc_inj: []const f32,
+        mlp_hc_norm: []const f32,
+        mlp_hc_down: []const f32,
+        mlp_hc_up: []const f32,
+        mlp_hc_inj: []const f32,
+        router_gate: []const f32,
+        sh_gate_w: []const f32,
+        sh_gate: []const f32,
+        sh_up: []const f32,
+        sh_down: []const f32,
+        gdn_qkv: ?[]const f32,
+        gdn_z: ?[]const f32,
+        gdn_out: ?[]const f32,
+        gdn_a: ?[]const f32,
+        gdn_b: ?[]const f32,
+        gdn_conv: ?[]const f32,
+        gdn_alog: ?[]const f32,
+        gdn_dt: ?[]const f32,
+        gdn_norm: ?[]const f32,
+        qsa_q: ?[]const f32,
+        qsa_k: ?[]const f32,
+        qsa_v: ?[]const f32,
+        qsa_o: ?[]const f32,
+        qsa_qn: ?[]const f32,
+        qsa_kn: ?[]const f32,
+        ple_kp: ?[]const f32,
+        ple_vp: ?[]const f32,
+        ple_nk: ?[]const f32,
+        ple_nq: ?[]const f32,
+        ple_nc: ?[]const f32,
+        ple_cw: ?[]const f32,
+        prefix_seqs: []q4_layer.FrozenPrefixSeq,
+        inj_alphas: []f32,
+        built_flags: []bool,
+        next_idx: std.atomic.Value(usize) = .init(0),
+        done_cnt: std.atomic.Value(usize) = .init(0),
+        err_flag: std.atomic.Value(bool) = .init(false),
+        first_err: ?anyerror = null,
 
-        if (is_ple) {
-            const ple_e = try gatherPleEmbeddingF32(allocator, sr, layer_idx, cfg, all_tokens[si * t_len ..][0..t_len]);
-            defer allocator.free(ple_e);
-            try q4_ops.pleForwardInplace(allocator, s_buf, ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, t_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
+        fn recordErr(self: *@This(), e: anyerror) void {
+            if (!self.err_flag.swap(true, .acq_rel)) self.first_err = e;
         }
 
-        if (!is_qsa) {
-            const c_gdn = cfg.gdnConvDim();
-            const vdim = cfg.gdnVDim();
-            const qkv_b = try allocator.alloc(f32, t_len * c_gdn);
-            defer allocator.free(qkv_b);
-            const z_b = try allocator.alloc(f32, t_len * vdim);
-            defer allocator.free(z_b);
-            const a_b = try allocator.alloc(f32, t_len * cfg.linear_num_value_heads);
-            defer allocator.free(a_b);
-            const b_b = try allocator.alloc(f32, t_len * cfg.linear_num_value_heads);
-            defer allocator.free(b_b);
-            const gv_b = try allocator.alloc(f32, t_len * vdim);
-            defer allocator.free(gv_b);
-            q4_ops.matmulNt(ahc.blk_in, gdn_qkv.?, qkv_b, t_len, c_gdn, h);
-            q4_ops.matmulNt(ahc.blk_in, gdn_z.?, z_b, t_len, vdim, h);
-            q4_ops.matmulNt(ahc.blk_in, gdn_a.?, a_b, t_len, cfg.linear_num_value_heads, h);
-            q4_ops.matmulNt(ahc.blk_in, gdn_b.?, b_b, t_len, cfg.linear_num_value_heads, h);
-            try q4_ops.gdnForward(allocator, qkv_b, z_b, a_b, b_b, gdn_conv.?, gdn_alog.?, gdn_dt.?, gdn_norm.?, gv_b, t_len, cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_conv_kernel_dim, cfg.output_gate_is_silu, cfg.rms_norm_eps);
-            q4_ops.matmulNt(gv_b, gdn_out.?, attn_out, t_len, h, vdim);
-        } else {
-            const qdim2 = cfg.num_attention_heads * 2 * cfg.head_dim;
-            const kvdim = cfg.num_key_value_heads * cfg.head_dim;
-            const q_b = try allocator.alloc(f32, t_len * qdim2);
-            defer allocator.free(q_b);
-            const k_b = try allocator.alloc(f32, t_len * kvdim);
-            defer allocator.free(k_b);
-            const v_b = try allocator.alloc(f32, t_len * kvdim);
-            defer allocator.free(v_b);
-            const ao_b = try allocator.alloc(f32, t_len * cfg.num_attention_heads * cfg.head_dim);
-            defer allocator.free(ao_b);
-            q4_ops.matmulNt(ahc.blk_in, qsa_q.?, q_b, t_len, qdim2, h);
-            q4_ops.matmulNt(ahc.blk_in, qsa_k.?, k_b, t_len, kvdim, h);
-            q4_ops.matmulNt(ahc.blk_in, qsa_v.?, v_b, t_len, kvdim, h);
-            try q4_ops.qsaAttnForward(allocator, q_b, k_b, v_b, qsa_qn.?, qsa_kn.?, ao_b, t_len, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps);
-            q4_ops.matmulNt(ao_b, qsa_o.?, attn_out, t_len, h, cfg.num_attention_heads * cfg.head_dim);
+        fn runWorker(self: *@This(), loc_h: []f64, loc_e: []f64) void {
+            const s_loc = self.alloc.alloc(f32, self.t_len * self.hch) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            defer self.alloc.free(s_loc);
+            const ao_loc = self.alloc.alloc(f32, self.t_len * self.h) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            defer self.alloc.free(ao_loc);
+            const ri_loc = self.alloc.alloc(u16, self.t_len * self.top_k) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            defer self.alloc.free(ri_loc);
+            const rw_loc = self.alloc.alloc(f32, self.t_len * self.top_k) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            defer self.alloc.free(rw_loc);
+            while (true) {
+                const si = self.next_idx.fetchAdd(1, .monotonic);
+                if (si >= self.n_seqs or self.err_flag.load(.acquire)) break;
+                self.runOne(si, s_loc, ao_loc, ri_loc, rw_loc, loc_h, loc_e) catch |e| {
+                    self.recordErr(e);
+                    break;
+                };
+            }
         }
 
-        q4_ops.hcCombineInplace(s_buf, attn_out, ahc.inj_alpha, t_len, h, hc);
-        var mhc = try q4_ops.hcSublayerIn(allocator, s_buf, mlp_hc_norm, mlp_hc_down, mlp_hc_up, mlp_hc_inj, t_len, h, hc, r_hc, cfg.rms_norm_eps);
-        defer mhc.deinit();
+        fn runOne(self: *@This(), si: usize, s_loc: []f32, ao_loc: []f32, ri_loc: []u16, rw_loc: []f32, loc_h: []f64, loc_e: []f64) !void {
+            const tl = self.t_len;
+            const hh = self.h;
+            const hcc = self.hc;
+            const r_hc_l = self.r_hc;
+            const a = self.alloc;
+            {
+                self.io_mutex.lockUncancelable(self.io);
+                defer self.io_mutex.unlock(self.io);
+                try self.curr_store.readSeqInto(si, s_loc);
+            }
+            var ahc = try q4_ops.hcSublayerIn(a, s_loc, self.attn_hc_norm, self.attn_hc_down, self.attn_hc_up, self.attn_hc_inj, tl, hh, hcc, r_hc_l, self.cfg.rms_norm_eps);
+            defer ahc.deinit();
 
-        // Shared expert (frozen, folded directly into base_s written to next_store!).
-        const sh_inter = cfg.shared_expert_intermediate_size;
-        const sh_g = try allocator.alloc(f32, t_len * sh_inter);
-        defer allocator.free(sh_g);
-        const sh_u = try allocator.alloc(f32, t_len * sh_inter);
-        defer allocator.free(sh_u);
-        const sh_o = try allocator.alloc(f32, t_len * h);
-        defer allocator.free(sh_o);
-        q4_ops.matmulNt(mhc.blk_in, sh_gate, sh_g, t_len, sh_inter, h);
-        q4_ops.matmulNt(mhc.blk_in, sh_up, sh_u, t_len, sh_inter, h);
-        for (0..t_len * sh_inter) |ii| sh_g[ii] = @floatCast(q4_ops.siluF64(sh_g[ii]) * @as(f64, sh_u[ii]));
-        q4_ops.matmulNt(sh_g, sh_down, sh_o, t_len, h, sh_inter);
-        for (0..t_len) |t| {
-            var dot: f64 = 0.0;
-            for (0..h) |d| dot += @as(f64, mhc.blk_in[t * h + d]) * @as(f64, sh_gate_w[d]);
-            const sg = q4_ops.sigmoidF64(dot);
-            for (0..h) |d| sh_o[t * h + d] = @floatCast(@as(f64, sh_o[t * h + d]) * sg);
-        }
-        q4_ops.hcCombineInplace(s_buf, sh_o, mhc.inj_alpha, t_len, h, hc);
-        // Temporarily store base_s in next_store (avoids keeping 16 GiB extra copy!).
-        try next_store.writeSeq(si, s_buf);
-        @memcpy(inj_alphas[si * t_len * hc ..][0 .. t_len * hc], mhc.inj_alpha);
+            if (self.is_ple) {
+                const ple_e = blk: {
+                    self.io_mutex.lockUncancelable(self.io);
+                    defer self.io_mutex.unlock(self.io);
+                    break :blk try gatherPleEmbeddingF32(a, self.sr, self.layer_idx, self.cfg, self.all_tokens[si * tl ..][0..tl]);
+                };
+                defer a.free(ple_e);
+                try q4_ops.pleForwardInplace(a, s_loc, ple_e, self.ple_kp.?, self.ple_vp.?, self.ple_nk.?, self.ple_nq.?, self.ple_nc.?, self.ple_cw.?, tl, hh, hcc, self.cfg.ple_embed_dim, self.cfg.ple_conv_kernel_size, self.cfg.ngram_size, self.cfg.rms_norm_eps);
+            }
 
-        try q4_ops.routerTopkForward(allocator, mhc.blk_in, router_gate, rids, rwts, t_len, h, n_exp, top_k, cfg.norm_topk_prob);
+            if (!self.is_qsa) {
+                const c_gdn = self.cfg.gdnConvDim();
+                const vdim = self.cfg.gdnVDim();
+                const qkv_b = try a.alloc(f32, tl * c_gdn);
+                defer a.free(qkv_b);
+                const z_b = try a.alloc(f32, tl * vdim);
+                defer a.free(z_b);
+                const a_b = try a.alloc(f32, tl * self.cfg.linear_num_value_heads);
+                defer a.free(a_b);
+                const b_b = try a.alloc(f32, tl * self.cfg.linear_num_value_heads);
+                defer a.free(b_b);
+                const gv_b = try a.alloc(f32, tl * vdim);
+                defer a.free(gv_b);
+                q4_ops.matmulNt(ahc.blk_in, self.gdn_qkv.?, qkv_b, tl, c_gdn, hh);
+                q4_ops.matmulNt(ahc.blk_in, self.gdn_z.?, z_b, tl, vdim, hh);
+                q4_ops.matmulNt(ahc.blk_in, self.gdn_a.?, a_b, tl, self.cfg.linear_num_value_heads, hh);
+                q4_ops.matmulNt(ahc.blk_in, self.gdn_b.?, b_b, tl, self.cfg.linear_num_value_heads, hh);
+                try q4_ops.gdnForward(a, qkv_b, z_b, a_b, b_b, self.gdn_conv.?, self.gdn_alog.?, self.gdn_dt.?, self.gdn_norm.?, gv_b, tl, self.cfg.linear_num_key_heads, self.cfg.linear_num_value_heads, self.cfg.linear_key_head_dim, self.cfg.linear_conv_kernel_dim, self.cfg.output_gate_is_silu, self.cfg.rms_norm_eps);
+                q4_ops.matmulNt(gv_b, self.gdn_out.?, ao_loc, tl, hh, vdim);
+            } else {
+                const qdim2 = self.cfg.num_attention_heads * 2 * self.cfg.head_dim;
+                const kvdim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+                const q_b = try a.alloc(f32, tl * qdim2);
+                defer a.free(q_b);
+                const k_b = try a.alloc(f32, tl * kvdim);
+                defer a.free(k_b);
+                const v_b = try a.alloc(f32, tl * kvdim);
+                defer a.free(v_b);
+                const ao_b = try a.alloc(f32, tl * self.cfg.num_attention_heads * self.cfg.head_dim);
+                defer a.free(ao_b);
+                q4_ops.matmulNt(ahc.blk_in, self.qsa_q.?, q_b, tl, qdim2, hh);
+                q4_ops.matmulNt(ahc.blk_in, self.qsa_k.?, k_b, tl, kvdim, hh);
+                q4_ops.matmulNt(ahc.blk_in, self.qsa_v.?, v_b, tl, kvdim, hh);
+                try q4_ops.qsaAttnForward(a, q_b, k_b, v_b, self.qsa_qn.?, self.qsa_kn.?, ao_b, tl, self.cfg.num_attention_heads, self.cfg.num_key_value_heads, self.cfg.head_dim, self.cfg.rotary_dim, self.cfg.rope_theta, self.cfg.rms_norm_eps);
+                q4_ops.matmulNt(ao_b, self.qsa_o.?, ao_loc, tl, hh, self.cfg.num_attention_heads * self.cfg.head_dim);
+            }
 
-        // Accumulate block-128 H_in for w13 + weighted routing energy ONLY from train split
-        // (strictly keeping the final 10% eval tail disjoint from PTQ/Fisher/knapsack).
-        if (si < n_train_seqs) {
-            const hb_seq = try q4_model.accumInputHessianBlocks(allocator, mhc.blk_in, t_len, h, rot_in);
-            defer allocator.free(hb_seq);
-            for (0..h_in_w13.len) |i| h_in_w13[i] += hb_seq[i];
-            for (0..t_len) |t| {
-                var xsq: f64 = 0.0;
-                const xt = mhc.blk_in[t * h ..][0..h];
-                for (xt) |v| xsq += @as(f64, v) * @as(f64, v);
-                for (0..top_k) |kk| {
-                    const eid = rids[t * top_k + kk];
-                    const rw: f64 = rwts[t * top_k + kk];
-                    expert_energies[eid] += rw * rw * xsq;
+            q4_ops.hcCombineInplace(s_loc, ao_loc, ahc.inj_alpha, tl, hh, hcc);
+            var mhc = try q4_ops.hcSublayerIn(a, s_loc, self.mlp_hc_norm, self.mlp_hc_down, self.mlp_hc_up, self.mlp_hc_inj, tl, hh, hcc, r_hc_l, self.cfg.rms_norm_eps);
+            defer mhc.deinit();
+
+            const sh_inter = self.cfg.shared_expert_intermediate_size;
+            const sh_g = try a.alloc(f32, tl * sh_inter);
+            defer a.free(sh_g);
+            const sh_u = try a.alloc(f32, tl * sh_inter);
+            defer a.free(sh_u);
+            const sh_o = try a.alloc(f32, tl * hh);
+            defer a.free(sh_o);
+            q4_ops.matmulNt(mhc.blk_in, self.sh_gate, sh_g, tl, sh_inter, hh);
+            q4_ops.matmulNt(mhc.blk_in, self.sh_up, sh_u, tl, sh_inter, hh);
+            for (0..tl * sh_inter) |ii| sh_g[ii] = @floatCast(q4_ops.siluF64(sh_g[ii]) * @as(f64, sh_u[ii]));
+            q4_ops.matmulNt(sh_g, self.sh_down, sh_o, tl, hh, sh_inter);
+            for (0..tl) |t| {
+                var dot: f64 = 0.0;
+                for (0..hh) |d| dot += @as(f64, mhc.blk_in[t * hh + d]) * @as(f64, self.sh_gate_w[d]);
+                const sg = q4_ops.sigmoidF64(dot);
+                for (0..hh) |d| sh_o[t * hh + d] = @floatCast(@as(f64, sh_o[t * hh + d]) * sg);
+            }
+            q4_ops.hcCombineInplace(s_loc, sh_o, mhc.inj_alpha, tl, hh, hcc);
+            {
+                self.io_mutex.lockUncancelable(self.io);
+                defer self.io_mutex.unlock(self.io);
+                try self.next_store.writeSeq(si, s_loc);
+            }
+            @memcpy(self.inj_alphas[si * tl * hcc ..][0 .. tl * hcc], mhc.inj_alpha);
+
+            try q4_ops.routerTopkForward(a, mhc.blk_in, self.router_gate, ri_loc, rw_loc, tl, hh, self.n_exp, self.top_k, self.cfg.norm_topk_prob);
+
+            if (si < self.n_train_seqs) {
+                const hb_seq = try q4_model.accumInputHessianBlocks(a, mhc.blk_in, tl, hh, self.rot_in);
+                defer a.free(hb_seq);
+                for (0..loc_h.len) |i| loc_h[i] += hb_seq[i];
+                for (0..tl) |t| {
+                    var xsq: f64 = 0.0;
+                    const xt = mhc.blk_in[t * hh ..][0..hh];
+                    for (xt) |v| xsq += @as(f64, v) * @as(f64, v);
+                    for (0..self.top_k) |kk| {
+                        const eid = ri_loc[t * self.top_k + kk];
+                        const rw: f64 = rw_loc[t * self.top_k + kk];
+                        loc_e[eid] += rw * rw * xsq;
+                    }
                 }
             }
-        }
 
-        const y_star = try allocator.alloc(f32, t_len * h);
-        errdefer allocator.free(y_star);
-        @memset(y_star, 0.0);
-        const alpha_sum = try allocator.alloc(f32, t_len);
-        errdefer allocator.free(alpha_sum);
-        for (0..t_len) |t| {
-            var asum: f64 = 0.0;
-            for (0..hc) |c| {
-                const a: f64 = mhc.inj_alpha[t * hc + c];
-                asum += a * a;
+            const y_star = try a.alloc(f32, tl * hh);
+            errdefer a.free(y_star);
+            @memset(y_star, 0.0);
+            const alpha_sum = try a.alloc(f32, tl);
+            errdefer a.free(alpha_sum);
+            for (0..tl) |t| {
+                var asum: f64 = 0.0;
+                for (0..hcc) |c| {
+                    const al: f64 = mhc.inj_alpha[t * hcc + c];
+                    asum += al * al;
+                }
+                alpha_sum[t] = @floatCast(asum);
             }
-            alpha_sum[t] = @floatCast(asum);
+            self.prefix_seqs[si] = .{
+                .seq_len = tl,
+                .hidden = hh,
+                .top_k = self.top_k,
+                .blk_in = try a.dupe(f32, mhc.blk_in),
+                .route_ids = try a.dupe(u16, ri_loc),
+                .route_weights = try a.dupe(f32, rw_loc),
+                .y_star = y_star,
+                .alpha_sum = alpha_sum,
+                .c_const = 0.0,
+            };
+            self.built_flags[si] = true;
+            const d = self.done_cnt.fetchAdd(1, .monotonic) + 1;
+            if (d % 128 == 0 or d == self.n_seqs) {
+                const dt_s = @as(f64, @floatFromInt(self.t_layer0.durationTo(std.Io.Clock.Timestamp.now(self.io, .awake)).raw.nanoseconds)) * 1e-9;
+                std.debug.print("  [L{d:0>2}] prefix {d}/{d} ({d:.1}s)\n", .{ self.layer_idx, d, self.n_seqs, dt_s });
+            }
         }
-        prefix_seqs[si] = .{
-            .seq_len = t_len,
-            .hidden = h,
-            .top_k = top_k,
-            .blk_in = try allocator.dupe(f32, mhc.blk_in),
-            .route_ids = try allocator.dupe(u16, rids),
-            .route_weights = try allocator.dupe(f32, rwts),
-            .y_star = y_star,
-            .alpha_sum = alpha_sum,
-            .c_const = 0.0,
-        };
-        built_seqs = si + 1;
+    };
+    const built_flags = try allocator.alloc(bool, n_seqs);
+    defer allocator.free(built_flags);
+    @memset(built_flags, false);
+    defer {
+        for (prefix_seqs, 0..) |*ps, si| {
+            if (built_flags[si]) ps.deinit(allocator);
+        }
+        built_seqs = 0; // owned/freed via built_flags above
     }
+    var pctx = PrefixCtx{
+        .alloc = allocator,
+        .io = io,
+        .sr = sr,
+        .cfg = cfg,
+        .layer_idx = layer_idx,
+        .all_tokens = all_tokens,
+        .curr_store = curr_store,
+        .next_store = next_store,
+        .io_mutex = &io_mutex,
+        .is_qsa = is_qsa,
+        .is_ple = is_ple,
+        .t_len = t_len,
+        .h = h,
+        .hc = hc,
+        .hch = hch,
+        .r_hc = r_hc,
+        .n_exp = n_exp,
+        .top_k = top_k,
+        .rot_in = rot_in,
+        .n_train_seqs = n_train_seqs,
+        .n_seqs = n_seqs,
+        .t_layer0 = t_layer0,
+        .attn_hc_norm = attn_hc_norm,
+        .attn_hc_down = attn_hc_down,
+        .attn_hc_up = attn_hc_up,
+        .attn_hc_inj = attn_hc_inj,
+        .mlp_hc_norm = mlp_hc_norm,
+        .mlp_hc_down = mlp_hc_down,
+        .mlp_hc_up = mlp_hc_up,
+        .mlp_hc_inj = mlp_hc_inj,
+        .router_gate = router_gate,
+        .sh_gate_w = sh_gate_w,
+        .sh_gate = sh_gate,
+        .sh_up = sh_up,
+        .sh_down = sh_down,
+        .gdn_qkv = gdn_qkv,
+        .gdn_z = gdn_z,
+        .gdn_out = gdn_out,
+        .gdn_a = gdn_a,
+        .gdn_b = gdn_b,
+        .gdn_conv = gdn_conv,
+        .gdn_alog = gdn_alog,
+        .gdn_dt = gdn_dt,
+        .gdn_norm = gdn_norm,
+        .qsa_q = qsa_q,
+        .qsa_k = qsa_k,
+        .qsa_v = qsa_v,
+        .qsa_o = qsa_o,
+        .qsa_qn = qsa_qn,
+        .qsa_kn = qsa_kn,
+        .ple_kp = ple_kp,
+        .ple_vp = ple_vp,
+        .ple_nk = ple_nk,
+        .ple_nq = ple_nq,
+        .ple_nc = ple_nc,
+        .ple_cw = ple_cw,
+        .prefix_seqs = prefix_seqs,
+        .inj_alphas = inj_alphas,
+        .built_flags = built_flags,
+    };
+    const loc_hs = try allocator.alloc([]f64, n_workers);
+    defer allocator.free(loc_hs);
+    const loc_es = try allocator.alloc([]f64, n_workers);
+    defer allocator.free(loc_es);
+    for (0..n_workers) |wi| {
+        loc_hs[wi] = try allocator.alloc(f64, h_in_w13.len);
+        @memset(loc_hs[wi], 0.0);
+        loc_es[wi] = try allocator.alloc(f64, n_exp);
+        @memset(loc_es[wi], 0.0);
+    }
+    defer {
+        for (0..n_workers) |wi| {
+            allocator.free(loc_hs[wi]);
+            allocator.free(loc_es[wi]);
+        }
+    }
+    if (n_workers == 1) {
+        pctx.runWorker(loc_hs[0], loc_es[0]);
+    } else {
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer for (threads[0..spawned]) |th| th.join();
+        for (0..n_workers) |wi| {
+            threads[wi] = try std.Thread.spawn(.{}, PrefixCtx.runWorker, .{ &pctx, loc_hs[wi], loc_es[wi] });
+            spawned += 1;
+        }
+        for (threads) |th| th.join();
+        spawned = 0;
+    }
+    if (pctx.first_err) |e| return e;
+    for (0..n_workers) |wi| {
+        for (0..h_in_w13.len) |i| h_in_w13[i] += loc_hs[wi][i];
+        for (0..n_exp) |i| expert_energies[i] += loc_es[wi][i];
+    }
+    const t_after_prefix = std.Io.Clock.Timestamp.now(io, .awake);
 
     // 2. Plan uniform per-expert codecs via HI2 v7 knapsack (top 1-2% -> plain8).
     const expert_cids = try q4_model.planRoutedExpertCodecs(allocator, expert_energies, rcfg.recipe);
@@ -847,6 +1077,9 @@ pub fn processLayerStreaming(
                 for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
             }
             q4_ops.matmulNt(mid_chunk[0 .. m * inter], w2_f, ye_chunk[0 .. m * h], m, h, inter);
+            const mid_tr = try allocator.alloc(f32, m * inter);
+            defer allocator.free(mid_tr);
+            var n_tr_m: usize = 0;
             for (0..m) |i| {
                 const si = csr_seq[s0 + off + i];
                 const t = csr_tok[s0 + off + i];
@@ -855,25 +1088,16 @@ pub fn processLayerStreaming(
                 const ye = ye_chunk[i * h ..][0..h];
                 for (0..h) |d| ys[d] = @floatCast(@as(f64, ys[d]) + rw * @as(f64, ye[d]));
                 if (si < n_train_seqs) {
-                    const xr = mid_chunk[i * inter ..][0..inter];
-                    for (0..n_blk_w2) |b| {
-                        const xb = xr[b * rot_in ..][0..rot_in];
-                        const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-                        for (0..rot_in) |ii| {
-                            const xi: f64 = xb[ii];
-                            if (xi == 0.0) continue;
-                            for (ii..rot_in) |jj| hb[ii * rot_in + jj] += xi * @as(f64, xb[jj]);
-                        }
-                    }
+                    @memcpy(mid_tr[n_tr_m * inter ..][0..inter], mid_chunk[i * inter ..][0..inter]);
+                    n_tr_m += 1;
                 }
             }
-            off += m;
-        }
-        for (0..n_blk_w2) |b| {
-            const hb = h_in_w2[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-            for (0..rot_in) |ii| {
-                for (0..ii) |jj| hb[ii * rot_in + jj] = hb[jj * rot_in + ii];
+            if (n_tr_m > 0) {
+                const hb_w2 = try q4_model.accumInputHessianBlocks(allocator, mid_tr[0 .. n_tr_m * inter], n_tr_m, inter, rot_in);
+                defer allocator.free(hb_w2);
+                for (0..h_in_w2.len) |bi| h_in_w2[bi] += hb_w2[bi];
             }
+            off += m;
         }
 
         const cid = expert_cids[ei];
@@ -910,7 +1134,12 @@ pub fn processLayerStreaming(
             .w2 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w2s[ei]),
         };
         built_exp = ei + 1;
+        if ((ei + 1) % 64 == 0 or ei + 1 == n_exp) {
+            const dt_s = @as(f64, @floatFromInt(t_after_prefix.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9;
+            std.debug.print("  [L{d:0>2}] experts {d}/{d} ({d:.1}s)\n", .{ layer_idx, ei + 1, n_exp, dt_s });
+        }
     }
+    const t_after_exp = std.Io.Clock.Timestamp.now(io, .awake);
 
     // 4. FrozenPrefixCache QAD (`l2_reg=1e-2`, `eval_every=25`, byte-exact rollback).
     const params = try q4_layer.buildExpertParams(allocator, pairs, rcfg.recipe);
@@ -949,6 +1178,11 @@ pub fn processLayerStreaming(
         .eval_mse = Ctx.evalLoss,
         .microbatch = Ctx.microbatch,
     });
+    const t_after_qad = std.Io.Clock.Timestamp.now(io, .awake);
+    std.debug.print(
+        "  [L{d:0>2}] qad done ({d:.1}s)\n",
+        .{ layer_idx, @as(f64, @floatFromInt(t_after_exp.durationTo(t_after_qad).raw.nanoseconds)) * 1e-9 },
+    );
 
     // 5. Patch trained row_scales in-place & export layer_{l:02}.safetensors
     //    (including frozen prefix weights so the output shard is self-contained).
@@ -1029,34 +1263,51 @@ pub fn processLayerStreaming(
     defer allocator.free(out_shard);
     try sw.write(allocator, io, out_shard, fields.items);
 
-    // 6. Propagate student routed output onto base_s saved in next_store.
-    const r_sum = try allocator.alloc(f32, t_len * h);
-    defer allocator.free(r_sum);
-    const gu_t = try allocator.alloc(f32, 2 * inter);
-    defer allocator.free(gu_t);
-    const mid_t = try allocator.alloc(f32, inter);
-    defer allocator.free(mid_t);
-    const ye_t = try allocator.alloc(f32, h);
-    defer allocator.free(ye_t);
+    // 6. Propagate student routed output onto base_s saved in next_store using
+    //    batched CSR AMX forwardBatch (streams each expert once across all tokens!).
+    const r_all = try allocator.alloc(f32, n_seqs * t_len * h);
+    defer allocator.free(r_all);
+    @memset(r_all, 0.0);
+    for (0..n_exp) |ei| {
+        const s0 = offsets[ei];
+        const total_e = counts[ei];
+        var off: usize = 0;
+        while (off < total_e) {
+            const m = @min(chunk_cap, total_e - off);
+            for (0..m) |i| {
+                const si = csr_seq[s0 + off + i];
+                const t = csr_tok[s0 + off + i];
+                @memcpy(x_chunk[i * h ..][0..h], prefix_seqs[si].blk_in[t * h ..][0..h]);
+            }
+            const ep = &pairs[ei];
+            try ep.w13.forwardBatch(allocator, x_chunk[0 .. m * h], m, gu_chunk[0 .. m * 2 * inter], null, null, rcfg.rfs_a);
+            for (0..m) |i| {
+                const g = gu_chunk[i * 2 * inter ..][0..inter];
+                const u = gu_chunk[i * 2 * inter + inter ..][0..inter];
+                const md = mid_chunk[i * inter ..][0..inter];
+                for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+            }
+            try ep.w2.forwardBatch(allocator, mid_chunk[0 .. m * inter], m, ye_chunk[0 .. m * h], null, null, rcfg.rfs_a);
+            for (0..m) |i| {
+                const si = csr_seq[s0 + off + i];
+                const t = csr_tok[s0 + off + i];
+                const rw: f64 = csr_rw[s0 + off + i];
+                const dst = r_all[(si * t_len + t) * h ..][0..h];
+                const ye = ye_chunk[i * h ..][0..h];
+                for (0..h) |d| dst[d] = @floatCast(@as(f64, dst[d]) + rw * @as(f64, ye[d]));
+            }
+            off += m;
+        }
+    }
     for (0..n_seqs) |si| {
         try next_store.readSeqInto(si, s_buf);
-        const ps = &prefix_seqs[si];
-        @memset(r_sum, 0.0);
-        for (0..t_len) |t| {
-            const xt = ps.blk_in[t * h ..][0..h];
-            for (0..top_k) |kk| {
-                const eid = ps.route_ids[t * top_k + kk];
-                const rw: f64 = ps.route_weights[t * top_k + kk];
-                const ep = &pairs[eid];
-                try ep.w13.forwardVec(allocator, xt, gu_t, null, null, null, rcfg.rfs_a);
-                for (0..inter) |i| mid_t[i] = @floatCast(q4_ops.siluF64(gu_t[i]) * @as(f64, gu_t[inter + i]));
-                try ep.w2.forwardVec(allocator, mid_t, ye_t, null, null, null, rcfg.rfs_a);
-                for (0..h) |d| r_sum[t * h + d] = @floatCast(@as(f64, r_sum[t * h + d]) + rw * @as(f64, ye_t[d]));
-            }
-        }
-        q4_ops.hcCombineInplace(s_buf, r_sum, inj_alphas[si * t_len * hc ..][0 .. t_len * hc], t_len, h, hc);
+        q4_ops.hcCombineInplace(s_buf, r_all[si * t_len * h ..][0 .. t_len * h], inj_alphas[si * t_len * hc ..][0 .. t_len * hc], t_len, h, hc);
         try next_store.writeSeq(si, s_buf);
     }
+    std.debug.print(
+        "  [L{d:0>2}] total {d:.1}s\n",
+        .{ layer_idx, @as(f64, @floatFromInt(t_layer0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9 },
+    );
 
     return .{
         .layer_idx = layer_idx,
