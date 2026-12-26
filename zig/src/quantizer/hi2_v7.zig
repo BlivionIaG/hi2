@@ -50,6 +50,64 @@ pub const TrellisBatchEncoderFn = *const fn (
     words_out: []u32,
 ) anyerror!void;
 
+/// Pre-factored block-`rot_in` input Hessian shared across multiple projections
+/// (e.g., all 256 routed MoE `w13` experts in a layer), eliminating redundant
+/// Cholesky factorizations and FWHT block rotations.
+pub const PreFactoredInHessian = struct {
+    cols: u32,
+    rot_in: u16,
+    ldls: []hess.LdlFactor,
+    diag_w: []f64,
+
+    pub fn deinit(self: *PreFactoredInHessian, allocator: std.mem.Allocator) void {
+        for (self.ldls) |*lf| lf.deinit(allocator);
+        allocator.free(self.ldls);
+        allocator.free(self.diag_w);
+        self.* = undefined;
+    }
+};
+
+/// Rotates and LDL-factors block-diagonal `[cols / rot_in, rot_in, rot_in]` input
+/// Hessian once for reuse via `QuantizeOptionsV7.pre_h_in` (matches the unsmoothed,
+/// no-dead-column `h_in_blocks` path bit-for-bit).
+pub fn factorInBlocks(
+    allocator: std.mem.Allocator,
+    h_in_blocks: []const f64,
+    cols: u32,
+    rot_in: u16,
+    damp: f64,
+) !PreFactoredInHessian {
+    if (rot_in == 0 or (cols % rot_in) != 0) return error.InvalidRotationTile;
+    const blk_k: usize = rot_in;
+    const n_in_blk: usize = @as(usize, cols) / blk_k;
+    if (h_in_blocks.len != n_in_blk * blk_k * blk_k) return error.InvalidHessianShape;
+    var global_diag_sum: f64 = 0.0;
+    for (0..n_in_blk) |bi| {
+        const src_b = h_in_blocks[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+        for (0..blk_k) |i| global_diag_sum += src_b[i * blk_k + i];
+    }
+    const global_mean_d = @max(global_diag_sum / @as(f64, @floatFromInt(cols)), 1e-12);
+    const ldls = try allocator.alloc(hess.LdlFactor, n_in_blk);
+    var built: usize = 0;
+    errdefer {
+        for (ldls[0..built]) |*lf| lf.deinit(allocator);
+        allocator.free(ldls);
+    }
+    const diag_w = try allocator.alloc(f64, cols);
+    errdefer allocator.free(diag_w);
+    const hs_b = try allocator.alloc(f64, blk_k * blk_k);
+    defer allocator.free(hs_b);
+    while (built < n_in_blk) : (built += 1) {
+        const b0 = built * blk_k;
+        @memcpy(hs_b, h_in_blocks[built * blk_k * blk_k ..][0 .. blk_k * blk_k]);
+        const hr_b = try rotateHessianBlockFwht(allocator, hs_b, rot_in, rot_in, b0);
+        defer allocator.free(hr_b);
+        ldls[built] = try hess.blockLdlFactorAbs(allocator, hr_b, blk_k, damp * global_mean_d);
+        @memcpy(diag_w[b0..][0..blk_k], ldls[built].d);
+    }
+    return .{ .cols = cols, .rot_in = rot_in, .ldls = ldls, .diag_w = diag_w };
+}
+
 pub const QuantizeOptionsV7 = struct {
     cid: u8,
     rot_in: u16 = 128,
@@ -75,6 +133,9 @@ pub const QuantizeOptionsV7 = struct {
     /// `~15.3 MB` for `19968`) with live-only damping and `blockLdlFactorPsd`
     /// dead-neuron nullspace preservation. Mutually exclusive with `hessian` and `h_in_diag`.
     h_in_blocks: ?[]const f64 = null,
+    /// Optional pre-factored block-`rot_in` input Hessian shared across projections.
+    /// Mutually exclusive with `hessian`, `h_in_diag`, `h_in_blocks`, `act_amax`, and `dead_neuron_rms_thresh > 0`.
+    pre_h_in: ?*const PreFactoredInHessian = null,
     /// Optional `[cols]` activation abs-max for SmoothQuant/AWQ pre-scaling.
     act_amax: ?[]const f32 = null,
     smooth_alpha: f64 = DEFAULT_SMOOTH_ALPHA,
@@ -1926,8 +1987,13 @@ pub fn quantizeMatrixV7(
     // Prepare Hessian (dense, block-rot_in, or diagonal-block) in smoothed unrotated domain (if provided).
     const h_mode_count: u8 = @as(u8, @intFromBool(opts.hessian != null)) +
         @as(u8, @intFromBool(opts.h_in_diag != null)) +
-        @as(u8, @intFromBool(opts.h_in_blocks != null));
+        @as(u8, @intFromBool(opts.h_in_blocks != null)) +
+        @as(u8, @intFromBool(opts.pre_h_in != null));
     if (h_mode_count > 1) return error.InvalidHessianShape;
+    if (opts.pre_h_in) |pre| {
+        if (opts.act_amax != null or opts.dead_neuron_rms_thresh > 0.0) return error.InvalidHessianShape;
+        if (pre.cols != cols or pre.rot_in != opts.rot_in) return error.InvalidHessianShape;
+    }
     var h_smooth: ?[]f64 = null;
     defer if (h_smooth) |hs| allocator.free(hs);
     var h_blocks_smooth: ?[]f64 = null;
@@ -2168,16 +2234,22 @@ pub fn quantizeMatrixV7(
     defer if (h_rot) |hr| allocator.free(hr);
     var ldl_opt: ?hess.LdlFactor = null;
     defer if (ldl_opt) |*lf| lf.deinit(allocator);
-    var h_in_ldls: ?[]hess.LdlFactor = null;
-    defer if (h_in_ldls) |list| {
-        for (list) |*lf| lf.deinit(allocator);
-        allocator.free(list);
+    var h_in_ldls: ?[]const hess.LdlFactor = null;
+    var owns_h_in_ldls = false;
+    defer if (owns_h_in_ldls) {
+        if (h_in_ldls) |list| {
+            for (list) |*lf| @constCast(lf).deinit(allocator);
+            allocator.free(list);
+        }
     };
     const diag_w = try allocator.alloc(f64, cols);
     defer allocator.free(diag_w);
     @memset(diag_w, 1.0);
 
-    if (h_smooth) |hs| {
+    if (opts.pre_h_in) |pre| {
+        if (opts.hessian_weighted) @memcpy(diag_w, pre.diag_w);
+        if (opts.use_ldlq) h_in_ldls = pre.ldls;
+    } else if (h_smooth) |hs| {
         if (opts.use_ldlq or opts.hessian_weighted) {
             if (n_dead_cols == cols) {
                 @memset(diag_w, 0.0);
@@ -2296,6 +2368,7 @@ pub fn quantizeMatrixV7(
                     }
                 }
                 h_in_ldls = list;
+                owns_h_in_ldls = true;
             }
         }
     }
@@ -4404,4 +4477,38 @@ test "asymmetric GPTAQ hessian_asym_g strictly lowers student-vs-teacher output 
         }
     }
     try std.testing.expect(err_asym < err_sym);
+}
+
+test "factorInBlocks + pre_h_in matches h_in_blocks bit-for-bit" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 32;
+    const cols: u32 = 256;
+    const rot_in: u16 = 128;
+    const n_blk: usize = cols / rot_in;
+    var prng = std.Random.DefaultPrng.init(0x7137BEEF);
+    const rng = prng.random();
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    for (w) |*v| v.* = rng.floatNorm(f32) * 0.1;
+    const hb = try alloc.alloc(f64, n_blk * rot_in * rot_in);
+    defer alloc.free(hb);
+    @memset(hb, 0.0);
+    for (0..n_blk) |b| {
+        const blk = hb[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+        for (0..rot_in) |i| {
+            blk[i * rot_in + i] = 1.0 + 0.02 * @as(f64, @floatFromInt(i));
+            if (i + 1 < rot_in) {
+                blk[i * rot_in + i + 1] = 0.25;
+                blk[(i + 1) * rot_in + i] = 0.25;
+            }
+        }
+    }
+    var pre = try factorInBlocks(alloc, hb, cols, rot_in, 0.5);
+    defer pre.deinit(alloc);
+    var enc_ref = try quantizeMatrixV7(alloc, .{ .cid = 9, .rot_in = rot_in, .h_in_blocks = hb, .damp = 0.5, .beam_width = 32, .scale_iters = 1 }, rows, cols, w);
+    defer enc_ref.deinit(alloc);
+    var enc_pre = try quantizeMatrixV7(alloc, .{ .cid = 9, .rot_in = rot_in, .pre_h_in = &pre, .damp = 0.5, .beam_width = 32, .scale_iters = 1 }, rows, cols, w);
+    defer enc_pre.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc_ref.codes, enc_pre.codes);
+    try std.testing.expectEqualSlices(f32, enc_ref.row_scale, enc_pre.row_scale);
 }

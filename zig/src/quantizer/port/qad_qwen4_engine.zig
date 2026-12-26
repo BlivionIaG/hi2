@@ -1017,9 +1017,13 @@ pub fn processLayerStreaming(
     defer allocator.free(dn_name);
 
     const pairs = try allocator.alloc(q4_layer.QuantExpertPair, n_exp);
-    var built_exp: usize = 0;
+    const pairs_done = try allocator.alloc(bool, n_exp);
+    @memset(pairs_done, false);
     defer {
-        for (pairs[0..built_exp]) |*ep| ep.deinit(allocator);
+        for (pairs_done, 0..) |done, ei| {
+            if (done) pairs[ei].deinit(allocator);
+        }
+        allocator.free(pairs_done);
         allocator.free(pairs);
     }
     var fields = std.ArrayList(sw.Field).empty;
@@ -1029,126 +1033,271 @@ pub fn processLayerStreaming(
         owned_bufs.deinit(allocator);
         fields.deinit(allocator);
     }
-    const enc_w13s = try allocator.alloc(hi2_v7_quant.MatrixEncodedV7, n_exp);
-    const enc_w2s = try allocator.alloc(hi2_v7_quant.MatrixEncodedV7, n_exp);
-    var built_enc: usize = 0;
+    const enc_w13s = try allocator.alloc(?hi2_v7_quant.MatrixEncodedV7, n_exp);
+    const enc_w2s = try allocator.alloc(?hi2_v7_quant.MatrixEncodedV7, n_exp);
+    @memset(enc_w13s, null);
+    @memset(enc_w2s, null);
     defer {
-        for (enc_w13s[0..built_enc]) |*e| e.deinit(allocator);
-        for (enc_w2s[0..built_enc]) |*e| e.deinit(allocator);
+        for (enc_w13s) |*e| if (e.*) |*ev| ev.deinit(allocator);
+        for (enc_w2s) |*e| if (e.*) |*ev| ev.deinit(allocator);
         allocator.free(enc_w13s);
         allocator.free(enc_w2s);
     }
 
+    // Pre-factor shared `h_in_w13` Cholesky ONCE per layer (bit-identical to factoring per expert!).
+    const t_prefac0 = std.Io.Clock.Timestamp.now(io, .awake);
+    var pre_h_in_w13 = try hi2_v7_quant.factorInBlocks(allocator, h_in_w13, @intCast(h), cfg.hi2_rot_in, rcfg.damp);
+    defer pre_h_in_w13.deinit(allocator);
+    const prefac_s = @as(f64, @floatFromInt(t_prefac0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9;
+
+    // Pre-open expert shard files once on the main thread so `readPositionalAll` is lock-free across workers.
+    inline for (.{ gu_name, dn_name }) |ename| {
+        const ef = sr.getField(ename) orelse return error.MissingTensor;
+        const sh = &sr.shards[ef.shard_index];
+        if (sh.file == null) sh.file = try openFileFlex(sr.io, sh.path, .{});
+    }
+
     const chunk_cap: usize = 512;
-    const x_chunk = try allocator.alloc(f32, chunk_cap * h);
-    defer allocator.free(x_chunk);
-    const gu_chunk = try allocator.alloc(f32, chunk_cap * 2 * inter);
-    defer allocator.free(gu_chunk);
-    const mid_chunk = try allocator.alloc(f32, chunk_cap * inter);
-    defer allocator.free(mid_chunk);
-    const ye_chunk = try allocator.alloc(f32, chunk_cap * h);
-    defer allocator.free(ye_chunk);
     const n_blk_w2 = inter / rot_in;
-    const h_in_w2 = try allocator.alloc(f64, n_blk_w2 * rot_in * rot_in);
-    defer allocator.free(h_in_w2);
+    const exp_seq_locks = try allocator.alloc(std.atomic.Value(u8), n_seqs);
+    defer allocator.free(exp_seq_locks);
+    for (exp_seq_locks) |*lk| lk.* = .init(0);
 
-    for (0..n_exp) |ei| {
-        const w13_f = try readStackedExpertF32(allocator, sr, gu_name, ei, 2 * inter, h);
-        defer allocator.free(w13_f);
-        const w2_f = try readStackedExpertF32(allocator, sr, dn_name, ei, h, inter);
-        defer allocator.free(w2_f);
+    const ExpCtx = struct {
+        alloc: Allocator,
+        io: std.Io,
+        sr: *shards.SourceReader,
+        gu_name: []const u8,
+        dn_name: []const u8,
+        cfg: q4_cfg.Config,
+        rcfg: RunConfig,
+        pre_h_in_w13: *const hi2_v7_quant.PreFactoredInHessian,
+        expert_cids: []const u8,
+        prefix_seqs: []q4_layer.FrozenPrefixSeq,
+        n_train_seqs: usize,
+        offsets: []const usize,
+        counts: []const usize,
+        csr_seq: []const u32,
+        csr_tok: []const u32,
+        csr_rw: []const f32,
+        seq_locks: []std.atomic.Value(u8),
+        enc_w13s: []?hi2_v7_quant.MatrixEncodedV7,
+        enc_w2s: []?hi2_v7_quant.MatrixEncodedV7,
+        pairs: []q4_layer.QuantExpertPair,
+        pairs_done: []bool,
+        h: usize,
+        inter: usize,
+        rot_in: usize,
+        n_blk_w2: usize,
+        chunk_cap: usize,
+        next_exp: std.atomic.Value(usize) = .init(0),
+        done_exp: std.atomic.Value(usize) = .init(0),
+        hess_ns: std.atomic.Value(u64) = .init(0),
+        quant_ns: std.atomic.Value(u64) = .init(0),
+        layer_idx: usize,
+        t_after_prefix: std.Io.Clock.Timestamp,
+        err_flag: std.atomic.Value(bool) = .init(false),
+        first_err: ?anyerror = null,
 
-        @memset(h_in_w2, 0.0);
-        const s0 = offsets[ei];
-        const total_e = counts[ei];
-        var off: usize = 0;
-        while (off < total_e) {
-            const m = @min(chunk_cap, total_e - off);
-            for (0..m) |i| {
-                const si = csr_seq[s0 + off + i];
-                const t = csr_tok[s0 + off + i];
-                @memcpy(x_chunk[i * h ..][0..h], prefix_seqs[si].blk_in[t * h ..][0..h]);
-            }
-            q4_ops.matmulNt(x_chunk[0 .. m * h], w13_f, gu_chunk[0 .. m * 2 * inter], m, 2 * inter, h);
-            for (0..m) |i| {
-                const g = gu_chunk[i * 2 * inter ..][0..inter];
-                const u = gu_chunk[i * 2 * inter + inter ..][0..inter];
-                const md = mid_chunk[i * inter ..][0..inter];
-                for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
-            }
-            q4_ops.matmulNt(mid_chunk[0 .. m * inter], w2_f, ye_chunk[0 .. m * h], m, h, inter);
-            const mid_tr = try allocator.alloc(f32, m * inter);
-            defer allocator.free(mid_tr);
-            var n_tr_m: usize = 0;
-            for (0..m) |i| {
-                const si = csr_seq[s0 + off + i];
-                const t = csr_tok[s0 + off + i];
-                const rw: f64 = csr_rw[s0 + off + i];
-                const ys = prefix_seqs[si].y_star[t * h ..][0..h];
-                const ye = ye_chunk[i * h ..][0..h];
-                for (0..h) |d| ys[d] = @floatCast(@as(f64, ys[d]) + rw * @as(f64, ye[d]));
-                if (si < n_train_seqs) {
-                    @memcpy(mid_tr[n_tr_m * inter ..][0..inter], mid_chunk[i * inter ..][0..inter]);
-                    n_tr_m += 1;
+        fn recordErr(self: *@This(), e: anyerror) void {
+            if (!self.err_flag.swap(true, .acq_rel)) self.first_err = e;
+        }
+
+        fn run(self: *@This()) void {
+            const a = self.alloc;
+            const hh = self.h;
+            const ii = self.inter;
+            const cap = self.chunk_cap;
+            const x_chunk = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(x_chunk);
+            const gu_chunk = a.alloc(f32, cap * 2 * ii) catch |e| return self.recordErr(e);
+            defer a.free(gu_chunk);
+            const mid_chunk = a.alloc(f32, cap * ii) catch |e| return self.recordErr(e);
+            defer a.free(mid_chunk);
+            const ye_chunk = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(ye_chunk);
+            const mid_tr = a.alloc(f32, cap * ii) catch |e| return self.recordErr(e);
+            defer a.free(mid_tr);
+            const h_in_w2 = a.alloc(f64, self.n_blk_w2 * self.rot_in * self.rot_in) catch |e| return self.recordErr(e);
+            defer a.free(h_in_w2);
+            const blk_buf = a.alloc(f64, cap * self.rot_in) catch |e| return self.recordErr(e);
+            defer a.free(blk_buf);
+
+            while (true) {
+                const ei = self.next_exp.fetchAdd(1, .monotonic);
+                if (ei >= self.expert_cids.len or self.err_flag.load(.acquire)) break;
+                const t0 = std.Io.Clock.Timestamp.now(self.io, .awake);
+                const w13_f = readStackedExpertF32(a, self.sr, self.gu_name, ei, 2 * ii, hh) catch |err| return self.recordErr(err);
+                defer a.free(w13_f);
+                const w2_f = readStackedExpertF32(a, self.sr, self.dn_name, ei, hh, ii) catch |err| return self.recordErr(err);
+                defer a.free(w2_f);
+
+                @memset(h_in_w2, 0.0);
+                const s0 = self.offsets[ei];
+                const total_e = self.counts[ei];
+                var off: usize = 0;
+                while (off < total_e) {
+                    const m = @min(cap, total_e - off);
+                    for (0..m) |i| {
+                        const si = self.csr_seq[s0 + off + i];
+                        const t = self.csr_tok[s0 + off + i];
+                        @memcpy(x_chunk[i * hh ..][0..hh], self.prefix_seqs[si].blk_in[t * hh ..][0..hh]);
+                    }
+                    q4_ops.matmulNt(x_chunk[0 .. m * hh], w13_f, gu_chunk[0 .. m * 2 * ii], m, 2 * ii, hh);
+                    for (0..m) |i| {
+                        const g = gu_chunk[i * 2 * ii ..][0..ii];
+                        const u = gu_chunk[i * 2 * ii + ii ..][0..ii];
+                        const md = mid_chunk[i * ii ..][0..ii];
+                        for (0..ii) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                    }
+                    q4_ops.matmulNt(mid_chunk[0 .. m * ii], w2_f, ye_chunk[0 .. m * hh], m, hh, ii);
+                    var n_tr_m: usize = 0;
+                    for (0..m) |i| {
+                        const si = self.csr_seq[s0 + off + i];
+                        const t = self.csr_tok[s0 + off + i];
+                        const rw: f32 = self.csr_rw[s0 + off + i];
+                        const ys = self.prefix_seqs[si].y_star[t * hh ..][0..hh];
+                        const ye = ye_chunk[i * hh ..][0..hh];
+                        {
+                            const lk = &self.seq_locks[si];
+                            while (lk.swap(1, .acquire) != 0) std.atomic.spinLoopHint();
+                            defer lk.store(0, .release);
+                            for (0..hh) |d| ys[d] += rw * ye[d];
+                        }
+                        if (si < self.n_train_seqs) {
+                            @memcpy(mid_tr[n_tr_m * ii ..][0..ii], mid_chunk[i * ii ..][0..ii]);
+                            n_tr_m += 1;
+                        }
+                    }
+                    if (n_tr_m > 0) {
+                        q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_tr[0 .. n_tr_m * ii], n_tr_m, ii, self.rot_in) catch |err| return self.recordErr(err);
+                    }
+                    off += m;
+                }
+                q4_model.symmetrizeInputHessianBlocks(h_in_w2, ii, self.rot_in);
+                const t1 = std.Io.Clock.Timestamp.now(self.io, .awake);
+                _ = self.hess_ns.fetchAdd(@intCast(@max(0, t0.durationTo(t1).raw.nanoseconds)), .monotonic);
+
+                const cid = self.expert_cids[ei];
+                const e13 = hi2_v7_quant.quantizeMatrixV7(a, .{
+                    .cid = cid,
+                    .rot_in = self.cfg.hi2_rot_in,
+                    .rot_out = 1,
+                    .k_out = 4,
+                    .pre_h_in = self.pre_h_in_w13,
+                    .beam_width = self.rcfg.beam_width,
+                    .damp = self.rcfg.damp,
+                    .scale_iters = self.rcfg.scale_iters,
+                    .scale_grid_init = false,
+                    .trellis_batch_fn = self.rcfg.trellis_batch_fn,
+                    .trellis_batch_ctx = self.rcfg.trellis_batch_ctx,
+                }, @intCast(2 * ii), @intCast(hh), w13_f) catch |err| return self.recordErr(err);
+                self.enc_w13s[ei] = e13;
+                const e2 = hi2_v7_quant.quantizeMatrixV7(a, .{
+                    .cid = cid,
+                    .rot_in = self.cfg.hi2_rot_in,
+                    .rot_out = 128,
+                    .k_out = 0,
+                    .h_in_blocks = h_in_w2,
+                    .beam_width = self.rcfg.beam_width,
+                    .damp = self.rcfg.damp,
+                    .scale_iters = self.rcfg.scale_iters,
+                    .scale_grid_init = false,
+                    .trellis_batch_fn = self.rcfg.trellis_batch_fn,
+                    .trellis_batch_ctx = self.rcfg.trellis_batch_ctx,
+                }, @intCast(hh), @intCast(ii), w2_f) catch |err| return self.recordErr(err);
+                self.enc_w2s[ei] = e2;
+                const pw13 = q4_layer.QuantExpertProj.fromEncoded(a, &self.enc_w13s[ei].?) catch |err| return self.recordErr(err);
+                const pw2 = q4_layer.QuantExpertProj.fromEncoded(a, &self.enc_w2s[ei].?) catch |err| {
+                    var tmp = pw13;
+                    tmp.deinit(a);
+                    return self.recordErr(err);
+                };
+                self.pairs[ei] = .{ .w13 = pw13, .w2 = pw2 };
+                self.pairs_done[ei] = true;
+                const t2 = std.Io.Clock.Timestamp.now(self.io, .awake);
+                _ = self.quant_ns.fetchAdd(@intCast(@max(0, t1.durationTo(t2).raw.nanoseconds)), .monotonic);
+
+                const done = self.done_exp.fetchAdd(1, .monotonic) + 1;
+                if (done % 64 == 0 or done == self.expert_cids.len) {
+                    const dt_s = @as(f64, @floatFromInt(self.t_after_prefix.durationTo(t2).raw.nanoseconds)) * 1e-9;
+                    std.debug.print("  [L{d:0>2}] experts {d}/{d} ({d:.1}s)\n", .{ self.layer_idx, done, self.expert_cids.len, dt_s });
                 }
             }
-            if (n_tr_m > 0) {
-                const hb_w2 = try q4_model.accumInputHessianBlocks(allocator, mid_tr[0 .. n_tr_m * inter], n_tr_m, inter, rot_in);
-                defer allocator.free(hb_w2);
-                for (0..h_in_w2.len) |bi| h_in_w2[bi] += hb_w2[bi];
-            }
-            off += m;
         }
+    };
 
-        const cid = expert_cids[ei];
-        enc_w13s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
-            .cid = cid,
-            .rot_in = cfg.hi2_rot_in,
-            .rot_out = 1,
-            .k_out = 4,
-            .h_in_blocks = h_in_w13,
-            .beam_width = rcfg.beam_width,
-            .damp = rcfg.damp,
-            .scale_iters = rcfg.scale_iters,
-            .scale_grid_init = false,
-            .trellis_batch_fn = rcfg.trellis_batch_fn,
-            .trellis_batch_ctx = rcfg.trellis_batch_ctx,
-        }, @intCast(2 * inter), @intCast(h), w13_f);
-        enc_w2s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
-            .cid = cid,
-            .rot_in = cfg.hi2_rot_in,
-            .rot_out = 128,
-            .k_out = 0,
-            .h_in_blocks = h_in_w2,
-            .beam_width = rcfg.beam_width,
-            .damp = rcfg.damp,
-            .scale_iters = rcfg.scale_iters,
-            .scale_grid_init = false,
-            .trellis_batch_fn = rcfg.trellis_batch_fn,
-            .trellis_batch_ctx = rcfg.trellis_batch_ctx,
-        }, @intCast(h), @intCast(inter), w2_f);
-        built_enc = ei + 1;
-
-        pairs[ei] = .{
-            .w13 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w13s[ei]),
-            .w2 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w2s[ei]),
-        };
-        built_exp = ei + 1;
-        if ((ei + 1) % 64 == 0 or ei + 1 == n_exp) {
-            const dt_s = @as(f64, @floatFromInt(t_after_prefix.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9;
-            std.debug.print("  [L{d:0>2}] experts {d}/{d} ({d:.1}s)\n", .{ layer_idx, ei + 1, n_exp, dt_s });
+    const exp_workers: usize = if (n_exp >= 16) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+    var exp_ctx = ExpCtx{
+        .alloc = allocator,
+        .io = io,
+        .sr = sr,
+        .gu_name = gu_name,
+        .dn_name = dn_name,
+        .cfg = cfg,
+        .rcfg = rcfg,
+        .pre_h_in_w13 = &pre_h_in_w13,
+        .expert_cids = expert_cids,
+        .prefix_seqs = prefix_seqs,
+        .n_train_seqs = n_train_seqs,
+        .offsets = offsets,
+        .counts = counts,
+        .csr_seq = csr_seq,
+        .csr_tok = csr_tok,
+        .csr_rw = csr_rw,
+        .seq_locks = exp_seq_locks,
+        .enc_w13s = enc_w13s,
+        .enc_w2s = enc_w2s,
+        .pairs = pairs,
+        .pairs_done = pairs_done,
+        .h = h,
+        .inter = inter,
+        .rot_in = rot_in,
+        .n_blk_w2 = n_blk_w2,
+        .chunk_cap = chunk_cap,
+        .layer_idx = layer_idx,
+        .t_after_prefix = t_after_prefix,
+    };
+    if (exp_workers == 1) {
+        exp_ctx.run();
+    } else {
+        const ethreads = try allocator.alloc(std.Thread, exp_workers);
+        defer allocator.free(ethreads);
+        var espawned: usize = 0;
+        errdefer for (ethreads[0..espawned]) |th| th.join();
+        for (0..exp_workers) |wi| {
+            ethreads[wi] = try std.Thread.spawn(.{}, ExpCtx.run, .{&exp_ctx});
+            espawned += 1;
         }
+        for (ethreads) |th| th.join();
+        espawned = 0;
     }
+    if (exp_ctx.first_err) |e| return e;
     const t_after_exp = std.Io.Clock.Timestamp.now(io, .awake);
+    const inv_nw = 1.0 / @as(f64, @floatFromInt(exp_workers));
+    std.debug.print(
+        "  [L{d:0>2}] experts breakdown: pre_fac={d:.2}s avg_hess={d:.1}s avg_quant={d:.1}s workers={d}\n",
+        .{
+            layer_idx,
+            prefac_s,
+            @as(f64, @floatFromInt(exp_ctx.hess_ns.load(.monotonic))) * 1e-9 * inv_nw,
+            @as(f64, @floatFromInt(exp_ctx.quant_ns.load(.monotonic))) * 1e-9 * inv_nw,
+            exp_workers,
+        },
+    );
 
-    // 4. FrozenPrefixCache QAD (`l2_reg=1e-2`, `eval_every=25`, byte-exact rollback).
+    // 4. FrozenPrefixCache QAD (`l2_reg=1e-2`, `eval_every=25`, byte-exact rollback)
+    //    with fused multi-sequence microbatch & persistent workspace.
     const params = try q4_layer.buildExpertParams(allocator, pairs, rcfg.recipe);
     defer allocator.free(params);
+    var qad_ws = q4_layer.QadWorkspace{};
+    defer qad_ws.deinit(allocator);
     const Ctx = struct {
         alloc: Allocator,
         io: std.Io,
         layer_idx: usize,
         t_qad0: std.Io.Clock.Timestamp,
+        ws: *q4_layer.QadWorkspace,
         pairs: []q4_layer.QuantExpertPair,
         seqs: []const q4_layer.FrozenPrefixSeq,
         rfs_a: f64,
@@ -1156,13 +1305,20 @@ pub fn processLayerStreaming(
 
         fn evalLoss(ptr: ?*anyopaque, seq_index: usize) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
-            return @floatCast(try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[seq_index], c.rfs_a, 1.0, false));
+            const one = [_]usize{seq_index};
+            return @floatCast(try q4_layer.evalRoutedMoeMicrobatch(c.alloc, c.ws, c.pairs, c.seqs, &one, c.rfs_a, 1.0, false));
+        }
+
+        fn evalLossBatch(ptr: ?*anyopaque, seq_indices: []const usize) anyerror!f32 {
+            const c: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (seq_indices.len == 0) return 0.0;
+            const sum = try q4_layer.evalRoutedMoeMicrobatch(c.alloc, c.ws, c.pairs, c.seqs, seq_indices, c.rfs_a, 1.0, false);
+            return @floatCast(sum / @as(f64, @floatFromInt(seq_indices.len)));
         }
 
         fn microbatch(ptr: ?*anyopaque, step: usize, _: usize, idxs: []const usize, loss_scale: f32) anyerror!f32 {
             const c: *@This() = @ptrCast(@alignCast(ptr.?));
-            var sum: f64 = 0.0;
-            for (idxs) |si| sum += try q4_layer.evalRoutedMoeBatched(c.alloc, c.pairs, &c.seqs[si], c.rfs_a, loss_scale, true);
+            const sum = try q4_layer.evalRoutedMoeMicrobatch(c.alloc, c.ws, c.pairs, c.seqs, idxs, c.rfs_a, loss_scale, true);
             if ((step + 1) % 50 == 0 and step + 1 != c.last_step_printed) {
                 c.last_step_printed = step + 1;
                 const dt_s = @as(f64, @floatFromInt(c.t_qad0.durationTo(std.Io.Clock.Timestamp.now(c.io, .awake)).raw.nanoseconds)) * 1e-9;
@@ -1171,7 +1327,7 @@ pub fn processLayerStreaming(
             return @floatCast(sum);
         }
     };
-    var lctx = Ctx{ .alloc = allocator, .io = io, .layer_idx = layer_idx, .t_qad0 = t_after_exp, .pairs = pairs, .seqs = prefix_seqs, .rfs_a = rcfg.rfs_a };
+    var lctx = Ctx{ .alloc = allocator, .io = io, .layer_idx = layer_idx, .t_qad0 = t_after_exp, .ws = &qad_ws, .pairs = pairs, .seqs = prefix_seqs, .rfs_a = rcfg.rfs_a };
     const report = try layerwise.runLayer(allocator, .{
         .layer_index = layer_idx,
         .steps = rcfg.steps,
@@ -1185,6 +1341,7 @@ pub fn processLayerStreaming(
     }, params, n_seqs, .{
         .ctx = @ptrCast(&lctx),
         .eval_mse = Ctx.evalLoss,
+        .eval_mse_batch = Ctx.evalLossBatch,
         .microbatch = Ctx.microbatch,
     });
     const t_after_qad = std.Io.Clock.Timestamp.now(io, .awake);
@@ -1258,14 +1415,16 @@ pub fn processLayerStreaming(
     }
 
     for (0..n_exp) |ei| {
-        @memcpy(enc_w13s[ei].row_scale, pairs[ei].w13.row_scale);
-        @memcpy(enc_w2s[ei].row_scale, pairs[ei].w2.row_scale);
+        const ew13 = &enc_w13s[ei].?;
+        const ew2 = &enc_w2s[ei].?;
+        @memcpy(ew13.row_scale, pairs[ei].w13.row_scale);
+        @memcpy(ew2.row_scale, pairs[ei].w2.row_scale);
         const p13 = try std.fmt.allocPrint(allocator, "L{d}.moe.e{d}.w13", .{ layer_idx, ei });
         defer allocator.free(p13);
         const p2 = try std.fmt.allocPrint(allocator, "L{d}.moe.e{d}.w2", .{ layer_idx, ei });
         defer allocator.free(p2);
-        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p13, &enc_w13s[ei]);
-        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p2, &enc_w2s[ei]);
+        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p13, ew13);
+        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p2, ew2);
     }
     try std.Io.Dir.cwd().createDirPath(io, out_dir);
     const out_shard = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.safetensors", .{ out_dir, layer_idx });

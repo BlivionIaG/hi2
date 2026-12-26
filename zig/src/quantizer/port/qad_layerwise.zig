@@ -460,6 +460,9 @@ pub const Hooks = struct {
     /// Evaluate the no-grad MSE of the layer output against the clean target
     /// for one sequence. Called for held-out sequences only.
     eval_mse: *const fn (ctx: ?*anyopaque, seq_index: usize) anyerror!f32,
+    /// Optional fused validation hook evaluating `seq_indices` in one batched
+    /// pass and returning their mean MSE.
+    eval_mse_batch: ?*const fn (ctx: ?*anyopaque, seq_indices: []const usize) anyerror!f32 = null,
     ctx: ?*anyopaque = null,
     /// Optional setup hook run before the PTQ snapshot/base validation.
     init: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
@@ -594,11 +597,20 @@ fn restoreParamsFromBytes(params: []Param, src: []const u8) void {
 }
 
 fn evalMeanMse(
+    allocator: Allocator,
     hooks: Hooks,
     split: ValidationSplit,
     num_sequences: usize,
 ) !f32 {
     if (split.val_count == 0) return 0.0;
+    if (hooks.eval_mse_batch) |batch_fn| {
+        const count = num_sequences -| split.val_start;
+        if (count == 0) return 0.0;
+        const idxs = try allocator.alloc(usize, count);
+        defer allocator.free(idxs);
+        for (0..count) |i| idxs[i] = split.val_start + i;
+        return try batch_fn(hooks.ctx, idxs);
+    }
     var acc: f64 = 0.0;
     var count: usize = 0;
     var seq = split.val_start;
@@ -650,7 +662,7 @@ pub fn runLayer(
 
     const has_val = split.val_count > 0;
     const base_val_mse: f32 = if (has_val)
-        try evalMeanMse(hooks, split, num_sequences)
+        try evalMeanMse(allocator, hooks, split, num_sequences)
     else
         0.0;
     var best_val_mse: f32 = base_val_mse;
@@ -810,7 +822,7 @@ pub fn runLayer(
 
             if (best_snapshot) |bs| {
                 if ((st + 1) % cfg.eval_every == 0) {
-                    const cur_val = try evalMeanMse(hooks, split, num_sequences);
+                    const cur_val = try evalMeanMse(allocator, hooks, split, num_sequences);
                     if (std.math.isFinite(cur_val) and cur_val < best_val_mse) {
                         best_val_mse = cur_val;
                         copyParamsToBytes(params, bs);
@@ -822,7 +834,7 @@ pub fn runLayer(
 
     const post_val_mse: f32 = if (has_val) blk: {
         if (cfg.steps == 0 or params.len == 0) break :blk base_val_mse;
-        const end_val = try evalMeanMse(hooks, split, num_sequences);
+        const end_val = try evalMeanMse(allocator, hooks, split, num_sequences);
         if (best_snapshot) |bs| {
             if (std.math.isFinite(end_val) and end_val < best_val_mse) {
                 best_val_mse = end_val;

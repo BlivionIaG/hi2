@@ -88,6 +88,64 @@ extern fn cblas_dsyrk(
     ldc: c_int,
 ) void;
 
+/// Accumulates exact intra-FWHT block-`rot_in` input Hessians into an existing
+/// zero-initialized `[n_blk, rot_in, rot_in]` upper-triangle buffer (reusing `blk_buf`
+/// with zero allocations per chunk). Call `symmetrizeInputHessianBlocks` once after
+/// all chunks have been accumulated.
+pub fn accumInputHessianBlocksInto(
+    h_blk: []f64,
+    blk_buf: []f64,
+    x: []const f32,
+    tokens: usize,
+    cols: usize,
+    rot_in: usize,
+) !void {
+    if (rot_in == 0 or (cols % rot_in) != 0 or x.len != tokens * cols) {
+        return error.InvalidHessianShape;
+    }
+    const n_blk = cols / rot_in;
+    if (h_blk.len != n_blk * rot_in * rot_in) return error.InvalidHessianShape;
+    if (tokens == 0) return;
+    if (comptime cblas_use_dsyrk) {
+        if (blk_buf.len < tokens * rot_in) return error.InvalidHessianShape;
+        for (0..n_blk) |b| {
+            for (0..tokens) |t| {
+                const src = x[t * cols + b * rot_in ..][0..rot_in];
+                const dst = blk_buf[t * rot_in ..][0..rot_in];
+                for (0..rot_in) |i| dst[i] = @as(f64, src[i]);
+            }
+            const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+            cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans, @intCast(rot_in), @intCast(tokens), 1.0, blk_buf.ptr, @intCast(rot_in), 1.0, hb.ptr, @intCast(rot_in));
+        }
+        return;
+    }
+    for (0..tokens) |t| {
+        const xr = x[t * cols ..][0..cols];
+        for (0..n_blk) |b| {
+            const xb = xr[b * rot_in ..][0..rot_in];
+            const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+            for (0..rot_in) |i| {
+                const xi: f64 = xb[i];
+                if (xi == 0.0) continue;
+                for (i..rot_in) |j| {
+                    hb[i * rot_in + j] += xi * @as(f64, xb[j]);
+                }
+            }
+        }
+    }
+}
+
+/// Copies the accumulated upper triangle to the lower triangle for every block in `h_blk`.
+pub fn symmetrizeInputHessianBlocks(h_blk: []f64, cols: usize, rot_in: usize) void {
+    const n_blk = cols / rot_in;
+    for (0..n_blk) |b| {
+        const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+        for (0..rot_in) |i| {
+            for (0..i) |j| hb[i * rot_in + j] = hb[j * rot_in + i];
+        }
+    }
+}
+
 /// Accumulates exact intra-FWHT block-`rot_in` input Hessians `[n_blk, rot_in, rot_in]`
 /// from row-major activations `x` (`[tokens, cols]`) using Accelerate `cblas_dsyrk` on macOS.
 pub fn accumInputHessianBlocks(
@@ -104,43 +162,10 @@ pub fn accumInputHessianBlocks(
     const h_blk = try allocator.alloc(f64, n_blk * rot_in * rot_in);
     @memset(h_blk, 0.0);
     if (tokens == 0) return h_blk;
-    if (comptime cblas_use_dsyrk) {
-        const blk_buf = try allocator.alloc(f64, tokens * rot_in);
-        defer allocator.free(blk_buf);
-        for (0..n_blk) |b| {
-            for (0..tokens) |t| {
-                const src = x[t * cols + b * rot_in ..][0..rot_in];
-                const dst = blk_buf[t * rot_in ..][0..rot_in];
-                for (0..rot_in) |i| dst[i] = @as(f64, src[i]);
-            }
-            const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-            cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans, @intCast(rot_in), @intCast(tokens), 1.0, blk_buf.ptr, @intCast(rot_in), 0.0, hb.ptr, @intCast(rot_in));
-            for (0..rot_in) |i| {
-                for (0..i) |j| hb[i * rot_in + j] = hb[j * rot_in + i];
-            }
-        }
-        return h_blk;
-    }
-    for (0..tokens) |t| {
-        const xr = x[t * cols ..][0..cols];
-        for (0..n_blk) |b| {
-            const xb = xr[b * rot_in ..][0..rot_in];
-            const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-            for (0..rot_in) |i| {
-                const xi: f64 = xb[i];
-                if (xi == 0.0) continue;
-                for (i..rot_in) |j| {
-                    hb[i * rot_in + j] += xi * @as(f64, xb[j]);
-                }
-            }
-        }
-    }
-    for (0..n_blk) |b| {
-        const hb = h_blk[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
-        for (0..rot_in) |i| {
-            for (0..i) |j| hb[i * rot_in + j] = hb[j * rot_in + i];
-        }
-    }
+    const blk_buf = if (comptime cblas_use_dsyrk) try allocator.alloc(f64, tokens * rot_in) else &[_]f64{};
+    defer if (comptime cblas_use_dsyrk) allocator.free(blk_buf);
+    try accumInputHessianBlocksInto(h_blk, blk_buf, x, tokens, cols, rot_in);
+    symmetrizeInputHessianBlocks(h_blk, cols, rot_in);
     return h_blk;
 }
 
