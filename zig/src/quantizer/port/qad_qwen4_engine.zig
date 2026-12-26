@@ -1271,43 +1271,137 @@ pub fn processLayerStreaming(
     const out_shard = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.safetensors", .{ out_dir, layer_idx });
     defer allocator.free(out_shard);
     try sw.write(allocator, io, out_shard, fields.items);
+    const t_after_save = std.Io.Clock.Timestamp.now(io, .awake);
+    std.debug.print(
+        "  [L{d:0>2}] save done ({d:.1}s)\n",
+        .{ layer_idx, @as(f64, @floatFromInt(t_after_qad.durationTo(t_after_save).raw.nanoseconds)) * 1e-9 },
+    );
 
     // 6. Propagate student routed output onto base_s saved in next_store using
-    //    batched CSR AMX forwardBatch (streams each expert once across all tokens!).
+    //    expert-parallel batched CSR AMX forwardBatch (streams each expert once!).
     const r_all = try allocator.alloc(f32, n_seqs * t_len * h);
     defer allocator.free(r_all);
     @memset(r_all, 0.0);
-    for (0..n_exp) |ei| {
-        const s0 = offsets[ei];
-        const total_e = counts[ei];
-        var off: usize = 0;
-        while (off < total_e) {
-            const m = @min(chunk_cap, total_e - off);
-            for (0..m) |i| {
-                const si = csr_seq[s0 + off + i];
-                const t = csr_tok[s0 + off + i];
-                @memcpy(x_chunk[i * h ..][0..h], prefix_seqs[si].blk_in[t * h ..][0..h]);
-            }
-            const ep = &pairs[ei];
-            try ep.w13.forwardBatch(allocator, x_chunk[0 .. m * h], m, gu_chunk[0 .. m * 2 * inter], null, null, rcfg.rfs_a);
-            for (0..m) |i| {
-                const g = gu_chunk[i * 2 * inter ..][0..inter];
-                const u = gu_chunk[i * 2 * inter + inter ..][0..inter];
-                const md = mid_chunk[i * inter ..][0..inter];
-                for (0..inter) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
-            }
-            try ep.w2.forwardBatch(allocator, mid_chunk[0 .. m * inter], m, ye_chunk[0 .. m * h], null, null, rcfg.rfs_a);
-            for (0..m) |i| {
-                const si = csr_seq[s0 + off + i];
-                const t = csr_tok[s0 + off + i];
-                const rw: f64 = csr_rw[s0 + off + i];
-                const dst = r_all[(si * t_len + t) * h ..][0..h];
-                const ye = ye_chunk[i * h ..][0..h];
-                for (0..h) |d| dst[d] = @floatCast(@as(f64, dst[d]) + rw * @as(f64, ye[d]));
-            }
-            off += m;
+
+    const seq_locks = try allocator.alloc(std.atomic.Value(u8), n_seqs);
+    defer allocator.free(seq_locks);
+    for (seq_locks) |*lk| lk.* = .init(0);
+
+    const PropCtx = struct {
+        alloc: Allocator,
+        pairs: []const q4_layer.QuantExpertPair,
+        prefix_seqs: []const q4_layer.FrozenPrefixSeq,
+        offsets: []const usize,
+        counts: []const usize,
+        csr_seq: []const u32,
+        csr_tok: []const u32,
+        csr_rw: []const f32,
+        r_all: []f32,
+        seq_locks: []std.atomic.Value(u8),
+        h: usize,
+        inter: usize,
+        t_len: usize,
+        chunk_cap: usize,
+        rfs_a: f64,
+        next_exp: std.atomic.Value(usize) = .init(0),
+        err_flag: std.atomic.Value(bool) = .init(false),
+        first_err: ?anyerror = null,
+
+        fn recordErr(self: *@This(), e: anyerror) void {
+            if (!self.err_flag.swap(true, .acq_rel)) self.first_err = e;
         }
+
+        fn run(self: *@This()) void {
+            const a = self.alloc;
+            const hh = self.h;
+            const ii = self.inter;
+            const cap = self.chunk_cap;
+            const x_c = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(x_c);
+            const gu_c = a.alloc(f32, cap * 2 * ii) catch |e| return self.recordErr(e);
+            defer a.free(gu_c);
+            const mid_c = a.alloc(f32, cap * ii) catch |e| return self.recordErr(e);
+            defer a.free(mid_c);
+            const ye_c = a.alloc(f32, cap * hh) catch |e| return self.recordErr(e);
+            defer a.free(ye_c);
+
+            while (true) {
+                const ei = self.next_exp.fetchAdd(1, .monotonic);
+                if (ei >= self.pairs.len or self.err_flag.load(.acquire)) break;
+                const s0 = self.offsets[ei];
+                const total_e = self.counts[ei];
+                if (total_e == 0) continue;
+                const ep = &self.pairs[ei];
+                var off: usize = 0;
+                while (off < total_e) {
+                    const m = @min(cap, total_e - off);
+                    for (0..m) |i| {
+                        const si = self.csr_seq[s0 + off + i];
+                        const t = self.csr_tok[s0 + off + i];
+                        @memcpy(x_c[i * hh ..][0..hh], self.prefix_seqs[si].blk_in[t * hh ..][0..hh]);
+                    }
+                    ep.w13.forwardBatch(a, x_c[0 .. m * hh], m, gu_c[0 .. m * 2 * ii], null, null, self.rfs_a) catch |err| return self.recordErr(err);
+                    for (0..m) |i| {
+                        const g = gu_c[i * 2 * ii ..][0..ii];
+                        const u = gu_c[i * 2 * ii + ii ..][0..ii];
+                        const md = mid_c[i * ii ..][0..ii];
+                        for (0..ii) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                    }
+                    ep.w2.forwardBatch(a, mid_c[0 .. m * ii], m, ye_c[0 .. m * hh], null, null, self.rfs_a) catch |err| return self.recordErr(err);
+                    for (0..m) |i| {
+                        const si = self.csr_seq[s0 + off + i];
+                        const t = self.csr_tok[s0 + off + i];
+                        const rw: f32 = self.csr_rw[s0 + off + i];
+                        const dst = self.r_all[(si * self.t_len + t) * hh ..][0..hh];
+                        const ye = ye_c[i * hh ..][0..hh];
+                        while (self.seq_locks[si].swap(1, .acquire) != 0) std.atomic.spinLoopHint();
+                        defer self.seq_locks[si].store(0, .release);
+                        for (0..hh) |d| dst[d] += rw * ye[d];
+                    }
+                    off += m;
+                }
+            }
+        }
+    };
+
+    var prop_ctx = PropCtx{
+        .alloc = allocator,
+        .pairs = pairs,
+        .prefix_seqs = prefix_seqs,
+        .offsets = offsets,
+        .counts = counts,
+        .csr_seq = csr_seq,
+        .csr_tok = csr_tok,
+        .csr_rw = csr_rw,
+        .r_all = r_all,
+        .seq_locks = seq_locks,
+        .h = h,
+        .inter = inter,
+        .t_len = t_len,
+        .chunk_cap = chunk_cap,
+        .rfs_a = rcfg.rfs_a,
+    };
+    const prop_workers: usize = if (n_exp >= 16 and n_seqs >= 16) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+    if (prop_workers == 1) {
+        prop_ctx.run();
+    } else {
+        const pthreads = try allocator.alloc(std.Thread, prop_workers);
+        defer allocator.free(pthreads);
+        var pspawned: usize = 0;
+        errdefer for (pthreads[0..pspawned]) |th| th.join();
+        for (0..prop_workers) |wi| {
+            pthreads[wi] = try std.Thread.spawn(.{}, PropCtx.run, .{&prop_ctx});
+            pspawned += 1;
+        }
+        for (pthreads) |th| th.join();
+        pspawned = 0;
     }
+    if (prop_ctx.first_err) |e| return e;
+    const t_after_prop = std.Io.Clock.Timestamp.now(io, .awake);
+    std.debug.print(
+        "  [L{d:0>2}] prop done ({d:.1}s)\n",
+        .{ layer_idx, @as(f64, @floatFromInt(t_after_save.durationTo(t_after_prop).raw.nanoseconds)) * 1e-9 },
+    );
     for (0..n_seqs) |si| {
         try next_store.readSeqInto(si, s_buf);
         q4_ops.hcCombineInplace(s_buf, r_all[si * t_len * h ..][0 .. t_len * h], inj_alphas[si * t_len * hc ..][0 .. t_len * hc], t_len, h, hc);
