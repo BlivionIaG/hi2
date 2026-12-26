@@ -626,6 +626,14 @@ pub fn build(b: *std.Build) void {
     const hess_tests = b.addTest(.{ .root_module = hess });
     test_step.dependOn(&b.addRunArtifact(hess_tests).step);
 
+    const fitq2_format = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/fitq2_format.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fitq2_format_tests = b.addTest(.{ .root_module = fitq2_format });
+    test_step.dependOn(&b.addRunArtifact(fitq2_format_tests).step);
+
     const v7_loader = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v7.zig"),
         .target = target,
