@@ -1024,8 +1024,11 @@ fn writeSingleShard(
         for (pad_names.items) |pn| allocator.free(pn);
         pad_names.deinit(allocator);
     }
-    var pad_shapes: std.ArrayList([1]usize) = .empty;
-    defer pad_shapes.deinit(allocator);
+    var pad_shapes: std.ArrayList(*[1]usize) = .empty;
+    defer {
+        for (pad_shapes.items) |ps| allocator.destroy(ps);
+        pad_shapes.deinit(allocator);
+    }
 
     var pos: usize = 0;
     var pad_idx: usize = 0;
@@ -1042,11 +1045,14 @@ fn writeSingleShard(
                 const pname = try std.fmt.allocPrint(allocator, "{s}{d}", .{ pad_prefix, pad_idx });
                 pad_idx += 1;
                 try pad_names.append(allocator, pname);
-                try pad_shapes.append(allocator, .{pad_n});
+                const ps = try allocator.create([1]usize);
+                errdefer allocator.destroy(ps);
+                ps.* = .{pad_n};
+                try pad_shapes.append(allocator, ps);
                 try placed.append(allocator, .{
                     .st_name = pname,
                     .dtype = "U8",
-                    .shape = &pad_shapes.items[pad_shapes.items.len - 1],
+                    .shape = ps,
                     .bytes = zero_buf[0..pad_n],
                     .data_start = pos,
                     .data_end = pos + pad_n,
@@ -1796,8 +1802,11 @@ pub fn writeCheckpoint(
             for (pad_names.items) |pn| allocator.free(pn);
             pad_names.deinit(allocator);
         }
-        var pad_shapes: std.ArrayList([1]usize) = .empty;
-        defer pad_shapes.deinit(allocator);
+        var pad_shapes: std.ArrayList(*[1]usize) = .empty;
+        defer {
+            for (pad_shapes.items) |ps| allocator.destroy(ps);
+            pad_shapes.deinit(allocator);
+        }
 
         var pos: usize = 0;
         var pad_idx: usize = 0;
@@ -1813,11 +1822,14 @@ pub fn writeCheckpoint(
                     const pname = try std.fmt.allocPrint(allocator, "{s}{d}", .{ pad_prefix, pad_idx });
                     pad_idx += 1;
                     try pad_names.append(allocator, pname);
-                    try pad_shapes.append(allocator, .{pad_n});
+                    const ps = try allocator.create([1]usize);
+                    errdefer allocator.destroy(ps);
+                    ps.* = .{pad_n};
+                    try pad_shapes.append(allocator, ps);
                     try placed.append(allocator, .{
                         .st_name = pname,
                         .dtype = "U8",
-                        .shape = &pad_shapes.items[pad_shapes.items.len - 1],
+                        .shape = ps,
                         .bytes = zero_buf[0..pad_n],
                         .data_start = pos,
                         .data_end = pos + pad_n,
@@ -2398,4 +2410,90 @@ test "writeCheckpoint preserves single-vs-multi-shard weights_sha256 and alignme
     try std.testing.expectEqual(r2.n_shards, rs.n_shards);
     try std.testing.expectEqualStrings(&r1.weights_sha256, &rs.weights_sha256);
     try std.testing.expectEqual(@as(u64, 0), rs.total_shard_bytes % align_shard);
+}
+
+test "padding shapes stay valid across many alignment gaps (no dangling ArrayList pointers)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..rlen];
+
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const n_gaps: usize = 64;
+    const entries = try aa.alloc(TensorEntry, n_gaps);
+    const one_byte = [_]u8{42};
+    const one_shape = [_]usize{1};
+    for (0..n_gaps) |i| {
+        const nm = try std.fmt.allocPrint(aa, "model.layers.{d}.s_row", .{i});
+        const parts = try aa.alloc(PartData, 1);
+        parts[0] = .{
+            .logical = "data",
+            .st_name = nm,
+            .dtype = "U8",
+            .shape = &one_shape,
+            .bytes = &one_byte,
+            .force_align_256 = true,
+        };
+        entries[i] = .{
+            .name = nm,
+            .kind = .exact,
+            .layer = @intCast(i),
+            .role = "norms",
+            .shape = &one_shape,
+            .group = "core",
+            .dtype = "U8",
+            .parts = parts,
+        };
+    }
+
+    const cfg_sha: [64]u8 = @splat('b');
+    const names: MetaNames = .{ .embedding = "embed", .experts = "experts", .head = "lm_head", .layers = "model.layers." };
+
+    const dirs = [_][]const u8{
+        try std.fs.path.join(alloc, &.{ root, "wc_gaps" }),
+        try std.fs.path.join(alloc, &.{ root, "sw_gaps" }),
+    };
+    defer alloc.free(dirs[0]);
+    defer alloc.free(dirs[1]);
+
+    _ = try writeCheckpoint(alloc, io, dirs[0], entries, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0 });
+    var sw_out = try StreamingWriter.init(alloc, io, dirs[1], .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0 });
+    defer sw_out.deinit();
+    for (entries) |e| try sw_out.addEntry(e);
+    _ = try sw_out.finish();
+
+    for (dirs) |d| {
+        const sp = try std.fs.path.join(alloc, &.{ d, "model.safetensors" });
+        defer alloc.free(sp);
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, sp, alloc, .limited(1024 * 1024));
+        defer alloc.free(bytes);
+        const hlen = std.mem.readInt(u64, bytes[0..8], .little);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes[8 .. 8 + hlen], .{});
+        defer parsed.deinit();
+        var pad_seen: usize = 0;
+        var it = parsed.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+            const obj = kv.value_ptr.object;
+            const offs = obj.get("data_offsets").?.array.items;
+            const start: usize = @intCast(offs[0].integer);
+            const end: usize = @intCast(offs[1].integer);
+            const shape = obj.get("shape").?.array.items;
+            const sh0: usize = @intCast(shape[0].integer);
+            try std.testing.expectEqual(end - start, sh0);
+            if (std.mem.startsWith(u8, kv.key_ptr.*, pad_prefix)) {
+                pad_seen += 1;
+                try std.testing.expectEqual(@as(usize, 255), sh0);
+            } else if (!std.mem.eql(u8, kv.key_ptr.*, shard_pad_name)) {
+                try std.testing.expectEqual(@as(usize, 0), start % align_tensor);
+            }
+        }
+        try std.testing.expectEqual(n_gaps - 1, pad_seen);
+    }
 }
