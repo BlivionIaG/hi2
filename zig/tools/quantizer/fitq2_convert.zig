@@ -314,6 +314,12 @@ fn localStemNoWeight(local: []const u8) []const u8 {
     return if (std.mem.endsWith(u8, local, ".weight")) local[0 .. local.len - ".weight".len] else local;
 }
 
+fn isFusedMoeExpertLocal(local: []const u8) bool {
+    const stem = localStemNoWeight(local);
+    return std.mem.endsWith(u8, stem, "mlp.experts.gate_up_proj") or
+        std.mem.endsWith(u8, stem, "mlp.experts.down_proj");
+}
+
 fn resolveMslPath(allocator: Allocator, io: Io, explicit: ?[]const u8) !?[:0]u8 {
     if (explicit) |p| return try allocator.dupeSentinel(u8, p, 0);
     const candidates = [_][]const u8{
@@ -590,13 +596,13 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             continue;
         }
 
-        // 3) Stacked 3D MoE experts: mlp.experts.{gate_up_proj,down_proj} [E, N, K]
+        // 3) Stacked 3D MoE experts: mlp.experts.{gate_up_proj,down_proj}[.weight] [E, N, K]
         if (pl_opt != null and tm.ndim == 3 and
-            (std.mem.endsWith(u8, pl_opt.?.local, "mlp.experts.gate_up_proj") or
-                std.mem.endsWith(u8, pl_opt.?.local, "mlp.experts.down_proj")) and
+            isFusedMoeExpertLocal(pl_opt.?.local) and
             tm.shape[1] % 16 == 0 and tm.shape[2] % 16 == 0)
         {
             const pl = pl_opt.?;
+            const expert_stem = localStemNoWeight(pl.local);
             const n_exp = tm.shape[0];
             const n_out = tm.shape[1];
             const k_in = tm.shape[2];
@@ -604,7 +610,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             const rot_in: usize = if (opts.rot_in == 0) fmt.largestPow2Divisor(k_in, 16384) else fmt.largestPow2Divisor(k_in, opts.rot_in);
             const rot_out: usize = if (opts.rot_out <= 1) 1 else fmt.largestPow2Divisor(n_out, @min(opts.rot_out, 128));
             const s_name_in = if (rot_in > 1)
-                try std.fmt.allocPrint(aa, "L{d}.in.{s}", .{ pl.layer, pl.local })
+                try std.fmt.allocPrint(aa, "L{d}.in.{s}", .{ pl.layer, expert_stem })
             else
                 null;
             var sin_words: ?[]u32 = null;
@@ -636,7 +642,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             if (n_exp > 1) cholesky_reused += n_exp - 1;
 
             const keep: usize = if (opts.keep > 0) opts.keep else if (std.mem.eql(u8, opts.effort, "fast")) code.spec().fast_keep else code.spec().default_keep;
-            const is_gu = std.mem.endsWith(u8, pl.local, "gate_up_proj");
+            const is_gu = std.mem.endsWith(u8, expert_stem, "gate_up_proj");
             const batch_e_max: usize = @min(n_exp, @max(@as(usize, 1), (64 * 1024 * 1024) / @max(n_out * k_in * 4, 1)));
             const w_batch = try allocator.alloc(f32, batch_e_max * n_out * k_in);
             defer allocator.free(w_batch);
@@ -1054,4 +1060,96 @@ test "fitq2-convert end-to-end synthetic BF16 dense model with H2HT H_out + --he
     });
     try std.testing.expectEqual(@as(usize, 1), receipt.n_shards);
     try std.testing.expectEqual(@as(u64, 0), receipt.total_shard_bytes % fmt.align_shard);
+}
+
+test "isFusedMoeExpertLocal and convert match .weight-suffixed fused MoE tensors" {
+    try std.testing.expect(isFusedMoeExpertLocal("mlp.experts.gate_up_proj"));
+    try std.testing.expect(isFusedMoeExpertLocal("mlp.experts.down_proj"));
+    try std.testing.expect(isFusedMoeExpertLocal("mlp.experts.gate_up_proj.weight"));
+    try std.testing.expect(isFusedMoeExpertLocal("mlp.experts.down_proj.weight"));
+    try std.testing.expect(!isFusedMoeExpertLocal("mlp.experts.gate_up_proj.bias"));
+    try std.testing.expect(!isFusedMoeExpertLocal("mlp.gate.weight"));
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..rlen];
+
+    const in_dir = try std.fs.path.join(alloc, &.{ root, "in_moe" });
+    defer alloc.free(in_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out_moe" });
+    defer alloc.free(out_dir);
+    try Io.Dir.cwd().createDirPath(io, in_dir);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_exp","num_hidden_layers":1,"hidden_size":64,"vocab_size":16}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ in_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+
+    const sw = @import("safetensors_write");
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rng = prng.random();
+    const e_cnt: usize = 2;
+    const n_gu: usize = 32;
+    const k_in: usize = 64;
+    const n_dn: usize = 64;
+    const k_dn: usize = 16;
+
+    const gu_f32 = try alloc.alloc(f32, e_cnt * n_gu * k_in);
+    defer alloc.free(gu_f32);
+    for (gu_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+    const dn_f32 = try alloc.alloc(f32, e_cnt * n_dn * k_dn);
+    defer alloc.free(dn_f32);
+    for (dn_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+
+    const in_st = try std.fs.path.join(alloc, &.{ in_dir, "model.safetensors" });
+    defer alloc.free(in_st);
+    const gu_sh = [_]usize{ e_cnt, n_gu, k_in };
+    const dn_sh = [_]usize{ e_cnt, n_dn, k_dn };
+    try sw.write(alloc, io, in_st, &.{
+        .{ .name = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight", .dtype = "F32", .shape = &gu_sh, .data = std.mem.sliceAsBytes(gu_f32) },
+        .{ .name = "model.language_model.layers.0.mlp.experts.down_proj.weight", .dtype = "F32", .shape = &dn_sh, .data = std.mem.sliceAsBytes(dn_f32) },
+    });
+
+    _ = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_dir,
+        .code = .fq4,
+        .expert_code = .fq2,
+        .keep = 4,
+        .rot_in = 16,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+
+    const man_path = try std.fs.path.join(alloc, &.{ out_dir, "fitq_manifest.json" });
+    defer alloc.free(man_path);
+    const man = try Io.Dir.cwd().readFileAlloc(io, man_path, alloc, .limited(1024 * 1024));
+    defer alloc.free(man);
+
+    // Must pack BOTH gate_up_proj.weight and down_proj.weight with expert_code=fq2,
+    // without leaving raw .weight tensors as exact copies or misnaming gate_up as down.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, man, .{});
+    defer parsed.deinit();
+    const tensors = parsed.value.object.get("tensors").?.object;
+    const expected = [_]struct { name: []const u8, sign_in: []const u8 }{
+        .{ .name = "model.language_model.layers.0.mlp.experts.0.gate_up", .sign_in = "L0.in.mlp.experts.gate_up_proj" },
+        .{ .name = "model.language_model.layers.0.mlp.experts.1.gate_up", .sign_in = "L0.in.mlp.experts.gate_up_proj" },
+        .{ .name = "model.language_model.layers.0.mlp.experts.0.down", .sign_in = "L0.in.mlp.experts.down_proj" },
+        .{ .name = "model.language_model.layers.0.mlp.experts.1.down", .sign_in = "L0.in.mlp.experts.down_proj" },
+    };
+    for (expected) |exp| {
+        const entry = tensors.get(exp.name).?.object;
+        try std.testing.expectEqualStrings("packed", entry.get("kind").?.string);
+        try std.testing.expectEqualStrings("fq2", entry.get("code").?.string);
+        try std.testing.expectEqualStrings(exp.sign_in, entry.get("sign_in").?.string);
+    }
+    try std.testing.expect(tensors.get("model.language_model.layers.0.mlp.experts.gate_up_proj.weight") == null);
+    try std.testing.expect(tensors.get("model.language_model.layers.0.mlp.experts.down_proj.weight") == null);
 }
