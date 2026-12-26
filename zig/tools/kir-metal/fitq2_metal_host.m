@@ -102,6 +102,7 @@ typedef struct {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
+static id<MTLLibrary> g_lib = nil;
 static id<MTLComputePipelineState> g_pass_pipe = nil;
 static id<MTLComputePipelineState> g_merge_pipe = nil;
 static id<MTLComputePipelineState> g_dec_pipe = nil;
@@ -109,8 +110,11 @@ static id<MTLComputePipelineState> g_fwht_r_pipe = nil;
 static id<MTLComputePipelineState> g_fwht_c_pipe = nil;
 static id<MTLComputePipelineState> g_pack_pipe = nil;
 static id<MTLComputePipelineState> g_heal_pipe = nil;
+// Specialized fast-path pipelines: [mode_idx: Q2=0,Q3=1,Q4=2][fbits: 0..4][kidx: 256=0,512=1,1024=2]
+static id<MTLComputePipelineState> g_fast_pipes[3][5][3];
 static char g_loaded_path[4096] = {0};
 
+static id<MTLBuffer> g_bt = nil;     static size_t g_bt_cap = 0;
 static id<MTLBuffer> g_gcost = nil;  static size_t g_gcost_cap = 0;
 static id<MTLBuffer> g_gtag = nil;   static size_t g_gtag_cap = 0;
 static id<MTLBuffer> g_gl = nil;     static size_t g_gl_cap = 0;
@@ -227,6 +231,7 @@ static bool fq2_ensure_init(const char *msl_path, char *err, size_t err_cap) {
             return false;
         }
     }
+    g_lib         = lib;
     g_pass_pipe   = pipes[0];
     g_merge_pipe  = pipes[1];
     g_dec_pipe    = pipes[2];
@@ -234,9 +239,41 @@ static bool fq2_ensure_init(const char *msl_path, char *err, size_t err_cap) {
     g_fwht_c_pipe = pipes[4];
     g_pack_pipe   = pipes[5];
     g_heal_pipe   = pipes[6];
+    for (int m = 0; m < 3; ++m)
+        for (int f = 0; f < 5; ++f)
+            for (int k = 0; k < 3; ++k)
+                g_fast_pipes[m][f][k] = nil;
     strncpy(g_loaded_path, msl_path, sizeof(g_loaded_path) - 1);
     g_loaded_path[sizeof(g_loaded_path) - 1] = 0;
     return true;
+}
+
+static id<MTLComputePipelineState> fq2_get_fast_pipe(int32_t mode, int32_t f_bits, int32_t K, char *err, size_t err_cap) {
+    int mi = (mode == 1) ? 0 : (mode == 2) ? 1 : (mode == 3) ? 2 : -1;
+    if (mi < 0 || f_bits < 0 || f_bits > 4) return nil;
+    int ki = (K <= 256) ? 0 : (K <= 512) ? 1 : (K <= 1024) ? 2 : -1;
+    if (ki < 0) return nil;
+    if (g_fast_pipes[mi][f_bits][ki] != nil) return g_fast_pipes[mi][f_bits][ki];
+
+    MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+    [fcv setConstantValue:&mode type:MTLDataTypeInt atIndex:0];
+    [fcv setConstantValue:&f_bits type:MTLDataTypeInt atIndex:1];
+    NSString *fname = (ki == 0) ? @"fitq2_viterbi_fast_k256" :
+                      (ki == 1) ? @"fitq2_viterbi_fast_k512" :
+                                  @"fitq2_viterbi_fast_k1024";
+    NSError *ns_err = nil;
+    id<MTLFunction> fn = [g_lib newFunctionWithName:fname constantValues:fcv error:&ns_err];
+    if (fn == nil) {
+        fq2_set_err(err, err_cap, ns_err != nil ? ns_err.localizedDescription : @"fast function creation failed");
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [g_dev newComputePipelineStateWithFunction:fn error:&ns_err];
+    if (pso == nil) {
+        fq2_set_err(err, err_cap, ns_err != nil ? ns_err.localizedDescription : @"fast pipeline creation failed");
+        return nil;
+    }
+    g_fast_pipes[mi][f_bits][ki] = pso;
+    return pso;
 }
 
 int fitq2_metal_available(void) {
@@ -249,6 +286,7 @@ int fitq2_metal_available(void) {
 void fitq2_metal_release(void) {
     pthread_mutex_lock(&g_mu);
     @autoreleasepool {
+        g_bt = nil;    g_bt_cap = 0;
         g_gcost = nil; g_gcost_cap = 0;
         g_gtag = nil;  g_gtag_cap = 0;
         g_gl = nil;    g_gl_cap = 0;
@@ -304,10 +342,23 @@ int fitq2_metal_encode_tiles(
             pthread_mutex_unlock(&g_mu);
             return -2;
         }
+        const bool use_fast = (V == 4 && L == 32 && kS_c == 8 && nsteps == 64 && K <= 1024 &&
+                               (mode == 1 || mode == 2 || mode == 3) && f_bits >= 0 && f_bits <= 4);
+        id<MTLComputePipelineState> fast_pipe = use_fast ? fq2_get_fast_pipe(mode, f_bits, K, err, err_cap) : nil;
+        if (use_fast && fast_pipe == nil) {
+            pthread_mutex_unlock(&g_mu);
+            return -2;
+        }
+
         const int32_t max_trans = K << kS_c;
-        const size_t per_tile_ws = (size_t)max_trans * 8u + (size_t)nsteps * (size_t)K * 6u + 65536u;
-        // Scale workspace budget up to 2 GiB so large M5U/M4 Pro dispatches saturate all GPU cores.
-        int32_t chunk_b = (int32_t)((2048ull << 20) / (per_tile_ws > 0 ? per_tile_ws : 1));
+        int32_t chunk_b = B_total;
+        if (fast_pipe != nil) {
+            const size_t per_tile_fast = 64u * (size_t)K * 4u + 2048u;
+            chunk_b = (int32_t)((512ull << 20) / (per_tile_fast > 0 ? per_tile_fast : 1));
+        } else {
+            const size_t per_tile_ws = (size_t)max_trans * 8u + (size_t)nsteps * (size_t)K * 6u + 65536u;
+            chunk_b = (int32_t)((2048ull << 20) / (per_tile_ws > 0 ? per_tile_ws : 1));
+        }
         if (chunk_b < 1) chunk_b = 1;
         if (chunk_b > B_total) chunk_b = B_total;
 
@@ -323,12 +374,7 @@ int fitq2_metal_encode_tiles(
         }
 
         const size_t n_vals = (size_t)nsteps * (size_t)V;
-        if (!fq2_ensure_buf(&g_gcost, &g_gcost_cap, (size_t)chunk_b * (size_t)max_trans * 4u, err, err_cap) ||
-            !fq2_ensure_buf(&g_gtag,  &g_gtag_cap,  (size_t)chunk_b * (size_t)max_trans * 4u, err, err_cap) ||
-            !fq2_ensure_buf(&g_gl,    &g_gl_cap,    (size_t)chunk_b * (size_t)nsteps * (size_t)K * 4u, err, err_cap) ||
-            !fq2_ensure_buf(&g_gp,    &g_gp_cap,    (size_t)chunk_b * (size_t)nsteps * (size_t)K * 2u, err, err_cap) ||
-            !fq2_ensure_buf(&g_cand,  &g_cand_cap,  (size_t)chunk_b * 65536u, err, err_cap) ||
-            !fq2_ensure_buf(&g_st,    &g_st_cap,    (size_t)chunk_b * (size_t)nsteps * 4u, err, err_cap) ||
+        if (!fq2_ensure_buf(&g_st,    &g_st_cap,    (size_t)chunk_b * (size_t)nsteps * 4u, err, err_cap) ||
             !fq2_ensure_buf(&g_fi,    &g_fi_cap,    (size_t)chunk_b * (size_t)nsteps * 4u, err, err_cap) ||
             !fq2_ensure_buf(&g_ov,    &g_ov_cap,    (size_t)chunk_b * 4u, err, err_cap) ||
             !fq2_ensure_buf(&g_mse,   &g_mse_cap,   (size_t)chunk_b * 4u, err, err_cap) ||
@@ -336,6 +382,21 @@ int fitq2_metal_encode_tiles(
             !fq2_ensure_buf(&g_bmse,  &g_bmse_cap,  (size_t)chunk_b * 4u, err, err_cap)) {
             pthread_mutex_unlock(&g_mu);
             return -3;
+        }
+        if (fast_pipe != nil) {
+            if (!fq2_ensure_buf(&g_bt, &g_bt_cap, (size_t)chunk_b * 64u * (size_t)K * 4u, err, err_cap)) {
+                pthread_mutex_unlock(&g_mu);
+                return -3;
+            }
+        } else {
+            if (!fq2_ensure_buf(&g_gcost, &g_gcost_cap, (size_t)chunk_b * (size_t)max_trans * 4u, err, err_cap) ||
+                !fq2_ensure_buf(&g_gtag,  &g_gtag_cap,  (size_t)chunk_b * (size_t)max_trans * 4u, err, err_cap) ||
+                !fq2_ensure_buf(&g_gl,    &g_gl_cap,    (size_t)chunk_b * (size_t)nsteps * (size_t)K * 4u, err, err_cap) ||
+                !fq2_ensure_buf(&g_gp,    &g_gp_cap,    (size_t)chunk_b * (size_t)nsteps * (size_t)K * 2u, err, err_cap) ||
+                !fq2_ensure_buf(&g_cand,  &g_cand_cap,  (size_t)chunk_b * 65536u, err, err_cap)) {
+                pthread_mutex_unlock(&g_mu);
+                return -3;
+            }
         }
 
         for (int32_t b0 = 0; b0 < B_total; b0 += chunk_b) {
@@ -367,21 +428,35 @@ int fitq2_metal_encode_tiles(
                     B, nsteps, K, roll_p1, max_trans,
                     0, 0, 0, 0, 1, 0, 0, (si > 0) ? 1 : 0, cfg
                 };
-                [enc setComputePipelineState:g_pass_pipe];
-                [enc setBuffer:bx       offset:0 atIndex:0];
-                [enc setBuffer:g_ov     offset:0 atIndex:1];
-                [enc setBuffer:g_ov     offset:0 atIndex:2];
-                [enc setBuffer:g_gcost  offset:0 atIndex:3];
-                [enc setBuffer:g_gtag   offset:0 atIndex:4];
-                [enc setBuffer:g_gl     offset:0 atIndex:5];
-                [enc setBuffer:g_gp     offset:0 atIndex:6];
-                [enc setBuffer:g_cand   offset:0 atIndex:7];
-                [enc setBuffer:g_st     offset:0 atIndex:8];
-                [enc setBuffer:g_fi     offset:0 atIndex:9];
-                [enc setBuffer:g_ov     offset:0 atIndex:10];
-                [enc setBuffer:g_mse    offset:0 atIndex:11];
-                [enc setBuffer:g_stat   offset:0 atIndex:12];
-                [enc setBytes:&p1 length:sizeof(p1) atIndex:13];
+                if (fast_pipe != nil) {
+                    [enc setComputePipelineState:fast_pipe];
+                    [enc setBuffer:bx     offset:0 atIndex:0];
+                    [enc setBuffer:g_ov   offset:0 atIndex:1];
+                    [enc setBuffer:g_ov   offset:0 atIndex:2];
+                    [enc setBuffer:g_bt   offset:0 atIndex:3];
+                    [enc setBuffer:g_st   offset:0 atIndex:4];
+                    [enc setBuffer:g_fi   offset:0 atIndex:5];
+                    [enc setBuffer:g_ov   offset:0 atIndex:6];
+                    [enc setBuffer:g_mse  offset:0 atIndex:7];
+                    [enc setBuffer:g_stat offset:0 atIndex:8];
+                    [enc setBytes:&p1 length:sizeof(p1) atIndex:9];
+                } else {
+                    [enc setComputePipelineState:g_pass_pipe];
+                    [enc setBuffer:bx       offset:0 atIndex:0];
+                    [enc setBuffer:g_ov     offset:0 atIndex:1];
+                    [enc setBuffer:g_ov     offset:0 atIndex:2];
+                    [enc setBuffer:g_gcost  offset:0 atIndex:3];
+                    [enc setBuffer:g_gtag   offset:0 atIndex:4];
+                    [enc setBuffer:g_gl     offset:0 atIndex:5];
+                    [enc setBuffer:g_gp     offset:0 atIndex:6];
+                    [enc setBuffer:g_cand   offset:0 atIndex:7];
+                    [enc setBuffer:g_st     offset:0 atIndex:8];
+                    [enc setBuffer:g_fi     offset:0 atIndex:9];
+                    [enc setBuffer:g_ov     offset:0 atIndex:10];
+                    [enc setBuffer:g_mse    offset:0 atIndex:11];
+                    [enc setBuffer:g_stat   offset:0 atIndex:12];
+                    [enc setBytes:&p1 length:sizeof(p1) atIndex:13];
+                }
                 [enc dispatchThreadgroups:grid_b threadsPerThreadgroup:tg];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -389,8 +464,13 @@ int fitq2_metal_encode_tiles(
                     B, nsteps, K, roll_p2, max_trans,
                     1, 1, 1, (f_bits > 0) ? 1 : 0, 0, 1, 1, 1, cfg
                 };
-                [enc setComputePipelineState:g_pass_pipe];
-                [enc setBytes:&p2 length:sizeof(p2) atIndex:13];
+                if (fast_pipe != nil) {
+                    [enc setComputePipelineState:fast_pipe];
+                    [enc setBytes:&p2 length:sizeof(p2) atIndex:9];
+                } else {
+                    [enc setComputePipelineState:g_pass_pipe];
+                    [enc setBytes:&p2 length:sizeof(p2) atIndex:13];
+                }
                 [enc dispatchThreadgroups:grid_b threadsPerThreadgroup:tg];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -418,6 +498,75 @@ int fitq2_metal_encode_tiles(
             }
             memcpy(best_states_out + (size_t)b0 * (size_t)nsteps, [b_out_st contents], bs_bytes);
             memcpy(best_stat_out + (size_t)b0, [b_out_stat contents], bst_bytes);
+
+            // Fallback to exact generic kernel ONLY for rare tiles that hit tie-flood sentinel (-777777).
+            if (fast_pipe != nil) {
+                int32_t *st_slice = best_stat_out + (size_t)b0;
+                for (int32_t bi = 0; bi < B; ++bi) {
+                    if (st_slice[bi] != -777777) continue;
+                    const size_t fb_x = n_vals * sizeof(float);
+                    const size_t fb_s = (size_t)nsteps * sizeof(int64_t);
+                    if (!fq2_ensure_buf(&g_gcost, &g_gcost_cap, (size_t)max_trans * 4u, err, err_cap) ||
+                        !fq2_ensure_buf(&g_gtag,  &g_gtag_cap,  (size_t)max_trans * 4u, err, err_cap) ||
+                        !fq2_ensure_buf(&g_gl,    &g_gl_cap,    (size_t)nsteps * (size_t)K * 4u, err, err_cap) ||
+                        !fq2_ensure_buf(&g_gp,    &g_gp_cap,    (size_t)nsteps * (size_t)K * 2u, err, err_cap) ||
+                        !fq2_ensure_buf(&g_cand,  &g_cand_cap,  65536u, err, err_cap)) {
+                        pthread_mutex_unlock(&g_mu);
+                        return -3;
+                    }
+                    memcpy([bx contents], x_in + (size_t)(b0 + bi) * n_vals, fb_x);
+                    id<MTLCommandBuffer> fcb = [g_queue commandBuffer];
+                    id<MTLComputeCommandEncoder> fenc = [fcb computeCommandEncoder];
+                    for (int32_t si = 0; si < n_starts; ++si) {
+                        const int32_t rp1 = (rolls[si] + nsteps / 2) % nsteps;
+                        const int32_t rp2 = rolls[si];
+                        Fitq2PassParams p1 = { 1, nsteps, K, rp1, max_trans, 0, 0, 0, 0, 1, 0, 0, (si > 0) ? 1 : 0, cfg };
+                        [fenc setComputePipelineState:g_pass_pipe];
+                        [fenc setBuffer:bx offset:0 atIndex:0];
+                        [fenc setBuffer:g_ov offset:0 atIndex:1];
+                        [fenc setBuffer:g_ov offset:0 atIndex:2];
+                        [fenc setBuffer:g_gcost offset:0 atIndex:3];
+                        [fenc setBuffer:g_gtag offset:0 atIndex:4];
+                        [fenc setBuffer:g_gl offset:0 atIndex:5];
+                        [fenc setBuffer:g_gp offset:0 atIndex:6];
+                        [fenc setBuffer:g_cand offset:0 atIndex:7];
+                        [fenc setBuffer:g_st offset:0 atIndex:8];
+                        [fenc setBuffer:g_fi offset:0 atIndex:9];
+                        [fenc setBuffer:g_ov offset:0 atIndex:10];
+                        [fenc setBuffer:g_mse offset:0 atIndex:11];
+                        [fenc setBuffer:g_stat offset:0 atIndex:12];
+                        [fenc setBytes:&p1 length:sizeof(p1) atIndex:13];
+                        [fenc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:tg];
+                        [fenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        Fitq2PassParams p2 = { 1, nsteps, K, rp2, max_trans, 1, 1, 1, (f_bits > 0) ? 1 : 0, 0, 1, 1, 1, cfg };
+                        [fenc setBytes:&p2 length:sizeof(p2) atIndex:13];
+                        [fenc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:tg];
+                        [fenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        Fitq2MergeParams mp = { 1, nsteps, (si == 0) ? 1 : 0, (f_bits > 0) ? 1 : 0 };
+                        [fenc setComputePipelineState:g_merge_pipe];
+                        [fenc setBuffer:g_st offset:0 atIndex:0];
+                        [fenc setBuffer:g_fi offset:0 atIndex:1];
+                        [fenc setBuffer:g_mse offset:0 atIndex:2];
+                        [fenc setBuffer:g_stat offset:0 atIndex:3];
+                        [fenc setBuffer:b_out_st offset:0 atIndex:4];
+                        [fenc setBuffer:g_bmse offset:0 atIndex:5];
+                        [fenc setBuffer:b_out_stat offset:0 atIndex:6];
+                        [fenc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [fenc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [fenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    [fenc endEncoding];
+                    [fcb commit];
+                    [fcb waitUntilCompleted];
+                    if (fcb.status != MTLCommandBufferStatusCompleted) {
+                        fq2_set_err(err, err_cap, fcb.error != nil ? fcb.error.localizedDescription : @"Metal fallback failed");
+                        pthread_mutex_unlock(&g_mu);
+                        return -4;
+                    }
+                    memcpy(best_states_out + (size_t)(b0 + bi) * (size_t)nsteps, [b_out_st contents], fb_s);
+                    st_slice[bi] = ((int32_t *)[b_out_stat contents])[0];
+                }
+            }
         }
     }
     pthread_mutex_unlock(&g_mu);

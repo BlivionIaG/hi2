@@ -1037,3 +1037,705 @@ kernel void fitq2_heal_srow_kernel(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fast Zero-DRAM-Beam Viterbi for V=4, kS_c=8, L=32, nsteps=64
+// Covers: fq2, fq3, fq4, fq5, fq6 (all kS_c=8 V=4 codes) for K <= 1024.
+// Eliminates global g_cost/g_tag/gl/gp/cand completely:
+//   - Function-constant specialized MODE (Q2/Q3/Q4) and FBITS (0..4)
+//   - Compact 1 KiB tab_err[4 * 64] + bG/bM/s_c/s_tag in threadgroup SRAM
+//   - Incremental hash stepping: A += k0; B += k1 (zero muls inside inner loop)
+//   - Exact top-R register upper-bound pruning theorem (rescan ONLY threads
+//     with top_c[R-1] <= u_ub; 100% mathematically identical to full N_trans)
+//   - Compact uint bt = (slot << 8) | sym backpointers (128 KiB/tile @ K=512)
+//   - Sentinel status = -777777 triggers exact generic fallback on rare tie floods
+// ---------------------------------------------------------------------------
+
+constant int FC_MODE [[function_constant(0)]];
+constant int FC_FBITS [[function_constant(1)]];
+
+inline uint fast_coarse_eval_v4k8(uint s, int ph) {
+    const uint k0 = D_K0[ph];
+    const uint A = s * k0;
+    if (FC_MODE == MODE_Q2) {
+        return A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    } else if (FC_MODE == MODE_Q3) {
+        const uint B = s * D_K1[ph];
+        return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+    } else {
+        const uint B = s * D_K1[ph];
+        return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+    }
+}
+
+inline float fast_eval_inc_v4k8(uint a, uint b, threadgroup const float* te) {
+    uint cw;
+    if (FC_MODE == MODE_Q2) {
+        cw = a - 15u * ((a >> 4) & 0x0F0F0F0Fu);
+    } else if (FC_MODE == MODE_Q3) {
+        cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b & 0x0F0F0F0Fu);
+    } else {
+        cw = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+    }
+    return ((te[cw & 0x3Fu] + te[64u + ((cw >> 8) & 0x3Fu)]) +
+            te[128u + ((cw >> 16) & 0x3Fu)]) + te[192u + (cw >> 24)];
+}
+
+template <int R_TOP>
+inline void fast_insert_top(
+    float cost,
+    uint tag,
+    thread float* top_c,
+    thread uint* top_tag
+) {
+    if (cost >= top_c[R_TOP - 1]) return;
+    int pos = R_TOP - 1;
+    while (pos > 0 && cost < top_c[pos - 1]) {
+        top_c[pos] = top_c[pos - 1];
+        top_tag[pos] = top_tag[pos - 1];
+        --pos;
+    }
+    top_c[pos] = cost;
+    top_tag[pos] = tag;
+}
+
+inline bool fast_cmp_g(uint uA, uint tagA, uint uB, uint tagB, threadgroup const uint* bG) {
+    if (uA == 0xFFFFFFFFu || uB == 0xFFFFFFFFu) return uA > uB;
+    const uint sA = (bG[tagA >> 8u] << 8u) | (tagA & 0xFFu);
+    const uint sB = (bG[tagB >> 8u] << 8u) | (tagB & 0xFFu);
+    const uint gA = sA & 0x00FFFFFFu;
+    const uint gB = sB & 0x00FFFFFFu;
+    if (gA != gB) return gA > gB;
+    if (uA != uB) return uA > uB;
+    return sA > sB;
+}
+
+inline bool fast_cmp_cost(uint uA, uint tagA, uint uB, uint tagB, threadgroup const uint* bG) {
+    if (uA != uB) return uA > uB;
+    if (uA == 0xFFFFFFFFu) return false;
+    const uint sA = (bG[tagA >> 8u] << 8u) | (tagA & 0xFFu);
+    const uint sB = (bG[tagB >> 8u] << 8u) | (tagB & 0xFFu);
+    const uint gA = sA & 0x00FFFFFFu;
+    const uint gB = sB & 0x00FFFFFFu;
+    if (gA != gB) return gA > gB;
+    return sA > sB;
+}
+
+template <int KMAX, int CAP, int R_TOP>
+inline void fitq2_viterbi_fast_v4k8_impl(
+    device const float* X,
+    device const uint* start_g,
+    device const uint* end_g,
+    device uint* bt_all,
+    device uint* states_out,
+    device uint* fine_out,
+    device uint* overlap_out,
+    device float* mse_out,
+    device int* status_out,
+    constant Fitq2PassParams& P,
+    uint b_u,
+    uint tid_u,
+    threadgroup uint* bG,
+    threadgroup float* bM,
+    threadgroup float* tab_err,
+    threadgroup uint* s_c,
+    threadgroup uint* s_tag,
+    threadgroup atomic_uint* hist,
+    threadgroup uint* s_off,
+    threadgroup uint* s_red,
+    threadgroup uint* s_red2,
+    threadgroup atomic_uint* s_meta
+) {
+    const int b = int(b_u);
+    if (b >= P.B) return;
+    const int tid = int(tid_u);
+    if (P.check_prev_status != 0 && status_out[b] != 0) {
+        if (tid == 0 && P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+        return;
+    }
+
+    const Fitq2Cfg cfg = P.cfg;
+    const int K = P.K;
+    const int roll_steps = P.roll_steps;
+    const int n_vals = 256;
+    const int nF = 1 << FC_FBITS;
+
+    device const float* xb = X + ulong(b) * 256ul;
+    device uint* bt = bt_all + ulong(b) * 64ul * ulong(K);
+
+    if (tid == 0) atomic_store_explicit(&s_meta[10], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!isfinite(xb[tid])) {
+        atomic_fetch_or_explicit(&s_meta[10], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&s_meta[10], memory_order_relaxed) != 0u) {
+        if (tid == 0) {
+            status_out[b] = -999999;
+            if (P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+        }
+        return;
+    }
+
+    const uint g0 = (P.has_start != 0) ? (start_g[b] & 0x00FFFFFFu) : 0u;
+    const bool has_end = (P.has_end != 0);
+    const uint ge = has_end ? (end_g[b] & 0x00FFFFFFu) : 0u;
+    const uint lane = tid_u & 31u;
+    const uint warp = tid_u >> 5u;
+
+    if (tid == 0) {
+        bG[0] = g0;
+        bM[0] = 0.0f;
+        atomic_store_explicit(&s_meta[0], 1u, memory_order_relaxed);
+        status_out[b] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t = 0; t < 64; ++t) {
+        const int tx = (t + roll_steps) & 63;
+        const int ph = tx & 3;
+        const uint k0 = D_K0[ph];
+        const uint k1 = D_K1[ph];
+
+        // Fill compact 1 KiB tab_err[4 * 64] (one thread per (v, c) for v=0..3, c=0..63).
+        {
+            const int c_idx = tid & 63;
+            const int v_idx = tid >> 6;
+            if (c_idx <= cfg.max_c) {
+                const float xv = xb[4 * tx + v_idx];
+                const int base_q = cfg.sc * c_idx;
+                float best_e = FITQ2_INF;
+                for (int f = 0; f < nF; ++f) {
+                    const float qv = float(base_q + cfg.delta * f);
+                    const float d = xv - (qv - cfg.centre) * cfg.unit;
+                    const float e = d * d;
+                    if (e < best_e) best_e = e;
+                }
+                tab_err[tid] = best_e;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int Kcur = int(atomic_load_explicit(&s_meta[0], memory_order_relaxed));
+        const bool forced = has_end && (t >= 61);
+        const int N_trans = forced ? Kcur : (Kcur * 256);
+        int m = 0;
+
+        if (t == 0) {
+            const uint s = (g0 << 8u) | tid_u;
+            const float cost = fast_eval_inc_v4k8(s * k0, s * k1, tab_err);
+            s_c[tid] = as_type<uint>(cost);
+            s_tag[tid] = tid_u;
+            m = 256;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (forced) {
+            const uint sym_f = (ge >> uint((63 - t) * 8)) & 0xFFu;
+            for (int slot = tid; slot < Kcur; slot += 256) {
+                const uint s = (bG[slot] << 8u) | sym_f;
+                const float cost = bM[slot] + fast_eval_inc_v4k8(s * k0, s * k1, tab_err);
+                s_c[slot] = as_type<uint>(cost);
+                s_tag[slot] = (uint(slot) << 8u) | sym_f;
+            }
+            m = Kcur;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            // Sweep 1: register top-R per thread with incremental hash multiply.
+            float top_c[R_TOP];
+            uint top_tag[R_TOP];
+            for (int r = 0; r < R_TOP; ++r) {
+                top_c[r] = FITQ2_INF;
+                top_tag[r] = 0u;
+            }
+            for (int slot = tid; slot < Kcur; slot += 256) {
+                const float pc = bM[slot];
+                const uint base_s = bG[slot] << 8u;
+                uint a_cur = base_s * k0;
+                uint b_cur = base_s * k1;
+                const uint tag_base = uint(slot) << 8u;
+                for (uint sym = 0u; sym < 256u; sym += 2u, a_cur += 2u * k0, b_cur += 2u * k1) {
+                    const float c_a = pc + fast_eval_inc_v4k8(a_cur, b_cur, tab_err);
+                    const float c_b = pc + fast_eval_inc_v4k8(a_cur + k0, b_cur + k1, tab_err);
+                    fast_insert_top<R_TOP>(c_a, tag_base | sym, top_c, top_tag);
+                    fast_insert_top<R_TOP>(c_b, tag_base | (sym + 1u), top_c, top_tag);
+                }
+            }
+
+            // Write top_c to s_c[0..256*R_TOP) to compute exact guaranteed upper bound u_ub.
+            const int M = 256 * R_TOP;
+            uint l_max = 0u;
+            uint l_fin = 0u;
+            for (int r = 0; r < R_TOP; ++r) {
+                const uint u = as_type<uint>(top_c[r]);
+                s_c[r * 256 + tid] = u;
+                if (u != 0x7F800000u) {
+                    l_fin += 1u;
+                    if (u > l_max) l_max = u;
+                }
+            }
+            const uint sm_max = simd_max(l_max);
+            const uint sm_fin = simd_sum(l_fin);
+            if (lane == 0u) {
+                s_red[warp] = sm_max;
+                s_red2[warp] = sm_fin;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                uint mx = 0u;
+                uint fn = 0u;
+                for (uint w = 0u; w < 8u; ++w) {
+                    if (s_red[w] > mx) mx = s_red[w];
+                    fn += s_red2[w];
+                }
+                // Margin covers duplicate-g collisions inside top K in one shot.
+                const uint margin = (KMAX <= 256) ? 64u : ((KMAX <= 512) ? 128u : 384u);
+                uint need = uint(K) + margin;
+                if (need > fn) need = fn;
+                atomic_store_explicit(&s_meta[2], as_type<uint>(bM[0]), memory_order_relaxed);
+                atomic_store_explicit(&s_meta[3], mx, memory_order_relaxed);
+                atomic_store_explicit(&s_meta[4], need, memory_order_relaxed);
+                atomic_store_explicit(&s_meta[5], fn, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int pass = 0; pass < 4; ++pass) {
+                const uint lo = atomic_load_explicit(&s_meta[2], memory_order_relaxed);
+                const uint hi = atomic_load_explicit(&s_meta[3], memory_order_relaxed);
+                if (lo >= hi) break;
+                const uint diff = hi - lo;
+                const int hb = int(31u - clz(diff));
+                const int sh = (hb > 7) ? (hb - 7) : 0;
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int i = tid; i < M; i += 256) {
+                    const uint u = s_c[i];
+                    if (u >= lo && u <= hi && u != 0x7F800000u) {
+                        atomic_fetch_add_explicit(&hist[(u - lo) >> uint(sh)], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint cnt = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+                const uint ex = simd_prefix_exclusive_sum(cnt);
+                const uint stot = simd_sum(cnt);
+                if (lane == 0u) s_red[warp] = stot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint before = 0u;
+                for (uint w = 0u; w < warp; ++w) before += s_red[w];
+                const uint off = before + ex;
+                s_off[tid] = off;
+                const uint need = atomic_load_explicit(&s_meta[4], memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (cnt != 0u && off < need && off + cnt >= need) {
+                    const uint new_lo = lo + (uint(tid) << uint(sh));
+                    const uint span_m = (sh == 0) ? 0u : ((1u << uint(sh)) - 1u);
+                    const ulong nh64 = ulong(new_lo) + ulong(span_m);
+                    const uint new_hi = (nh64 > ulong(hi)) ? hi : uint(nh64);
+                    atomic_store_explicit(&s_meta[2], new_lo, memory_order_relaxed);
+                    atomic_store_explicit(&s_meta[3], new_hi, memory_order_relaxed);
+                    atomic_store_explicit(&s_meta[4], need - off, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            uint u_ub = atomic_load_explicit(&s_meta[3], memory_order_relaxed);
+            uint u_lo = as_type<uint>(bM[0]);
+            const uint margin = (KMAX <= 256) ? 64u : ((KMAX <= 512) ? 128u : 384u);
+            uint need_rem = uint(K) + margin;
+            const uint h_base_lo = u_lo;
+            const bool need_rescan = (as_type<uint>(top_c[R_TOP - 1]) <= u_ub && top_c[R_TOP - 1] < FITQ2_INF);
+
+            // Tighten u_ub with SRAM histogram if > CAP so tot_c NEVER overflows CAP
+            // (0% fallback on normal weights, 100% exact top-K + dedup).
+            const uint target_hi = uint(CAP);
+            for (int shrink = 0; shrink < 4; ++shrink) {
+                if (tid == 0) atomic_store_explicit(&s_meta[1], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int r = 0; r < R_TOP; ++r) {
+                    const uint u = as_type<uint>(top_c[r]);
+                    if (u <= u_ub && u != 0x7F800000u) {
+                        const uint pos = atomic_fetch_add_explicit(&s_meta[1], 1u, memory_order_relaxed);
+                        if (pos < target_hi) {
+                            s_c[pos] = u;
+                            s_tag[pos] = top_tag[r];
+                        }
+                    }
+                }
+                if (need_rescan) {
+                    for (int slot = tid; slot < Kcur; slot += 256) {
+                        const float pc = bM[slot];
+                        const uint base_s = bG[slot] << 8u;
+                        uint a_cur = base_s * k0;
+                        uint b_cur = base_s * k1;
+                        const uint tag_base = uint(slot) << 8u;
+                        for (uint sym = 0u; sym < 256u; ++sym, a_cur += k0, b_cur += k1) {
+                            const float cost = pc + fast_eval_inc_v4k8(a_cur, b_cur, tab_err);
+                            const uint u = as_type<uint>(cost);
+                            if (u <= u_ub) {
+                                const uint tag = tag_base | sym;
+                                bool seen = false;
+                                for (int r = 0; r < R_TOP; ++r) {
+                                    if (top_tag[r] == tag) { seen = true; break; }
+                                }
+                                if (!seen) {
+                                    const uint pos = atomic_fetch_add_explicit(&s_meta[1], 1u, memory_order_relaxed);
+                                    if (pos < target_hi) {
+                                        s_c[pos] = u;
+                                        s_tag[pos] = tag;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint tot_c = atomic_load_explicit(&s_meta[1], memory_order_relaxed);
+                if (tot_c <= target_hi) {
+                    m = int(tot_c);
+                    break;
+                }
+                if (u_lo >= u_ub || shrink == 3) {
+                    if (tid == 0) {
+                        status_out[b] = -777777;
+                        if (P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+                    }
+                    return;
+                }
+                // Build 256-bin histogram over [u_lo, u_ub] and narrow both ends around need_rem!
+                const uint diff = u_ub - u_lo;
+                const int hb = int(31u - clz(diff));
+                const int sh = (hb > 7) ? (hb - 7) : 0;
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int r = 0; r < R_TOP; ++r) {
+                    const uint u = as_type<uint>(top_c[r]);
+                    if (u >= u_lo && u <= u_ub && u != 0x7F800000u) {
+                        atomic_fetch_add_explicit(&hist[(u - u_lo) >> uint(sh)], 1u, memory_order_relaxed);
+                    }
+                }
+                if (need_rescan) {
+                    for (int slot = tid; slot < Kcur; slot += 256) {
+                        const float pc = bM[slot];
+                        const uint base_s = bG[slot] << 8u;
+                        uint a_cur = base_s * k0;
+                        uint b_cur = base_s * k1;
+                        const uint tag_base = uint(slot) << 8u;
+                        for (uint sym = 0u; sym < 256u; ++sym, a_cur += k0, b_cur += k1) {
+                            const float cost = pc + fast_eval_inc_v4k8(a_cur, b_cur, tab_err);
+                            const uint u = as_type<uint>(cost);
+                            if (u >= u_lo && u <= u_ub) {
+                                const uint tag = tag_base | sym;
+                                bool seen = false;
+                                for (int r = 0; r < R_TOP; ++r) {
+                                    if (top_tag[r] == tag) { seen = true; break; }
+                                }
+                                if (!seen) {
+                                    atomic_fetch_add_explicit(&hist[(u - u_lo) >> uint(sh)], 1u, memory_order_relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint cnt = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+                const uint ex = simd_prefix_exclusive_sum(cnt);
+                const uint stot = simd_sum(cnt);
+                if (lane == 0u) s_red[warp] = stot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint before = 0u;
+                for (uint w = 0u; w < warp; ++w) before += s_red[w];
+                const uint off = before + ex;
+                const uint need_snap = need_rem;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (cnt != 0u && off < need_snap && off + cnt >= need_snap) {
+                    const uint new_lo = u_lo + (uint(tid) << uint(sh));
+                    const uint span_m = (sh == 0) ? 0u : ((1u << uint(sh)) - 1u);
+                    const ulong nh64 = ulong(new_lo) + ulong(span_m);
+                    atomic_store_explicit(&s_meta[2], new_lo, memory_order_relaxed);
+                    atomic_store_explicit(&s_meta[3], (nh64 > ulong(u_ub)) ? u_ub : uint(nh64), memory_order_relaxed);
+                    atomic_store_explicit(&s_meta[4], need_snap - off, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                u_lo = atomic_load_explicit(&s_meta[2], memory_order_relaxed);
+                u_ub = atomic_load_explicit(&s_meta[3], memory_order_relaxed);
+                need_rem = atomic_load_explicit(&s_meta[4], memory_order_relaxed);
+                (void)h_base_lo;
+            }
+        }
+
+        // Pad to power-of-2 inside threadgroup SRAM and sort by (g, cost, s).
+        int P2 = 1;
+        while (P2 < m) P2 <<= 1;
+        for (int i = m + tid; i < P2; i += 256) {
+            s_c[i] = 0xFFFFFFFFu;
+            s_tag[i] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int k2 = 2; k2 <= P2; k2 <<= 1) {
+            for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
+                for (int i = tid; i < P2; i += 256) {
+                    const int ix = i ^ j2;
+                    if (ix > i) {
+                        const uint uA = s_c[i];
+                        const uint uB = s_c[ix];
+                        const uint tA = s_tag[i];
+                        const uint tB = s_tag[ix];
+                        if (fast_cmp_g(uA, tA, uB, tB, bG) == ((i & k2) == 0)) {
+                            s_c[i] = uB;
+                            s_c[ix] = uA;
+                            s_tag[i] = tB;
+                            s_tag[ix] = tA;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // Dedup by 24-bit g: first entry per run already has minimum (cost, s).
+        // Compute dup bitmask in registers first, barrier, then overwrite s_c (100% race-free).
+        uint dup_mask = 0u;
+        int d_bit = 0;
+        for (int i = tid; i < m; i += 256, ++d_bit) {
+            if (i > 0 && s_c[i] != 0xFFFFFFFFu && s_c[i - 1] != 0xFFFFFFFFu) {
+                const uint ti = s_tag[i];
+                const uint tp = s_tag[i - 1];
+                const uint gi = ((bG[ti >> 8u] << 8u) | (ti & 0xFFu)) & 0x00FFFFFFu;
+                const uint gp = ((bG[tp >> 8u] << 8u) | (tp & 0xFFu)) & 0x00FFFFFFu;
+                if (gi == gp) dup_mask |= (1u << uint(d_bit));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        d_bit = 0;
+        for (int i = tid; i < m; i += 256, ++d_bit) {
+            if ((dup_mask & (1u << uint(d_bit))) != 0u) s_c[i] = 0xFFFFFFFFu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Sort deduplicated survivors by (cost, g, s).
+        for (int k2 = 2; k2 <= P2; k2 <<= 1) {
+            for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
+                for (int i = tid; i < P2; i += 256) {
+                    const int ix = i ^ j2;
+                    if (ix > i) {
+                        const uint uA = s_c[i];
+                        const uint uB = s_c[ix];
+                        const uint tA = s_tag[i];
+                        const uint tB = s_tag[ix];
+                        if (fast_cmp_cost(uA, tA, uB, tB, bG) == ((i & k2) == 0)) {
+                            s_c[i] = uB;
+                            s_c[ix] = uA;
+                            s_tag[i] = tB;
+                            s_tag[ix] = tA;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        // Write top K survivors; read new_g before overwriting bG!
+        const int Knext = (m < K) ? m : K;
+        if (tid == 0) atomic_store_explicit(&s_meta[9], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint my_g[KMAX / 256];
+        uint my_u[KMAX / 256];
+        for (int idx = 0; idx < KMAX / 256; ++idx) {
+            const int k = idx * 256 + tid;
+            my_u[idx] = 0xFFFFFFFFu;
+            my_g[idx] = 0u;
+            if (k < Knext) {
+                const uint u = s_c[k];
+                if (u != 0xFFFFFFFFu) {
+                    const uint tag = s_tag[k];
+                    my_u[idx] = u;
+                    my_g[idx] = ((bG[tag >> 8u] << 8u) | (tag & 0xFFu)) & 0x00FFFFFFu;
+                    bt[ulong(t) * ulong(K) + ulong(k)] = tag;
+                    atomic_fetch_max_explicit(&s_meta[9], uint(k + 1), memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int k_unique = int(atomic_load_explicit(&s_meta[9], memory_order_relaxed));
+        if (!forced && k_unique < K && k_unique < N_trans) {
+            if (tid == 0) {
+                status_out[b] = -777777;
+                if (P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+            }
+            return;
+        }
+        for (int idx = 0; idx < KMAX / 256; ++idx) {
+            const int k = idx * 256 + tid;
+            if (my_u[idx] != 0xFFFFFFFFu) {
+                bG[k] = my_g[idx];
+                bM[k] = as_type<float>(my_u[idx]);
+            }
+        }
+        if (tid == 0) {
+            atomic_store_explicit(&s_meta[0], uint(k_unique), memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        if (atomic_load_explicit(&s_meta[0], memory_order_relaxed) == 0u) {
+            status_out[b] = -1;
+            if (P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+            return;
+        }
+        uint sym_rev[64];
+        int cur = 0;
+        for (int t = 63; t >= 0; --t) {
+            const uint tag = bt[ulong(t) * ulong(K) + ulong(cur)];
+            sym_rev[t] = tag & 0xFFu;
+            cur = int(tag >> 8u);
+        }
+        uint st_rev[64];
+        uint g_walk = g0;
+        for (int t = 0; t < 64; ++t) {
+            g_walk = (g_walk << 8u) | sym_rev[t];
+            st_rev[t] = g_walk;
+        }
+        if (has_end && ((st_rev[63] & 0x00FFFFFFu) != ge)) {
+            status_out[b] = -2;
+        }
+        if (P.has_overlap_out != 0) {
+            overlap_out[b] = st_rev[31] & 0x00FFFFFFu;
+        }
+        if (P.unroll_output == 0) {
+            if (P.has_states_out != 0) {
+                for (int t = 0; t < 64; ++t) {
+                    states_out[ulong(b) * 64ul + ulong(t)] = st_rev[t];
+                }
+            }
+            return;
+        }
+        float se_hi = 0.0f;
+        float se_lo = 0.0f;
+        for (int t = 0; t < 64; ++t) {
+            const int tx = (t + roll_steps) & 63;
+            const int ph = tx & 3;
+            const uint cw = fast_coarse_eval_v4k8(st_rev[t], ph);
+            uint fpack = 0u;
+            for (int e = 0; e < 4; ++e) {
+                const int cv = int((cw >> uint(8 * e)) & 0xFFu);
+                const float xv = xb[4 * tx + e];
+                float best_e = FITQ2_INF;
+                int best_f = 0;
+                for (int f = 0; f < nF; ++f) {
+                    const float qv = float(cfg.sc * cv + cfg.delta * f);
+                    const float d = xv - (qv - cfg.centre) * cfg.unit;
+                    const float err2 = d * d;
+                    if (err2 < best_e) { best_e = err2; best_f = f; }
+                }
+                if (FC_FBITS > 0) fpack |= (uint(best_f) << uint(4 * e));
+                const float s_new = se_hi + best_e;
+                const float bb = s_new - se_hi;
+                const float err_t = (se_hi - (s_new - bb)) + (best_e - bb);
+                se_hi = s_new;
+                se_lo = se_lo + err_t;
+            }
+            states_out[ulong(b) * 64ul + ulong(tx)] = st_rev[t];
+            if (P.has_fine_out != 0) {
+                fine_out[ulong(b) * 64ul + ulong(tx)] = fpack;
+            }
+        }
+        if (P.has_mse_out != 0) {
+            mse_out[b] = (se_hi + se_lo) / float(n_vals);
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void fitq2_viterbi_fast_k256(
+    device const float* X        [[buffer(0)]],
+    device const uint* start_g   [[buffer(1)]],
+    device const uint* end_g     [[buffer(2)]],
+    device uint* bt_all          [[buffer(3)]],
+    device uint* states_out      [[buffer(4)]],
+    device uint* fine_out        [[buffer(5)]],
+    device uint* overlap_out     [[buffer(6)]],
+    device float* mse_out        [[buffer(7)]],
+    device int* status_out       [[buffer(8)]],
+    constant Fitq2PassParams& P  [[buffer(9)]],
+    uint b_u                     [[threadgroup_position_in_grid]],
+    uint tid_u                   [[thread_position_in_threadgroup]]
+) {
+    // 13,440 B threadgroup SRAM
+    threadgroup uint bG[256];
+    threadgroup float bM[256];
+    threadgroup float tab_err[256];
+    threadgroup uint s_c[1024];
+    threadgroup uint s_tag[1024];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint s_off[256];
+    threadgroup uint s_red[8];
+    threadgroup uint s_red2[8];
+    threadgroup atomic_uint s_meta[16];
+    fitq2_viterbi_fast_v4k8_impl<256, 1024, 4>(
+        X, start_g, end_g, bt_all, states_out, fine_out, overlap_out, mse_out, status_out, P, b_u, tid_u,
+        bG, bM, tab_err, s_c, s_tag, hist, s_off, s_red, s_red2, s_meta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void fitq2_viterbi_fast_k512(
+    device const float* X        [[buffer(0)]],
+    device const uint* start_g   [[buffer(1)]],
+    device const uint* end_g     [[buffer(2)]],
+    device uint* bt_all          [[buffer(3)]],
+    device uint* states_out      [[buffer(4)]],
+    device uint* fine_out        [[buffer(5)]],
+    device uint* overlap_out     [[buffer(6)]],
+    device float* mse_out        [[buffer(7)]],
+    device int* status_out       [[buffer(8)]],
+    constant Fitq2PassParams& P  [[buffer(9)]],
+    uint b_u                     [[threadgroup_position_in_grid]],
+    uint tid_u                   [[thread_position_in_threadgroup]]
+) {
+    // 23,712 B threadgroup SRAM
+    threadgroup uint bG[512];
+    threadgroup float bM[512];
+    threadgroup float tab_err[256];
+    threadgroup uint s_c[2048];
+    threadgroup uint s_tag[2048];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint s_off[256];
+    threadgroup uint s_red[8];
+    threadgroup uint s_red2[8];
+    threadgroup atomic_uint s_meta[16];
+    fitq2_viterbi_fast_v4k8_impl<512, 2048, 4>(
+        X, start_g, end_g, bt_all, states_out, fine_out, overlap_out, mse_out, status_out, P, b_u, tid_u,
+        bG, bM, tab_err, s_c, s_tag, hist, s_off, s_red, s_red2, s_meta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void fitq2_viterbi_fast_k1024(
+    device const float* X        [[buffer(0)]],
+    device const uint* start_g   [[buffer(1)]],
+    device const uint* end_g     [[buffer(2)]],
+    device uint* bt_all          [[buffer(3)]],
+    device uint* states_out      [[buffer(4)]],
+    device uint* fine_out        [[buffer(5)]],
+    device uint* overlap_out     [[buffer(6)]],
+    device float* mse_out        [[buffer(7)]],
+    device int* status_out       [[buffer(8)]],
+    constant Fitq2PassParams& P  [[buffer(9)]],
+    uint b_u                     [[threadgroup_position_in_grid]],
+    uint tid_u                   [[thread_position_in_threadgroup]]
+) {
+    // 27,808 B threadgroup SRAM
+    threadgroup uint bG[1024];
+    threadgroup float bM[1024];
+    threadgroup float tab_err[256];
+    threadgroup uint s_c[2048];
+    threadgroup uint s_tag[2048];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint s_off[256];
+    threadgroup uint s_red[8];
+    threadgroup uint s_red2[8];
+    threadgroup atomic_uint s_meta[16];
+    fitq2_viterbi_fast_v4k8_impl<1024, 2048, 6>(
+        X, start_g, end_g, bt_all, states_out, fine_out, overlap_out, mse_out, status_out, P, b_u, tid_u,
+        bG, bM, tab_err, s_c, s_tag, hist, s_off, s_red, s_red2, s_meta);
+}
