@@ -46,47 +46,61 @@ pub const MetalV7Ctx = struct {
     msl_path: [:0]const u8,
 };
 
-pub fn resolveGenericMetalMslPath(alloc: std.mem.Allocator, io: std.Io) ?[:0]u8 {
+/// Shared executable-dir-first Metal shader resolver so launches from any CWD
+/// (e.g., `$HOME` or `/tmp`) find `zig/kernels/metal/quant/<msl_file>` cleanly
+/// without falling back to CPU or being shadowed by unrelated CWD paths.
+pub fn resolveMetalShaderPath(alloc: std.mem.Allocator, io: std.Io, msl_file: []const u8) ?[:0]u8 {
     if (builtin.os.tag != .macos) return null;
-    const candidates = [_][]const u8{
-        "../../kernels/metal/quant/viterbi_u24_generic.metal",
-        "zig/kernels/metal/quant/viterbi_u24_generic.metal",
-        "kernels/metal/quant/viterbi_u24_generic.metal",
-    };
-    for (candidates) |p| {
-        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
-            return alloc.dupeSentinel(u8, p, 0) catch null;
-        } else |_| {}
-    }
-    // Also resolve relative to the executable directory so launching `bin/hi2`
-    // from outside the repository root never silently falls back to CPU Viterbi.
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
-        const exe_dir = dir_buf[0..dir_len];
-        const exe_rels = [_][]const u8{
-            "../../../../kernels/metal/quant/viterbi_u24_generic.metal",
-            "../../../kernels/metal/quant/viterbi_u24_generic.metal",
-            "../../kernels/metal/quant/viterbi_u24_generic.metal",
-            "../kernels/metal/quant/viterbi_u24_generic.metal",
-            "../zig/kernels/metal/quant/viterbi_u24_generic.metal",
-        };
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        for (exe_rels) |rel| {
-            const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ exe_dir, rel }) catch continue;
-            if (std.Io.Dir.accessAbsolute(io, joined, .{})) |_| {
-                return alloc.dupeSentinel(u8, joined, 0) catch null;
-            } else |_| {}
+        var cur: []const u8 = dir_buf[0..dir_len];
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const sub_paths = [_][]const u8{
+                "kernels/metal/quant",
+                "zig/kernels/metal/quant",
+            };
+            for (sub_paths) |sub| {
+                const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ cur, sub, msl_file }) catch continue;
+                if (std.Io.Dir.accessAbsolute(io, joined, .{})) |_| {
+                    return alloc.dupeSentinel(u8, joined, 0) catch null;
+                } else |_| {}
+            }
+            cur = std.fs.path.dirname(cur) orelse break;
         }
     } else |_| {}
+    const cwd_prefixes = [_][]const u8{
+        "../../kernels/metal/quant",
+        "zig/kernels/metal/quant",
+        "kernels/metal/quant",
+    };
+    for (cwd_prefixes) |prefix| {
+        const joined = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ prefix, msl_file }) catch continue;
+        if (std.Io.Dir.cwd().access(io, joined, .{})) |_| {
+            return alloc.dupeSentinel(u8, joined, 0) catch null;
+        } else |_| {}
+    }
     return null;
 }
 
-test "resolveGenericMetalMslPath resolves viterbi_u24_generic.metal independent of CWD on macOS" {
+pub fn resolveGenericMetalMslPath(alloc: std.mem.Allocator, io: std.Io) ?[:0]u8 {
+    return resolveMetalShaderPath(alloc, io, "viterbi_u24_generic.metal");
+}
+
+test "resolveGenericMetalMslPath resolves absolute path from exe dir even when CWD is /tmp" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    if (std.c.chdir("/tmp") != 0) return error.ChdirFailed;
+    defer _ = std.c.chdir(old_cwd_z.ptr);
     const p = resolveGenericMetalMslPath(alloc, io) orelse return error.MetalMslNotFound;
     defer alloc.free(p);
+    try std.testing.expect(std.fs.path.isAbsolute(p));
     try std.testing.expect(std.mem.endsWith(u8, p, "viterbi_u24_generic.metal"));
 }
 

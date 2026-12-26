@@ -452,34 +452,7 @@ fn resolveMetalShaderPath(
     io: std.Io,
     msl_file: []const u8,
 ) ![:0]u8 {
-    const cwd_prefixes = [_][]const u8{
-        "kernels/metal/quant/",
-        "../../kernels/metal/quant/",
-    };
-    for (cwd_prefixes) |prefix| {
-        const candidate = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, msl_file });
-        defer allocator.free(candidate);
-        if (try existingMetalPathZ(allocator, io, candidate)) |found| return found;
-    }
-    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.process.executableDirPath(io, &dir_buf)) |dir_len| {
-        const exe_dir = dir_buf[0..dir_len];
-        const rel_prefixes = [_][]const u8{
-            "../../../../kernels/metal/quant/",
-            "../../../kernels/metal/quant/",
-            "../../kernels/metal/quant/",
-        };
-        for (rel_prefixes) |prefix| {
-            const joined = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}{s}",
-                .{ exe_dir, prefix, msl_file },
-            );
-            defer allocator.free(joined);
-            if (try existingMetalPathZ(allocator, io, joined)) |found| return found;
-        }
-    } else |_| {}
-    return error.MetalMslPathNotFound;
+    return eval_v7.resolveMetalShaderPath(allocator, io, msl_file) orelse error.MetalMslPathNotFound;
 }
 
 fn resolveMetalMslPath(allocator: std.mem.Allocator, io: std.Io, cid: u8) ![:0]u8 {

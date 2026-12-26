@@ -2035,6 +2035,7 @@ pub fn quantizeMatrixV7(
     if (opts.rot_out == 128) {
         if ((rows % 128) != 0) return error.InvalidHi2V7Shape;
         if (opts.k_out != 0) return error.InvalidOutlierStripShape;
+        if (opts.h_out_block != null) return error.InvalidFisherShape;
     }
     if (opts.hessian_asym_g != null and opts.hessian == null) return error.InvalidHessianShape;
     try v7.validateKOut(opts.k_out, cols);
@@ -2187,16 +2188,40 @@ pub fn quantizeMatrixV7(
 
     if (opts.h_out_diag) |ho| {
         if (ho.len != rows) return error.InvalidFisherShape;
+        // Under orthogonal sign-flipped Hadamard `U = H_128 * diag(s)` (`OUTER_SVH`),
+        // `(U * diag(ho) * U^T)[i, i]` equals the exact 128-row block mean.
+        const ho_eff: []f64 = if (opts.rot_out == 128) blk: {
+            const rot_ho = try allocator.alloc(f64, rows);
+            const bs: usize = opts.rot_out;
+            var b0: usize = 0;
+            while (b0 < rows) : (b0 += bs) {
+                var sum_b: f64 = 0.0;
+                var finite = true;
+                for (ho[b0..][0..bs]) |v| {
+                    if (!std.math.isFinite(v) or v < 0.0) {
+                        finite = false;
+                        break;
+                    }
+                    sum_b += v;
+                }
+                const mean_b: f64 = if (finite) sum_b / @as(f64, @floatFromInt(bs)) else 0.0;
+                @memset(rot_ho[b0..][0..bs], mean_b);
+            }
+            break :blk rot_ho;
+        } else &.{};
+        defer if (opts.rot_out == 128) allocator.free(ho_eff);
+        const ho_use: []const f64 = if (opts.rot_out == 128) ho_eff else ho;
+
         var sum_d: f64 = 0.0;
         var act_r: usize = 0;
-        for (ho) |v| {
+        for (ho_use) |v| {
             if (v > 0.0 and std.math.isFinite(v)) {
                 sum_d += v;
                 act_r += 1;
             }
         }
         const mean_d: f64 = if (act_r > 0) sum_d / @as(f64, @floatFromInt(act_r)) else 1.0;
-        for (ho, 0..) |v, r| {
+        for (ho_use, 0..) |v, r| {
             if (!(v > 0.0) or !std.math.isFinite(v)) {
                 row_weight[r] = 0.0;
                 row_prescale[r] = 0.0;
@@ -2208,15 +2233,42 @@ pub fn quantizeMatrixV7(
         }
     }
     if (opts.dead_neuron_rms_thresh > 0.0) {
-        for (0..rows) |r| {
-            var ss: f64 = 0.0;
-            const wr = w_smoothed[r * cols ..][0..cols];
-            for (wr) |x| ss += @as(f64, x) * @as(f64, x);
-            const r_rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
-            if (!std.math.isFinite(r_rms) or r_rms < opts.dead_neuron_rms_thresh) {
-                dead_rows[r] = true;
-                row_weight[r] = 0.0;
-                row_prescale[r] = 0.0;
+        if (opts.rot_out == 128) {
+            // Only mark an SVH block dead when every unrotated row in the 128-row
+            // block is dead; zeroing individual SVH rows would corrupt live rows.
+            const bs: usize = opts.rot_out;
+            var b0: usize = 0;
+            while (b0 < rows) : (b0 += bs) {
+                var all_dead = true;
+                for (b0..b0 + bs) |r| {
+                    var ss: f64 = 0.0;
+                    const wr = w_smoothed[r * cols ..][0..cols];
+                    for (wr) |x| ss += @as(f64, x) * @as(f64, x);
+                    const r_rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+                    if (std.math.isFinite(r_rms) and r_rms >= opts.dead_neuron_rms_thresh) {
+                        all_dead = false;
+                        break;
+                    }
+                }
+                if (all_dead) {
+                    for (b0..b0 + bs) |r| {
+                        dead_rows[r] = true;
+                        row_weight[r] = 0.0;
+                        row_prescale[r] = 0.0;
+                    }
+                }
+            }
+        } else {
+            for (0..rows) |r| {
+                var ss: f64 = 0.0;
+                const wr = w_smoothed[r * cols ..][0..cols];
+                for (wr) |x| ss += @as(f64, x) * @as(f64, x);
+                const r_rms = @sqrt(ss / @as(f64, @floatFromInt(cols)));
+                if (!std.math.isFinite(r_rms) or r_rms < opts.dead_neuron_rms_thresh) {
+                    dead_rows[r] = true;
+                    row_weight[r] = 0.0;
+                    row_prescale[r] = 0.0;
+                }
             }
         }
     }
@@ -3631,6 +3683,63 @@ test "V7_DRAFT_U2_CODE_ID preserves rot_out=128 and round-trips in unrotated row
     const dec = try dequantizeMatrixV7(alloc, enc);
     defer alloc.free(dec);
     try std.testing.expect((try computeErrorMetrics(mat, dec)).sqnr_db > 4.0);
+}
+
+test "OUTER_SVH (rot_out=128) rotates h_out_diag to exact block mean and rejects h_out_block" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 256;
+    const cols: u32 = 128;
+    const mat = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(mat);
+    var prng = std.Random.DefaultPrng.init(0x5F4B_1280);
+    const rng = prng.random();
+    for (mat) |*v| v.* = rng.floatNorm(f32) * 0.4;
+
+    const ho_skew = try alloc.alloc(f64, rows);
+    defer alloc.free(ho_skew);
+    const ho_mean = try alloc.alloc(f64, rows);
+    defer alloc.free(ho_mean);
+    for (0..rows) |r| ho_skew[r] = if (r == 0) 1280.0 else if (r < 128) 1.0 else 0.1;
+    const mean0 = (1280.0 + 127.0) / 128.0;
+    for (0..128) |r| ho_mean[r] = mean0;
+    for (128..256) |r| ho_mean[r] = 0.1;
+
+    var e_skew = try quantizeMatrixV7(alloc, .{
+        .cid = 6,
+        .rot_in = 128,
+        .rot_out = 128,
+        .k_out = 0,
+        .h_out_diag = ho_skew,
+        .scale_iters = 0,
+    }, rows, cols, mat);
+    defer e_skew.deinit(alloc);
+    var e_mean = try quantizeMatrixV7(alloc, .{
+        .cid = 6,
+        .rot_in = 128,
+        .rot_out = 128,
+        .k_out = 0,
+        .h_out_diag = ho_mean,
+        .scale_iters = 0,
+    }, rows, cols, mat);
+    defer e_mean.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, e_mean.codes, e_skew.codes);
+    try std.testing.expectEqualSlices(f32, e_mean.row_scale, e_skew.row_scale);
+
+    // Reject h_out_block combined with rot_out=128 (cross-block coupling).
+    const hob = try alloc.alloc(f64, (rows / 16) * 16 * 16);
+    defer alloc.free(hob);
+    @memset(hob, 0.0);
+    for (0..rows / 16) |bi| {
+        for (0..16) |i| hob[bi * 256 + i * 16 + i] = 1.0;
+    }
+    try std.testing.expectError(error.InvalidFisherShape, quantizeMatrixV7(alloc, .{
+        .cid = 6,
+        .rot_in = 128,
+        .rot_out = 128,
+        .k_out = 0,
+        .h_out_block = hob,
+        .h_out_block_size = 16,
+    }, rows, cols, mat));
 }
 
 test "allocateRatesKnapsack honors mean bpw, routing cap, and plain8 outlier promotion" {
