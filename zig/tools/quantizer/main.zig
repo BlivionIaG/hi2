@@ -14,6 +14,9 @@ const hq = @import("hi2_hessian");
 const verify = @import("verify");
 const dequant = @import("dequant");
 const eval_v7 = @import("eval_v7");
+const glimmer_eval = @import("glimmer_eval");
+const qwen35_eval = @import("qwen35_eval");
+const qwen4_eval = @import("qwen4_eval");
 const port = @import("port_mod");
 const service = port.service;
 const port_pipeline = port.pipeline;
@@ -3291,11 +3294,11 @@ fn isEightBitRole(name: []const u8) bool {
     // Non-expert linear work stays at plain8: attention/MLA/indexer/compressor
     // and the always-active shared expert. Static tensors are already skipped.
     const needles = [_][]const u8{
-        ".attn.",       ".attention.",  "self_attn",
-        "q_lora",       "kv_lora",      "q_proj",
-        "k_proj",       "v_proj",       "o_proj",
-        "kv_b_proj",    "q_a_proj",     "q_b_proj",
-        "compressor",   "indexer",      "mla",
+        ".attn.",        ".attention.", "self_attn",
+        "q_lora",        "kv_lora",     "q_proj",
+        "k_proj",        "v_proj",      "o_proj",
+        "kv_b_proj",     "q_a_proj",    "q_b_proj",
+        "compressor",    "indexer",     "mla",
         "shared_expert", ".shared",
     };
     for (needles) |needle| {
@@ -6030,6 +6033,31 @@ pub fn main(init: std.process.Init) !void {
         try eval_v7.runCli(alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "eval-glimmer")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try glimmer_eval.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "eval-qwen35")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try qwen35_eval.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "eval-qwen4")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        try qwen4_eval.runCli(alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "test-metal-v7")) {
+        try eval_v7.runMetalParityCheck(alloc, init.io);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "qad-dsv41")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -6047,6 +6075,31 @@ pub fn main(init: std.process.Init) !void {
         else
             alloc;
         try port.qad_mistral5_run.runCli(qad_alloc, init.io, raw_args.items);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "qad-qwen4")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        const qad_alloc = if (comptime build_options.kfd_available or build_options.metal_available)
+            std.heap.c_allocator
+        else
+            alloc;
+        if (comptime build_options.metal_available) {
+            if (eval_v7.resolveGenericMetalMslPath(qad_alloc, init.io)) |msl| {
+                defer qad_alloc.free(msl);
+                var mc = eval_v7.MetalV7Ctx{ .msl_path = msl };
+                try port.qad_qwen4_run.runCliWithEncoder(
+                    qad_alloc,
+                    init.io,
+                    raw_args.items,
+                    eval_v7.metalWeightedBatchEncode,
+                    @ptrCast(&mc),
+                );
+                return;
+            }
+        }
+        try port.qad_qwen4_run.runCli(qad_alloc, init.io, raw_args.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "expert-plan")) {
@@ -6317,7 +6370,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|qad-qwen4|encode-row|mcp> ...\n",
         .{},
     );
 }
@@ -6333,7 +6386,7 @@ test "batch backend capability lookup matches KIR descriptor table" {
     }
     // Scalar-only codecs must not select a KFD batch runtime even when a
     // HSACO directory was requested.
-    for ([_]u8{ 3 }) |cid| {
+    for ([_]u8{3}) |cid| {
         if (try maybeKfdBatch(std.testing.allocator, std.testing.io, cid, "/nonexistent")) |runtime| {
             var owned = runtime;
             owned.deinit();

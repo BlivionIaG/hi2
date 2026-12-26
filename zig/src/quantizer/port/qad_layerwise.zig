@@ -115,6 +115,13 @@ pub const Config = struct {
     weight_decay: f32 = 0.0,
     beta1: f32 = 0.9,
     beta2: f32 = 0.999,
+    /// Optional L2 trust-region penalty (`l2_reg * (p - p_ptq)`) added to
+    /// gradients before clipping and optimizer update (0 disables).
+    l2_reg: f32 = 0.0,
+    /// Optional periodic held-out MSE evaluation interval (`0` evaluates only
+    /// at the end; `> 0` keeps the best checkpoint and rolls back byte-for-byte
+    /// if `best_val_mse >= base_val_mse`).
+    eval_every: usize = 0,
     /// Added to `layer_index`; default is `RNG_SEED_BASE + layer_index`.
     seed: u64 = RNG_SEED_BASE,
 
@@ -143,6 +150,7 @@ pub const Config = struct {
         if (!std.math.isFinite(self.weight_decay)) return error.InvalidWeightDecay;
         if (!std.math.isFinite(self.beta1) or self.beta1 < 0.0 or self.beta1 >= 1.0) return error.InvalidBeta;
         if (!std.math.isFinite(self.beta2) or self.beta2 < 0.0 or self.beta2 >= 1.0) return error.InvalidBeta;
+        if (!std.math.isFinite(self.l2_reg) or self.l2_reg < 0.0) return error.InvalidConfig;
         if (!std.math.isFinite(self.resolvedEtaMin())) return error.InvalidEtaMin;
         if (self.batch == 0) return error.InvalidBatch;
         if (self.accum == 0) return error.InvalidAccum;
@@ -452,6 +460,9 @@ pub const Hooks = struct {
     /// Evaluate the no-grad MSE of the layer output against the clean target
     /// for one sequence. Called for held-out sequences only.
     eval_mse: *const fn (ctx: ?*anyopaque, seq_index: usize) anyerror!f32,
+    /// Optional fused validation hook evaluating `seq_indices` in one batched
+    /// pass and returning their mean MSE.
+    eval_mse_batch: ?*const fn (ctx: ?*anyopaque, seq_indices: []const usize) anyerror!f32 = null,
     ctx: ?*anyopaque = null,
     /// Optional setup hook run before the PTQ snapshot/base validation.
     init: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
@@ -586,11 +597,20 @@ fn restoreParamsFromBytes(params: []Param, src: []const u8) void {
 }
 
 fn evalMeanMse(
+    allocator: Allocator,
     hooks: Hooks,
     split: ValidationSplit,
     num_sequences: usize,
 ) !f32 {
     if (split.val_count == 0) return 0.0;
+    if (hooks.eval_mse_batch) |batch_fn| {
+        const count = num_sequences -| split.val_start;
+        if (count == 0) return 0.0;
+        const idxs = try allocator.alloc(usize, count);
+        defer allocator.free(idxs);
+        for (0..count) |i| idxs[i] = split.val_start + i;
+        return try batch_fn(hooks.ctx, idxs);
+    }
     var acc: f64 = 0.0;
     var count: usize = 0;
     var seq = split.val_start;
@@ -642,9 +662,16 @@ pub fn runLayer(
 
     const has_val = split.val_count > 0;
     const base_val_mse: f32 = if (has_val)
-        try evalMeanMse(hooks, split, num_sequences)
+        try evalMeanMse(allocator, hooks, split, num_sequences)
     else
         0.0;
+    var best_val_mse: f32 = base_val_mse;
+    const best_snapshot: ?[]u8 = if (has_val and cfg.eval_every > 0 and params.len > 0) blk: {
+        const buf = try allocator.alloc(u8, total_bytes);
+        @memcpy(buf, snapshot);
+        break :blk buf;
+    } else null;
+    defer if (best_snapshot) |bs| allocator.free(bs);
 
     var skipped_loss_steps: usize = 0;
     var skipped_grad_steps: usize = 0;
@@ -764,6 +791,16 @@ pub fn runLayer(
                 continue;
             }
 
+            if (cfg.l2_reg > 0.0) {
+                var off: usize = 0;
+                for (params) |p| {
+                    const n_bytes = p.data.len * @sizeOf(f32);
+                    const ptq_slice: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, snapshot[off..][0..n_bytes]));
+                    for (p.data, p.grad, ptq_slice) |pv, *gv, rv| gv.* += cfg.l2_reg * (pv - rv);
+                    off += n_bytes;
+                }
+            }
+
             if (cfg.clip_norm > 0.0) {
                 _ = opt.clipGradNorm(cfg.clip_norm);
             }
@@ -782,12 +819,32 @@ pub fn runLayer(
             clampParamBounds(params);
             optimizer_steps += 1;
             if (hooks.end_step) |end_fn| try end_fn(hooks.ctx, st, true);
+
+            if (best_snapshot) |bs| {
+                if ((st + 1) % cfg.eval_every == 0) {
+                    const cur_val = try evalMeanMse(allocator, hooks, split, num_sequences);
+                    if (std.math.isFinite(cur_val) and cur_val < best_val_mse) {
+                        best_val_mse = cur_val;
+                        copyParamsToBytes(params, bs);
+                    }
+                }
+            }
         }
     }
 
     const post_val_mse: f32 = if (has_val) blk: {
         if (cfg.steps == 0 or params.len == 0) break :blk base_val_mse;
-        break :blk try evalMeanMse(hooks, split, num_sequences);
+        const end_val = try evalMeanMse(allocator, hooks, split, num_sequences);
+        if (best_snapshot) |bs| {
+            if (std.math.isFinite(end_val) and end_val < best_val_mse) {
+                best_val_mse = end_val;
+                copyParamsToBytes(params, bs);
+            } else {
+                restoreParamsFromBytes(params, bs);
+            }
+            break :blk best_val_mse;
+        }
+        break :blk end_val;
     } else 0.0;
 
     const accepted = if (has_val)
@@ -1700,4 +1757,43 @@ test "Param lr_override caps individual param LR below group eta_min" {
     try testing.expectEqual(@as(usize, 1), rep.optimizer_steps);
     try testing.expectApproxEqAbs(@as(f32, 1.0 - 5e-3), low_codec[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 1.0 - 1e-4), high_codec[0], 1e-6);
+}
+
+test "l2_reg trust-region and eval_every keep-best restore optimal checkpoint" {
+    const allocator = testing.allocator;
+    var w = [_]f32{1.0};
+    var g = [_]f32{0.0};
+    const Ctx = struct {
+        w: []f32,
+        g: []f32,
+        fn microbatch(raw: ?*anyopaque, _: usize, _: usize, _: []const usize, _: f32) !f32 {
+            const st: *@This() = @ptrCast(@alignCast(raw.?));
+            st.g[0] = 1.0; // pushes w[0] monotonically below 1.0 -> 0.5 -> 0.0
+            return 1.0;
+        }
+        fn evalMse(raw: ?*anyopaque, _: usize) !f32 {
+            const st: *@This() = @ptrCast(@alignCast(raw.?));
+            // Minimum at w[0] == 0.8 (overshoots later -> keep-best must restore step ~2).
+            const d = st.w[0] - 0.8;
+            return d * d;
+        }
+    };
+    var ctx = Ctx{ .w = &w, .g = &g };
+    var params = [_]Param{.{ .group = .scale, .name = "s", .data = &w, .grad = &g }};
+    const rep = try runLayer(allocator, .{
+        .steps = 6,
+        .batch = 1,
+        .accum = 1,
+        .val = 1,
+        .lr_scale = 0.1,
+        .l2_reg = 0.05,
+        .eval_every = 1,
+    }, &params, 4, .{
+        .ctx = @ptrCast(&ctx),
+        .microbatch = Ctx.microbatch,
+        .eval_mse = Ctx.evalMse,
+    });
+    try testing.expect(rep.accepted);
+    try testing.expect(rep.post_val_mse < rep.base_val_mse);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), w[0], 0.12);
 }

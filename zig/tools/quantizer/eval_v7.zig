@@ -9,6 +9,7 @@
 //! `HI2-2.8-M5U-qad` `plain8` shards).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const v6 = @import("hi2_v6");
 const v62 = @import("hi2_v62");
 const v7 = @import("hi2_v7");
@@ -17,6 +18,222 @@ const hess = @import("hi2_hessian");
 const sfp = @import("safetensors_portable");
 const tok_mod = @import("tokenizer");
 const ops = @import("port_mod").qad_lfm3_ops;
+
+extern fn kir_metal_encode_batch_codec(
+    msl_path: [*:0]const u8,
+    src: [*]const f32,
+    n_tiles: u32,
+    cid: u32,
+    q: [*]i8,
+    words: [*]u32,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
+extern fn kir_metal_encode_batch_codec_weighted(
+    msl_path: [*:0]const u8,
+    src: [*]const f32,
+    weights: [*]const f32,
+    n_tiles: u32,
+    cid: u32,
+    q: [*]i8,
+    words: [*]u32,
+    err: [*]u8,
+    err_cap: usize,
+) c_int;
+
+pub const MetalV7Ctx = struct {
+    msl_path: [:0]const u8,
+};
+
+pub fn resolveGenericMetalMslPath(alloc: std.mem.Allocator, io: std.Io) ?[:0]u8 {
+    if (builtin.os.tag != .macos) return null;
+    const candidates = [_][]const u8{
+        "../../kernels/metal/quant/viterbi_u24_generic.metal",
+        "zig/kernels/metal/quant/viterbi_u24_generic.metal",
+        "kernels/metal/quant/viterbi_u24_generic.metal",
+    };
+    for (candidates) |p| {
+        if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+            return alloc.dupeSentinel(u8, p, 0) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
+pub fn metalUnweightedBatchEncode(
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    q_tiles: []i8,
+    words: []u32,
+) anyerror!void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const mc: *const MetalV7Ctx = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
+    const n_tiles: u32 = @intCast(targets.len / 256);
+    var err_buf: [1024]u8 = undefined;
+    err_buf[0] = 0;
+    const rc = kir_metal_encode_batch_codec(mc.msl_path.ptr, targets.ptr, n_tiles, cid, q_tiles.ptr, words.ptr, err_buf[0..].ptr, err_buf.len);
+    if (rc != 0) {
+        std.debug.print("metal unweighted encode error {d}: {s}\n", .{ rc, std.mem.sliceTo(&err_buf, 0) });
+        return error.MetalBatchEncodeFailed;
+    }
+}
+
+pub fn metalWeightedBatchEncode(
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    weights: []const f32,
+    n_tiles: u32,
+    q_tiles: []i8,
+    words: []u32,
+) anyerror!void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const mc: *const MetalV7Ctx = @ptrCast(@alignCast(ctx orelse return error.MissingMetalContext));
+    var err_buf: [1024]u8 = undefined;
+    err_buf[0] = 0;
+    const rc = kir_metal_encode_batch_codec_weighted(mc.msl_path.ptr, targets.ptr, weights.ptr, n_tiles, cid, q_tiles.ptr, words.ptr, err_buf[0..].ptr, err_buf.len);
+    if (rc != 0) {
+        std.debug.print("metal weighted encode error {d}: {s}\n", .{ rc, std.mem.sliceTo(&err_buf, 0) });
+        return error.MetalBatchEncodeFailed;
+    }
+}
+
+pub fn metalSupportsV7Codec(cid: u8) bool {
+    const spec = v7.codeSpecV7(cid) catch return false;
+    if (spec.fam == v7.FAM_V7_MXFP_E2M1) return true;
+    return (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM) and v62.batchSupportsCodec(cid);
+}
+
+/// Real-hardware parity check for `KIR_WEIGHTED=1` `BEAM=128` `simd32` Metal Viterbi
+/// across all 6 target cids (`33, 2, 5, 6, 38, 9`) vs CPU `B=128` reference.
+pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
+    if (comptime builtin.os.tag != .macos) return error.MetalUnavailable;
+    const msl = resolveGenericMetalMslPath(alloc, io) orelse return error.MetalMslNotFound;
+    defer alloc.free(msl);
+    var mc = MetalV7Ctx{ .msl_path = msl };
+    const cids = [_]u8{ 33, 2, 5, 6, 38, 9, 41, 42 };
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const h = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h);
+    var prng = std.Random.DefaultPrng.init(0x4E7A_1280);
+    const rng = prng.random();
+    for (w) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    @memset(h, 0.0);
+    for (0..cols) |i| {
+        h[i * cols + i] = if (i < 32) 12.0 else 1.0;
+        if (i + 1 < cols) {
+            h[i * cols + i + 1] = 0.25;
+            h[(i + 1) * cols + i] = 0.25;
+        }
+    }
+    std.debug.print("=== METAL WEIGHTED VITERBI B=128 PARITY CHECK ({s}) ===\n", .{msl});
+    var any_fail = false;
+    for (cids) |cid| {
+        const spec = try v7.codeSpecV7(cid);
+        var enc_cpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .hessian = h,
+            .beam_width = 128,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_iters = 1,
+        }, rows, cols, w);
+        defer enc_cpu.deinit(alloc);
+        const dq_cpu = try v7q.dequantizeMatrixV7(alloc, enc_cpu);
+        defer alloc.free(dq_cpu);
+        const hm_cpu = try v7q.computeHessianProxyMetrics(w, dq_cpu, h, rows, cols);
+
+        var enc_gpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .hessian = h,
+            .beam_width = 128,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_iters = 1,
+            .trellis_batch_fn = metalWeightedBatchEncode,
+            .trellis_batch_ctx = @ptrCast(&mc),
+        }, rows, cols, w);
+        defer enc_gpu.deinit(alloc);
+        const dq_gpu = try v7q.dequantizeMatrixV7(alloc, enc_gpu);
+        defer alloc.free(dq_gpu);
+        const hm_gpu = try v7q.computeHessianProxyMetrics(w, dq_gpu, h, rows, cols);
+
+        const delta = @abs(hm_gpu.proxy_sqnr_db - hm_cpu.proxy_sqnr_db);
+        const exact_words = std.mem.eql(u32, enc_cpu.codes, enc_gpu.codes);
+        std.debug.print(
+            "  cid={d:>2} ({s:<20}) cpu={d:.4} dB gpu={d:.4} dB |delta|={d:.4} dB exact_words={}\n",
+            .{ cid, spec.name, hm_cpu.proxy_sqnr_db, hm_gpu.proxy_sqnr_db, delta, exact_words },
+        );
+        if (delta > 0.25) any_fail = true;
+    }
+    if (any_fail) return error.MetalParityMismatch;
+
+    // Also verify the 8-dispatch `local_kt` block-diagonal path (`n_in_blk=2`, `cols=256`).
+    const cols2: u32 = 256;
+    const w2 = try alloc.alloc(f32, @as(usize, rows) * cols2);
+    defer alloc.free(w2);
+    const hb2 = try alloc.alloc(f64, 2 * 128 * 128);
+    defer alloc.free(hb2);
+    for (w2) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    @memset(hb2, 0.0);
+    for (0..2) |bi| {
+        const off = bi * 128 * 128;
+        for (0..128) |i| {
+            hb2[off + i * 128 + i] = if (i < 32) 12.0 else 1.0;
+            if (i + 1 < 128) {
+                hb2[off + i * 128 + i + 1] = 0.25;
+                hb2[off + (i + 1) * 128 + i] = 0.25;
+            }
+        }
+    }
+    for ([_]u8{ 33, 5, 38, 9 }) |cid| {
+        const spec = try v7.codeSpecV7(cid);
+        var enc_cpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .h_in_blocks = hb2,
+            .beam_width = 128,
+            .damp = v7q.DEFAULT_DAMP,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_grid_init = false,
+            .scale_iters = 1,
+        }, rows, cols2, w2);
+        defer enc_cpu.deinit(alloc);
+        const dq_cpu = try v7q.dequantizeMatrixV7(alloc, enc_cpu);
+        defer alloc.free(dq_cpu);
+        const m_cpu = try v7q.computeErrorMetrics(w2, dq_cpu);
+
+        var enc_gpu = try v7q.quantizeMatrixV7(alloc, .{
+            .cid = cid,
+            .h_in_blocks = hb2,
+            .beam_width = 128,
+            .damp = v7q.DEFAULT_DAMP,
+            .use_ldlq = true,
+            .hessian_weighted = true,
+            .scale_grid_init = false,
+            .scale_iters = 1,
+            .trellis_batch_fn = metalWeightedBatchEncode,
+            .trellis_batch_ctx = @ptrCast(&mc),
+        }, rows, cols2, w2);
+        defer enc_gpu.deinit(alloc);
+        const dq_gpu = try v7q.dequantizeMatrixV7(alloc, enc_gpu);
+        defer alloc.free(dq_gpu);
+        const m_gpu = try v7q.computeErrorMetrics(w2, dq_gpu);
+
+        const delta = @abs(m_gpu.sqnr_db - m_cpu.sqnr_db);
+        std.debug.print(
+            "  blk2 cid={d:>2} ({s:<20}) cpu={d:.4} dB gpu={d:.4} dB |delta|={d:.4} dB\n",
+            .{ cid, spec.name, m_cpu.sqnr_db, m_gpu.sqnr_db, delta },
+        );
+        if (delta > 0.25) return error.MetalParityMismatch;
+    }
+    std.debug.print("METAL_V7_PARITY_OK (8/8 codecs + 4/4 blk2)\n", .{});
+}
 
 const Mode = enum { sweep, e2e, all, dsv };
 
@@ -33,22 +250,23 @@ const Config = struct {
     lm_head_tokens: usize = 64,
     // Tunable v7 knobs for Stage 3 e2e validation (defaulting to M5U Stage 2 winners):
     // v6.2 arms always run an actual matched-bpw v6.2 codec via `hi2_v62.encodeMatrix`.
-    e2e_cid: u8 = 40, // v7_w4nl_perm (4.00 bpw) -> v6.2 cid 9 (u24_tri_f2_k4_d2)
-    v7_damp: f64 = 0.05,
+    e2e_cid: u8 = 9, // default 4.0 bpw body/expert codec: u24_tri_f2_k4_d2 (cid=40 opt-in)
+    v7_damp: f64 = v7q.DEFAULT_DAMP,
     v7_beam: u16 = 256,
     v7_scale_iters: u8 = 1,
     v7_smooth_alpha: f64 = 0.0,
     v7_k_out: u16 = 0,
     v7_blk_k: u32 = 0,
     v7_probe_blk: bool = false,
-    v7_auto_smooth: bool = true,
+    v7_auto_smooth: bool = false,
     // 6-pillar verification + HI2 v7-KFC knobs:
     post_window_pos: usize = 0, // 0 => auto: min(256, seq_len / 2)
     gen_prompts: usize = 4, // 0 disables Pillar 5 free generation
     gen_steps: usize = 32,
     eos_token_id: u32 = 124900, // LFM3-1.7B config.json
     kfc_kl_steps: u32 = 20,
-    kfc_kl_tokens: usize = 64,
+    kfc_kl_tokens: usize = 256,
+    kfc_kl_l2_reg: f64 = 1e-2,
     kfc_fisher_tokens: usize = 128,
     kfc_dead_thresh: f64 = 1e-4,
 };
@@ -125,6 +343,8 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.v7_blk_k = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--no-probe")) {
             cfg.v7_probe_blk = false;
+        } else if (std.mem.eql(u8, a, "--auto-smooth")) {
+            cfg.v7_auto_smooth = true;
         } else if (std.mem.eql(u8, a, "--post-window-pos")) {
             cfg.post_window_pos = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--gen-prompts")) {
@@ -137,6 +357,8 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.kfc_kl_steps = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-kl-tokens")) {
             cfg.kfc_kl_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--kfc-kl-l2-reg")) {
+            cfg.kfc_kl_l2_reg = try std.fmt.parseFloat(f64, try need(args, &i));
         } else if (std.mem.eql(u8, a, "--kfc-fisher-tokens")) {
             cfg.kfc_fisher_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-dead-thresh")) {
@@ -215,8 +437,81 @@ fn runParallelRows(
     for (0..spawned) |i| threads[i].join();
 }
 
+const CBLAS_ROW_MAJOR: c_int = 101;
+const CBLAS_NO_TRANS: c_int = 111;
+const CBLAS_TRANS: c_int = 112;
+
+extern "c" fn cblas_sgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+/// `out[M, N] = x[M, K] @ w[N, K]^T` via Accelerate AMX on macOS.
+fn f32GemmMtAccel(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    cblas_sgemm(
+        CBLAS_ROW_MAJOR,
+        CBLAS_NO_TRANS,
+        CBLAS_TRANS,
+        @intCast(tokens),
+        @intCast(rows),
+        @intCast(cols),
+        1.0,
+        x.ptr,
+        @intCast(cols),
+        w.ptr,
+        @intCast(cols),
+        0.0,
+        out.ptr,
+        @intCast(rows),
+    );
+}
+
+/// `out[M, K] = beta * out[M, K] + d_y[M, N] @ w[N, K]` via Accelerate AMX on macOS.
+fn f32GemmBackwardXAccel(w: []const f32, d_y: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool) void {
+    cblas_sgemm(
+        CBLAS_ROW_MAJOR,
+        CBLAS_NO_TRANS,
+        CBLAS_NO_TRANS,
+        @intCast(tokens),
+        @intCast(cols),
+        @intCast(rows),
+        1.0,
+        d_y.ptr,
+        @intCast(rows),
+        w.ptr,
+        @intCast(cols),
+        if (add) 1.0 else 0.0,
+        out.ptr,
+        @intCast(cols),
+    );
+}
+
+inline fn decodeBf16RawToF32(raw_w: []const u8, dst: []f32) void {
+    for (0..dst.len) |i| dst[i] = bf16ToF32(raw_w, i);
+}
+
 /// Multi-threaded BF16 `[rows, cols]` x F32 `[tokens, cols]^T` -> F32 `[tokens, rows]`.
 fn bf16MatmulMt(raw_w: []const u8, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and tokens >= 1 and rows * cols >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, rows * cols)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmMtAccel(wf, x, tokens, rows, cols, out);
+            return;
+        } else |_| {}
+    }
     const Ctx = struct { raw: []const u8, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32 };
     const work = struct {
         fn f(c: Ctx, r0: usize, r1: usize) void {
@@ -252,6 +547,10 @@ fn bf16MatmulMt(raw_w: []const u8, x: []const f32, tokens: usize, rows: usize, c
 
 /// Multi-threaded F32 `[rows, cols]` x F32 `[tokens, cols]^T` -> F32 `[tokens, rows]`.
 fn f32MatmulMt(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and tokens >= 1) {
+        f32GemmMtAccel(w, x, tokens, rows, cols, out);
+        return;
+    }
     const Ctx = struct { w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32 };
     const work = struct {
         fn f(c: Ctx, r0: usize, r1: usize) void {
@@ -300,6 +599,95 @@ fn accumHessianMt(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize) 
         for (i + 1..k) |j| h[j * k + i] = h[i * k + j];
     }
     return h;
+}
+
+/// Multi-threaded block-diagonal Hessian accumulator `H_b = X_b^T X_b`
+/// returning `[k / blk_k, blk_k, blk_k]` f64 (`rot_in x rot_in` blocks).
+pub fn accumHessianBlocksMt(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize, blk_k: usize) ![]f64 {
+    if (blk_k == 0 or (k % blk_k) != 0 or x.len != m * k) return error.InvalidHessianShape;
+    const n_blk = k / blk_k;
+    const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
+    @memset(out, 0.0);
+    const Ctx = struct { x: []const f32, out: []f64, m: usize, k: usize, blk_k: usize };
+    const work = struct {
+        fn f(c: Ctx, b0: usize, b1: usize) void {
+            const bk = c.blk_k;
+            for (b0..b1) |bi| {
+                const col0 = bi * bk;
+                const hb = c.out[bi * bk * bk ..][0 .. bk * bk];
+                for (0..c.m) |s| {
+                    const xb = c.x[s * c.k + col0 ..][0..bk];
+                    for (0..bk) |i| {
+                        const xi: f64 = xb[i];
+                        if (xi == 0.0) continue;
+                        const row = hb[i * bk ..][0..bk];
+                        for (i..bk) |j| row[j] += xi * @as(f64, xb[j]);
+                    }
+                }
+                for (0..bk) |i| {
+                    for (i + 1..bk) |j| hb[j * bk + i] = hb[i * bk + j];
+                }
+            }
+        }
+    }.f;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @max(@as(usize, 1), @min(@as(usize, 16), @min(cpus, n_blk)));
+    if (n_workers <= 1) {
+        work(.{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, 0, n_blk);
+    } else {
+        const chunk = (n_blk + n_workers - 1) / n_workers;
+        var threads: [15]std.Thread = undefined;
+        var spawned: usize = 0;
+        while (spawned < n_workers - 1) : (spawned += 1) {
+            const s0 = spawned * chunk;
+            const s1 = @min(n_blk, s0 + chunk);
+            if (s0 >= s1) break;
+            threads[spawned] = std.Thread.spawn(.{}, work, .{ Ctx{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, s0, s1 }) catch break;
+        }
+        const m0 = spawned * chunk;
+        if (m0 < n_blk) work(.{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, m0, n_blk);
+        for (0..spawned) |i| threads[i].join();
+    }
+    return out;
+}
+
+/// Multi-threaded BF16 backward projection `out[t, c] = (add ? out[t,c] : 0) + sum_r d_y[t, r] * W_bf16[r, c]`.
+pub fn bf16MatmulNoTransAccum(
+    raw_w: []const u8,
+    d_y: []const f32,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+    out: []f32,
+    add: bool,
+) void {
+    if (builtin.os.tag == .macos and rows * cols >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, rows * cols)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmBackwardXAccel(wf, d_y, tokens, rows, cols, out, add);
+            return;
+        } else |_| {}
+    }
+    const Ctx = struct { raw: []const u8, dy: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool };
+    const work = struct {
+        fn f(c: Ctx, c0: usize, c1: usize) void {
+            for (0..c.tokens) |t| {
+                const dy_row = c.dy[t * c.rows ..][0..c.rows];
+                const out_row = c.out[t * c.cols ..][0..c.cols];
+                for (c0..c1) |col| {
+                    var acc: f64 = if (c.add) out_row[col] else 0.0;
+                    for (0..c.rows) |r| {
+                        const gr = dy_row[r];
+                        if (gr == 0.0) continue;
+                        acc += @as(f64, gr) * @as(f64, bf16ToF32(c.raw, r * c.cols + col));
+                    }
+                    out_row[col] = @floatCast(acc);
+                }
+            }
+        }
+    }.f;
+    runParallelRows(cols, Ctx, .{ .raw = raw_w, .dy = d_y, .tokens = tokens, .rows = rows, .cols = cols, .out = out, .add = add }, work);
 }
 
 fn computeActAmax(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize) ![]f32 {
@@ -1636,6 +2024,14 @@ pub fn evaluateNgramDegeneration(
 
 /// Real BF16 transposed projection `out[hidden] += W_bf16[vocab, hidden]^T @ g[vocab]`.
 fn bf16MatmulTransposeAccum(raw_w: []const u8, g: []const f32, vocab: usize, hidden: usize, out: []f32) void {
+    if (builtin.os.tag == .macos and vocab * hidden >= 65536) {
+        if (std.heap.c_allocator.alloc(f32, vocab * hidden)) |wf| {
+            defer std.heap.c_allocator.free(wf);
+            decodeBf16RawToF32(raw_w, wf);
+            f32GemmBackwardXAccel(wf, g, 1, vocab, hidden, out, false);
+            return;
+        } else |_| {}
+    }
     @memset(out, 0.0);
     for (0..vocab) |vi| {
         const gv = g[vi];
@@ -1677,6 +2073,327 @@ pub fn rmsNormBackwardVec(x: []const f32, nw: []const f32, d_out: []const f32, e
         const dg = @as(f64, dv) * @as(f64, wv);
         dx.* = @floatCast((dg - xn * coeff) * inv_rms);
     }
+}
+
+const Lfm3LayerFisher = struct {
+    in_proj: ?[]f64 = null,
+    out_proj: ?[]f64 = null,
+    q_proj: ?[]f64 = null,
+    k_proj: ?[]f64 = null,
+    v_proj: ?[]f64 = null,
+    o_proj: ?[]f64 = null,
+    w1: []f64,
+    w3: []f64,
+    w2: []f64,
+
+    fn deinit(self: *Lfm3LayerFisher, alloc: std.mem.Allocator) void {
+        if (self.in_proj) |p| alloc.free(p);
+        if (self.out_proj) |p| alloc.free(p);
+        if (self.q_proj) |p| alloc.free(p);
+        if (self.k_proj) |p| alloc.free(p);
+        if (self.v_proj) |p| alloc.free(p);
+        if (self.o_proj) |p| alloc.free(p);
+        alloc.free(self.w1);
+        alloc.free(self.w3);
+        alloc.free(self.w2);
+    }
+};
+
+const Lfm3AllLayerFisher = struct {
+    layers: [24]Lfm3LayerFisher,
+
+    fn deinit(self: *Lfm3AllLayerFisher, alloc: std.mem.Allocator) void {
+        for (&self.layers) |*lf| lf.deinit(alloc);
+    }
+};
+
+fn accumDiagSq(dst: []f64, g: []const f32, tokens: usize, dim: usize) void {
+    for (0..tokens) |t| {
+        const gr = g[t * dim ..][0..dim];
+        for (0..dim) |d| {
+            const v: f64 = gr[d];
+            dst[d] += v * v;
+        }
+    }
+}
+
+/// Exact all-layer reverse-mode centered softmax KL Fisher across all 24 LFM3-1.7B layers.
+/// Draws independent zero-mean centered Rademacher vectors `v_t = sqrt(p_t) z_t - p_t (sqrt(p_t).z_t)`
+/// at all tokens simultaneously per pass (`E[v_t v_s^T] = delta_{ts}(diag(p_t) - p_t p_t^T)`),
+/// giving exact unbiased layer-local `diag(H_out^(l))` for every projection in layers `23 -> 0`.
+fn computeLfm3AllLayerFisher(
+    alloc: std.mem.Allocator,
+    sf: *const sfp.SafetensorsFile,
+    embed_raw: []const u8,
+    embed_norm: []const f32,
+    kinds: [24]LayerKind,
+    train_windows: []const []const u32,
+    seq_len: usize,
+    n_fisher_tok: usize,
+    n_draws: usize,
+    hidden: usize,
+    inter: usize,
+    n_q: usize,
+    n_kv: usize,
+    hd: usize,
+    vocab: usize,
+    eps: f32,
+) !Lfm3AllLayerFisher {
+    var out: Lfm3AllLayerFisher = undefined;
+    for (0..24) |li| {
+        const w1 = try alloc.alloc(f64, inter);
+        @memset(w1, 0.0);
+        const w3 = try alloc.alloc(f64, inter);
+        @memset(w3, 0.0);
+        const w2 = try alloc.alloc(f64, hidden);
+        @memset(w2, 0.0);
+        out.layers[li] = switch (kinds[li]) {
+            .conv => blk: {
+                const ip = try alloc.alloc(f64, 3 * hidden);
+                @memset(ip, 0.0);
+                const op = try alloc.alloc(f64, hidden);
+                @memset(op, 0.0);
+                break :blk .{ .in_proj = ip, .out_proj = op, .w1 = w1, .w3 = w3, .w2 = w2 };
+            },
+            .full_attention, .sliding_attention => blk: {
+                const qp = try alloc.alloc(f64, hidden);
+                @memset(qp, 0.0);
+                const kp = try alloc.alloc(f64, n_kv * hd);
+                @memset(kp, 0.0);
+                const vp = try alloc.alloc(f64, n_kv * hd);
+                @memset(vp, 0.0);
+                const op = try alloc.alloc(f64, hidden);
+                @memset(op, 0.0);
+                break :blk .{ .q_proj = qp, .k_proj = kp, .v_proj = vp, .o_proj = op, .w1 = w1, .w3 = w3, .w2 = w2 };
+            },
+        };
+    }
+    errdefer out.deinit(alloc);
+
+    const n_win = @min(train_windows.len, @max(@as(usize, 1), (n_fisher_tok + seq_len - 1) / seq_len));
+    var total_tok_draws: usize = 0;
+    var nbuf: [160]u8 = undefined;
+
+    for (0..n_win) |wi| {
+        const t_use = @min(seq_len, if (wi + 1 == n_win and n_fisher_tok % seq_len != 0) n_fisher_tok % seq_len else seq_len);
+        const win_ids = train_windows[wi][0..t_use];
+        var fwd_arena = std.heap.ArenaAllocator.init(alloc);
+        defer fwd_arena.deinit();
+        const fa = fwd_arena.allocator();
+
+        const SavedLayer = struct {
+            op_n_cache: ops.RmsNormCache,
+            post_op_cache: ops.RmsNormCache,
+            ffn_n_cache: ops.RmsNormCache,
+            post_ffn_cache: ops.RmsNormCache,
+            swiglu_cache: ops.SwiGluCache,
+            conv_cache: ?ops.ShortConvCache = null,
+            attn_cache: ?ops.Lfm3AttnCoreCache = null,
+        };
+        var saved: [24]SavedLayer = undefined;
+        var h = try fa.alloc(f32, t_use * hidden);
+        for (win_ids, 0..) |id, t| {
+            for (0..hidden) |c| h[t * hidden + c] = bf16ToF32(embed_raw, @as(usize, id) * hidden + c);
+        }
+        const pos = try fa.alloc(u32, t_use);
+        for (0..t_use) |t| pos[t] = @intCast(t);
+
+        for (0..24) |li| {
+            const op_nw = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.operator_norm.weight", .{li}));
+            const op_n = try ops.rmsNormForward(fa, h, op_nw, t_use, hidden, eps);
+            const op_o = try fa.alloc(f32, t_use * hidden);
+            var conv_c: ?ops.ShortConvCache = null;
+            var attn_c: ?ops.Lfm3AttnCoreCache = null;
+            switch (kinds[li]) {
+                .conv => {
+                    const cw = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.conv.weight", .{li}));
+                    const iw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li})).?);
+                    const in_o = try fa.alloc(f32, t_use * 3 * hidden);
+                    bf16MatmulMt(iw, op_n.out, t_use, 3 * hidden, hidden, in_o);
+                    const cv = try ops.shortConvForward(fa, in_o, cw, .{ .tokens = t_use, .hidden = hidden, .ksize = 7 });
+                    conv_c = cv.cache;
+                    const ow = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li})).?);
+                    bf16MatmulMt(ow, cv.out, t_use, hidden, hidden, op_o);
+                },
+                .full_attention, .sliding_attention => {
+                    const qn = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
+                    const kn = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_norm.weight", .{li}));
+                    const q_o = try fa.alloc(f32, t_use * hidden);
+                    const k_o = try fa.alloc(f32, t_use * n_kv * hd);
+                    const v_o = try fa.alloc(f32, t_use * n_kv * hd);
+                    const g_o = try fa.alloc(f32, t_use * n_q);
+                    bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li})).?), op_n.out, t_use, hidden, hidden, q_o);
+                    bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li})).?), op_n.out, t_use, n_kv * hd, hidden, k_o);
+                    bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li})).?), op_n.out, t_use, n_kv * hd, hidden, v_o);
+                    bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?), op_n.out, t_use, n_q, hidden, g_o);
+                    const core = try ops.lfm3AttnCoreForward(fa, q_o, k_o, v_o, g_o, qn, kn, .{
+                        .tokens = t_use,
+                        .n_q = n_q,
+                        .n_kv = n_kv,
+                        .head_dim = hd,
+                        .causal = true,
+                        .window = if (kinds[li] == .sliding_attention) 256 else 0,
+                        .rope_angles = if (kinds[li] == .sliding_attention) 64 else 32,
+                        .rope_theta = if (kinds[li] == .sliding_attention) 10000.0 else 1e6,
+                        .eps = eps,
+                        .positions = pos,
+                    });
+                    attn_c = core.cache;
+                    bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li})).?), core.out, t_use, hidden, hidden, op_o);
+                },
+            }
+            const post_op_nw = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.post_operator_norm.weight", .{li}));
+            const post_op = try ops.rmsNormForward(fa, op_o, post_op_nw, t_use, hidden, eps);
+            const h_mid = try fa.alloc(f32, t_use * hidden);
+            for (0..t_use * hidden) |k| h_mid[k] = h[k] + post_op.out[k];
+
+            const ffn_nw = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.ffn_norm.weight", .{li}));
+            const ffn_n = try ops.rmsNormForward(fa, h_mid, ffn_nw, t_use, hidden, eps);
+            const w1_o = try fa.alloc(f32, t_use * inter);
+            const w3_o = try fa.alloc(f32, t_use * inter);
+            const w2_o = try fa.alloc(f32, t_use * hidden);
+            bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li})).?), ffn_n.out, t_use, inter, hidden, w1_o);
+            bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li})).?), ffn_n.out, t_use, inter, hidden, w3_o);
+            const sw = try ops.swigluForward(fa, w1_o, w3_o);
+            bf16MatmulMt(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li})).?), sw.out, t_use, hidden, inter, w2_o);
+            const post_ffn_nw = try loadBf16TensorF32(fa, sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.post_ffn_norm.weight", .{li}));
+            const post_ffn = try ops.rmsNormForward(fa, w2_o, post_ffn_nw, t_use, hidden, eps);
+            const h_next = try fa.alloc(f32, t_use * hidden);
+            for (0..t_use * hidden) |k| h_next[k] = h_mid[k] + post_ffn.out[k];
+            saved[li] = .{
+                .op_n_cache = op_n.cache,
+                .post_op_cache = post_op.cache,
+                .ffn_n_cache = ffn_n.cache,
+                .post_ffn_cache = post_ffn.cache,
+                .swiglu_cache = sw.cache,
+                .conv_cache = conv_c,
+                .attn_cache = attn_c,
+            };
+            h = h_next;
+        }
+
+        const fn_res = try ops.rmsNormForward(fa, h, embed_norm, t_use, hidden, eps);
+        const logits_all = try fa.alloc(f32, t_use * vocab);
+        bf16MatmulMt(embed_raw, fn_res.out, t_use, vocab, hidden, logits_all);
+
+        const probs = try fa.alloc(f64, vocab);
+        const signs = try fa.alloc(f64, vocab);
+        const v_all = try fa.alloc(f32, t_use * vocab);
+        const d_en = try fa.alloc(f32, t_use * hidden);
+        const d_sw = try fa.alloc(f32, t_use * inter);
+        const d_ffn_n = try fa.alloc(f32, t_use * hidden);
+        const d_op_n = try fa.alloc(f32, t_use * hidden);
+        const embed_f32_opt: ?[]f32 = if (builtin.os.tag == .macos) try fa.alloc(f32, vocab * hidden) else null;
+        if (embed_f32_opt) |ef| decodeBf16RawToF32(embed_raw, ef);
+
+        for (0..n_draws) |di| {
+            for (0..t_use) |t| {
+                const lr = logits_all[t * vocab ..][0..vocab];
+                var mx: f64 = -std.math.inf(f64);
+                for (lr) |lv| mx = @max(mx, @as(f64, lv));
+                var se: f64 = 0.0;
+                for (lr, 0..) |lv, vi| {
+                    const e = @exp(@as(f64, lv) - mx);
+                    probs[vi] = e;
+                    se += e;
+                }
+                const inv_s = 1.0 / se;
+                for (0..vocab) |vi| {
+                    probs[vi] *= inv_s;
+                    signs[vi] = hess.sampleRademacherSign(0x4B464371 ^ (@as(u64, wi) << 16) ^ @as(u64, t), @intCast(di), vi);
+                }
+                centerSoftmaxFisherDraw(probs, signs, v_all[t * vocab ..][0..vocab]);
+            }
+            if (embed_f32_opt) |ef| {
+                f32GemmBackwardXAccel(ef, v_all, t_use, vocab, hidden, d_en, false);
+            } else {
+                for (0..t_use) |t| {
+                    bf16MatmulTransposeAccum(embed_raw, v_all[t * vocab ..][0..vocab], vocab, hidden, d_en[t * hidden ..][0..hidden]);
+                }
+            }
+            var en_bw = try ops.rmsNormBackward(fa, &fn_res.cache, d_en);
+            var d_h = en_bw.grad_x;
+            _ = &en_bw;
+
+            var li: usize = 24;
+            while (li > 0) {
+                li -= 1;
+                const sl = &saved[li];
+                const pf_bw = try ops.rmsNormBackward(fa, &sl.post_ffn_cache, d_h);
+                accumDiagSq(out.layers[li].w2, pf_bw.grad_x, t_use, hidden);
+                const w2_raw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li})).?);
+                bf16MatmulNoTransAccum(w2_raw, pf_bw.grad_x, t_use, hidden, inter, d_sw, false);
+                const sw_bw = try ops.swigluBackward(fa, &sl.swiglu_cache, d_sw);
+                accumDiagSq(out.layers[li].w1, sw_bw.grad_gate, t_use, inter);
+                accumDiagSq(out.layers[li].w3, sw_bw.grad_up, t_use, inter);
+                const w1_raw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li})).?);
+                const w3_raw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li})).?);
+                bf16MatmulNoTransAccum(w1_raw, sw_bw.grad_gate, t_use, inter, hidden, d_ffn_n, false);
+                bf16MatmulNoTransAccum(w3_raw, sw_bw.grad_up, t_use, inter, hidden, d_ffn_n, true);
+                const fn_bw = try ops.rmsNormBackward(fa, &sl.ffn_n_cache, d_ffn_n);
+                for (0..t_use * hidden) |k| d_h[k] += fn_bw.grad_x[k];
+
+                const po_bw = try ops.rmsNormBackward(fa, &sl.post_op_cache, d_h);
+                switch (kinds[li]) {
+                    .conv => {
+                        accumDiagSq(out.layers[li].out_proj.?, po_bw.grad_x, t_use, hidden);
+                        const ow = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li})).?);
+                        const d_cv = try fa.alloc(f32, t_use * hidden);
+                        bf16MatmulNoTransAccum(ow, po_bw.grad_x, t_use, hidden, hidden, d_cv, false);
+                        const cv_bw = try ops.shortConvBackward(fa, &sl.conv_cache.?, d_cv, null);
+                        accumDiagSq(out.layers[li].in_proj.?, cv_bw.grad_bcx, t_use, 3 * hidden);
+                        const iw = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li})).?);
+                        bf16MatmulNoTransAccum(iw, cv_bw.grad_bcx, t_use, 3 * hidden, hidden, d_op_n, false);
+                    },
+                    .full_attention, .sliding_attention => {
+                        accumDiagSq(out.layers[li].o_proj.?, po_bw.grad_x, t_use, hidden);
+                        const ow = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li})).?);
+                        const d_core = try fa.alloc(f32, t_use * hidden);
+                        bf16MatmulNoTransAccum(ow, po_bw.grad_x, t_use, hidden, hidden, d_core, false);
+                        const at_bw = try ops.lfm3AttnCoreBackward(fa, &sl.attn_cache.?, d_core);
+                        accumDiagSq(out.layers[li].q_proj.?, at_bw.grad_q_raw, t_use, hidden);
+                        accumDiagSq(out.layers[li].k_proj.?, at_bw.grad_k_raw, t_use, n_kv * hd);
+                        accumDiagSq(out.layers[li].v_proj.?, at_bw.grad_v, t_use, n_kv * hd);
+                        bf16MatmulNoTransAccum(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li})).?), at_bw.grad_q_raw, t_use, hidden, hidden, d_op_n, false);
+                        bf16MatmulNoTransAccum(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li})).?), at_bw.grad_k_raw, t_use, n_kv * hd, hidden, d_op_n, true);
+                        bf16MatmulNoTransAccum(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li})).?), at_bw.grad_v, t_use, n_kv * hd, hidden, d_op_n, true);
+                        if (at_bw.grad_gate) |gg| {
+                            bf16MatmulNoTransAccum(sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?), gg, t_use, n_q, hidden, d_op_n, true);
+                        }
+                    },
+                }
+                const on_bw = try ops.rmsNormBackward(fa, &sl.op_n_cache, d_op_n);
+                for (0..t_use * hidden) |k| d_h[k] += on_bw.grad_x[k];
+            }
+            total_tok_draws += t_use;
+        }
+    }
+
+    const inv_norm: f64 = 1.0 / @as(f64, @floatFromInt(total_tok_draws));
+    for (&out.layers) |*lf| {
+        if (lf.in_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        if (lf.out_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        if (lf.q_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        if (lf.k_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        if (lf.v_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        if (lf.o_proj) |p| for (p) |*v| {
+            v.* *= inv_norm;
+        };
+        for (lf.w1) |*v| v.* *= inv_norm;
+        for (lf.w3) |*v| v.* *= inv_norm;
+        for (lf.w2) |*v| v.* *= inv_norm;
+    }
+    return out;
 }
 
 /// Computes exact layer-local 2-draw Rademacher MC output Fisher curvature
@@ -1770,12 +2487,24 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     vocab: usize,
     eps: f32,
     steps: u32,
+    l2_reg: f64,
     embed_norm_out: []f32,
     w2_mult_out: []f32,
-) !struct { init_kl: f64, final_kl: f64 } {
+) !struct { init_kl: f64, final_kl: f64, init_val_kl: f64, best_val_kl: f64, best_step: u32 } {
     @memcpy(embed_norm_out, base_embed_norm);
     @memset(w2_mult_out, 1.0);
-    if (steps == 0 or n_kl == 0) return .{ .init_kl = 0.0, .final_kl = 0.0 };
+    if (steps == 0 or n_kl == 0) return .{ .init_kl = 0.0, .final_kl = 0.0, .init_val_kl = 0.0, .best_val_kl = 0.0, .best_step = 0 };
+
+    const n_val: usize = if (n_kl >= 5) @max(@as(usize, 1), n_kl / 5) else 0;
+    const n_tr: usize = n_kl - n_val;
+    const inv_tr: f64 = 1.0 / @as(f64, @floatFromInt(n_tr));
+    const inv_val: f64 = if (n_val > 0) 1.0 / @as(f64, @floatFromInt(n_val)) else inv_tr;
+
+    const best_en = try alloc.dupe(f32, base_embed_norm);
+    defer alloc.free(best_en);
+    const best_wm = try alloc.alloc(f32, hidden);
+    defer alloc.free(best_wm);
+    @memset(best_wm, 1.0);
 
     // Precompute BF16 teacher probabilities on train slice only.
     var fn_t = try ops.rmsNormForward(alloc, h_bf16_tr, base_embed_norm, n_kl, hidden, eps);
@@ -1838,7 +2567,6 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     const d_pf = try alloc.alloc(f64, hidden);
     defer alloc.free(d_pf);
 
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(n_kl));
     const hd_f: f64 = @floatFromInt(hidden);
     const lr: f64 = 5e-3;
     const b1: f64 = 0.9;
@@ -1846,6 +2574,10 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
     const aeps: f64 = 1e-8;
     var init_kl: f64 = 0.0;
     var final_kl: f64 = 0.0;
+    var init_val_kl: f64 = 0.0;
+    var best_val_kl: f64 = std.math.inf(f64);
+    var best_step: u32 = 0;
+    var stale: u32 = 0;
 
     for (0..@as(usize, steps) + 1) |step| {
         @memset(g_en, 0.0);
@@ -1859,8 +2591,10 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
         var en_res = try ops.rmsNormForward(alloc, h_s, embed_norm_out, n_kl, hidden, eps);
         defer en_res.deinit();
 
-        var kl_sum: f64 = 0.0;
+        var tr_kl_sum: f64 = 0.0;
+        var val_kl_sum: f64 = 0.0;
         for (0..n_kl) |t| {
+            const is_val = (t >= n_tr);
             bf16MatmulMt(embed_raw, en_res.out[t * hidden ..][0..hidden], 1, vocab, hidden, logits);
             var mx: f64 = -std.math.inf(f64);
             for (logits) |lv| mx = @max(mx, @as(f64, lv));
@@ -1874,9 +2608,13 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
                 const lq = @as(f64, logits[vi]) - s_lse;
                 const ps_v = @exp(lq);
                 if (pt_v > 1e-12) kl_t += pt_v * (@log(pt_v) - lq);
-                dlogits[vi] = @floatCast((ps_v - pt_v) * inv_t);
+                dlogits[vi] = @floatCast((ps_v - pt_v) * inv_tr);
             }
-            kl_sum += kl_t;
+            if (is_val) {
+                val_kl_sum += kl_t;
+                continue;
+            }
+            tr_kl_sum += kl_t;
             if (step == steps) continue;
 
             bf16MatmulTransposeAccum(embed_raw, dlogits, vocab, hidden, d_en_out);
@@ -1917,10 +2655,34 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
                 g_wm[c] += d_pf[c] * @as(f64, w2_out_tr[t * hidden + c]);
             }
         }
-        const mean_kl = kl_sum * inv_t;
-        if (step == 0) init_kl = mean_kl;
-        final_kl = mean_kl;
-        if (step == steps) break;
+        const mean_tr_kl = tr_kl_sum * inv_tr;
+        const mean_val_kl = if (n_val > 0) val_kl_sum * inv_val else mean_tr_kl;
+        if (step == 0) {
+            init_kl = mean_tr_kl;
+            init_val_kl = mean_val_kl;
+            best_val_kl = mean_val_kl;
+            best_step = 0;
+        } else if (mean_val_kl < best_val_kl - 1e-6) {
+            best_val_kl = mean_val_kl;
+            best_step = @intCast(step);
+            stale = 0;
+            @memcpy(best_en, embed_norm_out);
+            @memcpy(best_wm, w2_mult_out);
+        } else {
+            stale += 1;
+        }
+        final_kl = mean_tr_kl;
+        if (step == steps or stale >= 6) break;
+
+        // L2 trust-region regularization around PTQ init (`embed_norm`, `w2_mult=1.0`).
+        if (l2_reg > 0.0) {
+            for (0..hidden) |c| {
+                const bn = base_embed_norm[c];
+                const denom = @max(@as(f64, bn) * @as(f64, bn), 1e-12);
+                g_en[c] += l2_reg * (@as(f64, embed_norm_out[c]) - @as(f64, bn)) / denom;
+                g_wm[c] += l2_reg * (@as(f64, w2_mult_out[c]) - 1.0);
+            }
+        }
 
         const sf1: f64 = @floatFromInt(step + 1);
         const bc1 = 1.0 - std.math.pow(f64, b1, sf1);
@@ -1939,7 +2701,9 @@ fn calibrateLfm3OutputNormAndLastScaleKl(
             w2_mult_out[c] = @floatCast(std.math.clamp(@as(f64, w2_mult_out[c]) - uw, 0.5, 2.0));
         }
     }
-    return .{ .init_kl = init_kl, .final_kl = final_kl };
+    @memcpy(embed_norm_out, best_en);
+    @memcpy(w2_mult_out, best_wm);
+    return .{ .init_kl = init_kl, .final_kl = final_kl, .init_val_kl = init_val_kl, .best_val_kl = best_val_kl, .best_step = best_step };
 }
 
 const ArmLayerWeights = struct {
@@ -2175,10 +2939,27 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     const v62_cid = try v62BaselineCidFor(cfg.e2e_cid);
     const v62_spec = try v6.codeSpec(v62_cid);
     const v7_spec = try v7.codeSpecV7(cfg.e2e_cid);
+    const metal_msl: ?[:0]u8 = if (builtin.os.tag == .macos) resolveGenericMetalMslPath(alloc, io) else null;
+    defer if (metal_msl) |p| alloc.free(p);
+    var metal_ctx_val: MetalV7Ctx = .{ .msl_path = if (metal_msl) |p| p else "" };
+    const metal_ctx_ptr: ?*MetalV7Ctx = if (metal_msl != null) &metal_ctx_val else null;
+    if (metal_msl) |p| {
+        std.debug.print("[METAL] enabled generic MSL={s} (v6.2 B=128 GPU; v7 B=128 weighted GPU when --v7-beam 128)\n", .{p});
+    }
+    if (cfg.e2e_cid == v7.V7_DRAFT_U2_CODE_ID) {
+        std.debug.print(
+            "[WARNING] cid=43 (v7_draft_u2) is strictly a draft/head lm_head codec, NOT a transformer body codec; use cid=33 (u24_tri_k2p25) for 2.25 bpw body weights.\n",
+            .{},
+        );
+    }
     std.debug.print(
-        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, wide_H_in=diag(cols>2048), dead_thr={e:.1}, kl_steps={d}) ===\n",
-        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
+        "\n=== STAGE 3: FULL 24-LAYER LFM3-1.7B 6-PILLAR E2E (v6.2 cid={d} {s} vs v7 cid={d} {s}, damp={d}, B={d}, it={d}, auto_smooth={}, H_in=blk128, H_out=all_layer_revmode, dead_thr={e:.1}, kl_steps={d}) ===\n",
+        .{ v62_cid, v62_spec.name, cfg.e2e_cid, v7_spec.name, cfg.v7_damp, cfg.v7_beam, cfg.v7_scale_iters, cfg.v7_auto_smooth, cfg.kfc_dead_thresh, cfg.kfc_kl_steps },
     );
+
+    std.debug.print("[KFC] Computing all-layer reverse-mode centered softmax KL Fisher across 24 layers ({d} real train tok x 2 draws)...\n", .{n_fisher});
+    var all_fisher = try computeLfm3AllLayerFisher(alloc, &sf, embed_raw, embed_norm, kinds, splits.train_windows, T, n_fisher, 2, hidden, inter, n_q, n_kv, hd, 128000, eps);
+    defer all_fisher.deinit(alloc);
 
     const runProjAllArms = struct {
         fn go(
@@ -2195,6 +2976,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             n_ev_t: usize,
             c_cfg: Config,
             v62_cid_p: u8,
+            metal_ctx_p: ?*MetalV7Ctx,
             h_out_diag_p: ?[]const f64,
             v62_b: *f64,
             v7b_b: *f64,
@@ -2211,24 +2993,21 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const w_f32 = try loadBf16TensorF32(al, sf_p, tname);
             defer al.free(w_f32);
 
-            const use_full_h = (cols_p <= 2048);
-            const h_opt: ?[]f64 = if (use_full_h) try accumHessianMt(al, x_tr_in[0], n_tr_t, cols_p) else null;
-            defer if (h_opt) |hm| al.free(hm);
-
-            // Real per-column activation RMS (and diagonal H_in = sum_t x[t,c]^2 for wide cols_p > 2048
-            // so wide projections still optimize H_out x diag(H_in) and harvest dead-input columns).
+            // Use exact block-128 H_in = X_b^T X_b (`h_in_blocks`) across all projections
+            // (matches `glimmer_eval.zig` H_out x H_in_blk128 and enables 8-launch parallel Metal LDLQ).
+            const h_opt: ?[]f64 = null;
             const act_rms = try al.alloc(f64, cols_p);
             defer al.free(act_rms);
-            const h_in_diag_opt: ?[]f64 = if (!use_full_h) try al.alloc(f64, cols_p) else null;
-            defer if (h_in_diag_opt) |h_d| al.free(h_d);
+            const h_in_blocks_opt: ?[]f64 = if ((cols_p % 128) == 0)
+                try accumHessianBlocksMt(al, x_tr_in[0], n_tr_t, cols_p, 128)
+            else
+                null;
+            defer if (h_in_blocks_opt) |hb| al.free(hb);
             @memset(act_rms, 0.0);
-            if (h_in_diag_opt) |h_d| @memset(h_d, 0.0);
             for (0..n_tr_t) |t| {
                 const xr = x_tr_in[0][t * cols_p ..][0..cols_p];
                 for (xr, 0..) |v, c| {
-                    const sq = @as(f64, v) * @as(f64, v);
-                    act_rms[c] += sq;
-                    if (h_in_diag_opt) |h_d| h_d[c] += sq;
+                    act_rms[c] += @as(f64, v) * @as(f64, v);
                 }
             }
             for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_tr_t)));
@@ -2261,8 +3040,12 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             const aa_opt: ?[]f32 = if (eff_alpha > 0.0) try computeActAmax(al, x_tr_in[0], n_tr_t, cols_p) else null;
             defer if (aa_opt) |aa| al.free(aa);
 
-            // Arm 1: actual v6.2 PTQ path on matched-bpw v6.2 codec (`hi2_v62.encodeMatrix`).
-            var enc62 = try v62.encodeMatrix(al, v62_cid_p, rows_p, cols_p, w_f32);
+            // Arm 1: actual v6.2 PTQ path on matched-bpw v6.2 codec (`hi2_v62.encodeMatrixBlkWith`).
+            const v62_batch: ?v62.BatchEncoder = if (metal_ctx_p != null and v62.batchSupportsCodec(v62_cid_p))
+                .{ .ctx = @ptrCast(metal_ctx_p.?), .encode_fn = metalUnweightedBatchEncode }
+            else
+                null;
+            var enc62 = try v62.encodeMatrixBlkWith(al, v62_cid_p, rows_p, cols_p, w_f32, 0, v62_batch);
             defer enc62.deinit(al);
             v62_b.* += @floatFromInt(enc62.codes.len * 32 + enc62.row_scale.len * 32 + enc62.tile_code_id.len * 8);
             const dq62 = try decodeV62MatrixF32(al, v62_cid_p, rows_p, cols_p, enc62);
@@ -2279,15 +3062,23 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 .k_out = eff_k_out,
                 .blk_k = c_cfg.v7_blk_k,
                 .hessian = h_opt,
-                .h_in_diag = h_in_diag_opt,
+                .h_in_blocks = h_in_blocks_opt,
                 .act_amax = aa_opt,
                 .smooth_alpha = eff_alpha,
                 .damp = c_cfg.v7_damp,
-                .use_ldlq = (h_opt != null or h_in_diag_opt != null),
-                .hessian_weighted = (h_opt != null or h_in_diag_opt != null),
+                .use_ldlq = (h_opt != null or h_in_blocks_opt != null),
+                .hessian_weighted = (h_opt != null or h_in_blocks_opt != null),
                 .beam_width = c_cfg.v7_beam,
-                .scale_grid_init = true,
+                .scale_grid_init = (c_cfg.e2e_cid == v7.V7_W4NL_PERM_CODE_ID or c_cfg.e2e_cid == v6.PLAIN8_CODE_ID),
                 .scale_iters = c_cfg.v7_scale_iters,
+                .trellis_batch_fn = if (metal_ctx_p != null and c_cfg.v7_beam == 128 and metalSupportsV7Codec(c_cfg.e2e_cid))
+                    metalWeightedBatchEncode
+                else
+                    null,
+                .trellis_batch_ctx = if (metal_ctx_p != null and c_cfg.v7_beam == 128 and metalSupportsV7Codec(c_cfg.e2e_cid))
+                    @ptrCast(metal_ctx_p.?)
+                else
+                    null,
             };
             var enc7b = try v7q.quantizeMatrixV7(al, base_opts, @intCast(rows_p), @intCast(cols_p), w_f32);
             defer enc7b.deinit(al);
@@ -2376,7 +3167,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const in_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.in_proj.weight", .{li});
                 const in_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].in_proj, &saved_lw[1][li].in_proj, &saved_lw[2][li].in_proj } else null;
-                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, in_sv);
+                try runProjAllArms(alloc, &sf, in_name, 3 * hidden, hidden, op_n_tr, op_n_ev, in_tr, in_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].in_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, in_sv);
                 var co_tr: [arms.len][]const f32 = undefined;
                 var co_ev: [arms.len][]const f32 = undefined;
                 for (0..arms.len) |ai| {
@@ -2395,7 +3186,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const out_name = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.conv.out_proj.weight", .{li});
                 const out_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].out_proj, &saved_lw[1][li].out_proj, &saved_lw[2][li].out_proj } else null;
-                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
+                try runProjAllArms(alloc, &sf, out_name, hidden, hidden, co_tr, co_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].out_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, out_sv);
             },
             .full_attention, .sliding_attention => {
                 const qn = try loadBf16TensorF32(a, &sf, try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_norm.weight", .{li}));
@@ -2420,13 +3211,13 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const q_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.q_proj.weight", .{li});
                 const q_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].q_proj, &saved_lw[1][li].q_proj, &saved_lw[2][li].q_proj } else null;
-                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, q_sv);
+                try runProjAllArms(alloc, &sf, q_nm, hidden, hidden, op_n_tr, op_n_ev, q_tr, q_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].q_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, q_sv);
                 const k_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.k_proj.weight", .{li});
                 const k_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].k_proj, &saved_lw[1][li].k_proj, &saved_lw[2][li].k_proj } else null;
-                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, k_sv);
+                try runProjAllArms(alloc, &sf, k_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, k_tr, k_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].k_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, k_sv);
                 const v_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.v_proj.weight", .{li});
                 const v_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].v_proj, &saved_lw[1][li].v_proj, &saved_lw[2][li].v_proj } else null;
-                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, v_sv);
+                try runProjAllArms(alloc, &sf, v_nm, n_kv * hd, hidden, op_n_tr, op_n_ev, v_tr, v_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].v_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, v_sv);
                 const g_w = sf.data(sf.get(try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.gate_proj.weight", .{li})).?);
                 for (0..arms.len) |ai| {
                     bf16MatmulMt(g_w, op_n_tr[ai], n_tr_tok, n_q, hidden, g_tr[ai]);
@@ -2492,7 +3283,7 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 }
                 const o_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.self_attn.o_proj.weight", .{li});
                 const o_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].o_proj, &saved_lw[1][li].o_proj, &saved_lw[2][li].o_proj } else null;
-                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
+                try runProjAllArms(alloc, &sf, o_nm, hidden, hidden, ac_tr, ac_ev, op_o_tr, op_o_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].o_proj, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, o_sv);
             },
         }
         for (0..arms.len) |ai| {
@@ -2525,43 +3316,17 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         }
         const w1_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w1.weight", .{li});
         const w1_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w1, &saved_lw[1][li].w1, &saved_lw[2][li].w1 } else null;
-        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w1_sv);
+        try runProjAllArms(alloc, &sf, w1_nm, inter, hidden, fn_tr, fn_ev, w1_tr, w1_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w1, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w1_sv);
         const w3_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w3.weight", .{li});
         const w3_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w3, &saved_lw[1][li].w3, &saved_lw[2][li].w3 } else null;
-        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, null, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w3_sv);
+        try runProjAllArms(alloc, &sf, w3_nm, inter, hidden, fn_tr, fn_ev, w3_tr, w3_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w3, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w3_sv);
         for (0..arms.len) |ai| {
             sw_tr[ai] = (try ops.swigluForward(a, w1_tr[ai], w3_tr[ai])).out;
             sw_ev[ai] = (try ops.swigluForward(a, w1_ev[ai], w3_ev[ai])).out;
         }
         const w2_nm = try std.fmt.bufPrint(&nbuf, "model.layers.{d}.feed_forward.w2.weight", .{li});
         const w2_sv: ?[3]*?[]f32 = if (store_weights) .{ &saved_lw[0][li].w2, &saved_lw[1][li].w2, &saved_lw[2][li].w2 } else null;
-        // Exact layer-local centered softmax KL Fisher (`diag(p) - p p^T` pulled back through
-        // `lm_head`, `embed_norm`, residual identity, and `L23.post_ffn_norm`) strictly at `L23.w2`.
-        var l23_fisher_opt: ?hess.OutputFisher = null;
-        defer if (l23_fisher_opt) |*lf| lf.deinit(alloc);
-        if (li == 23) {
-            const w2_raw_bf16 = sf.data(sf.get(w2_nm).?);
-            const w2_bf16_tr = try a.alloc(f32, n_fisher * hidden);
-            bf16MatmulMt(w2_raw_bf16, sw_tr[0][0 .. n_fisher * inter], n_fisher, hidden, inter, w2_bf16_tr);
-            const pf_bf16 = (try ops.rmsNormForward(a, w2_bf16_tr, post_ffn_nw, n_fisher, hidden, eps)).out;
-            const h24_bf16 = try a.alloc(f32, n_fisher * hidden);
-            for (0..n_fisher * hidden) |k| h24_bf16[k] = h_tr[0][k] + pf_bf16[k];
-            std.debug.print("[KFC] Computing exact layer-local centered 2-draw MC H_out Fisher at L23.w2 ({d} real train tok)...\n", .{n_fisher});
-            l23_fisher_opt = try computeLfm3L23W2LocalFisher2Draw(
-                alloc,
-                embed_raw,
-                embed_norm,
-                post_ffn_nw,
-                h24_bf16,
-                w2_bf16_tr,
-                n_fisher,
-                hidden,
-                128000,
-                eps,
-            );
-        }
-        const h_out_local: ?[]const f64 = if (l23_fisher_opt) |lf| lf.diag else null;
-        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, h_out_local, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
+        try runProjAllArms(alloc, &sf, w2_nm, hidden, inter, sw_tr, sw_ev, w2_tr, w2_ev, n_tr_tok, n_ev_tok, cfg, v62_cid, metal_ctx_ptr, all_fisher.layers[li].w2, &v62_bits, &v7_base_bits, &v7_kfc_bits, &total_elems, &dead_col_total, &dead_row_total, w2_sv);
         if (li == 23) {
             const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
             last_pre_ffn_tr = try alloc.dupe(f32, h_tr[3][0 .. n_kl * hidden]);
@@ -2599,10 +3364,11 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         128000,
         eps,
         cfg.kfc_kl_steps,
+        cfg.kfc_kl_l2_reg,
         kfc_embed_norm,
         kfc_w2_mult,
     );
-    std.debug.print("[KFC] Train full-vocab KL: {d:.5} -> {d:.5} (0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl });
+    std.debug.print("[KFC] Train full-vocab KL: tr {d:.5} -> {d:.5} | val {d:.5} -> {d:.5} (best_step={d}, l2_reg={e:.1}, 0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl, kl_cal.init_val_kl, kl_cal.best_val_kl, kl_cal.best_step, cfg.kfc_kl_l2_reg });
 
     const h_ev_kfc = try alloc.alloc(f32, n_ev_tok * hidden);
     defer alloc.free(h_ev_kfc);
@@ -2926,5 +3692,57 @@ test "centerSoftmaxFisherDraw matches exact diag(p)-pp^T covariance and rmsNormB
         xm[i] = @floatCast(@as(f64, x[i]) - h);
         const fd = (lossFn(xp, nw, d_out, eps) - lossFn(xm, nw, d_out, eps)) / (2.0 * h);
         try std.testing.expectApproxEqAbs(fd, @as(f64, dx[i]), 5e-4);
+    }
+}
+
+test "bf16MatmulNoTransAccum matches finite diff and accumHessianBlocksMt matches dense diagonal blocks" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 3;
+    const cols: usize = 4;
+    const tok: usize = 2;
+    const w_f32 = [_]f32{
+        1.0,  -0.5, 0.25, 0.75,
+        -0.5, 1.5,  -1.0, 0.5,
+        0.25, 0.5,  1.25, -0.75,
+    };
+    var w_raw: [rows * cols * 2]u8 = undefined;
+    for (w_f32, 0..) |v, i| {
+        const bits: u16 = @intCast(@as(u32, @bitCast(v)) >> 16);
+        std.mem.writeInt(u16, w_raw[i * 2 ..][0..2], bits, .little);
+    }
+    const x = [_]f32{ 0.3, -0.7, 0.5, 1.1, -0.4, 0.8, 0.2, -0.6 };
+    const dy = [_]f32{ 0.2, -0.3, 0.4, -0.5, 0.1, 0.6 };
+    var dx: [tok * cols]f32 = undefined;
+    bf16MatmulNoTransAccum(&w_raw, &dy, tok, rows, cols, &dx, false);
+    var y_p: [tok * rows]f32 = undefined;
+    var y_m: [tok * rows]f32 = undefined;
+    const h: f64 = 1e-4;
+    for (0..tok * cols) |idx| {
+        var xp = x;
+        var xm = x;
+        xp[idx] = @floatCast(@as(f64, x[idx]) + h);
+        xm[idx] = @floatCast(@as(f64, x[idx]) - h);
+        bf16MatmulMt(&w_raw, &xp, tok, rows, cols, &y_p);
+        bf16MatmulMt(&w_raw, &xm, tok, rows, cols, &y_m);
+        var lp: f64 = 0.0;
+        var lm: f64 = 0.0;
+        for (0..tok * rows) |j| {
+            lp += @as(f64, y_p[j]) * @as(f64, dy[j]);
+            lm += @as(f64, y_m[j]) * @as(f64, dy[j]);
+        }
+        try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * h), @as(f64, dx[idx]), 2e-3);
+    }
+
+    // accumHessianBlocksMt matches diagonal blocks of dense accumHessianMt bit-for-bit.
+    const hm = try accumHessianMt(alloc, &x, tok, cols);
+    defer alloc.free(hm);
+    const hb = try accumHessianBlocksMt(alloc, &x, tok, cols, 2);
+    defer alloc.free(hb);
+    for (0..2) |bi| {
+        for (0..2) |i| {
+            for (0..2) |j| {
+                try std.testing.expectEqual(hm[(bi * 2 + i) * cols + (bi * 2 + j)], hb[bi * 4 + i * 2 + j]);
+            }
+        }
     }
 }

@@ -538,7 +538,7 @@ pub const Hi2V7BlobHeader = extern struct {
     n_words: u32,
     flags: u32,
     uniform_cid: u8,
-    tile_order: u8 = @intFromEnum(TileOrder.input_major),
+    tile_order: u8 = @backingInt(TileOrder.input_major),
     k_out: u16 = 0,
     rot_in: u16 = 128,
     rot_out: u16 = 1,
@@ -565,13 +565,18 @@ comptime {
 
 pub fn validateBlobHeader(hdr: *const Hi2V7BlobHeader) !V7CodeSpec {
     if (!std.mem.eql(u8, &hdr.magic, &HI2_V7_BLOB_MAGIC)) return error.InvalidHi2V7Magic;
-    if (hdr.tile_order != @intFromEnum(TileOrder.input_major)) return error.UnsupportedTileOrder;
+    if (hdr.tile_order != @backingInt(TileOrder.input_major)) return error.UnsupportedTileOrder;
     const spec = try codeSpecV7(hdr.uniform_cid);
     if (hdr.n_words != spec.n_words) return error.InvalidHi2V7TileWords;
     if (hdr.num_slices == 0 or hdr.r_slice == 0 or hdr.k_pad == 0) return error.InvalidHi2V7Shape;
     if ((hdr.r_slice % TILE_H_V7) != 0 or (hdr.k_pad % TILE_W_V7) != 0) return error.InvalidHi2V7Shape;
     try validateRotIn(hdr.rot_in);
     if ((hdr.k_pad % hdr.rot_in) != 0) return error.InvalidHi2V7Shape;
+    if (hdr.rot_out != 1 and hdr.rot_out != 128) return error.InvalidHi2V7Shape;
+    if (hdr.rot_out == 128 or (hdr.flags & BLOB_FLAG_OUTER_SVH) != 0) {
+        if ((hdr.r_slice % 128) != 0) return error.InvalidHi2V7Shape;
+        if (hdr.k_out != 0) return error.InvalidOutlierStripShape;
+    }
     try validateKOut(hdr.k_out, hdr.k_pad);
     try validateBlkK(hdr.blk_k, hdr.k_pad, hdr.rot_in);
     if (hdr.uniform_cid == V7_DRAFT_U2_CODE_ID and hdr.blk_k != 0) {
@@ -923,4 +928,25 @@ test "Hi2V7BlobHeader is 128 bytes and validates invariants" {
     bad_hdr = hdr;
     bad_hdr.uniform_cid = REMOVED_PLAIN6_CODE_ID;
     try std.testing.expectError(error.RemovedPlainCodec, validateBlobHeader(&bad_hdr));
+    // OUTER_SVH enforces rot_out in {1, 128}, r_slice % 128 == 0, and strict k_out == 0.
+    const svh_hdr = Hi2V7BlobHeader{
+        .num_slices = 1,
+        .r_slice = 128,
+        .k_pad = 128,
+        .n_words = 32,
+        .flags = BLOB_FLAG_SOA | BLOB_FLAG_OUTER_SVH,
+        .uniform_cid = V7_W4NL_PERM_CODE_ID,
+        .rot_out = 128,
+        .k_out = 0,
+    };
+    _ = try validateBlobHeader(&svh_hdr);
+    var bad_svh = svh_hdr;
+    bad_svh.k_out = 4;
+    try std.testing.expectError(error.InvalidOutlierStripShape, validateBlobHeader(&bad_svh));
+    bad_svh = svh_hdr;
+    bad_svh.r_slice = 64;
+    try std.testing.expectError(error.InvalidHi2V7Shape, validateBlobHeader(&bad_svh));
+    bad_svh = svh_hdr;
+    bad_svh.rot_out = 64;
+    try std.testing.expectError(error.InvalidHi2V7Shape, validateBlobHeader(&bad_svh));
 }

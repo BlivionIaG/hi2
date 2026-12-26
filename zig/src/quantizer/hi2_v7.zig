@@ -21,7 +21,9 @@ pub const DEFAULT_BEAM_WIDTH: u16 = 256;
 pub const MAX_BEAM_WIDTH: u16 = 512;
 pub const MIN_BEAM_WIDTH: u16 = 16;
 /// M5U real-layer empirically tuned defaults (`corpus-curated-real.txt` on `LFM3-1.7B`).
-pub const DEFAULT_DAMP: f64 = 0.05;
+/// `damp=1.00` stabilizes `h_in_blocks` LDLQ under heavy-tailed activations (`+0.76..+4.14 dB`
+/// held-out output SQNR vs `v6.2` on `L0`, preserving `w_sqnr` ~12.3 dB).
+pub const DEFAULT_DAMP: f64 = 1.00;
 pub const DEFAULT_SCALE_ITERS: u8 = 1;
 pub const DEFAULT_SMOOTH_ALPHA: f64 = 0.0;
 pub const EXTREME_ACT_KURT_THRESHOLD: f64 = 500.0;
@@ -33,19 +35,107 @@ pub const AUTO_STRIP_TOP16_PCT: f64 = 5.0;
 /// `docs/research/v62-lowbit-2p35bpw-2026-12-13.md` §2 (~1.35 dB per 0.25 bpw).
 pub const TRELLIS_STATE_DB_PER_BPW: f64 = 5.4;
 
+/// Optional GPU/accelerator batch encoder for right-to-left Block-LDLQ strips.
+/// Given `n_tiles` independent 16x16 tiles at one column-block `kt`, encodes
+/// each tile with `B=128` weighted 2-pass tail-biting Viterbi (`targets` and
+/// `weights` are `[n_tiles * 256]`, `q_out` is `[n_tiles * 256]`, `words_out`
+/// is `[n_tiles * n_words]` matching `input_major` contiguous `rt` layout).
+pub const TrellisBatchEncoderFn = *const fn (
+    ctx: ?*anyopaque,
+    cid: u8,
+    targets: []const f32,
+    weights: []const f32,
+    n_tiles: u32,
+    q_out: []i8,
+    words_out: []u32,
+) anyerror!void;
+
+/// Pre-factored block-`rot_in` input Hessian shared across multiple projections
+/// (e.g., all 256 routed MoE `w13` experts in a layer), eliminating redundant
+/// Cholesky factorizations and FWHT block rotations.
+pub const PreFactoredInHessian = struct {
+    cols: u32,
+    rot_in: u16,
+    ldls: []hess.LdlFactor,
+    diag_w: []f64,
+
+    pub fn deinit(self: *PreFactoredInHessian, allocator: std.mem.Allocator) void {
+        for (self.ldls) |*lf| lf.deinit(allocator);
+        allocator.free(self.ldls);
+        allocator.free(self.diag_w);
+        self.* = undefined;
+    }
+};
+
+/// Rotates and LDL-factors block-diagonal `[cols / rot_in, rot_in, rot_in]` input
+/// Hessian once for reuse via `QuantizeOptionsV7.pre_h_in` (matches the unsmoothed,
+/// no-dead-column `h_in_blocks` path bit-for-bit).
+pub fn factorInBlocks(
+    allocator: std.mem.Allocator,
+    h_in_blocks: []const f64,
+    cols: u32,
+    rot_in: u16,
+    damp: f64,
+) !PreFactoredInHessian {
+    if (rot_in == 0 or (cols % rot_in) != 0) return error.InvalidRotationTile;
+    const blk_k: usize = rot_in;
+    const n_in_blk: usize = @as(usize, cols) / blk_k;
+    if (h_in_blocks.len != n_in_blk * blk_k * blk_k) return error.InvalidHessianShape;
+    var global_diag_sum: f64 = 0.0;
+    for (0..n_in_blk) |bi| {
+        const src_b = h_in_blocks[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+        for (0..blk_k) |i| global_diag_sum += src_b[i * blk_k + i];
+    }
+    const global_mean_d = @max(global_diag_sum / @as(f64, @floatFromInt(cols)), 1e-12);
+    const ldls = try allocator.alloc(hess.LdlFactor, n_in_blk);
+    var built: usize = 0;
+    errdefer {
+        for (ldls[0..built]) |*lf| lf.deinit(allocator);
+        allocator.free(ldls);
+    }
+    const diag_w = try allocator.alloc(f64, cols);
+    errdefer allocator.free(diag_w);
+    const hs_b = try allocator.alloc(f64, blk_k * blk_k);
+    defer allocator.free(hs_b);
+    while (built < n_in_blk) : (built += 1) {
+        const b0 = built * blk_k;
+        @memcpy(hs_b, h_in_blocks[built * blk_k * blk_k ..][0 .. blk_k * blk_k]);
+        const hr_b = try rotateHessianBlockFwht(allocator, hs_b, rot_in, rot_in, b0);
+        defer allocator.free(hr_b);
+        ldls[built] = try hess.blockLdlFactorAbs(allocator, hr_b, blk_k, damp * global_mean_d);
+        @memcpy(diag_w[b0..][0..blk_k], ldls[built].d);
+    }
+    return .{ .cols = cols, .rot_in = rot_in, .ldls = ldls, .diag_w = diag_w };
+}
+
 pub const QuantizeOptionsV7 = struct {
     cid: u8,
     rot_in: u16 = 128,
+    /// Optional outer-dimension sign-flipped FWHT (`1` = off, `128` = `OUTER_SVH`).
+    /// Strict invariant: `rot_out == 128` requires `k_out == 0` and `(rows % 128) == 0`.
+    rot_out: u16 = 1,
     k_out: u16 = 0,
     blk_k: u32 = 0,
     /// Optional `[cols, cols]` input Hessian `H = X^T X` (unrotated space).
-    /// Mutually exclusive with `h_in_diag`.
+    /// Mutually exclusive with `h_in_diag` and `h_in_blocks`.
     hessian: ?[]const f64 = null,
+    /// Optional `[cols, cols]` cross-covariance `G_st = X_s^T X_t` for asymmetric
+    /// Block-LDLQ / GPTAQ (`W_eff_asym = W * G_st * (H_ss + λI)^{-1}`, cancels
+    /// upstream quantization error at 0 extra bytes). Requires `hessian != null`.
+    hessian_asym_g: ?[]const f64 = null,
     /// Optional `[cols]` diagonal input curvature (`diag(X^T X)`, unrotated space)
     /// for wide projections where dense `[cols, cols]` `H_in` is impractical;
     /// expands into independent `rot_in x rot_in` blocks with zero OOM and preserves
-    /// dead-input nullspace harvesting. Mutually exclusive with `hessian`.
+    /// dead-input nullspace harvesting. Mutually exclusive with `hessian` and `h_in_blocks`.
     h_in_diag: ?[]const f64 = null,
+    /// Optional block-diagonal `[cols / rot_in, rot_in, rot_in]` input Hessian
+    /// capturing exact intra-FWHT block correlations (`~5.9 MB` for `7680`,
+    /// `~15.3 MB` for `19968`) with live-only damping and `blockLdlFactorPsd`
+    /// dead-neuron nullspace preservation. Mutually exclusive with `hessian` and `h_in_diag`.
+    h_in_blocks: ?[]const f64 = null,
+    /// Optional pre-factored block-`rot_in` input Hessian shared across projections.
+    /// Mutually exclusive with `hessian`, `h_in_diag`, `h_in_blocks`, `act_amax`, and `dead_neuron_rms_thresh > 0`.
+    pre_h_in: ?*const PreFactoredInHessian = null,
     /// Optional `[cols]` activation abs-max for SmoothQuant/AWQ pre-scaling.
     act_amax: ?[]const f32 = null,
     smooth_alpha: f64 = DEFAULT_SMOOTH_ALPHA,
@@ -66,6 +156,14 @@ pub const QuantizeOptionsV7 = struct {
     /// When `> 0` (e.g. `1e-4` for `relu^2` MoEs), collapses dead neurons to nullspace
     /// and zeros dead output rows' scales.
     dead_neuron_rms_thresh: f64 = 0.0,
+    /// Optional accelerator hook (e.g. M5U Metal `KIR_WEIGHTED=1` `B=128` `simd32`
+    /// kernel) invoked once per `kt` column block across all `n_rt` independent
+    /// row-tiles when `beam_width == 128` and codec family is `u24_tri`/`u24_p3sum`.
+    trellis_batch_fn: ?TrellisBatchEncoderFn = null,
+    trellis_batch_ctx: ?*anyopaque = null,
+    /// When `false` (e.g. called from an outer expert-parallel worker pool), disables
+    /// internal `PackCtx`/strip thread spawning to avoid nested OS thread oversubscription.
+    allow_inner_threads: bool = true,
 };
 
 pub const MatrixEncodedV7 = struct {
@@ -74,6 +172,7 @@ pub const MatrixEncodedV7 = struct {
     rows: u32,
     cols: u32,
     rot_in: u16,
+    rot_out: u16 = 1,
     codes: []u32, // [n_kt, n_rt, n_words] AoS input_major
     row_scale: []f32, // [rows]
     exp_u4: []u8, // [rows, (cols / blk_k) / 2] when blk_k > 0, else empty
@@ -394,14 +493,18 @@ pub fn computeMicroExpU4(
     return .{ .row_scale = row_scale, .exp_u4 = exp_u4 };
 }
 
-fn forwardFwhtRows(mat: []f64, rows: u32, cols: u32, rot_in: u16) void {
+fn forwardFwhtRowsOffset(mat: []f64, rows: u32, cols: u32, rot_in: u16, col_offset: usize) void {
     for (0..rows) |r| {
         const row = mat[r * cols ..][0..cols];
         for (row, 0..) |*x, c| {
-            x.* *= v6.pwSgnF64(@intCast(c), v7.SEED_COL);
+            x.* *= v6.pwSgnF64(@intCast(col_offset + c), v7.SEED_COL);
         }
         v6.fwhtTileInplaceF64(row, rot_in);
     }
+}
+
+fn forwardFwhtRows(mat: []f64, rows: u32, cols: u32, rot_in: u16) void {
+    forwardFwhtRowsOffset(mat, rows, cols, rot_in, 0);
 }
 
 fn inverseFwhtRows(mat: []f64, rows: u32, cols: u32, rot_in: u16) void {
@@ -414,6 +517,106 @@ fn inverseFwhtRows(mat: []f64, rows: u32, cols: u32, rot_in: u16) void {
     }
 }
 
+/// Column-wise sign-flipped orthonormal FWHT (`OUTER_SVH`, `rot_out=128`, 0 extra bpw).
+fn forwardOuterSvhCols(allocator: std.mem.Allocator, mat: []f64, rows: u32, cols: u32, rot_out: u16) !void {
+    if (rot_out == 1) return;
+    if (rot_out != 128 or (rows % rot_out) != 0) return error.InvalidHi2V7Shape;
+    const col_buf = try allocator.alloc(f64, rows);
+    defer allocator.free(col_buf);
+    for (0..cols) |c| {
+        for (0..rows) |r| col_buf[r] = mat[r * cols + c] * v6.pwSgnF64(@intCast(r), v7.SEED_ROW_V6);
+        v6.fwhtTileInplaceF64(col_buf, rot_out);
+        for (0..rows) |r| mat[r * cols + c] = col_buf[r];
+    }
+}
+
+fn inverseOuterSvhCols(allocator: std.mem.Allocator, mat: []f64, rows: u32, cols: u32, rot_out: u16) !void {
+    if (rot_out == 1) return;
+    if (rot_out != 128 or (rows % rot_out) != 0) return error.InvalidHi2V7Shape;
+    const col_buf = try allocator.alloc(f64, rows);
+    defer allocator.free(col_buf);
+    for (0..cols) |c| {
+        for (0..rows) |r| col_buf[r] = mat[r * cols + c];
+        v6.fwhtTileInplaceF64(col_buf, rot_out);
+        for (0..rows) |r| mat[r * cols + c] = col_buf[r] * v6.pwSgnF64(@intCast(r), v7.SEED_ROW_V6);
+    }
+}
+
+/// Asymmetric GPTAQ / Block-LDLQ target transform:
+/// Minimizes `||X_s W_asym^T - X_t W^T||_F^2` given `H_ss = X_s^T X_s` and
+/// `G_st = X_s^T X_t`, yielding `W_eff_asym = W @ G_st^T @ (H_ss + λI)^{-1}`.
+fn applyAsymGptAqTarget(
+    allocator: std.mem.Allocator,
+    w_rows: []f64,
+    h_ss: []const f64,
+    g_st: []const f64,
+    rows: u32,
+    cols: u32,
+    damp: f64,
+) !void {
+    const ku: usize = cols;
+    if (h_ss.len != ku * ku or g_st.len != ku * ku) return error.InvalidHessianShape;
+    var inv_f = try hess.inverseFactor(allocator, h_ss, ku, damp);
+    defer inv_f.deinit(allocator);
+    // H_d^{-1} = U^T U (since U is upper triangular).
+    const hinv = try allocator.alloc(f64, ku * ku);
+    defer allocator.free(hinv);
+    for (0..ku) |i| {
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            const t_max = @min(i, j) + 1;
+            for (0..t_max) |t| s += inv_f.u[t * ku + i] * inv_f.u[t * ku + j];
+            hinv[i * ku + j] = s;
+        }
+    }
+    const m_mat = try allocator.alloc(f64, ku * ku);
+    defer allocator.free(m_mat);
+    for (0..ku) |i| {
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            for (0..ku) |t| s += g_st[t * ku + i] * hinv[t * ku + j];
+            m_mat[i * ku + j] = s;
+        }
+    }
+    const tmp = try allocator.alloc(f64, ku);
+    defer allocator.free(tmp);
+    for (0..rows) |r| {
+        const row = w_rows[r * ku ..][0..ku];
+        for (0..ku) |j| {
+            var s: f64 = 0.0;
+            for (0..ku) |i| s += row[i] * m_mat[i * ku + j];
+            tmp[j] = s;
+        }
+        @memcpy(row, tmp);
+    }
+}
+
+/// Computes `H_rot = R_b H_b R_b^T` for one `rot_in x rot_in` diagonal block
+/// starting at global column `col_offset` (`R_b = FWHT(rot_in) * D_col[col_offset..]`).
+pub fn rotateHessianBlockFwht(
+    allocator: std.mem.Allocator,
+    h: []const f64,
+    k: u32,
+    rot_in: u16,
+    col_offset: usize,
+) ![]f64 {
+    const ku: usize = k;
+    if (h.len != ku * ku or (k % rot_in) != 0) return error.InvalidHessianShape;
+    const out = try allocator.alloc(f64, ku * ku);
+    errdefer allocator.free(out);
+    @memcpy(out, h);
+    forwardFwhtRowsOffset(out, k, k, rot_in, col_offset);
+    // Transpose, apply forwardFwhtRowsOffset again (= left-multiply by R_b), transpose back.
+    for (0..ku) |i| {
+        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
+    }
+    forwardFwhtRowsOffset(out, k, k, rot_in, col_offset);
+    for (0..ku) |i| {
+        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
+    }
+    return out;
+}
+
 /// Computes `H_rot = R H R^T` where `R = FWHT(rot_in) * D_col`.
 pub fn rotateHessianFwht(
     allocator: std.mem.Allocator,
@@ -421,48 +624,38 @@ pub fn rotateHessianFwht(
     k: u32,
     rot_in: u16,
 ) ![]f64 {
-    const ku: usize = k;
-    if (h.len != ku * ku or (k % rot_in) != 0) return error.InvalidHessianShape;
-    const out = try allocator.alloc(f64, ku * ku);
-    errdefer allocator.free(out);
-    @memcpy(out, h);
-    forwardFwhtRows(out, k, k, rot_in);
-    // Transpose, apply forwardFwhtRows again (= left-multiply by R), transpose back.
-    for (0..ku) |i| {
-        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
-    }
-    forwardFwhtRows(out, k, k, rot_in);
-    for (0..ku) |i| {
-        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
-    }
-    return out;
+    return rotateHessianBlockFwht(allocator, h, k, rot_in, 0);
 }
 
-/// Factors a nullspace-harvested unrotated Hessian in FWHT space while keeping
-/// dead input directions (`dead_cols[i] == true`) strictly in the nullspace.
-/// Damping is added only to live unrotated diagonal entries before rotation,
-/// and `blockLdlFactorPsd` factors the rotated PSD matrix without re-damping
-/// the rotated dead subspace.
-fn factorHessianFwhtWithNullspace(
+/// Factors a nullspace-harvested unrotated Hessian (or `rot_in x rot_in` block
+/// starting at `col_offset`) in FWHT space while keeping dead input directions
+/// (`dead_cols[i] == true`) strictly in the nullspace. Damping is added only to
+/// live unrotated diagonal entries before rotation, and `blockLdlFactorPsd`
+/// factors the rotated PSD matrix without re-damping the rotated dead subspace.
+fn factorHessianFwhtWithNullspaceOffset(
     allocator: std.mem.Allocator,
     hs: []const f64,
     dead_cols: []const bool,
     cols: u32,
     rot_in: u16,
     damp: f64,
+    col_offset: usize,
+    mean_live_override: ?f64,
 ) !hess.LdlFactor {
     const ku: usize = cols;
     if (hs.len != ku * ku or dead_cols.len != ku) return error.InvalidHessianShape;
-    var live_diag_sum: f64 = 0.0;
-    var live_count: usize = 0;
-    for (0..ku) |i| {
-        if (!dead_cols[i]) {
-            live_diag_sum += hs[i * ku + i];
-            live_count += 1;
+    const mean_live_d: f64 = if (mean_live_override) |m| m else blk: {
+        var live_diag_sum: f64 = 0.0;
+        var live_count: usize = 0;
+        for (0..ku) |i| {
+            if (!dead_cols[i]) {
+                live_diag_sum += hs[i * ku + i];
+                live_count += 1;
+            }
         }
-    }
-    if (live_count == 0) return error.HessianNotFactorisable;
-    const mean_live_d = @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12);
+        if (live_count == 0) return error.HessianNotFactorisable;
+        break :blk @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12);
+    };
 
     const hs_damped = try allocator.alloc(f64, ku * ku);
     defer allocator.free(hs_damped);
@@ -474,7 +667,7 @@ fn factorHessianFwhtWithNullspace(
         for (0..ku) |i| {
             if (!dead_cols[i]) hs_damped[i * ku + i] += d_add;
         }
-        const hr = try rotateHessianFwht(allocator, hs_damped, cols, rot_in);
+        const hr = try rotateHessianBlockFwht(allocator, hs_damped, cols, rot_in, col_offset);
         defer allocator.free(hr);
         const lf = hess.blockLdlFactorPsd(allocator, hr, cols, 1e-11) catch |err| switch (err) {
             error.HessianNotFactorisable => continue,
@@ -483,6 +676,17 @@ fn factorHessianFwhtWithNullspace(
         return lf;
     }
     return error.HessianNotFactorisable;
+}
+
+fn factorHessianFwhtWithNullspace(
+    allocator: std.mem.Allocator,
+    hs: []const f64,
+    dead_cols: []const bool,
+    cols: u32,
+    rot_in: u16,
+    damp: f64,
+) !hess.LdlFactor {
+    return factorHessianFwhtWithNullspaceOffset(allocator, hs, dead_cols, cols, rot_in, damp, 0, null);
 }
 
 const TrellisStepResult = struct {
@@ -971,6 +1175,9 @@ fn runEncodePass(
     prev_err_mat: ?[]const f64,
     beam_width: u16,
     w4nl_lut: [16]i8,
+    trellis_batch_fn: ?TrellisBatchEncoderFn,
+    trellis_batch_ctx: ?*anyopaque,
+    allow_inner_threads: bool,
     codes_out: []u32,
     q_mat_out: []i8,
     w_eff_out: ?[]f64,
@@ -983,6 +1190,349 @@ fn runEncodePass(
     const is_trellis = (spec.fam == v6.FAM_U24_TRI or
         spec.fam == v6.FAM_U24_P3SUM or
         spec.fam == v7.FAM_V7_MXFP_E2M1);
+
+    // Accelerated per-kt batched path (`n_rt` independent row-tiles sit contiguously
+    // in `input_major` layout, so one GPU dispatch encodes an entire column-block).
+    if (trellis_batch_fn) |batch_fn| {
+        if (beam_width == 128 and (spec.fam == v6.FAM_U24_TRI or spec.fam == v6.FAM_U24_P3SUM or spec.fam == v7.FAM_V7_MXFP_E2M1)) {
+            const total_elems = @as(usize, rows) * cols;
+            const w_eff_all = try allocator.alloc(f64, total_elems);
+            defer allocator.free(w_eff_all);
+            const err_all = try allocator.alloc(f64, total_elems);
+            defer allocator.free(err_all);
+            const all_targets = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_targets);
+            const all_weights = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_weights);
+            const all_q = try allocator.alloc(i8, n_rt * v7.TILE_ELEMS_V7);
+            defer allocator.free(all_q);
+
+            @memcpy(w_eff_all, work_orig);
+            @memset(err_all, 0.0);
+
+            if (h_out_ldls) |out_ldls| {
+                if (prev_err_mat) |pe| {
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        const lo = &out_ldls[rt];
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            if (dead_rows[r]) continue;
+                            const we_row = w_eff_all[r * cols ..][0..cols];
+                            for (tr + 1..v7.TILE_H_V7) |ti| {
+                                const ri = r_base + ti;
+                                if (dead_rows[ri]) continue;
+                                const gain = lo.l[ti * lo.k + tr];
+                                if (gain == 0.0) continue;
+                                const pe_row = pe[ri * cols ..][0..cols];
+                                for (0..cols) |col| we_row[col] += pe_row[col] * gain;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (ldl_opt == null and h_in_ldls != null) {
+                // Fast block-diagonal GPU path: all `n_in_blk` FWHT blocks are mutually
+                // independent, so dispatch `local_kt = (rot_in/16)-1 .. 0` (just 8 GPU
+                // launches for `rot_in=128`), packing all `n_in_blk * n_rt` tiles per launch.
+                const in_ldls = h_in_ldls.?;
+                const n_in_blk: usize = cols / rot_in;
+                const local_nkt: usize = rot_in / v7.TILE_W_V7;
+                const batch_tiles: usize = n_in_blk * n_rt;
+                const b_targets = try allocator.alloc(f32, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_targets);
+                const b_weights = try allocator.alloc(f32, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_weights);
+                const b_q = try allocator.alloc(i8, batch_tiles * v7.TILE_ELEMS_V7);
+                defer allocator.free(b_q);
+                const b_words = try allocator.alloc(u32, batch_tiles * n_words);
+                defer allocator.free(b_words);
+
+                var lkt: usize = local_nkt;
+                while (lkt > 0) {
+                    lkt -= 1;
+                    const PackCtx = struct {
+                        work_orig: []const f64,
+                        w_eff_all: []f64,
+                        err_all: []const f64,
+                        cols: usize,
+                        rot_in: usize,
+                        n_rt: usize,
+                        blk_k: u32,
+                        n_blk: usize,
+                        exp_u4: []const u8,
+                        row_scale: []const f32,
+                        diag_w: []const f64,
+                        row_weight: []const f64,
+                        dead_rows: []const bool,
+                        in_ldls: []const hess.LdlFactor,
+                        h_out_ldls: ?[]const hess.LdlFactor,
+                        lkt: usize,
+                        b_targets: []f32,
+                        b_weights: []f32,
+
+                        fn run(pc: @This(), cursor: *std.atomic.Value(usize), total: usize) void {
+                            while (true) {
+                                const bi = cursor.fetchAdd(1, .monotonic);
+                                if (bi >= total) break;
+                                const b_start = bi * pc.rot_in;
+                                const b_end = b_start + pc.rot_in;
+                                const c0 = b_start + pc.lkt * v7.TILE_W_V7;
+                                const c1 = c0 + v7.TILE_W_V7;
+                                const ldl_b = &pc.in_ldls[bi];
+                                for (0..pc.n_rt) |rt| {
+                                    const r_base = rt * v7.TILE_H_V7;
+                                    if (c1 < b_end) {
+                                        for (0..v7.TILE_H_V7) |tr| {
+                                            const r = r_base + tr;
+                                            if (pc.dead_rows[r]) continue;
+                                            const we_row = pc.w_eff_all[r * pc.cols ..][0..pc.cols];
+                                            const er_row = pc.err_all[r * pc.cols ..][0..pc.cols];
+                                            for (c0..c1) |col| {
+                                                var corr: f64 = 0.0;
+                                                const lc = col - b_start;
+                                                for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + lc];
+                                                we_row[col] += corr;
+                                            }
+                                        }
+                                    }
+                                    const t_base = (bi * pc.n_rt + rt) * v7.TILE_ELEMS_V7;
+                                    var max_tw: f64 = 0.0;
+                                    for (0..v7.TILE_H_V7) |tr| {
+                                        const r = r_base + tr;
+                                        const rs: f64 = if (pc.dead_rows[r]) 0.0 else pc.row_scale[r];
+                                        const rw_raw: f64 = if (pc.dead_rows[r]) 0.0 else if (pc.h_out_ldls) |ol| ol[rt].d[tr] else pc.row_weight[r];
+                                        const row_exp: ?[]const u8 = if (pc.blk_k > 0) pc.exp_u4[r * (pc.n_blk / 2) ..][0 .. pc.n_blk / 2] else null;
+                                        for (0..v7.TILE_W_V7) |tc| {
+                                            const col = c0 + tc;
+                                            const eff: f64 = if (row_exp) |eb|
+                                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
+                                            else
+                                                rs;
+                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                            pc.b_targets[idx] = if (eff > 0.0) @floatCast(pc.w_eff_all[r * pc.cols + col] / eff) else 0.0;
+                                            const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
+                                            max_tw = @max(max_tw, tw);
+                                        }
+                                    }
+                                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
+                                    for (0..v7.TILE_H_V7) |tr| {
+                                        const r = r_base + tr;
+                                        const rs: f64 = if (pc.dead_rows[r]) 0.0 else pc.row_scale[r];
+                                        const rw_raw: f64 = if (pc.dead_rows[r]) 0.0 else if (pc.h_out_ldls) |ol| ol[rt].d[tr] else pc.row_weight[r];
+                                        const row_exp: ?[]const u8 = if (pc.blk_k > 0) pc.exp_u4[r * (pc.n_blk / 2) ..][0 .. pc.n_blk / 2] else null;
+                                        for (0..v7.TILE_W_V7) |tc| {
+                                            const col = c0 + tc;
+                                            const eff: f64 = if (row_exp) |eb|
+                                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
+                                            else
+                                                rs;
+                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                            const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
+                                            pc.b_weights[idx] = @floatCast(tw * inv_max_tw);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    const pctx = PackCtx{
+                        .work_orig = work_orig,
+                        .w_eff_all = w_eff_all,
+                        .err_all = err_all,
+                        .cols = cols,
+                        .rot_in = rot_in,
+                        .n_rt = n_rt,
+                        .blk_k = blk_k,
+                        .n_blk = n_blk,
+                        .exp_u4 = exp_u4,
+                        .row_scale = row_scale,
+                        .diag_w = diag_w,
+                        .row_weight = row_weight,
+                        .dead_rows = dead_rows,
+                        .in_ldls = in_ldls,
+                        .h_out_ldls = h_out_ldls,
+                        .lkt = lkt,
+                        .b_targets = b_targets,
+                        .b_weights = b_weights,
+                    };
+                    var cur_p = std.atomic.Value(usize).init(0);
+                    const npw: usize = if (!allow_inner_threads or n_in_blk < 2) 1 else @min(n_in_blk, @min(@as(usize, 16), std.Thread.getCpuCount() catch 1));
+                    if (npw <= 1) {
+                        PackCtx.run(pctx, &cur_p, n_in_blk);
+                    } else {
+                        var ths: [15]std.Thread = undefined;
+                        var sp: usize = 0;
+                        while (sp < npw - 1) : (sp += 1) {
+                            ths[sp] = std.Thread.spawn(.{}, PackCtx.run, .{ pctx, &cur_p, n_in_blk }) catch break;
+                        }
+                        PackCtx.run(pctx, &cur_p, n_in_blk);
+                        for (0..sp) |i| ths[i].join();
+                    }
+
+                    try batch_fn(trellis_batch_ctx, spec.code_id, b_targets, b_weights, @intCast(batch_tiles), b_q, b_words);
+
+                    for (0..n_in_blk) |bi| {
+                        const kt = bi * local_nkt + lkt;
+                        const c0 = kt * v7.TILE_W_V7;
+                        const dst_kt = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
+                        const src_bi = b_words[bi * n_rt * n_words ..][0 .. n_rt * n_words];
+                        @memcpy(dst_kt, src_bi);
+                        for (0..n_rt) |rt| {
+                            const r_base = rt * v7.TILE_H_V7;
+                            const t_base = (bi * n_rt + rt) * v7.TILE_ELEMS_V7;
+                            for (0..v7.TILE_H_V7) |tr| {
+                                const r = r_base + tr;
+                                const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                                const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                                for (0..v7.TILE_W_V7) |tc| {
+                                    const col = c0 + tc;
+                                    const eff: f64 = if (row_exp) |eb|
+                                        v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                    else
+                                        rs;
+                                    const q: i8 = if (dead_rows[r]) 0 else b_q[t_base + tr * v7.TILE_W_V7 + tc];
+                                    q_mat_out[r * cols + col] = q;
+                                    err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                var kt: usize = n_kt;
+                while (kt > 0) {
+                    kt -= 1;
+                    const c0 = kt * v7.TILE_W_V7;
+                    const c1 = c0 + v7.TILE_W_V7;
+                    const blk_idx = c0 / rot_in;
+                    const b_start = blk_idx * rot_in;
+                    const b_end = b_start + rot_in;
+
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        if (ldl_opt) |ldl| {
+                            if (c1 < cols) {
+                                for (0..v7.TILE_H_V7) |tr| {
+                                    const r = r_base + tr;
+                                    if (dead_rows[r]) continue;
+                                    const we_row = w_eff_all[r * cols ..][0..cols];
+                                    const er_row = err_all[r * cols ..][0..cols];
+                                    for (c0..c1) |col| {
+                                        var corr: f64 = 0.0;
+                                        for (c1..cols) |j| corr += er_row[j] * ldl.l[j * ldl.k + col];
+                                        we_row[col] += corr;
+                                    }
+                                }
+                            }
+                        } else if (h_in_ldls) |in_ldls| {
+                            if (c1 < b_end) {
+                                const ldl_b = &in_ldls[blk_idx];
+                                for (0..v7.TILE_H_V7) |tr| {
+                                    const r = r_base + tr;
+                                    if (dead_rows[r]) continue;
+                                    const we_row = w_eff_all[r * cols ..][0..cols];
+                                    const er_row = err_all[r * cols ..][0..cols];
+                                    for (c0..c1) |col| {
+                                        var corr: f64 = 0.0;
+                                        for (c1..b_end) |j| corr += er_row[j] * ldl_b.l[(j - b_start) * ldl_b.k + (col - b_start)];
+                                        we_row[col] += corr;
+                                    }
+                                }
+                            }
+                        }
+
+                        var max_tw: f64 = 0.0;
+                        const t_base = rt * v7.TILE_ELEMS_V7;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                all_targets[idx] = if (eff > 0.0) @floatCast(w_eff_all[r * cols + col] / eff) else 0.0;
+                                const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                                max_tw = @max(max_tw, tw);
+                            }
+                        }
+                        const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const rw_raw: f64 = if (dead_rows[r]) 0.0 else if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const idx = t_base + tr * v7.TILE_W_V7 + tc;
+                                const tw = if (rw_raw > 0.0) rw_raw * diag_w[col] * eff * eff else 0.0;
+                                all_weights[idx] = @floatCast(tw * inv_max_tw);
+                            }
+                        }
+                    }
+
+                    const kt_words = codes_out[kt * n_rt * n_words ..][0 .. n_rt * n_words];
+                    try batch_fn(trellis_batch_ctx, spec.code_id, all_targets, all_weights, @intCast(n_rt), all_q, kt_words);
+
+                    for (0..n_rt) |rt| {
+                        const r_base = rt * v7.TILE_H_V7;
+                        const t_base = rt * v7.TILE_ELEMS_V7;
+                        for (0..v7.TILE_H_V7) |tr| {
+                            const r = r_base + tr;
+                            const rs: f64 = if (dead_rows[r]) 0.0 else row_scale[r];
+                            const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                            for (0..v7.TILE_W_V7) |tc| {
+                                const col = c0 + tc;
+                                const eff: f64 = if (row_exp) |eb|
+                                    v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                                else
+                                    rs;
+                                const q: i8 = if (dead_rows[r]) 0 else all_q[t_base + tr * v7.TILE_W_V7 + tc];
+                                q_mat_out[r * cols + col] = q;
+                                err_all[r * cols + col] = work_orig[r * cols + col] - @as(f64, @floatFromInt(q)) * eff;
+                            }
+                        }
+                    }
+                }
+            }
+
+            var total_err: f64 = 0.0;
+            for (0..n_rt) |rt| {
+                const r_base = rt * v7.TILE_H_V7;
+                for (0..v7.TILE_H_V7) |tr| {
+                    const r = r_base + tr;
+                    if (dead_rows[r]) continue;
+                    const rw: f64 = if (h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else row_weight[r];
+                    if (rw == 0.0) continue;
+                    const we_row = w_eff_all[r * cols ..][0..cols];
+                    const q_row = q_mat_out[r * cols ..][0..cols];
+                    const rs: f64 = row_scale[r];
+                    const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+                    for (0..cols) |col| {
+                        const eff: f64 = if (row_exp) |eb|
+                            v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / blk_k))
+                        else
+                            rs;
+                        const e = we_row[col] - @as(f64, @floatFromInt(q_row[col])) * eff;
+                        total_err += rw * diag_w[col] * e * e;
+                    }
+                }
+            }
+            if (w_eff_out) |dst| @memcpy(dst, w_eff_all);
+            if (err_out) |dst| @memcpy(dst, err_all);
+            return total_err;
+        }
+    }
 
     const StripErr = try allocator.alloc(f64, n_rt);
     defer allocator.free(StripErr);
@@ -1103,23 +1653,30 @@ fn runEncodePass(
                         }
                     }
 
-                    // Normalize row output-curvature weights within the 16-row tile so
-                    // trellis symbol costs match the two-sided Fisher objective without
-                    // f32 overflow/underflow (equal row weights map to exact 1.0).
-                    var max_rw: f64 = 0.0;
+                    // Normalize full element weights (`rw_raw * diag_w[col] * eff^2`) within
+                    // the 16x16 tile so CPU matches GPU `PackCtx.run` `inv_max_tw`.
+                    var max_tw: f64 = 0.0;
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
-                        if (c.dead_rows[r]) continue;
-                        const rw_raw: f64 = if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
-                        if (rw_raw > max_rw) max_rw = rw_raw;
+                        const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
+                        const rw_raw: f64 = if (c.dead_rows[r]) 0.0 else if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
+                        const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
+                        for (0..v7.TILE_W_V7) |tc| {
+                            const col = c0 + tc;
+                            const eff: f64 = if (row_exp) |eb|
+                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / c.blk_k))
+                            else
+                                rs;
+                            const tw = if (rw_raw > 0.0) rw_raw * c.diag_w[col] * eff * eff else 0.0;
+                            max_tw = @max(max_tw, tw);
+                        }
                     }
-                    const inv_max_rw: f64 = if (max_rw > 0.0) 1.0 / max_rw else 0.0;
+                    const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
 
                     for (0..v7.TILE_H_V7) |tr| {
                         const r = r_base + tr;
                         const rs: f64 = if (c.dead_rows[r]) 0.0 else c.row_scale[r];
                         const rw_raw: f64 = if (c.dead_rows[r]) 0.0 else if (c.h_out_ldls) |out_ldls| out_ldls[rt].d[tr] else c.row_weight[r];
-                        const rw_norm: f64 = if (rw_raw > 0.0) rw_raw * inv_max_rw else 0.0;
                         const row_exp: ?[]const u8 = if (c.blk_k > 0) c.exp_u4[r * (c.n_blk / 2) ..][0 .. c.n_blk / 2] else null;
                         for (0..v7.TILE_W_V7) |tc| {
                             const col = c0 + tc;
@@ -1129,7 +1686,8 @@ fn runEncodePass(
                                 rs;
                             const idx = tr * v7.TILE_W_V7 + tc;
                             tile_target[idx] = if (eff > 0.0) @floatCast(w_eff[tr * c.cols + col] / eff) else 0.0;
-                            tile_weights[idx] = @floatCast(rw_norm * c.diag_w[col] * eff * eff);
+                            const tw = if (rw_raw > 0.0) rw_raw * c.diag_w[col] * eff * eff else 0.0;
+                            tile_weights[idx] = @floatCast(tw * inv_max_tw);
                         }
                     }
 
@@ -1222,7 +1780,7 @@ fn runEncodePass(
     };
 
     var cursor = std.atomic.Value(usize).init(0);
-    const n_workers: usize = if (n_rt < 2) 1 else @min(n_rt, @min(@as(usize, 32), std.Thread.getCpuCount() catch 1));
+    const n_workers: usize = if (!allow_inner_threads or n_rt < 2) 1 else @min(n_rt, @min(@as(usize, 32), std.Thread.getCpuCount() catch 1));
     if (n_workers <= 1) {
         try Ctx.work(ctx, &cursor);
     } else {
@@ -1250,6 +1808,96 @@ fn runEncodePass(
     var total: f64 = 0.0;
     for (StripErr) |se| total += se;
     return total;
+}
+
+/// Fits a per-tensor symmetric 16-entry `v7_w4nl_perm` signed `int8` LUT
+/// (`pos[0..8]` in `0..127`, `neg[k] = -pos[k]`) via exact Hessian-weighted 1D
+/// Lloyd-Max over a 256-bin half-integer magnitude histogram (0 extra bytes in
+/// `HI2BLOB7`, zero sampling noise).
+pub fn fitW4nlLutWeighted(
+    target_weights: []const f64,
+    row_scale: []const f32,
+    blk_k: u32,
+    exp_u4: []const u8,
+    diag_w: []const f64,
+    row_weight: []const f64,
+    dead_rows: []const bool,
+    rows: u32,
+    cols: u32,
+    init_lut: [16]i8,
+) [16]i8 {
+    const N_BINS: usize = 256; // 0.5-unit bins covering |w / eff| in [0, 127.5]
+    var w_sum: [N_BINS]f64 = @splat(0.0);
+    var wy_sum: [N_BINS]f64 = @splat(0.0);
+    const n_blk: usize = if (blk_k == 0) 0 else cols / blk_k;
+    var total_w: f64 = 0.0;
+
+    for (0..rows) |r| {
+        if (dead_rows[r]) continue;
+        const rs: f64 = row_scale[r];
+        const rw: f64 = row_weight[r];
+        if (!(rs > 0.0) or !(rw > 0.0)) continue;
+        const w_row = target_weights[r * cols ..][0..cols];
+        const row_exp: ?[]const u8 = if (blk_k > 0) exp_u4[r * (n_blk / 2) ..][0 .. n_blk / 2] else null;
+        for (0..cols) |c| {
+            const dw = diag_w[c];
+            if (!(dw > 0.0)) continue;
+            const eff: f64 = if (row_exp) |eb|
+                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, c / blk_k))
+            else
+                rs;
+            if (!(eff > 0.0)) continue;
+            const y = @abs(w_row[c] / eff);
+            if (!std.math.isFinite(y)) continue;
+            const bin_f = std.math.clamp(@round(y * 2.0), 0.0, @as(f64, N_BINS - 1));
+            const bi: usize = @intFromFloat(bin_f);
+            const wt = rw * dw * eff * eff;
+            w_sum[bi] += wt;
+            wy_sum[bi] += wt * y;
+            total_w += wt;
+        }
+    }
+    if (!(total_w > 0.0)) return init_lut;
+
+    var centroids: [8]f64 = undefined;
+    for (0..8) |k| centroids[k] = @floatFromInt(@abs(@as(i32, init_lut[k])));
+    // Ensure strictly ascending initialization so empty buckets split cleanly.
+    std.mem.sort(f64, &centroids, {}, std.sort.asc(f64));
+    for (1..8) |k| {
+        if (centroids[k] <= centroids[k - 1]) centroids[k] = @min(127.0, centroids[k - 1] + 1.0);
+    }
+
+    for (0..16) |_| {
+        var cw: [8]f64 = @splat(0.0);
+        var cwy: [8]f64 = @splat(0.0);
+        var ci: usize = 0;
+        for (0..N_BINS) |bi| {
+            const wb = w_sum[bi];
+            if (wb == 0.0) continue;
+            const yb = wy_sum[bi] / wb;
+            while (ci < 7 and yb > 0.5 * (centroids[ci] + centroids[ci + 1])) ci += 1;
+            cw[ci] += wb;
+            cwy[ci] += wy_sum[bi];
+        }
+        var max_shift: f64 = 0.0;
+        for (0..8) |k| {
+            if (cw[k] > 0.0) {
+                const next = std.math.clamp(cwy[k] / cw[k], 0.0, 127.0);
+                max_shift = @max(max_shift, @abs(next - centroids[k]));
+                centroids[k] = next;
+            }
+        }
+        std.mem.sort(f64, &centroids, {}, std.sort.asc(f64));
+        if (max_shift < 1e-3) break;
+    }
+
+    var lut: [16]i8 = undefined;
+    for (0..8) |k| {
+        const qi: i8 = @intFromFloat(std.math.clamp(roundEvenF64(centroids[k]), 0.0, 127.0));
+        lut[k] = qi;
+        lut[8 + k] = -qi;
+    }
+    return lut;
 }
 
 /// Closed-form Hessian-optimal per-row scale update for fixed integer codes.
@@ -1308,6 +1956,12 @@ pub fn quantizeMatrixV7(
     if (data.len != @as(usize, rows) * cols) return error.LengthMismatch;
     try v7.validateRotIn(opts.rot_in);
     if ((cols % opts.rot_in) != 0) return error.InvalidHi2V7Shape;
+    if (opts.rot_out != 1 and opts.rot_out != 128) return error.InvalidHi2V7Shape;
+    if (opts.rot_out == 128) {
+        if ((rows % 128) != 0) return error.InvalidHi2V7Shape;
+        if (opts.k_out != 0) return error.InvalidOutlierStripShape;
+    }
+    if (opts.hessian_asym_g != null and opts.hessian == null) return error.InvalidHessianShape;
     try v7.validateKOut(opts.k_out, cols);
     try v7.validateBlkK(opts.blk_k, cols, opts.rot_in);
     if (opts.beam_width < MIN_BEAM_WIDTH or opts.beam_width > MAX_BEAM_WIDTH) return error.InvalidBeamWidth;
@@ -1334,10 +1988,20 @@ pub fn quantizeMatrixV7(
         @memcpy(w_smoothed, data);
     }
 
-    // Prepare Hessian (dense or diagonal-block) in smoothed unrotated domain (if provided).
-    if (opts.hessian != null and opts.h_in_diag != null) return error.InvalidHessianShape;
+    // Prepare Hessian (dense, block-rot_in, or diagonal-block) in smoothed unrotated domain (if provided).
+    const h_mode_count: u8 = @as(u8, @intFromBool(opts.hessian != null)) +
+        @as(u8, @intFromBool(opts.h_in_diag != null)) +
+        @as(u8, @intFromBool(opts.h_in_blocks != null)) +
+        @as(u8, @intFromBool(opts.pre_h_in != null));
+    if (h_mode_count > 1) return error.InvalidHessianShape;
+    if (opts.pre_h_in) |pre| {
+        if (opts.act_amax != null or opts.dead_neuron_rms_thresh > 0.0) return error.InvalidHessianShape;
+        if (pre.cols != cols or pre.rot_in != opts.rot_in) return error.InvalidHessianShape;
+    }
     var h_smooth: ?[]f64 = null;
     defer if (h_smooth) |hs| allocator.free(hs);
+    var h_blocks_smooth: ?[]f64 = null;
+    defer if (h_blocks_smooth) |hbs| allocator.free(hbs);
     var diag_unrot: ?[]f64 = null;
     defer if (diag_unrot) |du| allocator.free(du);
     var dead_cols: ?[]bool = null;
@@ -1366,6 +2030,46 @@ pub fn quantizeMatrixV7(
                 dead_cols = dc;
                 n_dead_cols = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dc);
                 _ = hess.harvestDeadNeuronNullspace(hs, ku, dc);
+                for (dc, 0..) |is_dead, i| {
+                    if (is_dead) du[i] = 0.0;
+                }
+            }
+        }
+    } else if (opts.h_in_blocks) |hb| {
+        const ku: usize = cols;
+        const blk_k: usize = opts.rot_in;
+        const n_in_blk: usize = ku / blk_k;
+        if (hb.len != n_in_blk * blk_k * blk_k) return error.InvalidHessianShape;
+        const hbs = try allocator.alloc(f64, hb.len);
+        h_blocks_smooth = hbs;
+        const du = try allocator.alloc(f64, ku);
+        diag_unrot = du;
+        for (0..n_in_blk) |bi| {
+            const b0 = bi * blk_k;
+            const src_b = hb[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+            const dst_b = hbs[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+            for (0..blk_k) |i| {
+                const si = if (smooth_scales.len > 0) smooth_scales[b0 + i] else 1.0;
+                for (0..blk_k) |j| {
+                    const sj = if (smooth_scales.len > 0) smooth_scales[b0 + j] else 1.0;
+                    const v = src_b[i * blk_k + j] / (si * sj);
+                    if (!std.math.isFinite(v)) return error.InvalidHessianShape;
+                    dst_b[i * blk_k + j] = v;
+                }
+                du[b0 + i] = @max(0.0, dst_b[i * blk_k + i]);
+            }
+        }
+        if (opts.dead_neuron_rms_thresh > 0.0) {
+            if (opts.act_rms) |arms| {
+                if (arms.len != ku) return error.LengthMismatch;
+                const dc = try allocator.alloc(bool, ku);
+                dead_cols = dc;
+                n_dead_cols = hess.detectDeadNeurons(arms, opts.dead_neuron_rms_thresh, dc);
+                for (0..n_in_blk) |bi| {
+                    const b0 = bi * blk_k;
+                    const dst_b = hbs[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+                    _ = hess.harvestDeadNeuronNullspace(dst_b, blk_k, dc[b0..][0..blk_k]);
+                }
                 for (dc, 0..) |is_dead, i| {
                     if (is_dead) du[i] = 0.0;
                 }
@@ -1511,23 +2215,45 @@ pub fn quantizeMatrixV7(
         }
     }
 
+    if (opts.hessian_asym_g) |g_st| {
+        const hs = h_smooth.?;
+        const ku: usize = cols;
+        const g_sm = try allocator.alloc(f64, ku * ku);
+        defer allocator.free(g_sm);
+        for (0..ku) |i| {
+            const si = if (smooth_scales.len > 0) smooth_scales[i] else 1.0;
+            for (0..ku) |j| {
+                const sj = if (smooth_scales.len > 0) smooth_scales[j] else 1.0;
+                g_sm[i * ku + j] = g_st[i * ku + j] / (si * sj);
+            }
+        }
+        try applyAsymGptAqTarget(allocator, work, hs, g_sm, rows, cols, opts.damp);
+    }
+
     forwardFwhtRows(work, rows, cols, opts.rot_in);
+    try forwardOuterSvhCols(allocator, work, rows, cols, opts.rot_out);
 
     // Rotate Hessian into FWHT domain and factor for Block-LDLQ + weighted Viterbi.
     var h_rot: ?[]f64 = null;
     defer if (h_rot) |hr| allocator.free(hr);
     var ldl_opt: ?hess.LdlFactor = null;
     defer if (ldl_opt) |*lf| lf.deinit(allocator);
-    var h_in_ldls: ?[]hess.LdlFactor = null;
-    defer if (h_in_ldls) |list| {
-        for (list) |*lf| lf.deinit(allocator);
-        allocator.free(list);
+    var h_in_ldls: ?[]const hess.LdlFactor = null;
+    var owns_h_in_ldls = false;
+    defer if (owns_h_in_ldls) {
+        if (h_in_ldls) |list| {
+            for (list) |*lf| @constCast(lf).deinit(allocator);
+            allocator.free(list);
+        }
     };
     const diag_w = try allocator.alloc(f64, cols);
     defer allocator.free(diag_w);
     @memset(diag_w, 1.0);
 
-    if (h_smooth) |hs| {
+    if (opts.pre_h_in) |pre| {
+        if (opts.hessian_weighted) @memcpy(diag_w, pre.diag_w);
+        if (opts.use_ldlq) h_in_ldls = pre.ldls;
+    } else if (h_smooth) |hs| {
         if (opts.use_ldlq or opts.hessian_weighted) {
             if (n_dead_cols == cols) {
                 @memset(diag_w, 0.0);
@@ -1550,16 +2276,44 @@ pub fn quantizeMatrixV7(
                 }
             }
         }
-    } else if (diag_unrot) |du| {
-        // Lightweight wide-projection input curvature: block-diagonal `rot_in x rot_in`
-        // factors of `diag(H_in)` (since sign matrix `D_b` commutes with diagonal `H_in`,
-        // `D_b^2 = I`, so local-index rotation is exact).
+    } else if (h_blocks_smooth != null or diag_unrot != null) {
+        // Exact block-`rot_in` input Hessian (when `h_blocks_smooth != null`) capturing
+        // intra-FWHT correlations with global sign offset `b0`, or zero-OOM `diag(H_in)`.
         if (opts.use_ldlq or opts.hessian_weighted) {
             if (n_dead_cols == cols) {
                 @memset(diag_w, 0.0);
             } else {
                 const blk_k: usize = opts.rot_in;
                 const n_in_blk: usize = cols / blk_k;
+                // Compute global diagonal means matching the dense block-diagonal `hessian` path.
+                var global_diag_sum: f64 = 0.0;
+                var live_diag_sum: f64 = 0.0;
+                var live_count: usize = 0;
+                if (h_blocks_smooth) |hbs| {
+                    for (0..n_in_blk) |bi| {
+                        const b0 = bi * blk_k;
+                        const src_b = hbs[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+                        for (0..blk_k) |i| {
+                            const d_ii = src_b[i * blk_k + i];
+                            global_diag_sum += d_ii;
+                            if (dead_cols == null or !dead_cols.?[b0 + i]) {
+                                live_diag_sum += d_ii;
+                                live_count += 1;
+                            }
+                        }
+                    }
+                } else {
+                    const du = diag_unrot.?;
+                    for (0..cols) |c| {
+                        global_diag_sum += du[c];
+                        if (dead_cols == null or !dead_cols.?[c]) {
+                            live_diag_sum += du[c];
+                            live_count += 1;
+                        }
+                    }
+                }
+                const global_mean_d = @max(global_diag_sum / @as(f64, @floatFromInt(cols)), 1e-12);
+                const global_mean_live_d = if (live_count > 0) @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12) else 1e-12;
                 const hs_b = try allocator.alloc(f64, blk_k * blk_k);
                 defer allocator.free(hs_b);
                 const list: ?[]hess.LdlFactor = if (opts.use_ldlq) try allocator.alloc(hess.LdlFactor, n_in_blk) else null;
@@ -1584,14 +2338,28 @@ pub fn quantizeMatrixV7(
                         @memset(d, 0.0);
                         break :zero_blk .{ .k = blk_k, .l = l, .d = d };
                     } else live_blk: {
-                        @memset(hs_b, 0.0);
-                        for (0..blk_k) |i| hs_b[i * blk_k + i] = du[b0 + i];
-                        if (blk_dead > 0) {
-                            break :live_blk try factorHessianFwhtWithNullspace(allocator, hs_b, dead_cols.?[b0..][0..blk_k], opts.rot_in, opts.rot_in, opts.damp);
+                        if (h_blocks_smooth) |hbs| {
+                            @memcpy(hs_b, hbs[built * blk_k * blk_k ..][0 .. blk_k * blk_k]);
+                        } else {
+                            @memset(hs_b, 0.0);
+                            const du = diag_unrot.?;
+                            for (0..blk_k) |i| hs_b[i * blk_k + i] = du[b0 + i];
                         }
-                        const hr_b = try rotateHessianFwht(allocator, hs_b, opts.rot_in, opts.rot_in);
+                        if (blk_dead > 0) {
+                            break :live_blk try factorHessianFwhtWithNullspaceOffset(allocator, hs_b, dead_cols.?[b0..][0..blk_k], opts.rot_in, opts.rot_in, opts.damp, b0, global_mean_live_d);
+                        }
+                        if (n_dead_cols > 0) {
+                            // Live-only block inside a globally harvested matrix: apply exact unrotated
+                            // live-mean damping matching `factorHessianFwhtWithNullspace`.
+                            const d_add = opts.damp * global_mean_live_d;
+                            for (0..blk_k) |i| hs_b[i * blk_k + i] += d_add;
+                            const hr_d = try rotateHessianBlockFwht(allocator, hs_b, opts.rot_in, opts.rot_in, b0);
+                            defer allocator.free(hr_d);
+                            break :live_blk try hess.blockLdlFactorPsd(allocator, hr_d, blk_k, 1e-11);
+                        }
+                        const hr_b = try rotateHessianBlockFwht(allocator, hs_b, opts.rot_in, opts.rot_in, b0);
                         defer allocator.free(hr_b);
-                        break :live_blk try hess.blockLdlFactor(allocator, hr_b, blk_k, opts.damp);
+                        break :live_blk try hess.blockLdlFactorAbs(allocator, hr_b, blk_k, opts.damp * global_mean_d);
                     };
                     if (opts.hessian_weighted) {
                         @memcpy(diag_w[b0..][0..blk_k], lf_b.d);
@@ -1604,6 +2372,7 @@ pub fn quantizeMatrixV7(
                     }
                 }
                 h_in_ldls = list;
+                owns_h_in_ldls = true;
             }
         }
     }
@@ -1686,14 +2455,26 @@ pub fn quantizeMatrixV7(
     );
     errdefer me.deinit(allocator);
 
-    if (opts.scale_grid_init) {
+    // `scalarProxyQuant` models uniform scalar rounding, which mis-scores
+    // rate-constrained trellis codebooks (e.g. `cid=38` biased to 1.30x, `cid=33`
+    // regressed -0.04..-0.27 dB on real LFM3-1.7B layers); restrict to non-trellis.
+    if (opts.scale_grid_init and (spec.fam == v6.FAM_PLAIN8 or spec.fam == v7.FAM_V7_W4NL_PERM)) {
         refineRowScalesGrid(spec, work, rows, cols, opts.blk_k, me.exp_u4, diag_w, lut, me.row_scale);
     }
     for (dead_rows, 0..) |is_dead, r| {
         if (is_dead) me.row_scale[r] = 0.0;
     }
 
-    // Alternating two-sided Block-LDLQ encode <-> closed-form Hessian-optimal scale updates.
+    // Alternating two-sided Block-LDLQ encode <-> closed-form Hessian-optimal scale
+    // (+ per-tensor weighted Lloyd-Max LUT16 for `v7_w4nl_perm` when no custom LUT is supplied).
+    const fit_w4nl_lut = (opts.cid == v7.V7_W4NL_PERM_CODE_ID and opts.w4nl_lut == null);
+    var active_lut: [16]i8 = lut;
+    var best_lut: [16]i8 = lut;
+    if (fit_w4nl_lut) {
+        active_lut = fitW4nlLutWeighted(work, me.row_scale, opts.blk_k, me.exp_u4, diag_w, row_weight, dead_rows, rows, cols, lut);
+        best_lut = active_lut;
+    }
+
     const best_codes = try allocator.alloc(u32, codes.len);
     defer allocator.free(best_codes);
     const best_scales = try allocator.alloc(f32, rows);
@@ -1704,7 +2485,8 @@ pub fn quantizeMatrixV7(
 
     const has_in_ldlq = (ldl_opt != null or h_in_ldls != null);
     const has_out_ldlq = (h_out_ldls != null);
-    const n_passes: usize = @max(@as(usize, opts.scale_iters) + 1, if (has_out_ldlq) @as(usize, 2) else @as(usize, 1));
+    const min_passes: usize = if (fit_w4nl_lut) 3 else if (has_out_ldlq) 2 else 1;
+    const n_passes: usize = @max(@as(usize, opts.scale_iters) + 1, min_passes);
     const ldl_ptr: ?*const hess.LdlFactor = if (ldl_opt) |*lf| lf else null;
     const w_eff_mat: ?[]f64 = if (n_passes > 1 and (has_in_ldlq or has_out_ldlq))
         try allocator.alloc(f64, data.len)
@@ -1744,7 +2526,10 @@ pub fn quantizeMatrixV7(
             h_out_ldls,
             prev_err,
             opts.beam_width,
-            lut,
+            active_lut,
+            opts.trellis_batch_fn,
+            opts.trellis_batch_ctx,
+            opts.allow_inner_threads,
             codes,
             q_mat,
             w_eff_mat,
@@ -1754,10 +2539,14 @@ pub fn quantizeMatrixV7(
             best_err = pass_err;
             @memcpy(best_codes, codes);
             @memcpy(best_scales, me.row_scale);
+            best_lut = active_lut;
         }
         if (p + 1 < n_passes) {
             const fit_weights = w_eff_mat orelse work;
             updateClosedFormRowScales(fit_weights, q_mat, rows, cols, opts.blk_k, me.exp_u4, diag_w, dead_rows, me.row_scale);
+            if (fit_w4nl_lut) {
+                active_lut = fitW4nlLutWeighted(fit_weights, me.row_scale, opts.blk_k, me.exp_u4, diag_w, row_weight, dead_rows, rows, cols, active_lut);
+            }
         }
     }
     @memcpy(codes, best_codes);
@@ -1768,6 +2557,7 @@ pub fn quantizeMatrixV7(
         .rows = rows,
         .cols = cols,
         .rot_in = opts.rot_in,
+        .rot_out = opts.rot_out,
         .codes = codes,
         .row_scale = me.row_scale,
         .exp_u4 = me.exp_u4,
@@ -1775,7 +2565,7 @@ pub fn quantizeMatrixV7(
         .outliers = outliers,
         .draft_groups = try allocator.alloc(v7.DraftU2GroupParams, 0),
         .smooth_scales = smooth_scales,
-        .w4nl_lut = opts.w4nl_lut,
+        .w4nl_lut = if (fit_w4nl_lut) best_lut else opts.w4nl_lut,
     };
 }
 
@@ -1844,6 +2634,7 @@ pub fn dequantizeMatrixV7(allocator: std.mem.Allocator, enc: MatrixEncodedV7) ![
         }
     }
 
+    try inverseOuterSvhCols(allocator, out, enc.rows, enc.cols, enc.rot_out);
     inverseFwhtRows(out, enc.rows, enc.cols, enc.rot_in);
     try enc.outliers.view().applyToRowMajor(out, enc.rows, enc.cols);
     if (enc.smooth_scales.len > 0) {
@@ -2131,6 +2922,12 @@ pub const FrozenKlCalibConfig = struct {
     lr_moe: f64 = 5e-3,
     is_moe: bool = false,
     eps: f32 = 1e-5,
+    /// Relative L2 trust-region penalty around PTQ `(row_scale, norm_w, suh)`.
+    l2_reg: f64 = 1e-2,
+    /// Disjoint tail fraction of `tokens` held out strictly for validation early-stopping.
+    val_frac: f64 = 0.2,
+    /// Early-stop after this many consecutive non-improving validation steps (`0` disables).
+    patience: u32 = 8,
     /// When `< 2.0` and `suh != null`, also tunes SmoothQuant `suh` (0 extra bytes if folded into norm).
     mean_bpw: f64 = 2.5,
 };
@@ -2138,6 +2935,9 @@ pub const FrozenKlCalibConfig = struct {
 pub const FrozenKlCalibResult = struct {
     init_kl: f64,
     final_kl: f64,
+    init_val_kl: f64,
+    best_val_kl: f64,
+    best_step: u32,
     steps_run: u32,
     updated_suh: bool,
 };
@@ -2175,7 +2975,13 @@ pub fn calibrateScalesAndNormsKlFrozen(
     const b1: f64 = 0.9;
     const b2: f64 = 0.999;
     const adam_eps: f64 = 1e-8;
-    const inv_t: f64 = 1.0 / @as(f64, @floatFromInt(tokens));
+    const n_val: usize = if (cfg.val_frac > 0.0 and tokens >= 5)
+        @max(@as(usize, 1), @min(tokens - 1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(tokens)) * cfg.val_frac)))))
+    else
+        0;
+    const n_tr: usize = tokens - n_val;
+    const inv_tr: f64 = 1.0 / @as(f64, @floatFromInt(n_tr));
+    const inv_val: f64 = if (n_val > 0) 1.0 / @as(f64, @floatFromInt(n_val)) else inv_tr;
 
     const norm0 = try allocator.alloc(f32, cols);
     defer allocator.free(norm0);
@@ -2186,6 +2992,16 @@ pub fn calibrateScalesAndNormsKlFrozen(
     const suh0 = if (tune_suh) try allocator.alloc(f32, cols) else null;
     defer if (suh0) |s| allocator.free(s);
     if (suh0) |s| @memcpy(s, suh.?);
+
+    const best_norm = try allocator.alloc(f32, cols);
+    defer allocator.free(best_norm);
+    @memcpy(best_norm, norm_w);
+    const best_scale = try allocator.alloc(f32, rows);
+    defer allocator.free(best_scale);
+    @memcpy(best_scale, row_scale);
+    const best_suh = if (tune_suh) try allocator.alloc(f32, cols) else null;
+    defer if (best_suh) |s| allocator.free(s);
+    if (best_suh) |s| @memcpy(s, suh.?);
 
     // Precompute RMSNorm normalized activations `xn[t, c] = x_raw[t, c] / rms(x_raw[t])`.
     const xn = try allocator.alloc(f64, tokens * cols);
@@ -2256,15 +3072,22 @@ pub fn calibrateScalesAndNormsKlFrozen(
 
     var init_kl: f64 = 0.0;
     var final_kl: f64 = 0.0;
+    var init_val_kl: f64 = 0.0;
+    var best_val_kl: f64 = std.math.inf(f64);
+    var best_step: u32 = 0;
+    var steps_run: u32 = 0;
+    var stale_steps: u32 = 0;
     const total_evals: usize = @as(usize, cfg.steps) + 1;
 
     for (0..total_evals) |step| {
         @memset(g_rs, 0.0);
         @memset(g_nw, 0.0);
         if (tune_suh) @memset(g_suh, 0.0);
-        var kl_sum: f64 = 0.0;
+        var tr_kl_sum: f64 = 0.0;
+        var val_kl_sum: f64 = 0.0;
 
         for (0..tokens) |t| {
+            const is_val = (t >= n_tr);
             const xnr = xn[t * cols ..][0..cols];
             var mx: f64 = -std.math.inf(f64);
             for (0..rows) |r| {
@@ -2291,9 +3114,11 @@ pub fn calibrateScalesAndNormsKlFrozen(
                 const pt = p_t[t * rows + r];
                 if (pt > 0.0) {
                     const log_ps = (s_logits[r] - mx) - lse;
-                    kl_sum += pt * (log_pt[t * rows + r] - log_ps);
+                    const kl_inc = pt * (log_pt[t * rows + r] - log_ps);
+                    if (is_val) val_kl_sum += kl_inc else tr_kl_sum += kl_inc;
                 }
-                const dlog = (p_s[r] - pt) * inv_t;
+                if (is_val) continue;
+                const dlog = (p_s[r] - pt) * inv_tr;
                 g_rs[r] += dlog * u_dots[r];
                 const d_rs = dlog * row_scale[r];
                 const qr = q_deq_unit[r * cols ..][0..cols];
@@ -2304,10 +3129,43 @@ pub fn calibrateScalesAndNormsKlFrozen(
                 }
             }
         }
-        const mean_kl = kl_sum * inv_t;
-        if (step == 0) init_kl = mean_kl;
-        final_kl = mean_kl;
-        if (step == cfg.steps) break;
+        const mean_tr_kl = tr_kl_sum * inv_tr;
+        const mean_val_kl = if (n_val > 0) val_kl_sum * inv_val else mean_tr_kl;
+        if (step == 0) {
+            init_kl = mean_tr_kl;
+            init_val_kl = mean_val_kl;
+            best_val_kl = mean_val_kl;
+            best_step = 0;
+        } else if (mean_val_kl < best_val_kl - 1e-7) {
+            best_val_kl = mean_val_kl;
+            best_step = @intCast(step);
+            stale_steps = 0;
+            @memcpy(best_norm, norm_w);
+            @memcpy(best_scale, row_scale);
+            if (best_suh) |bs| @memcpy(bs, suh.?);
+        } else {
+            stale_steps += 1;
+        }
+        final_kl = mean_tr_kl;
+        steps_run = @intCast(step);
+        if (step == cfg.steps or (cfg.patience > 0 and stale_steps >= cfg.patience)) break;
+
+        // Relative L2 trust-region penalty around PTQ parameters (`0.5 * l2_reg * ((p-p0)/p0)^2`).
+        if (cfg.l2_reg > 0.0) {
+            for (0..rows) |r| {
+                const denom = @max(@as(f64, scale0[r]) * @as(f64, scale0[r]), 1e-12);
+                g_rs[r] += cfg.l2_reg * (@as(f64, row_scale[r]) - @as(f64, scale0[r])) / denom;
+            }
+            for (0..cols) |c| {
+                const denom = @max(@as(f64, norm0[c]) * @as(f64, norm0[c]), 1e-12);
+                g_nw[c] += cfg.l2_reg * (@as(f64, norm_w[c]) - @as(f64, norm0[c])) / denom;
+                if (tune_suh) {
+                    const s0c = suh0.?[c];
+                    const sdenom = @max(@as(f64, s0c) * @as(f64, s0c), 1e-12);
+                    g_suh[c] += cfg.l2_reg * (@as(f64, suh.?[c]) - @as(f64, s0c)) / sdenom;
+                }
+            }
+        }
 
         const s1: f64 = @floatFromInt(step + 1);
         const bc1 = 1.0 - std.math.pow(f64, b1, s1);
@@ -2342,10 +3200,18 @@ pub fn calibrateScalesAndNormsKlFrozen(
         }
     }
 
+    // Restore best validation checkpoint (guaranteed <= step 0 init_val_kl).
+    @memcpy(norm_w, best_norm);
+    @memcpy(row_scale, best_scale);
+    if (best_suh) |bs| @memcpy(suh.?, bs);
+
     return .{
         .init_kl = init_kl,
         .final_kl = final_kl,
-        .steps_run = cfg.steps,
+        .init_val_kl = init_val_kl,
+        .best_val_kl = best_val_kl,
+        .best_step = best_step,
+        .steps_run = steps_run,
         .updated_suh = tune_suh,
     };
 }
@@ -2860,10 +3726,34 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
         tok,
         v_rows,
         k_cols,
-        .{ .steps = 40, .lr_dense = 5e-2, .mean_bpw = 1.75 },
+        .{ .steps = 40, .lr_dense = 5e-2, .l2_reg = 1e-3, .mean_bpw = 1.75 },
     );
     try std.testing.expect(kl_res.updated_suh);
     try std.testing.expect(kl_res.final_kl < kl_res.init_kl * 0.25);
+    try std.testing.expect(kl_res.best_val_kl <= kl_res.init_val_kl + 1e-9);
+
+    // Trust-region + disjoint validation early-stopping: on an already-optimal
+    // checkpoint, parameters stay intact and best_val_kl never exceeds init_val_kl.
+    const norm_opt = try alloc.alloc(f32, k_cols);
+    defer alloc.free(norm_opt);
+    @memset(norm_opt, 1.0);
+    const scale_opt = try alloc.alloc(f32, v_rows);
+    defer alloc.free(scale_opt);
+    @memset(scale_opt, 1.0);
+    for (0..tok) |t| {
+        var ss: f64 = 0.0;
+        for (0..k_cols) |c| ss += @as(f64, x_raw[t * k_cols + c]) * @as(f64, x_raw[t * k_cols + c]);
+        const inv_rms = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(k_cols)) + 1e-5);
+        for (0..v_rows) |r| {
+            var d: f64 = 0.0;
+            for (0..k_cols) |c| d += q_unit[r * k_cols + c] * x_raw[t * k_cols + c] * inv_rms;
+            t_logits[t * v_rows + r] = @floatCast(d);
+        }
+    }
+    const kl_opt = try calibrateScalesAndNormsKlFrozen(alloc, norm_opt, scale_opt, null, q_unit, x_raw, t_logits, tok, v_rows, k_cols, .{ .steps = 20, .lr_dense = 5e-2, .l2_reg = 1e-2, .patience = 4 });
+    try std.testing.expectEqual(@as(u32, 0), kl_opt.best_step);
+    try std.testing.expect(kl_opt.best_val_kl <= kl_opt.init_val_kl + 1e-12);
+    for (scale_opt) |s| try std.testing.expectEqual(@as(f32, 1.0), s);
 
     // 4. Verify runEncodePass includes h_out_block LDL pivots when h_out_diag is omitted.
     const spec_w4 = try v7.codeSpecV7(v7.V7_W4NL_PERM_CODE_ID);
@@ -2893,8 +3783,8 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     defer alloc.free(c_out);
     const q_out = try alloc.alloc(i8, blk_elems);
     defer alloc.free(q_out);
-    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
-    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, null, null);
+    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, null, null);
+    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, null, null);
     try std.testing.expect(score_unif > 0.0);
     try std.testing.expect(score_nonunif > score_unif * 50.0);
 
@@ -2921,7 +3811,7 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     var skew_ps: [16]f64 = @splat(1.0);
     skew_ps[4] = 0.25;
     skew_ps[5] = 4.0;
-    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, c_out, q_out, w_eff_out, null);
+    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, w_eff_out, null);
     const want_r4 = ldl_corr[0].l[5 * 16 + 4] * 0.25;
     for (0..128) |c| {
         try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
@@ -3302,8 +4192,8 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     const q_skew = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_skew);
 
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_unif, q_unif, null, null);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_skew, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_unif, q_unif, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_skew, q_skew, null, null);
 
     var r15_err_unif: f64 = 0.0;
     var r15_err_skew: f64 = 0.0;
@@ -3322,6 +4212,308 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     defer ldl_blk[0].deinit(alloc);
     const q_blk = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_blk);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, c_skew, q_blk, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_skew, q_blk, null, null);
     try std.testing.expectEqualSlices(i8, q_skew, q_blk);
+}
+
+test "h_in_blocks matches dense block-diagonal hessian bit-for-bit and preserves dead nullspace" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const blk_k: usize = 128;
+    const n_blk: usize = 2;
+    const cols: u32 = @intCast(blk_k * n_blk);
+    var prng = std.Random.DefaultPrng.init(0xB10C_1282);
+
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    for (w) |*v| v.* = nextGaussian(&prng) * 0.5;
+
+    const h_blocks = try alloc.alloc(f64, n_blk * blk_k * blk_k);
+    defer alloc.free(h_blocks);
+    const h_dense = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h_dense);
+    @memset(h_blocks, 0.0);
+    @memset(h_dense, 0.0);
+
+    // Build two correlated non-diagonal PSD blocks so global pwSgnF64(b0+i) sign offsets matter.
+    const tmp_a = try alloc.alloc(f64, blk_k * blk_k);
+    defer alloc.free(tmp_a);
+    for (0..n_blk) |bi| {
+        const b0 = bi * blk_k;
+        for (tmp_a) |*x| x.* = nextGaussian(&prng) * 0.08;
+        const dst_b = h_blocks[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
+        for (0..blk_k) |i| {
+            for (0..blk_k) |j| {
+                var s: f64 = if (i == j) 1.0 + @as(f64, @floatFromInt(bi)) else 0.0;
+                for (0..blk_k) |t| s += tmp_a[t * blk_k + i] * tmp_a[t * blk_k + j];
+                dst_b[i * blk_k + j] = s;
+                h_dense[(b0 + i) * cols + (b0 + j)] = s;
+            }
+        }
+    }
+
+    const act_rms = try alloc.alloc(f64, cols);
+    defer alloc.free(act_rms);
+    @memset(act_rms, 1.0);
+    // Partial-dead columns in both block 0 and block 1 (non-zero offset exercises b0=128).
+    act_rms[7] = 1e-6;
+    act_rms[128 + 19] = 1e-6;
+
+    // 1. Live case: bit-exact match vs dense block-diagonal `hessian`.
+    var enc_dense = try quantizeMatrixV7(alloc, .{
+        .cid = 1,
+        .rot_in = 128,
+        .hessian = h_dense,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .beam_width = 64,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_dense.deinit(alloc);
+    var enc_blk = try quantizeMatrixV7(alloc, .{
+        .cid = 1,
+        .rot_in = 128,
+        .h_in_blocks = h_blocks,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .beam_width = 64,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_blk.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc_dense.codes, enc_blk.codes);
+    try std.testing.expectEqualSlices(f32, enc_dense.row_scale, enc_blk.row_scale);
+
+    // 2. Dead-column nullspace preserved across blocks (matches dense nullspace-harvested factor).
+    var enc_dense_dead = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .hessian = h_dense,
+        .act_rms = act_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .w4nl_lut = v7.DEFAULT_W4NL_LUT,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_dense_dead.deinit(alloc);
+    var enc_blk_dead = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .h_in_blocks = h_blocks,
+        .act_rms = act_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .w4nl_lut = v7.DEFAULT_W4NL_LUT,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_blk_dead.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc_dense_dead.codes, enc_blk_dead.codes);
+    try std.testing.expectEqualSlices(f32, enc_dense_dead.row_scale, enc_blk_dead.row_scale);
+
+    // 3. Mutually exclusive with `hessian` and `h_in_diag`.
+    const dummy_diag: [256]f64 = @splat(1.0);
+    try std.testing.expectError(error.InvalidHessianShape, quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .hessian = h_dense,
+        .h_in_blocks = h_blocks,
+    }, rows, cols, w));
+    try std.testing.expectError(error.InvalidHessianShape, quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .h_in_diag = &dummy_diag,
+        .h_in_blocks = h_blocks,
+    }, rows, cols, w));
+
+    // 4. All-dead second block stays finite and unpenalized.
+    for (128..256) |c| act_rms[c] = 0.0;
+    var enc_all_b1 = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .h_in_blocks = h_blocks,
+        .act_rms = act_rms,
+        .dead_neuron_rms_thresh = 1e-4,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 1,
+    }, rows, cols, w);
+    defer enc_all_b1.deinit(alloc);
+    for (enc_all_b1.row_scale) |s| try std.testing.expect(std.math.isFinite(s) and s >= 0.0);
+}
+
+test "cid=40 Hessian-weighted Lloyd-Max LUT16 beats fixed DEFAULT_W4NL_LUT" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 32;
+    const cols: u32 = 128;
+    var prng = std.Random.DefaultPrng.init(0x4011_0716);
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const h = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h);
+    @memset(h, 0.0);
+    // Heavy-tailed / bimodal post-FWHT distribution (Laplace-like mixture) where
+    // fixed Gaussian DEFAULT_W4NL_LUT misplaces mid/tail levels.
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const u = prng.random().float(f64);
+            const g = nextGaussian(&prng);
+            w[r * cols + c] = if (u < 0.12) g * 2.8 else g * 0.25;
+        }
+    }
+    for (0..cols) |i| {
+        h[i * cols + i] = if (i < 32) 10.0 else 1.0;
+    }
+
+    var enc_def = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .hessian = h,
+        .w4nl_lut = v7.DEFAULT_W4NL_LUT,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 2,
+    }, rows, cols, w);
+    defer enc_def.deinit(alloc);
+    const dq_def = try dequantizeMatrixV7(alloc, enc_def);
+    defer alloc.free(dq_def);
+    const hm_def = try computeHessianProxyMetrics(w, dq_def, h, rows, cols);
+
+    var enc_fit = try quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_in = 128,
+        .hessian = h,
+        .w4nl_lut = null,
+        .use_ldlq = true,
+        .hessian_weighted = true,
+        .scale_iters = 2,
+    }, rows, cols, w);
+    defer enc_fit.deinit(alloc);
+    try std.testing.expect(enc_fit.w4nl_lut != null);
+    try v7.validateW4nlLut(enc_fit.w4nl_lut.?);
+    const dq_fit = try dequantizeMatrixV7(alloc, enc_fit);
+    defer alloc.free(dq_fit);
+    const hm_fit = try computeHessianProxyMetrics(w, dq_fit, h, rows, cols);
+
+    try std.testing.expect(hm_fit.proxy_sqnr_db > hm_def.proxy_sqnr_db);
+}
+
+test "OUTER_SVH enforces k_out==0 and improves row-spike matrix at 0 extra bpw" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    var prng = std.Random.DefaultPrng.init(0x5F47_1280);
+    for (0..rows) |r| {
+        const mult: f64 = if (r == 3 or r == 67) 40.0 else 1.0;
+        for (0..cols) |c| w[r * cols + c] = @floatCast(nextGaussian(&prng) * 0.1 * mult);
+    }
+    try std.testing.expectError(error.InvalidOutlierStripShape, quantizeMatrixV7(alloc, .{
+        .cid = v7.V7_W4NL_PERM_CODE_ID,
+        .rot_out = 128,
+        .k_out = 4,
+    }, rows, cols, w));
+
+    var enc_plain = try quantizeMatrixV7(alloc, .{ .cid = v7.V7_W4NL_PERM_CODE_ID, .rot_out = 1, .k_out = 0 }, rows, cols, w);
+    defer enc_plain.deinit(alloc);
+    var enc_svh = try quantizeMatrixV7(alloc, .{ .cid = v7.V7_W4NL_PERM_CODE_ID, .rot_out = 128, .k_out = 0 }, rows, cols, w);
+    defer enc_svh.deinit(alloc);
+    try std.testing.expectApproxEqAbs(try enc_plain.effectiveBpw(), try enc_svh.effectiveBpw(), 1e-12);
+    const dq_svh = try dequantizeMatrixV7(alloc, enc_svh);
+    defer alloc.free(dq_svh);
+    const m_svh = try computeErrorMetrics(w, dq_svh);
+    try std.testing.expect(std.math.isFinite(m_svh.sqnr_db) and m_svh.sqnr_db > 15.0);
+}
+
+test "asymmetric GPTAQ hessian_asym_g strictly lowers student-vs-teacher output MSE" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const n_tok: usize = 64;
+    var prng = std.Random.DefaultPrng.init(0xA519_0001);
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    const x_t = try alloc.alloc(f64, n_tok * cols);
+    defer alloc.free(x_t);
+    const x_s = try alloc.alloc(f64, n_tok * cols);
+    defer alloc.free(x_s);
+    for (w) |*v| v.* = @floatCast(nextGaussian(&prng) * 0.25);
+    for (0..n_tok * cols) |i| {
+        const t = nextGaussian(&prng);
+        x_t[i] = t;
+        x_s[i] = t + 0.6 * nextGaussian(&prng); // upstream quantized input perturbation
+    }
+    const h_ss = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(h_ss);
+    const g_st = try alloc.alloc(f64, @as(usize, cols) * cols);
+    defer alloc.free(g_st);
+    @memset(h_ss, 0.0);
+    @memset(g_st, 0.0);
+    for (0..n_tok) |t| {
+        for (0..cols) |i| {
+            const xsi = x_s[t * cols + i];
+            for (0..cols) |j| {
+                h_ss[i * cols + j] += xsi * x_s[t * cols + j];
+                g_st[i * cols + j] += xsi * x_t[t * cols + j];
+            }
+        }
+    }
+    var enc_sym = try quantizeMatrixV7(alloc, .{ .cid = 9, .hessian = h_ss, .damp = 0.2, .beam_width = 64, .scale_iters = 1 }, rows, cols, w);
+    defer enc_sym.deinit(alloc);
+    var enc_asym = try quantizeMatrixV7(alloc, .{ .cid = 9, .hessian = h_ss, .hessian_asym_g = g_st, .damp = 0.2, .beam_width = 64, .scale_iters = 1 }, rows, cols, w);
+    defer enc_asym.deinit(alloc);
+    const dq_sym = try dequantizeMatrixV7(alloc, enc_sym);
+    defer alloc.free(dq_sym);
+    const dq_asym = try dequantizeMatrixV7(alloc, enc_asym);
+    defer alloc.free(dq_asym);
+    var err_sym: f64 = 0.0;
+    var err_asym: f64 = 0.0;
+    for (0..n_tok) |t| {
+        for (0..rows) |r| {
+            var yt: f64 = 0.0;
+            var ys: f64 = 0.0;
+            var ya: f64 = 0.0;
+            for (0..cols) |c| {
+                yt += x_t[t * cols + c] * @as(f64, w[r * cols + c]);
+                ys += x_s[t * cols + c] * dq_sym[r * cols + c];
+                ya += x_s[t * cols + c] * dq_asym[r * cols + c];
+            }
+            err_sym += (ys - yt) * (ys - yt);
+            err_asym += (ya - yt) * (ya - yt);
+        }
+    }
+    try std.testing.expect(err_asym < err_sym);
+}
+
+test "factorInBlocks + pre_h_in matches h_in_blocks bit-for-bit" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 32;
+    const cols: u32 = 256;
+    const rot_in: u16 = 128;
+    const n_blk: usize = cols / rot_in;
+    var prng = std.Random.DefaultPrng.init(0x7137BEEF);
+    const rng = prng.random();
+    const w = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(w);
+    for (w) |*v| v.* = rng.floatNorm(f32) * 0.1;
+    const hb = try alloc.alloc(f64, n_blk * rot_in * rot_in);
+    defer alloc.free(hb);
+    @memset(hb, 0.0);
+    for (0..n_blk) |b| {
+        const blk = hb[b * rot_in * rot_in ..][0 .. rot_in * rot_in];
+        for (0..rot_in) |i| {
+            blk[i * rot_in + i] = 1.0 + 0.02 * @as(f64, @floatFromInt(i));
+            if (i + 1 < rot_in) {
+                blk[i * rot_in + i + 1] = 0.25;
+                blk[(i + 1) * rot_in + i] = 0.25;
+            }
+        }
+    }
+    var pre = try factorInBlocks(alloc, hb, cols, rot_in, 0.5);
+    defer pre.deinit(alloc);
+    var enc_ref = try quantizeMatrixV7(alloc, .{ .cid = 9, .rot_in = rot_in, .h_in_blocks = hb, .damp = 0.5, .beam_width = 32, .scale_iters = 1 }, rows, cols, w);
+    defer enc_ref.deinit(alloc);
+    var enc_pre = try quantizeMatrixV7(alloc, .{ .cid = 9, .rot_in = rot_in, .pre_h_in = &pre, .damp = 0.5, .beam_width = 32, .scale_iters = 1 }, rows, cols, w);
+    defer enc_pre.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc_ref.codes, enc_pre.codes);
+    try std.testing.expectEqualSlices(f32, enc_ref.row_scale, enc_pre.row_scale);
 }
