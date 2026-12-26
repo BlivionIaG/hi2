@@ -21,8 +21,8 @@ This is not the full resident process memory (RSS). Source weights, live layer
 copies, Hessians, optimizer state and logits need additional memory.
 A successful dry-run does not reserve RAM, VRAM or disk space. Readable metadata
 also does not prove that Transformers can execute the architecture.
-Source: [`service.resolve_config`](../hi2/service.py) and
-[`pipeline.plan`](../hi2/pipeline.py).
+Source: `service.resolve_config` and
+`pipeline.plan`.
 
 Dry-run performs read-only ownership/identity checks for existing work/output
 paths, so an incompatible resume can fail during planning. It is not a durable
@@ -192,8 +192,8 @@ throughout a run.
 Preview cache pruning with `hi2 cache list`, `hi2 cache size` and
 `hi2 cache prune --dry-run`. Remove only the selected obsolete products, never
 unrelated checkpoints, all of a user's cache, or repository history. Source:
-[`runtime.py`](../hi2/runtime.py), [`service.py`](../hi2/service.py),
-[`pipeline.py`](../hi2/pipeline.py), [`cache.py`](../hi2/cache.py).
+`runtime.py`, `service.py`,
+`pipeline.py`, `cache.py`.
 
 ## Troubleshooting by phase
 

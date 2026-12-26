@@ -1,39 +1,52 @@
-# hi2: HI2 v6.2 + Hi4 quantizer
+# hi2: Native Zig Quantizer (HI2 v6.2 / v7.0, FITQ 2.0, Hi4 & Spotlight)
 
-`hi2` converts a local Hugging Face model into an **HI2 v6.2** checkpoint for
-AMD RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`). **HI2 v6.2 is the only supported
-HI2 format in this repository; Hi4 is the companion W4A4 format kept next to
-it.** There is no v5/v6.0/v6.1/v4 public format.
+`hi2` converts local Hugging Face checkpoints into compact low-bit checkpoints
+for **AMD RDNA1/2/3** (`gfx1010`/`gfx1030`/`gfx1100`) and **Apple Metal 4**
+using a **Zig `0.17.1`** toolchain with optional **Metal 4**, **direct `/dev/kfd`
+AQL**, and **Apple Accelerate IEEE FP64** acceleration.
 
-| Item | Value |
-| --- | --- |
-| Format | **HI2 v6.2** (`hi2v6_*`, `format_version: "6.2"`) |
-| Quantizer | `hi2 quantize SRC DST` and `hi2-zig` |
-| Production codec set | `rdna2` ([spec](docs/rdna2-v62-production.md)) |
-| Runtime | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) `hi2v6` |
-| bpw grid | exact anchors, 0.25 steps from 2.00 to 6.00; `plain8` at 8.00 |
-| Companion | **Hi4** W4A4 int4 `v_dot8` format ([spec](docs/specs/hi4-v0.md)) |
-| QAD | mandatory for production |
+| Format / Toolkit | Status | Target Runtime | Spec / Docs |
+| --- | --- | --- | --- |
+| **HI2 v6.2** (`hi2v6_*`, `format_version: "6.2"`) | **Production** | [`hix2`](https://github.com/BlivionIaG/hix2), [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) | [format-spec-v6.md](docs/format-spec-v6.md), [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
+| **HI2 v7.0** (`HI2BLOB7`) | Spec + loader + quantizer (`#166`; Full KFC QAD in active Draft `#167`) | [`hix2`](https://github.com/BlivionIaG/hix2) (RDNA1/2/3 + Metal 4) | [specs/hi2-v7.md](docs/specs/hi2-v7.md) |
+| **FITQ 2.0** (`fq0p5`..`fq6`, `plain8`, `int8row`) | Native Zig + Metal 4 + Accelerate FP64 `convert` + `--heal` (`#169`) | [`hix2`](https://github.com/BlivionIaG/hix2) | `hi2-zig fitq2-convert --help` |
+| **Hi4** (W4A4 int4 `v_dot8`) | Companion format | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna), [`hix2`](https://github.com/BlivionIaG/hix2) | [specs/hi4-v0.md](docs/specs/hi4-v0.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
+| **Spotlight** sidecar adapter toolkit | Training, packaging, model-card & eval (`#168`) | [`hix2`](https://github.com/BlivionIaG/hix2) (`POST /v1/spotlight`) | [tools/spotlight/README.md](tools/spotlight/README.md) |
 
-- **HI2 v6.2:** 16×16 tiles with `u24_trellis` vector quantization,
-  `plain6`/`plain7`/`plain8`, per-row `row_scale`, `blk_k=128` block scales,
-  `outer_svh`, FWHT-{128,256,512}, A8 per-token activations, MoE sensitivity
-  controls, and lazy HF shard streaming.
-- **Production QAD** is the layer-wise `hi2-zig qad-dsv41` pass. The
-  `quantize-model --qad 1` row-scale polish is a PTQ finalizer, not production
-  QAD.
+Legacy HI2 v5, v6.0, v6.1, and v4 public formats have been removed from this
+repository.
+
+### Highlights
+
+- **HI2 v6.2 (production):** 16×16 `u24_trellis` tiles, exact 0.25 bpw ladder
+  (`2.00`–`6.00`), `plain6`/`plain7`/`plain8`, FWHT-{128,256,512}, A8
+  per-token activations, MoE sensitivity allocation (`expert-plan`), and
+  layer-wise QAD (`qad-dsv41` with bounded `FrozenPrefixCache` `#165`;
+  `qad-mistral5` with Option C4 `2.625 bpw` mixed v6.2 + `embed_row_i8` /
+  `HIX2VHB1` / MTP `#164`).
+- **HI2 v7.0 (`HI2BLOB7`, `#166`):** `input_major` tiling, 3-tier outlier
+  defense, `v7_w4nl_perm`, `v7_mxfp_e2m1`, `v7_draft_u2`, nullspace-preserving
+  KFC Fisher curvature, and `eval-v7` 6-pillar verification harness.
+- **FITQ 2.0 (`#169`):** native `fitq2-convert` CLI for BF16/F16/F32 dense
+  and fused-MoE checkpoints (`--code`, `--expert-code`, `--attn-code`,
+  `--budget-bpw`, `--hin`, `--hout`, `--heal`), Accelerate IEEE FP64
+  Cholesky/OBS updates, streaming `--shard-gb` writer with layer-scoped `H_in`
+  eviction, and zero-DRAM Metal 4 Viterbi (`fast_v4k8`).
+- **Spotlight (`#168`):** zero-dependency Python toolkit under
+  `tools/spotlight/` for training (`--backend hix2-serve` or optional
+  `hf-torch`), packaging, validating, model-card generation, and evaluating
+  `spotlight_head.safetensors` adapters.
 
 Measurements and specs describe specific models and runtime configurations,
 not every backend. An allocation target is not a model-quality guarantee.
 
 ```mermaid
 flowchart LR
-    A["Local model + calibration text"] --> B["Transform & collect<br/>FWHT + Hessian"]
-    B --> C["Allocate<br/>exact 0.25 widths under --target-bpw"]
-    C --> D["Encode<br/>u24 trellis + GPTQ + refine"]
-    D --> E["Distill<br/>layer-wise qad-dsv41"]
-    E --> F["HI2 v6.2 checkpoint<br/>(quant_method: hi2)"]
-    F --> G["vllm-rdna<br/>u24_trellis"]
+    A["Local HF checkpoint"] --> B["PTQ encode<br/>quantize-model / fitq2-convert"]
+    B --> C["HI2 v6.2 / v7.0 / FITQ 2.0 / Hi4"]
+    C --> D["Layer-wise QAD / --heal<br/>qad-dsv41 / qad-mistral5"]
+    D --> E["Validate & evaluate<br/>verify-model / eval-v7"]
+    E --> F["hix2 (RDNA1/2/3 + Metal 4)<br/>vllm-rdna (RDNA2/3)"]
 ```
 
 ## Quick start
@@ -46,57 +59,42 @@ export PATH="$PWD/bin:$PATH"
 
 hi2 --help
 hi2 quantize-model --help
+hi2 fitq2-convert --help
+hi2 eval-v7 --help
 hi2 expert-plan --help
 hi2 qad-dsv41 --help
+hi2 qad-mistral5 --help
 ```
 
-- `bin/hi2` is a wrapper for `zig/tools/quantizer/zig-out/bin/hi2-zig`.
-- `MODEL` is a local Hugging Face safetensors directory, not a remote model ID.
-  Every quantized linear needs `K % rot_in == 0` (128 by default).
-- Use mixed-domain calibration and QAD. Calibrated runs refuse `<= 32k`
-  tokens; floors are `65,536` dense / `131,072` MoE. `--no-qad`,
-  `--allow-short-calib` and data-free rounding are smoke-test modes, not
-  production quality.
-- Keep `OUT`, `OUT.work` and the cache directory to resume or invalidate runs.
-- Production order: PTQ (`--qad 0 --allow-nonproduction`), then
-  `hi2 qad-dsv41`.
+- `bin/hi2` wraps `zig/tools/quantizer/zig-out/bin/hi2-zig` (built with Zig `0.17.1`).
+- `bin/hi2-mcp` exposes the MCP server interface.
+- Input models are local Hugging Face safetensors directories (not remote HF IDs).
+- **Production HI2 v6.2 order:** PTQ (`quantize-model --qad 0 --allow-nonproduction`),
+  followed by layer-wise QAD (`qad-dsv41` or `qad-mistral5`). Use mixed-domain
+  calibration meeting the token floors (`>= 65,536` dense / `>= 524,288` MoE
+  for QAD); `--allow-short-calib` and data-free rounding are smoke-test modes.
+- **FITQ 2.0 order:** `hi2 fitq2-convert --input MODEL --output OUT --code fq4 [--expert-code fq2] [--hin HIN_DIR] [--hout HOUT_DIR] [--heal]`.
 - Structural validation and dense evaluation do not qualify a native runtime.
-  Qualify the served checkpoint separately.
-
-`hi2 --help` and `hi2 COMMAND --help` are the canonical CLI reference.
-`bin/hi2` and `bin/hi2-mcp` are the only entry points.
+  Qualify the served checkpoint separately in `hix2` or `vllm-rdna`.
 
 ## Documentation
 
 | You want to | Read |
 | --- | --- |
-| Install and run a first model | [installation.md](docs/installation.md), [getting-started.md](docs/getting-started.md) |
+| Install and build `hi2-zig` | [installation.md](docs/installation.md), [getting-started.md](docs/getting-started.md) |
+| CLI subcommands and flags | [usage.md](docs/usage.md), `hi2 <command> --help` |
 | Prepare data and interpret checks | [evaluation.md](docs/evaluation.md) |
-| Run the tool, pick flags | [usage.md](docs/usage.md), `hi2 quantize --help` |
 | Plan resources, resume, distribute | [operations.md](docs/operations.md) |
-| Automate with recipes, jobs or MCP | [usage.md](docs/usage.md#automation-errors-and-recovery), [mcp.md](docs/mcp.md) |
-| Run task benchmarks against a server | [bench/README.md](bench/README.md) |
-| Read the HI2 v6.2 spec | [format-spec-v6.md](docs/format-spec-v6.md) |
-| Read the production codec set | [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
-| Read the Hi4 spec | [hi4-v0.md](docs/specs/hi4-v0.md) |
-| Compare v6.2 and Hi4 | [v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
-| Understand the pipeline | [architecture.md](docs/architecture.md) |
-| See measured quality and speed | [results.md](docs/results.md) |
-| Quantize a mixture-of-experts model | [moe.md](docs/moe.md) |
-| Learn about QAD | [qad.md](docs/qad.md) |
-| Learn about the cache and speed | [speed.md](docs/speed.md) |
+| HI2 v6.2 spec & RDNA2 production policy | [format-spec-v6.md](docs/format-spec-v6.md), [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
+| HI2 v7.0 (`HI2BLOB7`) spec | [specs/hi2-v7.md](docs/specs/hi2-v7.md) |
+| Hi4 W4A4 spec & comparison vs v6.2 | [specs/hi4-v0.md](docs/specs/hi4-v0.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
+| Spotlight adapter toolkit | [tools/spotlight/README.md](tools/spotlight/README.md) |
+| Architecture & module map | [architecture.md](docs/architecture.md) |
+| MoE, QAD, cache & speed | [moe.md](docs/moe.md), [qad.md](docs/qad.md), [speed.md](docs/speed.md) |
+| MCP server setup | [mcp.md](docs/mcp.md) |
+| Measured quality and speed | [results.md](docs/results.md) |
 
 The full document index is [docs/README.md](docs/README.md).
-
-## Status
-
-- **HI2 v6.2:** `hi2-zig` PTQ (`--format v6.2`) plus the exact layer-wise
-  `qad-dsv41` port.
-- **HI2 v6.2 Python reference:** `hi2 quantize` and `hi2 verify-spec`.
-- **Production:** PTQ followed by `qad-dsv41`, with file-level 2.80 bpw and
-  routed-expert 2.737 bpw as the 2.8 target.
-- **Hi4:** W4A4 int4 `v_dot8` companion format; independent of HI2 v6.2.
-- Legacy v5, v6.0, v6.1 and v4 formats are removed from this repository.
 
 ## Development tests
 
@@ -104,4 +102,6 @@ The full document index is [docs/README.md](docs/README.md).
 make test
 ```
 
-The repository is Zig-only; there is no Python package or Python test suite.
+The core quantizer and CLI are pure Zig (`zig/tools/quantizer`, plus optional
+Metal 4 Objective-C host bridges on macOS). Standalone helper toolkits under
+`tools/spotlight/` are dependency-free Python 3.

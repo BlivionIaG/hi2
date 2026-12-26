@@ -1634,19 +1634,19 @@
     }
   },
   "meta": {
-    "host": "par1-cs25",
+    "host": "<rdna2-host>",
     "gpu_physical_indices": "2",
-    "python_executable": "/home/chenco_adm/w4a8_runs/lfm3/venv-ref/bin/python",
+    "python_executable": "<venv>/bin/python",
     "torch_version": "2.12.0+rocm7.14.0",
     "torch_hip_version": "7.14.60850",
-    "lib_path": "/home/chenco_adm/w4a8_runs/hi2v6-lfm3/tri_p3sum_matrix/lib/libhi2v6_matrix.so",
+    "lib_path": "<build>/libhi2v6_matrix.so",
     "lib_sha256": "62bf8773d6f19d93be420fd5f879cfc92fadd334617f2eb7d629fac977906448",
-    "safetensors": "/home/chenco_adm/.cache/huggingface/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751/model.safetensors",
+    "safetensors": "<hf-cache>/LFM3-1.7B/model.safetensors",
     "argv": [
       "sqnr_matrix_diag.py",
       "--out",
       "sqnr_matrix_diag.json"
     ],
-    "command_line": "/home/chenco_adm/w4a8_runs/lfm3/venv-ref/bin/python sqnr_matrix_diag.py --out sqnr_matrix_diag.json"
+    "command_line": "<venv>/bin/python sqnr_matrix_diag.py --out sqnr_matrix_diag.json"
   }
 }

@@ -7,7 +7,7 @@ Perplexity ratio (PPL x) is quantized perplexity divided by the unquantized
 perplexity on the same text and evaluator. KLD denotes full-vocabulary KL divergence,
 in nats/token against the reference logits. The served teacher-forced scores below
 are instead signed **mean log-probability gaps**, not KL or distribution distances;
-see the [score definition and limitations](../bench/README.md#teacher-forced-scores-and-shell-wrappers).
+see the `score definition and limitations`.
 Different engines, baselines and scored positions still matter: equal metric names
 do not make every cross-harness comparison controlled.
 See the [support matrix](getting-started.md#supported-inputs-and-evidence) and
@@ -313,7 +313,7 @@ Read this as follows.
    one (83 %).
 
 Raw decision scores from that historical run were recorded with
-`experiments/decision_fidelity.py` (see [experiments](../experiments/README.md)).
+`experiments/decision_fidelity.py` (see `experiments`).
 Other formats (EXL3, GGUF) were not measured on these 4B prompts; the later 27B
 decision comparison is recorded in the next section.
 
@@ -452,7 +452,7 @@ but they are neither full-vocabulary KL nor a reference-sampled KL estimator.
 The gap is signed and can be negative when the candidate assigns the reference
 tokens higher probability. It does not measure distribution distance, establish
 distribution improvement, or support theoretical KL bounds or task-loss budgets.
-See the [benchmark definition](../bench/README.md#teacher-forced-scores-and-shell-wrappers).
+See the `benchmark definition`.
 Comparable scores require matching token IDs, tokenizers, chat templates and
 generation/scoring settings; equal token counts alone do not establish this.
 The current scorer forces `enable_thinking=false`, so reference generation must
@@ -641,7 +641,7 @@ a PTQ ladder on Qwen3.5-4B, the full task suite run against a BF16 reference of 
 same model, every item paired, a separate teacher-forced mean log-probability gap
 for each point on the reference's greedy completions, and a second reference run
 to observe variation under those conditions (the noise floor, below). The served
-gaps have the [definition and limitations](../bench/README.md#teacher-forced-scores-and-shell-wrappers)
+gaps have the `definition and limitations`
 described for the 27B anchor; they are not the dense study-text KLD.
 
 ### The ladder
@@ -758,7 +758,7 @@ The study-text column remains full-vocabulary KLD from dense evaluation. The six
 task-family columns are instead teacher-forced **mean log-probability gaps** in
 nats/token on the reference's greedy completions. They describe those tokens,
 not the whole output distribution; the two metrics must not be compared as if
-they measured the same quantity. The [served-score limitations](../bench/README.md#teacher-forced-scores-and-shell-wrappers)
+they measured the same quantity. The `served-score limitations`
 apply to every family and checkpoint here.
 
 | point | bpw | study KLD (full vocabulary) | gsm8k gap | humaneval gap | mbpp gap | ifeval gap | toolcall gap | decision gap |

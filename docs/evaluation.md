@@ -3,7 +3,7 @@
 Use `validate` for structural validity, `verify` for sampled weight comparisons,
 and `size` for byte accounting. Use `eval` to measure dense numerical quality,
 or `quality` to measure it and apply explicit acceptance thresholds. The
-[benchmark harness](../bench/README.md) measures named tasks. None of these
+`benchmark harness` measures named tasks. None of these
 checks replaces the others; dense evaluation does not test native HI2 kernels.
 
 **PTQ** means post-training quantization. **QAD** means quantization-aware
@@ -46,9 +46,9 @@ CLI defaults. [usage.md](usage.md) and command help remain the options reference
 For calibrated QAD, the input must satisfy **both** PTQ and QAD requirements,
 not their sum: windows can overlap the PTQ prefix. With balanced multi-file QAD
 sampling, each input needs enough full windows for its assigned share; a large
-aggregate alone is insufficient. Source: [`pipeline.py`](../hi2/pipeline.py)
+aggregate alone is insufficient. Source: `pipeline.py`
 (`load_calibration_ids`, `sample_calibration_windows`) and
-[`QadConfig`/presets](../hi2/qad.py).
+``QadConfig`/presets`.
 
 Use offset zero for a separately held-out file:
 
@@ -96,7 +96,7 @@ identity, and rejects an empty/tokenless or below-minimum holdout. For the
 standard evaluation budget, request `--min-holdout-tokens 16384` with
 `--tokenizer MODEL`; character estimates cannot establish a model-token minimum.
 Inspect actual calibration/holdout counts, duplicate counts and realized token
-shares in the report ([`calib.py`](../hi2/calib.py)).
+shares in the report (`calib.py`).
 
 This is an implemented correction to the earlier positional splitter, which
 could produce empty holdouts or exact overlap across duplicate sources.
@@ -130,7 +130,7 @@ of independence.
 
 For tensor `t`, row `r` and bit candidate `b` in `{2, 3, 4}`, HI2 v4.1 computes
 each row's SSE table in the `1D FWHT-128` domain and optionally scales it by
-Hessian diagonal sensitivity ([`encode_v4.py`](../hi2/encode_v4.py)). Global
+Hessian diagonal sensitivity (`encode_v4.py`). Global
 allocation under `--target-bpw` minimizes the total sensitivity-weighted squared
 error subject to the average bit budget across quantized rows.
 
@@ -226,7 +226,7 @@ Unweighted energy loss is `sum((decoded - source)^2) / sum(source^2)` for a
 weight tensor. It is not activation-weighted allocation error, end-to-end KLD,
 a task score or a native inference test. Reloaded bpw consistency likewise is
 an accounting check, not a quality threshold. Source:
-[`checkpoint.py`](../hi2/checkpoint.py), [`stack.py`](../hi2/stack.py).
+`checkpoint.py`, `stack.py`.
 
 ### Size and bpw
 
@@ -251,7 +251,7 @@ hi2 size OUT --src MODEL --by kind --top 10
 Compare the same parameter set and units across formats. State whether an
 embedding, head, vision tower or MTP module is quantized, dense, or excluded.
 MiB = 2^20 bytes and GiB = 2^30 bytes: 16 GiB is 16,384 MiB, not 16,000 MiB.
-Source: [`size.py`](../hi2/size.py) and [the corrected 27B comparison](results.md#the-quality-side-kld-against-bf16-on-the-same-windows).
+Source: `size.py` and [the corrected 27B comparison](results.md#the-quality-side-kld-against-bf16-on-the-same-windows).
 
 ### Numerical and task metrics
 
@@ -281,9 +281,9 @@ original architecture; `--dtype` controls evaluation math, not a native low-bit
 kernel. Record model and checkpoint revisions, corpus/split and hash, tokenizer,
 offset, scored positions, dtype/devices and evaluator revision. Compare repeated
 runs with paired item-level intervals, noting that they do not model every source
-of runtime variation. See [`evalq.py`](../hi2/evalq.py).
+of runtime variation. See `evalq.py`.
 
-For task metrics use [bench/README.md](../bench/README.md): the checkout tooling
+For task metrics use `bench/README.md`: the checkout tooling
 has task-specific endpoint requirements, optional datasets, incomplete-run
 reporting and generated-code execution risks. A generic chat endpoint may not
 provide `/tokenize` or prompt log-probabilities. Code-task execution is not a

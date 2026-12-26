@@ -1,16 +1,27 @@
-# How hi2 works (HI2 v6.2 + HI2 v7 draft + Hi4)
+# How hi2 works
 
-`hi2` converts an eligible Hugging Face checkpoint (`K % 128 == 0` on target
-linear layers) into a compact checkpoint (`quant_method: "hi2"`). Production
-remains **HI2 v6.2**, alongside the **HI2 v7.0** specification/reference
-implementation ([specs/hi2-v7.md](specs/hi2-v7.md)) and the companion **Hi4**
-W4A4 format.
+`hi2` converts eligible local Hugging Face checkpoints into compact low-bit
+checkpoints using the Zig `0.17.1` `hi2-zig` toolchain, targeting
+[`BlivionIaG/hix2`](https://github.com/BlivionIaG/hix2) (RDNA1/2/3 + Apple
+Metal 4) and [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) (RDNA2/3).
+
+Supported formats and toolkits:
+
+- **HI2 v6.2** (`hi2v6_*`, `format_version: "6.2"`) — production format.
+- **HI2 v7.0** (`HI2BLOB7`, `#166`) — normative spec, loader, and TrellisMX
+  Mk2 / QTIP quantizer (Full KFC QAD tracked in active Draft PR `#167`).
+- **FITQ 2.0** (`#169`) — native Zig + Metal 4 + Accelerate FP64
+  `fitq2-convert` CLI with `--heal`, `--hin`/`--hout`, `--budget-bpw`, and
+  streaming sharded output.
+- **Hi4** — companion W4A4 int4 `v_dot8` format.
+- **Spotlight** (`#168`) — sidecar adapter training, packaging, model-card, and
+  evaluation toolkit under `tools/spotlight/`.
 
 ## HI2 v6.2 production path
 
 ```mermaid
 flowchart LR
-    S["HF/MXFP4 source<br/>body-only view"] --> P["PTQ encode<br/>quantize-model --qad 0"]
+    S["HF/MXFP4 source<br/>local safetensors"] --> P["PTQ encode<br/>quantize-model --qad 0"]
     P --> C["HI2 v6.2 checkpoint<br/>per-expert exact widths<br/>attn/shared plain8"]
     C --> Q["Layer-wise QAD<br/>qad-dsv41 / qad-mistral5"]
     K["Calibration corpus<br/>>=524,288 MoE tokens"] --> Q
@@ -23,12 +34,33 @@ flowchart LR
 - **Sizes:** exact anchors at 0.25 bpw from 2.00 to 6.00; `plain8` at 8.00.
 - **Allocation:** routing + sensitivity -> per-expert widths. The 2.8 file
   target is a 2.737 routed-expert mean with plain8 non-expert lanes.
+- **Mistral-5 Option C4 (`#164`):** `2.625 bpw` mixed HI2 v6.2 with
+  `embed_row_i8`, `HIX2VHB1` vocab head, MTP export, and `qad-mistral5` with
+  `FrozenPrefixCache` for trainable `cid=9` `shared_experts`.
+- **DSV4.1 `FrozenPrefixCache` (`#165`):** bounded LRU pool with streaming
+  spill caching frozen attention/mHC/router/shared projections during
+  `qad-dsv41`.
 - **Production order:** PTQ (`--qad 0 --allow-nonproduction`), then
-  `qad-dsv41` / `qad-mistral5`; `quantize-model --qad 1` is only a row-scale PTQ finalizer.
-- **Calibration floor:** 524,288 MoE tokens; dense floor 262,144. Real
-  tokenized text, not generated tokens.
-- **QAD defaults:** 200 steps/layer, batch 4, val 8, window 2048, RFS-Act
-  0.06, `lr_cb=1e-2`.
+  `qad-dsv41` / `qad-mistral5`; `quantize-model --qad 1` is only a row-scale
+  PTQ finalizer.
+- **Calibration floor:** 524,288 MoE tokens; dense floor 65,536 (PTQ) /
+  262,144 (QAD). Real tokenized text, not generated tokens.
+
+## FITQ 2.0 path (`#169`)
+
+- **Codec & format:** `zig/src/quantizer/fitq2_format.zig` +
+  `zig/kernels/hip/quant/hix2_kir_fitq2_codec.h` — all 15 trellis codes
+  (`fq0p5`..`fq6`), `plain8`, `int8row`, `input_major` tile order, 256 B tensor
+  / 16 KiB shard alignment, float-free `weights_sha256`, and `StreamingWriter`
+  (single-group temp shards flushed whenever pending bytes exceed `--shard-gb`).
+- **Linear algebra & kernels:** Apple Accelerate IEEE FP64 AMX (`cblas_dsyrk`,
+  `cblas_dgemm`, `dpotrf_`, `dtrtri_`, `dtrsm_`) with pure-Zig fallback on
+  non-macOS; Metal 4 Viterbi (`fitq2_quantize.metal`, including zero-DRAM
+  `fast_v4k8`), FWHT, tile pack, and `+0 B` FP32 `s_row` healing (`--heal`).
+- **CLI:** `zig/tools/quantizer/fitq2_convert.zig` (`hi2 fitq2-convert`)
+  streams BF16/F16/F32 dense and fused 3-D MoE checkpoints with optional
+  `--hin` / `--hout` (`.pt` ZIP or `H2HT` `.bin`), dead-channel masking,
+  layer-scoped `H_in` Cholesky eviction, and `--budget-bpw`.
 
 ## Hi4 companion
 
@@ -41,32 +73,39 @@ rules; see [specs/hi4-v0.md](specs/hi4-v0.md) and
 
 | Module | Job |
 | --- | --- |
-| `zig/src/quantizer/hi2_v62.zig` | v6.2 codec words, dequant, row-scale storage |
+| `zig/src/quantizer/hi2_v62.zig` | HI2 v6.2 codec words, dequant, row-scale storage |
 | `zig/src/quantizer/port/pipeline.zig` | PTQ orchestration, exact width map, production policy |
 | `zig/src/quantizer/port/qad_v6.zig` | Quantized linear/experts forward-backward, RFS-Act, row-scale and cb3 gradients |
 | `zig/src/quantizer/port/qad_layerwise.zig` | Validation split, micro-batches, AdamW, cosine LR, clipping, rollback |
-| `zig/src/quantizer/port/qad_dsv41_layer.zig` | DSV4.1 layer bridge: sparse MLA, compressor/indexer, mHC seams, shared/routed experts |
-| `zig/src/quantizer/port/qad_dsv41_model.zig` | Checkpoint load/capture/export and teacher snapshots |
+| `zig/src/quantizer/port/qad_dsv41_layer.zig` | DSV4.1 layer bridge + `FrozenPrefixCache` (`#165`) |
+| `zig/src/quantizer/port/qad_dsv41_model.zig` | Checkpoint load/capture/export, teacher snapshots, `FrozenPrefixCache` LRU pool |
 | `zig/src/quantizer/port/qad_dsv41_run.zig` | `qad-dsv41` orchestration, windows, layer loop, report |
-| `zig/tools/quantizer/expert_plan.zig` | Per-expert width allocation |
-| `zig/src/loader/safetensors_shards.zig` | Multi-shard streaming (`model.safetensors*` and `consolidated.safetensors*`) |
-| `zig/src/loader/tokenizer.zig` | HF BPE + Tekken v15 (`tekken.json`) tokenizer |
-| `zig/src/quantizer/port/mistral5_config.zig` | Mistral-5-Nano `params.json` parser, 3.90 bpw normative v6.2 planner, HF `config.json` synth |
+| `zig/src/quantizer/port/mistral5_config.zig` | Mistral-5-Nano `params.json` parser, Option C4 `2.625 bpw` & `3.90 bpw` planners (`#164`) |
 | `zig/src/quantizer/port/qad_mistral5_*.zig` | Mistral-5-Nano GDP/DSA/Wide-Residual/Shortcut-MoE layerwise QAD (`qad-mistral5`) |
-| `zig/tools/quantizer/kfd_backend.zig` / `kfd_encoder.zig` | Direct `/dev/kfd` AQL HAL (`gfx1030`-filtered multi-GPU worker pool via `--gpus`) |
-| `zig/tools/quantizer/main.zig` | CLI: `quantize-model`, `expert-plan`, `qad-dsv41`, `qad-mistral5`, `verify-model` |
 | `zig/src/loader/hi2_v6.zig` | v6.2 codec table and checkpoint validation |
 | `zig/src/loader/hi2_v6_profiles.zig` | v6.2 codec set and version parsing |
-| `zig/src/loader/hi2_v7.zig` | v7.0 (`HI2BLOB7`) codec registry (`CODES_V7`, drops `plain5/6/7`), `input_major` indexing, `OutlierStrip`, `MicroExpU4`, `QadDeltaOverlay`, and reference tile codecs |
-| `zig/src/quantizer/hi2_v7.zig` | v7.0 outlier-channel stripper, `u4` micro-exponents, act-order Hessian ranking, and SQNR-verified `quantizeMatrixV7`/`dequantizeMatrixV7` |
+| `zig/src/loader/hi2_v7.zig` | v7.0 (`HI2BLOB7`) codec registry (`CODES_V7`), `input_major` indexing, `OutlierStrip`, `MicroExpU4`, `QadDeltaOverlay` (`#166`) |
+| `zig/src/quantizer/hi2_v7.zig` | v7.0 outlier-channel stripper, `u4` micro-exponents, act-order Hessian ranking, KFC Fisher curvature |
+| `zig/tools/quantizer/eval_v7.zig` | `eval-v7` 6-pillar verification and ablation harness |
+| `zig/src/quantizer/fitq2_format.zig` | FITQ 2.0 codec/bitpacker, `StreamingWriter`, sharded safetensors & manifest writer (`#169`) |
+| `zig/src/quantizer/fitq2_hessian.zig` | FITQ 2.0 Accelerate IEEE FP64 linear algebra + pure-Zig fallback |
+| `zig/src/quantizer/fitq2_quantize.zig` | FITQ 2.0 CPU reference + Metal 4 Viterbi/FWHT/heal dispatch |
+| `zig/src/quantizer/fitq2_hout.zig` | Streaming `.pt` ZIP and `H2HT` `.bin` Hessian reader |
+| `zig/tools/quantizer/fitq2_convert.zig` | `fitq2-convert` CLI with layer-scoped `H_in` cache, `--hout`, `--budget-bpw`, dead-channel masking |
+| `zig/kernels/metal/quant/fitq2_quantize.metal` | Metal 4 Viterbi (`fast_v4k8`), FWHT, pack, and `heal_srow` kernels |
+| `zig/tools/quantizer/expert_plan.zig` | Per-expert width allocation (`expert-plan`) |
+| `zig/src/loader/safetensors_shards.zig` | Multi-shard streaming (`model.safetensors*` and `consolidated.safetensors*`) |
+| `zig/src/loader/tokenizer.zig` | HF BPE + Tekken v15 (`tekken.json`) tokenizer |
+| `zig/tools/quantizer/kfd_backend.zig` / `kfd_encoder.zig` | Direct `/dev/kfd` AQL HAL (`gfx1030`-filtered multi-GPU worker pool via `--gpus`) |
+| `zig/tools/quantizer/main.zig` | Unified `hi2-zig` CLI dispatcher |
+| `tools/spotlight/*.py` | Spotlight adapter training, packaging, model-card, and evaluation toolkit (`#168`) |
 
 ## Boundaries
 
-- **One HI2 format:** v6.2. There is no v5/v6.0/v6.1/v4 public path.
-- **One production codec set:** `rdna2`; no fast codec ladder in
-  production.
-- **One codec per tensor:** intra-tensor codec mixing is not decodable with the
-  current codec-neutral `row_scale`.
-- **Training is tool-only:** calibration, GPTQ and QAD live inside `hi2`; the
-  native runtime contains no training logic.
+- **Legacy formats removed:** no HI2 v5, v6.0, v6.1, or v4 public path.
+- **One codec per tensor (HI2 v6.2):** intra-tensor codec mixing is not
+  decodable with the current codec-neutral `row_scale`.
+- **Training is tool-only:** calibration, GPTQ, `--heal`, and QAD live inside
+  `hi2`; target inference runtimes (`hix2`, `vllm-rdna`) contain no training
+  logic.
 - **Dense verification is not serving verification:** both are required.

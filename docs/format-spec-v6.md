@@ -27,7 +27,7 @@ Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeo
 |---|---|---|---|---|---|
 | **`HI2 v5.0` (Default)** (`4.0 bpw`, `Qwen4-35B-A3B`) | `hi2` PRs `#128`–`#135`; `vllm-rdna` PRs `#265`–`#266` | WikiText-2 `PPL 7.13` (`NLL 1.964`) | `MTP=2` `c=1`: `167.53` tok/s, `c=8`: `495.85–496.86` tok/s | `1k`: `4600.1` tok/s (`0.22 s`), `16k`: `4784.6` (`3.42 s`), `62k`: `5680.7` (`11.18 s`) | Scalar `gauss_lm_i8` loses `1.9–3.0 dB` SQNR below `3.5 bpw` vs vector trellis |
 | **`FITQ v1`** (`3.90 bpw`, `Qwen3.8-Flash-Next`) | `vllm-rdna` PR `#261`, `#263` | `PPL 4.71`, `PPL_LONG 4.3890` | `c=1`: `49.31` tok/s (`MTP=0`), `c=8`: `214.16` tok/s | `16k` TTFT `6.35 s`, `64k` `26.65 s`, `128k` `43.23 s`; L0 EP4 `M=2048` `3449.0 us` | Quarter-rate `v_mul_lo_u32` (`4` cycles) + non-zero codebook mean (`a_sum` epilogue) |
-| **`HI2 v6.2` Verified** | CPU SQNR + `LFM3-1.7B` GPU Eval ([`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json)) | `LFM3` `3.0 bpw` `PPL 22.46` beats `v5 4.0 bpw` (`23.00`); `2.5 bpw` (`27.34`) beats `v5 3.5 bpw` (`27.57`) | Shipped: zero-LDS `SPLIT_K` `__umul24` (`1` cycle) + `sdot4` | Shipped: `u24 -> int8` scratchpad + `v5` `gemm_w8a8_i8_rdna2` | `vllm-rdna` `#270`; `Qwen4-35B-A3B` 4 bpw `PPL 6.85`, `154.26 tok/s` c1 |
+| **`HI2 v6.2` Verified** | CPU SQNR + `LFM3-1.7B` GPU Eval (`lfm3_1p7b_results.json`) | `LFM3` `3.0 bpw` `PPL 22.46` beats `v5 4.0 bpw` (`23.00`); `2.5 bpw` (`27.34`) beats `v5 3.5 bpw` (`27.57`) | Shipped: zero-LDS `SPLIT_K` `__umul24` (`1` cycle) + `sdot4` | Shipped: `u24 -> int8` scratchpad + `v5` `gemm_w8a8_i8_rdna2` | `vllm-rdna` `#270`; `Qwen4-35B-A3B` 4 bpw `PPL 6.85`, `154.26 tok/s` c1 |
 
 ### Development & Promotion Pipeline
 
@@ -44,7 +44,7 @@ flowchart LR
 
 ## 2. Empirical CPU Rate-Distortion Proof (Gate 0)
 
-Every candidate codec was measured on CPU (`float32`, `32` tiles of `256` weights for `kS <= 10`, `16` tiles for `kS = 12`, beam width `B = 256` unless noted) in [`bench_trellis_sqnr.py`](../experiments/hi2_v6/bench_trellis_sqnr.py) (`sqnr_results.json`) and [`bench_v6_quality_frontier.py`](../experiments/hi2_v6/bench_v6_quality_frontier.py) (`v6_frontier_results.json`). All `88/88` runs passed strict MSB-first circular bitstream roundtrip checks (`roundtrip_ok == True`), and `EXLR8` tables matched all 7 reference vectors from [`kindlingai/exlr8/FORMAT.md`](https://github.com/kindlingai/exlr8/blob/main/FORMAT.md).
+Every candidate codec was measured on CPU (`float32`, `32` tiles of `256` weights for `kS <= 10`, `16` tiles for `kS = 12`, beam width `B = 256` unless noted) in `bench_trellis_sqnr.py` (`sqnr_results.json`) and `bench_v6_quality_frontier.py` (`v6_frontier_results.json`). All `88/88` runs passed strict MSB-first circular bitstream roundtrip checks (`roundtrip_ok == True`), and `EXLR8` tables matched all 7 reference vectors from [`kindlingai/exlr8/FORMAT.md`](https://github.com/kindlingai/exlr8/blob/main/FORMAT.md).
 
 ### 2.1 Primary Gaussian (`seed=42`) & Secondary Post-FWHT Student-$t_5$ (`seed=1337`) SQNR
 
@@ -91,7 +91,7 @@ Beam convergence check at `2.0 bpw` (`16` Gaussian tiles): `fitq_syav` improves 
 
 ### 2.2 Pareto Winners & Quarter-Bit Codebook Study
 
-1. **`u24_tri` + finer `delta ∈ {2, 3}` covers `1.5–4.25 bpw` with lowest decode compute (`7–10` VALU/`4w`):** A single `v_mul_u32_u24` (`hi_nibble - lo_nibble`) produces an exact zero-mean triangular integer using `0` `v_mul_lo_u32` and `0` `a_sum`. Sweeping integer `delta ∈ {2, 3}` in [`bench_v6_perm_codebooks.py`](../experiments/hi2_v6/bench_v6_perm_codebooks.py) ([`perm_codebook_results.json`](../experiments/hi2_v6/perm_codebook_results.json)) pushed `u24_tri` to **`14.055 / 14.018 dB` (`kS_c=6, f=1, d=6` at `2.50 bpw`)**, **`17.209 dB` (`d=3` at `3.00 bpw`)**, **`23.196 / 22.846 dB` (`d=2` at `4.00 bpw`, beating `u24_q2z` `22.972` and `EXLR8 mcg-e4m3` `23.129`)**, and **`24.607 / 24.166 dB` (`kS_c=9, f=2, d=2` at `4.25 bpw`)**.
+1. **`u24_tri` + finer `delta ∈ {2, 3}` covers `1.5–4.25 bpw` with lowest decode compute (`7–10` VALU/`4w`):** A single `v_mul_u32_u24` (`hi_nibble - lo_nibble`) produces an exact zero-mean triangular integer using `0` `v_mul_lo_u32` and `0` `a_sum`. Sweeping integer `delta ∈ {2, 3}` in `bench_v6_perm_codebooks.py` (`perm_codebook_results.json`) pushed `u24_tri` to **`14.055 / 14.018 dB` (`kS_c=6, f=1, d=6` at `2.50 bpw`)**, **`17.209 dB` (`d=3` at `3.00 bpw`)**, **`23.196 / 22.846 dB` (`d=2` at `4.00 bpw`, beating `u24_q2z` `22.972` and `EXLR8 mcg-e4m3` `23.129`)**, and **`24.607 / 24.166 dB` (`kS_c=9, f=2, d=2` at `4.25 bpw`)**.
 2. **`u24_p3sum` & `u24_p4sum` (`v_perm_b32` SGPR Gaussian tables) boost peak SQNR & expose QAD-tunable tables:** Replacing `u24_tri`'s nibble difference with `1 __umul24` + two symmetric zero-mean `int8` SGPR lookup tables (`CB3_A`, `CB3_B`, `16` bytes total for `u24_p3sum`, `10–12` VALU/`4w`; `CB4_A`, `CB4_B`, `32` bytes for `u24_p4sum`, `15–17` VALU/`4w`) eliminates triangular tail clipping (`max_over_std = 2.56σ` vs `2.30σ`, kurtosis `-0.41` vs `-0.61`):
    - `u24_p3sum` leads at **`2.00` (`11.367` vs `11.352 dB`)** and **`3.80 bpw` (`21.749 dB`)**; its `2.50 k=10` candidate (`14.064 dB`) trails the coarse `u24_tri_k2p5` (`14.135 dB`) and was never added to the registry, matching `EXLR8 mcg-e4m3` (`11.373 / 17.243 dB`) while keeping SGPR tables tunable during QAD (`0` extra runtime cycles).
    - `u24_p4sum` wins peak Gaussian SQNR at **`2.90` (`16.586 dB`)**, **`3.00` (`17.362 dB`, beating `EXLR8 mul1_f16` `17.331 dB`)**, **`3.20` (`18.419 dB`)**, and **`4.25 bpw` (`24.759 dB`)**.
@@ -165,7 +165,7 @@ not that CB3 arm, so neither number is the final production figure.
 
 Constants & SGPR tables: `M3 = 0x07070707u`, `M4 = 0x0F0F0F0Fu`, `S = 0x80808080u`, `sum4(Z) = (Z & M4) + ((Z >> 4) & M4)`, `K0 = (0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu)`, `K1 = (0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u)`, `f1 = (wf[t >> 3] >> (t & 7)) & 0x01010101u`, `f2 = (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u`. Default `u24_p3sum` SGPR tables: `CB3_A = (-38, -20, -10, -3, 3, 10, 20, 38)`, `CB3_B = (-21, -11, -5, -1, 1, 5, 11, 21)`. Default `u24_p4sum` tables: `CB4_A = (-54, -40, -30, -23, -17, -12, -7, -2, 2, 7, 12, 17, 23, 30, 40, 54)`, `CB4_B = (-26, -18, -14, -10, -7, -5, -3, -1, 1, 3, 5, 7, 10, 14, 18, 26)`. On QAD checkpoints, `CB3_A`/`CB3_B` can hold per-layer tuned signed `int8` overrides (`|CB3_A|+|CB3_B|+delta*sym <= 127`, symmetric 16 bytes/layer in SGPRs).
 
-**Critical RDNA2 Hardware Constraint (`__umul24`, NEVER `__mul24`):** On AMD HIP (`gfx1030`), `__mul24(int, int)` is **signed** 24-bit and sign-extends bit `23` of either operand. Because `U24_K0`, `U24_K1`, and `24`-bit trellis state windows use bit `23` (`>= 0x800000`), HIP kernels MUST use **unsigned `__umul24(uint32_t, uint32_t)`** (`v_mul_u32_u24`). [`hi2v6_viterbi_hip.hip`](../experiments/hi2_v6/hi2v6_viterbi_hip.hip) compiled to `libhi2v6_viterbi.so` for `gfx1030` passed `llvm-readelf --notes` and ISA inspection with **`private_segment_fixed_size: 0` (`0` VGPR/SGPR spills)**, `158` `v_mul_u32_u24` instructions, `1` non-trellis `v_mul_lo_u32`, and **exact `diff = 0` output match** across all `u24` modes against the Python bitstream reference decoder.
+**Critical RDNA2 Hardware Constraint (`__umul24`, NEVER `__mul24`):** On AMD HIP (`gfx1030`), `__mul24(int, int)` is **signed** 24-bit and sign-extends bit `23` of either operand. Because `U24_K0`, `U24_K1`, and `24`-bit trellis state windows use bit `23` (`>= 0x800000`), HIP kernels MUST use **unsigned `__umul24(uint32_t, uint32_t)`** (`v_mul_u32_u24`). `hi2v6_viterbi_hip.hip` compiled to `libhi2v6_viterbi.so` for `gfx1030` passed `llvm-readelf --notes` and ISA inspection with **`private_segment_fixed_size: 0` (`0` VGPR/SGPR spills)**, `158` `v_mul_u32_u24` instructions, `1` non-trellis `v_mul_lo_u32`, and **exact `diff = 0` output match** across all `u24` modes against the Python bitstream reference decoder.
 
 **Zero Cross-Byte Borrow Guarantee:** Every SWAR subtraction/bias keeps all 4 byte lanes strictly within `[0, 255]` (`u24_tri_f1_k3`: `[107, 155]`; `u24_p3sum_k2`: `CB3_A+38 in [0, 76]`, `CB3_B+21 in [0, 42]`, total `pa+pb+69 in [69, 187]`; `u24_p4sum`: `[48, 208]`), executing bit-identically on RDNA2, RDNA3, NVIDIA, Metal, and CPU.
 
@@ -392,16 +392,16 @@ Canonical 256-weight `int8` SHA-256 conformance digests (for `hi2 verify-spec --
 
 ---
 
-## 4. Real-Model Proof (`LiquidAI/LFM3-1.7B` on `par1-cs25` `gfx1030`)
+## 4. Real-Model Proof (`LiquidAI/LFM3-1.7B` on RDNA2 `gfx1030`)
 
-End-to-end validation ran on `Radeon PRO V620 (gfx1030)` using [`eval_lfm3_v5_vs_v6.py`](../experiments/hi2_v6/eval_lfm3_v5_vs_v6.py) and `libhi2v6_viterbi.so` (`128` closed-loop `1024`-token calibration chunks, disjoint `143 x 2048` WikiText-2 test chunks, disjoint `24 x 512` held-out assistant/dialogue KL & Top-1 chunks). `LFM3-1.7B` has `24` layers (`12` `conv`, `6` `full_attention`, `6` `sliding_attention`), `1.4659B` quantized linear parameters (`5,726,208` tiles of `16 x 16`), and `262.1M` tied BF16 embeddings (`est_total_gib` includes BF16 embed/norms + quantized linear bytes + FP32 `row_scale`).
+End-to-end validation ran on `Radeon PRO V620 (gfx1030)` using `eval_lfm3_v5_vs_v6.py` and `libhi2v6_viterbi.so` (`128` closed-loop `1024`-token calibration chunks, disjoint `143 x 2048` WikiText-2 test chunks, disjoint `24 x 512` held-out assistant/dialogue KL & Top-1 chunks). `LFM3-1.7B` has `24` layers (`12` `conv`, `6` `full_attention`, `6` `sliding_attention`), `1.4659B` quantized linear parameters (`5,726,208` tiles of `16 x 16`), and `262.1M` tied BF16 embeddings (`est_total_gib` includes BF16 embed/norms + quantized linear bytes + FP32 `row_scale`).
 
 ### 4.1 Historical Comparison (removed v5 scalar baseline vs `HI2 v6.2` Trellis)
 
 > v5 and FITQ measurements in this subsection are historical provenance only;
 > they are not supported formats.
 
-Full machine-readable receipt: [`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json). BF16 baseline: **`wikitext2_ppl = 20.0781`**, `est_total_gib = 3.22`.
+Full machine-readable receipt: `lfm3_1p7b_results.json`. BF16 baseline: **`wikitext2_ppl = 20.0781`**, `est_total_gib = 3.22`.
 
 | Arm | Variant / Codec | `eff_linear_bpw` | `est_total_gib` | Encode + Heal Time (`s`) | `A16` WikiText-2 PPL | `A16` Held-Out KL | `A16` Top-1 (`%`) | `A8 pertok` PPL / KL / Top-1 |
 |---|---|---|---|---|---|---|---|---|
@@ -433,7 +433,7 @@ Full machine-readable receipt: [`lfm3_1p7b_results.json`](../experiments/hi2_v6/
 
 ### 4.3 Part B & Part B2: `A8 pertok` Calibration, `u24_p3sum`, & Clean `RFS-Act` QAD
 
-End-to-end `A8 pertok` (`v_dot4c_i32_i8` `sdot4`) ablation across `14` arms in [`lfm3_partb_a8_qad_results.json`](../experiments/hi2_v6/lfm3_partb_a8_qad_results.json) via [`eval_lfm3_partb_a8_qad.py`](../experiments/hi2_v6/eval_lfm3_partb_a8_qad.py) (`b0..b9`) and [`eval_lfm3_partb2_clean.py`](../experiments/hi2_v6/eval_lfm3_partb2_clean.py) (`c1, c2, c4, c5`; pre-QAD `ptq_a8_pertok` shown where measured, `BF16` PPL `20.0781`):
+End-to-end `A8 pertok` (`v_dot4c_i32_i8` `sdot4`) ablation across `14` arms in `lfm3_partb_a8_qad_results.json` via `eval_lfm3_partb_a8_qad.py` (`b0..b9`) and `eval_lfm3_partb2_clean.py` (`c1, c2, c4, c5`; pre-QAD `ptq_a8_pertok` shown where measured, `BF16` PPL `20.0781`):
 
 | Arm | `eff_bpw` | Configuration | Pre-QAD `A8` PPL / KL / Top-1 | Final `A8 pertok` PPL | Final `A8` KL | Final `A8` Top-1 | `A16` PPL |
 |---|---|---|---|---|---|---|---|
@@ -460,7 +460,7 @@ End-to-end `A8 pertok` (`v_dot4c_i32_i8` `sdot4`) ablation across `14` arms in [
 
 ### 4.4 Suite A / B2 / C (`4.25–8.0 bpw` Cold-HBM2 & Closed-Loop `LFM3-1.7B` `A8 pertok` Frontier)
 
-Across real `gfx1030` Cold-HBM2 `4096×4096` `M=1` GEMV (`RING=40`, `160–640 MB > 128 MB` Infinity Cache, `bench_gfx1030_gemv_cold.hip`, [`gfx1030_gemv_cold_results.json`](../experiments/hi2_v6/gfx1030_gemv_cold_results.json)) and `16`-arm closed-loop `LFM3-1.7B` PTQ (`eval_lfm3_high_bpw.py`, [`lfm3_high_bpw_results.json`](../experiments/hi2_v6/lfm3_high_bpw_results.json)), empirical evidence overturns three earlier assumptions:
+Across real `gfx1030` Cold-HBM2 `4096×4096` `M=1` GEMV (`RING=40`, `160–640 MB > 128 MB` Infinity Cache, `bench_gfx1030_gemv_cold.hip`, `gfx1030_gemv_cold_results.json`) and `16`-arm closed-loop `LFM3-1.7B` PTQ (`eval_lfm3_high_bpw.py`, `lfm3_high_bpw_results.json`), empirical evidence overturns three earlier assumptions:
 
 1. **Refuted: Warm-L3 vs Cold-HBM2 latency penalty on `p3sum`/`p4sum`:** A single `4096×4096` tile (`6–16.8 MB`) fits in V620's `128 MB` Infinity Cache, making `u24_p3sum_f4` appear `+59%` slower than `plain6` (`24.75 vs 15.51 us`). Under real LLM Cold-HBM2 streaming, `u24_p3sum_f4` takes **`46.15 us` vs `plain6` `43.23 us` — only `+6.75%` (`+2.9 us`) overhead** (and `17%` faster than `plain8` `55.64 us`) while cutting `A8 pertok` KL by **51.5%** (`0.006209` vs `0.012810`).
 2. **Refuted: `50/50 plain6 + plain8` (`7.0 bpw`):** Loses `-1.2` to `-3.0 dB` matrix SQNR vs `plain7` (`32.85 / 32.64 / 34.28 dB` vs `35.80 / 35.42 / 35.49 dB`). Meanwhile **`mix_50_p4f4_plain8`** (`6.9826 bpw`, `w1/w3` at `u24_p4sum_f4`, rest `plain8`) achieves **`0.003811` `A8` KL / `97.20%` Top-1**, beating `plain7` (`0.004931`) and `u24_p3sum_f5` (`0.004081`).
@@ -553,13 +553,13 @@ flowchart LR
 | Shortened Pass-1 warmup (`W64` vs `W128`) | `exl3-fast-quant` `v2_spark5_research.json` | `1.31x` faster kernel, **`+0.66%` worse MSE at `K=2`** | **Rejected** — keep full Pass-1 |
 | Hessian-weighted `g_scale` heuristic | `exl3-fast-quant` `v2_spark5_research.json` | `+0.10%` worse `proxy_err` at `K=2` | **Rejected** — unweighted proxy MSE wins |
 | Unfused 2-pass LDLQ | `exl3-fast-quant` `v2_spark5_research.json` | `2x` slower, `-0.33%` vs `-0.68%` for `post_ldlq_sv` | **Rejected** — single-pass + `post_ldlq_sv` |
-| State XOR cross-mix (`x ^ (x >> 11)`) | [`perm_codebook_results.json`](../experiments/hi2_v6/perm_codebook_results.json) | **`-0.38 to -0.82 dB` SQNR across all 9 bitrates** | **Rejected** — breaks overlapping Markov Viterbi windows |
-| Single 4-bit Lloyd-Max LUT (`u24_p4_lm`) | [`perm_codebook_results.json`](../experiments/hi2_v6/perm_codebook_results.json) | `-0.3 to -1.2 dB` vs `u24_tri`/`u24_p3sum` | **Rejected** — only `16` coarse levels vs `31–64` |
+| State XOR cross-mix (`x ^ (x >> 11)`) | `perm_codebook_results.json` | **`-0.38 to -0.82 dB` SQNR across all 9 bitrates** | **Rejected** — breaks overlapping Markov Viterbi windows |
+| Single 4-bit Lloyd-Max LUT (`u24_p4_lm`) | `perm_codebook_results.json` | `-0.3 to -1.2 dB` vs `u24_tri`/`u24_p3sum` | **Rejected** — only `16` coarse levels vs `31–64` |
 | Direct `AdamW(lr=1e-3)` on raw `row_scale` | `LFM3-1.7B` Run 1 | Scale jumps `50–200%`, PPL **`725.07` (`2.44 bpw`)** | **Rejected** — optimize unit `scale_mult` |
-| Dense `rot_out=128` (with inner `row_scale`) | `LFM3-1.7B` [`lfm3_1p7b_results.json`](../experiments/hi2_v6/lfm3_1p7b_results.json) | `+3.36` PPL loss (`49.48` vs `46.13` at `2.01 bpw`) | **Rejected** unless using outer `svh` (`EXLR8`-style) |
-| Sink-clamped `H` + reverse SmoothQuant `suh` (`b3`) | [`lfm3_partb_a8_qad_results.json`](../experiments/hi2_v6/lfm3_partb_a8_qad_results.json) | **`+4.77` PPL (`42.70` vs `37.93`) & `+0.067` KL vs `b2`** | **Rejected** — hurts LFM3 & adds `+1` mul |
-| `rot_in=256` + zigzag perm + `MagR` (`b4`) | [`lfm3_partb_a8_qad_results.json`](../experiments/hi2_v6/lfm3_partb_a8_qad_results.json) | **`+7.55` PPL (`45.48` vs `37.93`) vs `b2`** | **Rejected** — breaks `FWHT-128` homogeneity |
-| Trainable `suh` + noisy `clip_ratio` `(1-g)` backward in QAD | [`lfm3_partb_a8_qad_results.json`](../experiments/hi2_v6/lfm3_partb_a8_qad_results.json) | **`+0.08..0.16` higher held-out KL** (`b7/b8` vs `c1/c4`) | **Rejected** — fix `clip_ratio=1.0`, omit `suh` |
+| Dense `rot_out=128` (with inner `row_scale`) | `LFM3-1.7B` `lfm3_1p7b_results.json` | `+3.36` PPL loss (`49.48` vs `46.13` at `2.01 bpw`) | **Rejected** unless using outer `svh` (`EXLR8`-style) |
+| Sink-clamped `H` + reverse SmoothQuant `suh` (`b3`) | `lfm3_partb_a8_qad_results.json` | **`+4.77` PPL (`42.70` vs `37.93`) & `+0.067` KL vs `b2`** | **Rejected** — hurts LFM3 & adds `+1` mul |
+| `rot_in=256` + zigzag perm + `MagR` (`b4`) | `lfm3_partb_a8_qad_results.json` | **`+7.55` PPL (`45.48` vs `37.93`) vs `b2`** | **Rejected** — breaks `FWHT-128` homogeneity |
+| Trainable `suh` + noisy `clip_ratio` `(1-g)` backward in QAD | `lfm3_partb_a8_qad_results.json` | **`+0.08..0.16` higher held-out KL** (`b7/b8` vs `c1/c4`) | **Rejected** — fix `clip_ratio=1.0`, omit `suh` |
 
 ### 6.2 Immutable Multi-Width Store, Sharding, & Non-Destructive `A8` `qheal` / QAD Manifests
 

@@ -32,7 +32,7 @@ Check these prerequisites before allocating resources:
   copied rather than automatically quantized. Check the resulting tensor coverage.
 * Calibrated PTQ/QAD and numerical evaluation must load through
   `AutoModelForCausalLM` and expose a recognized decoder `ModuleList`. The
-  supported discovery paths are in [`layerwise.LAYER_PATHS`](../hi2/layerwise.py);
+  supported discovery paths are in `layerwise.LAYER_PATHS`;
   matching a path is necessary, not proof that every model forward works.
 * A mixture-of-experts (MoE) model can load per-expert 2-D source weights and
   combine them in memory. The adapter can split those in-memory experts.
@@ -54,12 +54,12 @@ recorded in the linked model studies unless noted. Those revisions remain unknow
 | Qwen3.5-4B / source revision not recorded | Dense 2-D safetensors, copied auxiliary tensors | M | M | M | M | M for published PTQ speed | Historical V620 measurements; [speed](results.md#speed-of-hi2-against-dense-qwen35-4b-tuned-full-cudagraphs-per-request), [quality](results.md#qwen35-4b-with-mixed-calibration-ptq-and-qad-vllm-harness-same-text-sets). |
 | Qwen3.8-27B / source revision not recorded | Dense 2-D safetensors; BF16 source, copied dense parts | M | M | M | M | M for historical fork | Four V620s for QAD/final-KL and dense eval; [dated results](results.md#qwen38-27b-at-30-bpw). |
 | allenai/OLMoE-1B-7B-0924 / exact HF commit not recorded | Per-expert 2-D source; stacked or per-expert HI2 output | M | U | U | M, both layouts | M, both layouts in the historical fork | One V620 quantization/serving; CPU fp32 numerical eval; [2026-10-26 recipe/layouts](moe.md), [native results](results.md#olmoe-1b-7b-unquantized-ppl-6634-docs-3924-mix-whole-file-1384-gb). |
-| Qwen2-MoE / Mixtral, no specific revision qualified | Per-expert 2-D source naming/adaptation paths | I | U | U | U | U | [`moe.py`](../hi2/moe.py); shared experts not qualified by the OLMoE study. |
+| Qwen2-MoE / Mixtral, no specific revision qualified | Per-expert 2-D source naming/adaptation paths | I | U | U | U | U | `moe.py`; shared experts not qualified by the OLMoE study. |
 | Any MoE with fused 3-D experts on disk | `experts.gate_up_proj` / equivalent 3-D tensors | X for expert quantization | U | U | U | U | Source-writer limitation; in-memory unfusing does not make this a supported input. |
 | Arbitrary other architecture/revision/backend | Must first meet the input/discovery contract | I, generic path only | U | U | U | U | No blanket dense/MoE completeness claim. Qualify a small local run before a full one. |
 
 The CPU suite also exercises tiny random Qwen2, Llama and OLMoE fixtures
-([pipeline tests](../tests/test_pipeline.py), [MoE tests](../tests/test_moe.py)).
+(`pipeline tests`, `MoE tests`).
 The 2026-11-04 CPU/MCP integration gate passed **941 tests**, with 61 skips
 requiring GPU/HIP, multiple GPUs, GPU-pinned memory or unavailable Triton.
 This is narrow implementation coverage, not real-model qualification.
@@ -335,8 +335,8 @@ incomplete directory. See [publication caveats](operations.md#distribute-a-check
 This is a portability check, not a native-runtime qualification.
 
 **A reproducible native installation guide is not yet qualified.** Published fork
-results document specific native runs. The historical handover's registration
-failure does not mean that all native serving is broken.
+results document specific native runs. Historical session notes are not current
+runtime qualification.
 
 Neither those results nor `hi2 eval` establish compatibility with stock vLLM or
 an unnamed fork revision. A qualified native guide needs all of:
@@ -351,5 +351,5 @@ an unnamed fork revision. A qualified native guide needs all of:
 
 Until that evidence is supplied, use the historical [runtime result tables](results.md)
 as evidence only, not a reproducible installation recipe. Once you have a
-qualified server, [bench/README.md](../bench/README.md) describes task evaluation,
+qualified server, `bench/README.md` describes task evaluation,
 API requirements, incomplete-run handling and code-execution risks.

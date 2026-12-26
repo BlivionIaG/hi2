@@ -2,7 +2,7 @@
 
 Status: **normative draft** (implemented in `zig/src/loader/hi2_v7.zig` and `zig/src/quantizer/hi2_v7.zig`).
 Format: **HI2 v7.0** (`format_version: "7.0"`, `HI2_V7_BLOB_MAGIC = "HI2BLOB7"`).
-Predecessor: [HI2 v6.2](rdna2-v62-production.md) (kept intact for existing checkpoints).
+Predecessor: [HI2 v6.2](../rdna2-v62-production.md) (kept intact for existing checkpoints).
 
 ---
 
@@ -311,7 +311,7 @@ zero runtime overhead in `hix2`):
 ## 7. M5U Real-Model & Real-Corpus Validation Summary
 
 All measurements used **real tokenized text** from
-`/Users/kletorch/models/dsv41-calib/corpus-curated-real.txt` (`67,171,655`
+`<models>/dsv41-calib/corpus-curated-real.txt` (`67,171,655`
 bytes, stratified disjoint train vs held-out splits; `manifest.json`) passed
 through real `LFM3-1.7B` BF16 weights (`zero` synthetic data). Intact
 `DeepSeek-V4.1-Flash-1214` `HI2-2.8-M5U-qad` shard 2 `plain8` tensors confirmed

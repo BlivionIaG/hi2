@@ -71,16 +71,16 @@ fails clearly rather than duplicating a shard payload.
 Prerequisites on the M5U (Zig 0.17.1, Darwin arm64):
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration/zig/tools/quantizer
-/Users/kletorch/Apps/zig-aarch64-macos-0.17.1/zig build
+cd <repo>/zig/tools/quantizer
+zig build
 ```
 
 Prepare the body source view (same as the production recipe; done once):
 
 ```bash
 python3 tools/dsv41/prepare_body_source.py \
-  --source /Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --dest /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
+  --source <hf-snapshot> \
+  --dest <models>/DeepSeek-V4.1-Flash-1214-body-source \
   --mode symlink
 ```
 
@@ -88,7 +88,7 @@ Run with defaults (snapshot/body-source under `~/models`, 4 workers, 8 GiB
 output shard budget, output `...-M5U-parallel`):
 
 ```bash
-cd /Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration
+cd <repo>
 tools/dsv41/run_parallel_2p75_m5u.sh
 ```
 
@@ -96,9 +96,9 @@ Explicit equivalent:
 
 ```bash
 tools/dsv41/run_parallel_2p75_m5u.sh \
-  --snapshot /Users/kletorch/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --body-source /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-body-source \
-  --output /Users/kletorch/models/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-parallel \
+  --snapshot <hf-snapshot> \
+  --body-source <models>/DeepSeek-V4.1-Flash-1214-body-source \
+  --output <models>/DeepSeek-V4.1-Flash-1214-HI2-2.75-M5U-parallel \
   --workers 4 \
   --shard-bytes 8589934592
 ```
@@ -251,7 +251,7 @@ the production flags, move-merges into one output, and verifies it. Command
 used and observed:
 
 ```bash
-ROOT=/Users/kletorch/Projects/infrastructure/gfx1030_optimized/hi2-zig-migration
+ROOT=<repo>
 T=$(mktemp -d /tmp/dsv41-parallel-e2e.XXXXXX)
 python3 - "$T" <<'PY'
 import array, json, os, struct, sys
