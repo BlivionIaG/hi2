@@ -472,62 +472,96 @@ pub fn gdnForward(
         }
     }
 
-    const state = try allocator.alloc(f64, n_v_heads * head_dim * head_dim);
+    // Use f32 state matching Qwen4's `mamba_ssm_dtype: "float32"` with SIMD inner loop.
+    const state = try allocator.alloc(f32, n_v_heads * head_dim * head_dim);
     defer allocator.free(state);
     @memset(state, 0.0);
-    const qh = try allocator.alloc(f64, head_dim);
+    const qh = try allocator.alloc(f32, head_dim);
     defer allocator.free(qh);
-    const kh = try allocator.alloc(f64, head_dim);
+    const kh = try allocator.alloc(f32, head_dim);
     defer allocator.free(kh);
     const yv = try allocator.alloc(f32, head_dim);
     defer allocator.free(yv);
     const yn = try allocator.alloc(f32, head_dim);
     defer allocator.free(yn);
     const inv_sqrt_d = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+    const V8 = @Vector(8, f32);
 
-    for (0..m) |t| {
-        for (0..n_v_heads) |hv| {
-            const hk = hv / g_ratio;
+    // Precompute per-head decay and beta terms, then step across t inside each head
+    // so `state[hv]` stays hot in L1/L2 cache (32x better locality!).
+    for (0..n_v_heads) |hv| {
+        const hk = hv / g_ratio;
+        const sm = state[hv * head_dim * head_dim ..][0 .. head_dim * head_dim];
+        const neg_exp_a = -@exp(@as(f64, a_log[hv]));
+        const dtb: f64 = dt_bias[hv];
+        for (0..m) |t| {
+            const q_src = qkv_conv[t * c_tot + hk * head_dim ..][0..head_dim];
+            const k_src = qkv_conv[t * c_tot + kdim + hk * head_dim ..][0..head_dim];
             var sq_q: f64 = 0.0;
             var sq_k: f64 = 0.0;
             for (0..head_dim) |i| {
-                const qv: f64 = qkv_conv[t * c_tot + hk * head_dim + i];
-                const kv: f64 = qkv_conv[t * c_tot + kdim + hk * head_dim + i];
+                const qv: f64 = q_src[i];
+                const kv: f64 = k_src[i];
                 sq_q += qv * qv;
                 sq_k += kv * kv;
             }
-            const iq = inv_sqrt_d / @sqrt(sq_q + @as(f64, eps));
-            const ik = 1.0 / @sqrt(sq_k + @as(f64, eps));
+            const iq: f32 = @floatCast(inv_sqrt_d / @sqrt(sq_q + @as(f64, eps)));
+            const ik: f32 = @floatCast(1.0 / @sqrt(sq_k + @as(f64, eps)));
             for (0..head_dim) |i| {
-                qh[i] = @as(f64, qkv_conv[t * c_tot + hk * head_dim + i]) * iq;
-                kh[i] = @as(f64, qkv_conv[t * c_tot + kdim + hk * head_dim + i]) * ik;
+                qh[i] = q_src[i] * iq;
+                kh[i] = k_src[i] * ik;
             }
-            const x_dt = @as(f64, a_in[t * n_v_heads + hv]) + @as(f64, dt_bias[hv]);
+            const x_dt = @as(f64, a_in[t * n_v_heads + hv]) + dtb;
             const sp = if (x_dt > 20.0) x_dt else std.math.log1p(@exp(x_dt));
-            const decay = @exp(-@exp(@as(f64, a_log[hv])) * sp);
-            const beta = sigmoidF64(b_in[t * n_v_heads + hv]);
+            const decay: f32 = @floatCast(@exp(neg_exp_a * sp));
+            const beta: f32 = @floatCast(sigmoidF64(b_in[t * n_v_heads + hv]));
+            const v_src = qkv_conv[t * c_tot + 2 * kdim + hv * head_dim ..][0..head_dim];
+            const d_vec: V8 = @splat(decay);
 
-            const sm = state[hv * head_dim * head_dim ..][0 .. head_dim * head_dim];
             for (0..head_dim) |j| {
-                var vp: f64 = 0.0;
-                for (0..head_dim) |col| {
-                    sm[j * head_dim + col] *= decay;
-                    vp += sm[j * head_dim + col] * kh[col];
+                const row = sm[j * head_dim ..][0..head_dim];
+                var col: usize = 0;
+                var vp_v: V8 = @splat(0.0);
+                while (col + 8 <= head_dim) : (col += 8) {
+                    const rv: V8 = row[col..][0..8].*;
+                    const scaled = rv * d_vec;
+                    row[col..][0..8].* = scaled;
+                    const kv_v: V8 = kh[col..][0..8].*;
+                    vp_v += scaled * kv_v;
                 }
-                const vv: f64 = qkv_conv[t * c_tot + 2 * kdim + hv * head_dim + j];
-                const delta = beta * (vv - vp);
-                var yj: f64 = 0.0;
-                for (0..head_dim) |col| {
-                    sm[j * head_dim + col] += delta * kh[col];
-                    yj += sm[j * head_dim + col] * qh[col];
+                var vp: f32 = @reduce(.Add, vp_v);
+                while (col < head_dim) : (col += 1) {
+                    const scaled = row[col] * decay;
+                    row[col] = scaled;
+                    vp += scaled * kh[col];
                 }
-                yv[j] = @floatCast(yj);
+                const delta: f32 = beta * (v_src[j] - vp);
+                const dl_v: V8 = @splat(delta);
+                col = 0;
+                var yj_v: V8 = @splat(0.0);
+                while (col + 8 <= head_dim) : (col += 8) {
+                    const kv_v: V8 = kh[col..][0..8].*;
+                    const rv: V8 = row[col..][0..8].*;
+                    const upd = rv + dl_v * kv_v;
+                    row[col..][0..8].* = upd;
+                    const qv_v: V8 = qh[col..][0..8].*;
+                    yj_v += upd * qv_v;
+                }
+                var yj: f32 = @reduce(.Add, yj_v);
+                while (col < head_dim) : (col += 1) {
+                    const upd = row[col] + delta * kh[col];
+                    row[col] = upd;
+                    yj += upd * qh[col];
+                }
+                yv[j] = yj;
             }
             plainRmsNorm(yv, norm_w, yn, eps);
+            const z_src = z_in[t * vdim + hv * head_dim ..][0..head_dim];
+            const o_dst = out_v[t * vdim + hv * head_dim ..][0..head_dim];
             for (0..head_dim) |i| {
-                const zv: f64 = z_in[t * vdim + hv * head_dim + i];
+                const zv: f64 = z_src[i];
                 const gate = if (gate_is_silu) siluF64(zv) else sigmoidF64(zv);
-                out_v[t * vdim + hv * head_dim + i] = @floatCast(@as(f64, yn[i]) * gate);
+                o_dst[i] = @floatCast(@as(f64, yn[i]) * gate);
             }
         }
     }
