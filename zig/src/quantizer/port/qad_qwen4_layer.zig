@@ -19,34 +19,95 @@ const layerwise = @import("qad_layerwise.zig");
 const q4_cfg = @import("qwen4_config.zig");
 const q4_ops = @import("qad_qwen4_ops.zig");
 
-/// Applies sign-flipped orthonormal FWHT (`FWHT(tile) * diag(sgn)`) in place on `vec` (f32 butterflies).
+inline fn fwhtButterfliesF32(s: []f32, t: usize) void {
+    const V8 = @Vector(8, f32);
+    var h: usize = 1;
+    while (h < t and h < 8) : (h *= 2) {
+        var i: usize = 0;
+        while (i < t) : (i += 2 * h) {
+            for (0..h) |j| {
+                const a = s[i + j];
+                const b = s[i + j + h];
+                s[i + j] = a + b;
+                s[i + j + h] = a - b;
+            }
+        }
+    }
+    while (h < t) : (h *= 2) {
+        var i: usize = 0;
+        while (i < t) : (i += 2 * h) {
+            var j: usize = 0;
+            while (j < h) : (j += 8) {
+                const a: V8 = s[i + j ..][0..8].*;
+                const b: V8 = s[i + j + h ..][0..8].*;
+                s[i + j ..][0..8].* = a + b;
+                s[i + j + h ..][0..8].* = a - b;
+            }
+        }
+    }
+}
+
+fn fillSignTable(signs: []f32, seed: u32, col_offset: usize) void {
+    for (signs, 0..) |*s, i| {
+        s.* = @floatCast(hi2_v6.pwSgnF64(@intCast(col_offset + i), seed));
+    }
+}
+
+/// Applies sign-flipped orthonormal FWHT (`FWHT(tile) * diag(sgn)`) in place on `vec` (SIMD f32).
 pub fn forwardFwhtInplaceF32(vec: []f32, tile: u16, seed: u32, col_offset: usize) void {
     const t: usize = tile;
     if (t == 0 or (vec.len % t) != 0) return;
     const inv_sqrt: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(t))));
+    const V8 = @Vector(8, f32);
+    const inv_v: V8 = @splat(inv_sqrt);
     var blk: usize = 0;
     while (blk < vec.len) : (blk += t) {
         const s = vec[blk..][0..t];
         for (0..t) |i| {
             s[i] *= @as(f32, @floatCast(hi2_v6.pwSgnF64(@intCast(col_offset + blk + i), seed)));
         }
-        var h: usize = 1;
-        while (h < t) : (h *= 2) {
-            var i: usize = 0;
-            while (i < t) : (i += 2 * h) {
-                for (0..h) |j| {
-                    const a = s[i + j];
-                    const b = s[i + j + h];
-                    s[i + j] = a + b;
-                    s[i + j + h] = a - b;
-                }
-            }
+        fwhtButterfliesF32(s, t);
+        var i: usize = 0;
+        while (i + 8 <= t) : (i += 8) {
+            s[i..][0..8].* = @as(V8, s[i..][0..8].*) * inv_v;
         }
-        for (0..t) |i| s[i] *= inv_sqrt;
+        while (i < t) : (i += 1) s[i] *= inv_sqrt;
     }
 }
 
-/// Applies inverse sign-flipped orthonormal FWHT (`diag(sgn) * FWHT(tile)`) in place on `vec` (f32 butterflies).
+/// Batched `forwardFwhtInplaceF32`: precomputes the Rademacher sign vector once across `m` rows.
+pub fn forwardFwhtRowsF32(allocator: Allocator, mat: []f32, m: usize, cols: usize, tile: u16, seed: u32, col_offset: usize) !void {
+    const t: usize = tile;
+    if (m == 0 or t == 0 or (cols % t) != 0) return;
+    var stack_sgn: [2048]f32 = undefined;
+    const signs = if (cols <= stack_sgn.len) stack_sgn[0..cols] else try allocator.alloc(f32, cols);
+    defer if (cols > stack_sgn.len) allocator.free(signs);
+    fillSignTable(signs, seed, col_offset);
+    const inv_sqrt: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(t))));
+    const V8 = @Vector(8, f32);
+    const inv_v: V8 = @splat(inv_sqrt);
+    for (0..m) |r| {
+        const row = mat[r * cols ..][0..cols];
+        var blk: usize = 0;
+        while (blk < cols) : (blk += t) {
+            const s = row[blk..][0..t];
+            const sg = signs[blk..][0..t];
+            var i: usize = 0;
+            while (i + 8 <= t) : (i += 8) {
+                s[i..][0..8].* = @as(V8, s[i..][0..8].*) * @as(V8, sg[i..][0..8].*);
+            }
+            while (i < t) : (i += 1) s[i] *= sg[i];
+            fwhtButterfliesF32(s, t);
+            i = 0;
+            while (i + 8 <= t) : (i += 8) {
+                s[i..][0..8].* = @as(V8, s[i..][0..8].*) * inv_v;
+            }
+            while (i < t) : (i += 1) s[i] *= inv_sqrt;
+        }
+    }
+}
+
+/// Applies inverse sign-flipped orthonormal FWHT (`diag(sgn) * FWHT(tile)`) in place on `vec` (SIMD f32).
 pub fn inverseFwhtInplaceF32(vec: []f32, tile: u16, seed: u32, col_offset: usize) void {
     const t: usize = tile;
     if (t == 0 or (vec.len % t) != 0) return;
@@ -54,20 +115,36 @@ pub fn inverseFwhtInplaceF32(vec: []f32, tile: u16, seed: u32, col_offset: usize
     var blk: usize = 0;
     while (blk < vec.len) : (blk += t) {
         const s = vec[blk..][0..t];
-        var h: usize = 1;
-        while (h < t) : (h *= 2) {
-            var i: usize = 0;
-            while (i < t) : (i += 2 * h) {
-                for (0..h) |j| {
-                    const a = s[i + j];
-                    const b = s[i + j + h];
-                    s[i + j] = a + b;
-                    s[i + j + h] = a - b;
-                }
-            }
-        }
+        fwhtButterfliesF32(s, t);
         for (0..t) |i| {
             s[i] *= inv_sqrt * @as(f32, @floatCast(hi2_v6.pwSgnF64(@intCast(col_offset + blk + i), seed)));
+        }
+    }
+}
+
+/// Batched `inverseFwhtInplaceF32`: precomputes the Rademacher sign vector once across `m` rows.
+pub fn inverseFwhtRowsF32(allocator: Allocator, mat: []f32, m: usize, cols: usize, tile: u16, seed: u32, col_offset: usize) !void {
+    const t: usize = tile;
+    if (m == 0 or t == 0 or (cols % t) != 0) return;
+    var stack_sgn: [2048]f32 = undefined;
+    const signs = if (cols <= stack_sgn.len) stack_sgn[0..cols] else try allocator.alloc(f32, cols);
+    defer if (cols > stack_sgn.len) allocator.free(signs);
+    fillSignTable(signs, seed, col_offset);
+    const inv_sqrt: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(t))));
+    const V8 = @Vector(8, f32);
+    const inv_v: V8 = @splat(inv_sqrt);
+    for (0..m) |r| {
+        const row = mat[r * cols ..][0..cols];
+        var blk: usize = 0;
+        while (blk < cols) : (blk += t) {
+            const s = row[blk..][0..t];
+            const sg = signs[blk..][0..t];
+            fwhtButterfliesF32(s, t);
+            var i: usize = 0;
+            while (i + 8 <= t) : (i += 8) {
+                s[i..][0..8].* = @as(V8, s[i..][0..8].*) * inv_v * @as(V8, sg[i..][0..8].*);
+            }
+            while (i < t) : (i += 1) s[i] *= inv_sqrt * sg[i];
         }
     }
 }
@@ -300,13 +377,15 @@ pub const QuantExpertProj = struct {
         if (m == 0) return;
         const x_rot = try allocator.dupe(f32, x);
         defer allocator.free(x_rot);
-        for (0..m) |t| forwardFwhtInplaceF32(x_rot[t * self.cols ..][0..self.cols], self.rot_in, hi2_v6.SEED_COL, 0);
+        try forwardFwhtRowsF32(allocator, x_rot, m, self.cols, self.rot_in, hi2_v6.SEED_COL, 0);
 
         const x_q = try allocator.alloc(f32, m * self.cols);
         defer allocator.free(x_q);
-        const g_use = if (x_g_out) |xg| xg else try allocator.alloc(f32, m * self.cols);
-        defer if (x_g_out == null) allocator.free(g_use);
-        try qad_v6.rfsActPertokForward(x_rot, m, self.cols, rfs_a, x_q, g_use);
+        if (x_g_out) |xg| {
+            try qad_v6.rfsActPertokForward(x_rot, m, self.cols, rfs_a, x_q, xg);
+        } else {
+            try qad_v6.rfsActPertokForwardNoGrad(x_rot, m, self.cols, x_q);
+        }
 
         const y_raw = if (y_raw_out) |yr| yr else try allocator.alloc(f32, m * self.rows);
         defer if (y_raw_out == null) allocator.free(y_raw);
@@ -315,18 +394,23 @@ pub const QuantExpertProj = struct {
         for (0..m) |t| {
             const yr = y_raw[t * self.rows ..][0..self.rows];
             const yo = y_out[t * self.rows ..][0..self.rows];
-            for (0..self.rows) |r| yo[r] = @floatCast(@as(f64, yr[r]) * @as(f64, self.row_scale[r]));
-            if (self.rot_out > 1) inverseFwhtInplaceF32(yo, self.rot_out, hi2_v6.SEED_ROW_V6, 0);
-            if (self.out_idx.len > 0) {
+            for (0..self.rows) |r| yo[r] = yr[r] * self.row_scale[r];
+        }
+        if (self.rot_out > 1) {
+            try inverseFwhtRowsF32(allocator, y_out, m, self.rows, self.rot_out, hi2_v6.SEED_ROW_V6, 0);
+        }
+        if (self.out_idx.len > 0) {
+            const k_out = self.out_idx.len;
+            for (0..m) |t| {
                 const xt = x[t * self.cols ..][0..self.cols];
-                const k_out = self.out_idx.len;
+                const yo = y_out[t * self.rows ..][0..self.rows];
                 for (0..self.rows) |r| {
-                    const sc: f64 = self.out_scale[r];
-                    var acc: f64 = 0.0;
+                    const sc = self.out_scale[r];
+                    var acc: f32 = 0.0;
                     for (self.out_idx, 0..) |col, j| {
-                        acc += @as(f64, xt[col]) * @as(f64, @floatFromInt(self.out_w[r * k_out + j]));
+                        acc += xt[col] * @as(f32, @floatFromInt(self.out_w[r * k_out + j]));
                     }
-                    yo[r] = @floatCast(@as(f64, yo[r]) + acc * sc);
+                    yo[r] += acc * sc;
                 }
             }
         }
@@ -682,7 +766,7 @@ pub fn evalRoutedMoeMicrobatch(
                         const g = gu_out[i * 2 * ii ..][0..ii];
                         const u = gu_out[i * 2 * ii + ii ..][0..ii];
                         const md = mid_e[i * ii ..][0..ii];
-                        for (0..ii) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                        for (0..ii) |j| md[j] = q4_ops.siluF32(g[j]) * u[j];
                     }
                     const y_raw_opt: ?[]f32 = if (self.compute_grad) self.y_raw_save[p0 * hh ..][0 .. m * hh] else null;
                     const mid_g_opt: ?[]f32 = if (self.compute_grad) self.mid_g_save[p0 * ii ..][0 .. m * ii] else null;
@@ -827,8 +911,8 @@ pub fn evalRoutedMoeMicrobatch(
                             const gm = g_mid[i * ii ..][0..ii];
                             const gg = g_gu[i * 2 * ii ..][0 .. 2 * ii];
                             for (0..ii) |j| {
-                                gg[j] = @floatCast(@as(f64, gm[j]) * @as(f64, u[j]) * q4_ops.siluGradF64(g[j]));
-                                gg[ii + j] = @floatCast(@as(f64, gm[j]) * q4_ops.siluF64(g[j]));
+                                gg[j] = gm[j] * u[j] * q4_ops.siluGradF32(g[j]);
+                                gg[ii + j] = gm[j] * q4_ops.siluF32(g[j]);
                             }
                         }
                         ep.w13.backwardBatch(a, g_gu[0 .. m * 2 * ii], m, self.gu_raw_save[p0 * 2 * ii ..][0 .. m * 2 * ii], null, null) catch |err| return self.recordErr(err);
@@ -1572,4 +1656,27 @@ test "qad-qwen4 evalRoutedMoeBatched multi-worker parity with single-token refer
     // Verify no-grad fused eval matches `compute_grad=true` loss with zero workspace re-alloc errors.
     const fused_eval_loss = try evalRoutedMoeMicrobatch(alloc, &ws, experts, &seqs_mb, &idxs_mb, 0.0, 1.0, false);
     try std.testing.expectApproxEqAbs(ref_mb_loss / 1.5, fused_eval_loss, 1e-4);
+
+    // Verify `rfsActPertokForwardNoGrad` is bit-identical to `rfsActPertokForward` `out_q`
+    // and SIMD batched `forwardFwhtRowsF32`/`inverseFwhtRowsF32` match single-row helpers.
+    const rfs_q_ref = try alloc.alloc(f32, x.len);
+    defer alloc.free(rfs_q_ref);
+    const rfs_g_ref = try alloc.alloc(f32, x.len);
+    defer alloc.free(rfs_g_ref);
+    const rfs_q_ng = try alloc.alloc(f32, x.len);
+    defer alloc.free(rfs_q_ng);
+    try qad_v6.rfsActPertokForward(x, n_tok, h, 0.06, rfs_q_ref, rfs_g_ref);
+    try qad_v6.rfsActPertokForwardNoGrad(x, n_tok, h, rfs_q_ng);
+    try std.testing.expectEqualSlices(f32, rfs_q_ref, rfs_q_ng);
+
+    const fw_ref = try alloc.dupe(f32, x);
+    defer alloc.free(fw_ref);
+    const fw_bat = try alloc.dupe(f32, x);
+    defer alloc.free(fw_bat);
+    for (0..n_tok) |t| forwardFwhtInplaceF32(fw_ref[t * h ..][0..h], 128, hi2_v6.SEED_COL, 0);
+    try forwardFwhtRowsF32(alloc, fw_bat, n_tok, h, 128, hi2_v6.SEED_COL, 0);
+    for (fw_ref, fw_bat) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+    for (0..n_tok) |t| inverseFwhtInplaceF32(fw_ref[t * h ..][0..h], 128, hi2_v6.SEED_COL, 0);
+    try inverseFwhtRowsF32(alloc, fw_bat, n_tok, h, 128, hi2_v6.SEED_COL, 0);
+    for (fw_ref, fw_bat) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
 }

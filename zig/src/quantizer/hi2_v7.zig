@@ -161,6 +161,9 @@ pub const QuantizeOptionsV7 = struct {
     /// row-tiles when `beam_width == 128` and codec family is `u24_tri`/`u24_p3sum`.
     trellis_batch_fn: ?TrellisBatchEncoderFn = null,
     trellis_batch_ctx: ?*anyopaque = null,
+    /// When `false` (e.g. called from an outer expert-parallel worker pool), disables
+    /// internal `PackCtx`/strip thread spawning to avoid nested OS thread oversubscription.
+    allow_inner_threads: bool = true,
 };
 
 pub const MatrixEncodedV7 = struct {
@@ -1174,6 +1177,7 @@ fn runEncodePass(
     w4nl_lut: [16]i8,
     trellis_batch_fn: ?TrellisBatchEncoderFn,
     trellis_batch_ctx: ?*anyopaque,
+    allow_inner_threads: bool,
     codes_out: []u32,
     q_mat_out: []i8,
     w_eff_out: ?[]f64,
@@ -1354,7 +1358,7 @@ fn runEncodePass(
                         .b_weights = b_weights,
                     };
                     var cur_p = std.atomic.Value(usize).init(0);
-                    const npw: usize = if (n_in_blk < 2) 1 else @min(n_in_blk, @min(@as(usize, 16), std.Thread.getCpuCount() catch 1));
+                    const npw: usize = if (!allow_inner_threads or n_in_blk < 2) 1 else @min(n_in_blk, @min(@as(usize, 16), std.Thread.getCpuCount() catch 1));
                     if (npw <= 1) {
                         PackCtx.run(pctx, &cur_p, n_in_blk);
                     } else {
@@ -1776,7 +1780,7 @@ fn runEncodePass(
     };
 
     var cursor = std.atomic.Value(usize).init(0);
-    const n_workers: usize = if (n_rt < 2) 1 else @min(n_rt, @min(@as(usize, 32), std.Thread.getCpuCount() catch 1));
+    const n_workers: usize = if (!allow_inner_threads or n_rt < 2) 1 else @min(n_rt, @min(@as(usize, 32), std.Thread.getCpuCount() catch 1));
     if (n_workers <= 1) {
         try Ctx.work(ctx, &cursor);
     } else {
@@ -2525,6 +2529,7 @@ pub fn quantizeMatrixV7(
             active_lut,
             opts.trellis_batch_fn,
             opts.trellis_batch_ctx,
+            opts.allow_inner_threads,
             codes,
             q_mat,
             w_eff_mat,
@@ -3778,8 +3783,8 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     defer alloc.free(c_out);
     const q_out = try alloc.alloc(i8, blk_elems);
     defer alloc.free(q_out);
-    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, null, null);
-    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, null, null);
+    const score_unif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_unif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, null, null);
+    const score_nonunif = try runEncodePass(alloc, spec_w4, work_f64, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_nonunif, null, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, null, null);
     try std.testing.expect(score_unif > 0.0);
     try std.testing.expect(score_nonunif > score_unif * 50.0);
 
@@ -3806,7 +3811,7 @@ test "KFC primitives: sensitive projection policy, dead-neuron nullspace, two-si
     var skew_ps: [16]f64 = @splat(1.0);
     skew_ps[4] = 0.25;
     skew_ps[5] = 4.0;
-    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, null, null, c_out, q_out, w_eff_out, null);
+    _ = try runEncodePass(alloc, spec_w4, zero_work, 16, 128, 128, 0, &no_exp, &rs_r, &ones_c, &ones_r, &skew_ps, &no_dead, null, null, &ldl_corr, prev_err, 128, v7.DEFAULT_W4NL_LUT, null, null, true, c_out, q_out, w_eff_out, null);
     const want_r4 = ldl_corr[0].l[5 * 16 + 4] * 0.25;
     for (0..128) |c| {
         try std.testing.expectApproxEqAbs(want_r4, w_eff_out[4 * 128 + c], 1e-12);
@@ -4187,8 +4192,8 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     const q_skew = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_skew);
 
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_unif, q_unif, null, null);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_skew, q_skew, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_unif, q_unif, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ho_diag, &ones_r, &no_dead, null, null, null, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_skew, q_skew, null, null);
 
     var r15_err_unif: f64 = 0.0;
     var r15_err_skew: f64 = 0.0;
@@ -4207,7 +4212,7 @@ test "output curvature weights drive trellis symbol selection for nonuniform h_o
     defer ldl_blk[0].deinit(alloc);
     const q_blk = try alloc.alloc(i8, @as(usize, rows) * cols);
     defer alloc.free(q_blk);
-    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, null, null, c_skew, q_blk, null, null);
+    _ = try runEncodePass(alloc, spec_tri, work, rows, cols, 128, 0, &no_exp, &rs, &ones_c, &ones_r, &ones_r, &no_dead, null, null, &ldl_blk, null, 64, v7.DEFAULT_W4NL_LUT, null, null, true, c_skew, q_blk, null, null);
     try std.testing.expectEqualSlices(i8, q_skew, q_blk);
 }
 

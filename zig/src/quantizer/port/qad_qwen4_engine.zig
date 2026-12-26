@@ -1191,6 +1191,7 @@ pub fn processLayerStreaming(
                     .scale_grid_init = false,
                     .trellis_batch_fn = self.rcfg.trellis_batch_fn,
                     .trellis_batch_ctx = self.rcfg.trellis_batch_ctx,
+                    .allow_inner_threads = false,
                 }, @intCast(2 * ii), @intCast(hh), w13_f) catch |err| return self.recordErr(err);
                 self.enc_w13s[ei] = e13;
                 const e2 = hi2_v7_quant.quantizeMatrixV7(a, .{
@@ -1205,6 +1206,7 @@ pub fn processLayerStreaming(
                     .scale_grid_init = false,
                     .trellis_batch_fn = self.rcfg.trellis_batch_fn,
                     .trellis_batch_ctx = self.rcfg.trellis_batch_ctx,
+                    .allow_inner_threads = false,
                 }, @intCast(hh), @intCast(ii), w2_f) catch |err| return self.recordErr(err);
                 self.enc_w2s[ei] = e2;
                 const pw13 = q4_layer.QuantExpertProj.fromEncoded(a, &self.enc_w13s[ei].?) catch |err| return self.recordErr(err);
@@ -1504,7 +1506,7 @@ pub fn processLayerStreaming(
                         const g = gu_c[i * 2 * ii ..][0..ii];
                         const u = gu_c[i * 2 * ii + ii ..][0..ii];
                         const md = mid_c[i * ii ..][0..ii];
-                        for (0..ii) |j| md[j] = @floatCast(q4_ops.siluF64(g[j]) * @as(f64, u[j]));
+                        for (0..ii) |j| md[j] = q4_ops.siluF32(g[j]) * u[j];
                     }
                     ep.w2.forwardBatch(a, mid_c[0 .. m * ii], m, ye_c[0 .. m * hh], null, null, self.rfs_a) catch |err| return self.recordErr(err);
                     for (0..m) |i| {
