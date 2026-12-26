@@ -491,6 +491,39 @@ pub fn build(b: *std.Build) void {
     eval_v7_mod.addImport("safetensors_portable", sfp);
     eval_v7_mod.addImport("tokenizer", tokenizer_mod);
     eval_v7_mod.addImport("port_mod", port_mod);
+    const fitq2_quantize_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/fitq2_quantize.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (is_macos) {
+        fitq2_quantize_mod.addCSourceFile(.{
+            .file = b.path("../../tools/kir-metal/fitq2_metal_host.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        fitq2_quantize_mod.linkFramework("Accelerate", .{ .needed = true });
+        fitq2_quantize_mod.linkFramework("Metal", .{ .needed = true });
+        fitq2_quantize_mod.linkFramework("Foundation", .{ .needed = true });
+        fitq2_quantize_mod.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const fitq2_hout_mod = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/fitq2_hout.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fitq2_convert_mod = b.createModule(.{
+        .root_source_file = b.path("fitq2_convert.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fitq2_convert_mod.addImport("safetensors_portable", sfp);
+    fitq2_convert_mod.addImport("safetensors_write", sfw);
+    fitq2_convert_mod.addImport("fitq2_quantize", fitq2_quantize_mod);
+    fitq2_convert_mod.addImport("fitq2_hout", fitq2_hout_mod);
+    root.addImport("fitq2_convert", fitq2_convert_mod);
     root.addImport("eval_v7", eval_v7_mod);
     root.addImport("hi2_v6", v6);
     root.addImport("vocab_head", vocab_head_mod);
@@ -646,25 +679,14 @@ pub fn build(b: *std.Build) void {
     const fitq2_hessian_tests = b.addTest(.{ .root_module = fitq2_hessian });
     test_step.dependOn(&b.addRunArtifact(fitq2_hessian_tests).step);
 
-    const fitq2_quantize = b.createModule(.{
-        .root_source_file = b.path("../../src/quantizer/fitq2_quantize.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    if (is_macos) {
-        fitq2_quantize.addCSourceFile(.{
-            .file = b.path("../../tools/kir-metal/fitq2_metal_host.m"),
-            .flags = &.{ "-fobjc-arc", "-fblocks" },
-            .language = .objective_c,
-        });
-        fitq2_quantize.linkFramework("Accelerate", .{ .needed = true });
-        fitq2_quantize.linkFramework("Metal", .{ .needed = true });
-        fitq2_quantize.linkFramework("Foundation", .{ .needed = true });
-        fitq2_quantize.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
-    }
-    const fitq2_quantize_tests = b.addTest(.{ .root_module = fitq2_quantize });
+    const fitq2_quantize_tests = b.addTest(.{ .root_module = fitq2_quantize_mod });
     test_step.dependOn(&b.addRunArtifact(fitq2_quantize_tests).step);
+
+    const fitq2_hout_tests = b.addTest(.{ .root_module = fitq2_hout_mod });
+    test_step.dependOn(&b.addRunArtifact(fitq2_hout_tests).step);
+
+    const fitq2_convert_tests = b.addTest(.{ .root_module = fitq2_convert_mod });
+    test_step.dependOn(&b.addRunArtifact(fitq2_convert_tests).step);
 
     const v7_loader = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v7.zig"),

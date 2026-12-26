@@ -122,6 +122,26 @@ static id<MTLBuffer> g_ov = nil;     static size_t g_ov_cap = 0;
 static id<MTLBuffer> g_mse = nil;    static size_t g_mse_cap = 0;
 static id<MTLBuffer> g_stat = nil;   static size_t g_stat_cap = 0;
 static id<MTLBuffer> g_bmse = nil;   static size_t g_bmse_cap = 0;
+static id<MTLBuffer> g_io_x = nil;   static size_t g_io_x_cap = 0;
+static id<MTLBuffer> g_io_st = nil;  static size_t g_io_st_cap = 0;
+static id<MTLBuffer> g_io_stat = nil; static size_t g_io_stat_cap = 0;
+static id<MTLBuffer> g_io_dec = nil; static size_t g_io_dec_cap = 0;
+static id<MTLBuffer> g_io_pw = nil;  static size_t g_io_pw_cap = 0;
+
+static bool fq2_ensure_shared(id<MTLBuffer> __strong *buf, size_t *cap, size_t need, char *err, size_t err_cap) {
+    if (need < 64u) need = 64u;
+    if (*buf == nil || *cap < need) {
+        size_t alloc_sz = (*cap == 0) ? need : ((*cap * 2u > need) ? (*cap * 2u) : need);
+        id<MTLBuffer> nb = [g_dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+        if (nb == nil) {
+            fq2_set_err(err, err_cap, [NSString stringWithFormat:@"failed to allocate %zu B shared buffer", alloc_sz]);
+            return false;
+        }
+        *buf = nb;
+        *cap = alloc_sz;
+    }
+    return true;
+}
 
 static bool fq2_ensure_buf(id<MTLBuffer> __strong *buf, size_t *cap, size_t need, char *err, size_t err_cap) {
     if (need < 16u) need = 16u;
@@ -240,6 +260,11 @@ void fitq2_metal_release(void) {
         g_mse = nil;   g_mse_cap = 0;
         g_stat = nil;  g_stat_cap = 0;
         g_bmse = nil;  g_bmse_cap = 0;
+        g_io_x = nil;  g_io_x_cap = 0;
+        g_io_st = nil; g_io_st_cap = 0;
+        g_io_stat = nil; g_io_stat_cap = 0;
+        g_io_dec = nil; g_io_dec_cap = 0;
+        g_io_pw = nil; g_io_pw_cap = 0;
     }
     pthread_mutex_unlock(&g_mu);
 }
@@ -281,7 +306,8 @@ int fitq2_metal_encode_tiles(
         }
         const int32_t max_trans = K << kS_c;
         const size_t per_tile_ws = (size_t)max_trans * 8u + (size_t)nsteps * (size_t)K * 6u + 65536u;
-        int32_t chunk_b = (int32_t)((512ull << 20) / (per_tile_ws > 0 ? per_tile_ws : 1));
+        // Scale workspace budget up to 2 GiB so large M5U/M4 Pro dispatches saturate all GPU cores.
+        int32_t chunk_b = (int32_t)((2048ull << 20) / (per_tile_ws > 0 ? per_tile_ws : 1));
         if (chunk_b < 1) chunk_b = 1;
         if (chunk_b > B_total) chunk_b = B_total;
 
@@ -317,16 +343,16 @@ int fitq2_metal_encode_tiles(
             const size_t x_bytes = (size_t)B * n_vals * sizeof(float);
             const size_t bs_bytes = (size_t)B * (size_t)nsteps * sizeof(int64_t);
             const size_t bst_bytes = (size_t)B * sizeof(int32_t);
-            id<MTLBuffer> bx = [g_dev newBufferWithBytes:x_in + (size_t)b0 * n_vals
-                                                  length:x_bytes
-                                                 options:MTLResourceStorageModeShared];
-            id<MTLBuffer> b_out_st = [g_dev newBufferWithLength:bs_bytes options:MTLResourceStorageModeShared];
-            id<MTLBuffer> b_out_stat = [g_dev newBufferWithLength:bst_bytes options:MTLResourceStorageModeShared];
-            if (bx == nil || b_out_st == nil || b_out_stat == nil) {
-                fq2_set_err(err, err_cap, @"failed to allocate shared I/O buffers");
+            if (!fq2_ensure_shared(&g_io_x, &g_io_x_cap, x_bytes, err, err_cap) ||
+                !fq2_ensure_shared(&g_io_st, &g_io_st_cap, bs_bytes, err, err_cap) ||
+                !fq2_ensure_shared(&g_io_stat, &g_io_stat_cap, bst_bytes, err, err_cap)) {
                 pthread_mutex_unlock(&g_mu);
                 return -3;
             }
+            id<MTLBuffer> bx = g_io_x;
+            id<MTLBuffer> b_out_st = g_io_st;
+            id<MTLBuffer> b_out_stat = g_io_stat;
+            memcpy([bx contents], x_in + (size_t)b0 * n_vals, x_bytes);
 
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -425,8 +451,16 @@ int fitq2_metal_decode_states(
             pthread_mutex_unlock(&g_mu);
             return -2;
         }
-        id<MTLBuffer> bs = [g_dev newBufferWithBytes:states_in length:total * sizeof(int64_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bq = [g_dev newBufferWithLength:total * (uint64_t)V options:MTLResourceStorageModeShared];
+        const size_t st_bytes = total * sizeof(int64_t);
+        const size_t q_bytes = total * (uint64_t)V;
+        if (!fq2_ensure_shared(&g_io_st, &g_io_st_cap, st_bytes, err, err_cap) ||
+            !fq2_ensure_shared(&g_io_dec, &g_io_dec_cap, q_bytes, err, err_cap)) {
+            pthread_mutex_unlock(&g_mu);
+            return -3;
+        }
+        id<MTLBuffer> bs = g_io_st;
+        id<MTLBuffer> bq = g_io_dec;
+        memcpy([bs contents], states_in, st_bytes);
         Fitq2Cfg cfg = { mode, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit };
         Fitq2DecodeParams dp = { total, (uint64_t)nsteps, 0, cfg, 0 };
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -566,11 +600,16 @@ int fitq2_metal_pack_tiles(
             pthread_mutex_unlock(&g_mu);
             return -2;
         }
-        id<MTLBuffer> bs = [g_dev newBufferWithBytes:states_in
-                                              length:(size_t)n_tiles * n_steps * sizeof(int64_t)
-                                             options:MTLResourceStorageModeShared];
+        const size_t st_bytes = (size_t)n_tiles * n_steps * sizeof(int64_t);
         const size_t wbytes = (size_t)n_tiles * w_total * sizeof(uint32_t);
-        id<MTLBuffer> bw = [g_dev newBufferWithLength:wbytes options:MTLResourceStorageModeShared];
+        if (!fq2_ensure_shared(&g_io_st, &g_io_st_cap, st_bytes, err, err_cap) ||
+            !fq2_ensure_shared(&g_io_pw, &g_io_pw_cap, wbytes, err, err_cap)) {
+            pthread_mutex_unlock(&g_mu);
+            return -3;
+        }
+        id<MTLBuffer> bs = g_io_st;
+        id<MTLBuffer> bw = g_io_pw;
+        memcpy([bs contents], states_in, st_bytes);
         Fitq2PackParams p = { n_tiles, n_steps, kS_c, f_bits, w_c, w_f, w_total };
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];

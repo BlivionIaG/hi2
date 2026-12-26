@@ -639,18 +639,6 @@ pub const PackedResult = struct {
     }
 };
 
-fn computeRowRmsSrow(w: []const f32, rows: usize, cols: usize, s_row_out: []f32) !void {
-    for (0..rows) |r| {
-        const row = w[r * cols ..][0..cols];
-        var sq: f64 = 0.0;
-        for (row) |v| sq += @as(f64, v) * @as(f64, v);
-        const rms: f32 = @floatCast(@sqrt(sq / @as(f64, @floatFromInt(cols))));
-        if (!std.math.isFinite(rms)) return error.ScaleOverflow;
-        const s_val: f32 = if (rms == 0.0 or !fmt.isNormalPositiveF32(@bitCast(rms))) fmt.fp16_scale_floor else rms;
-        s_row_out[r] = s_val;
-    }
-}
-
 fn encodeTileBatch(
     allocator: Allocator,
     cfg: QuantConfig,
@@ -821,6 +809,268 @@ pub fn healRowScales(
     return .{ .loss_before = loss_before, .loss_after = best_loss };
 }
 
+pub const max_workers: usize = 16;
+
+/// Pre-factored shared input-side Cholesky (`H_in^-1 = U^T U` and `U_bb^-1` for `b = 16`).
+/// Factor ONCE per layer and share across all 256 MoE experts or `q/k/v` / `gate/up` projections.
+pub const PrecomputedIn = struct {
+    cols: usize,
+    h_in: []const f64,
+    u: []f64,
+    ubinv: []f64,
+
+    pub fn init(allocator: Allocator, h_in_prepared: []const f64, cols: usize) !PrecomputedIn {
+        if (cols == 0 or cols % 16 != 0 or h_in_prepared.len != cols * cols) return error.InvalidShape;
+        const u = try hess.hinvCholOnepassFp64(allocator, h_in_prepared, cols);
+        errdefer allocator.free(u);
+        const ubinv = try hess.diagBlockInvUpper(allocator, u, cols, 16);
+        return .{ .cols = cols, .h_in = h_in_prepared, .u = u, .ubinv = ubinv };
+    }
+
+    pub fn deinit(self: *PrecomputedIn, allocator: Allocator) void {
+        allocator.free(self.u);
+        allocator.free(self.ubinv);
+        self.* = undefined;
+    }
+};
+
+/// Grow-only reusable per-worker scratch workspace (zero per-expert / per-chunk alloc/free thrash).
+pub const QuantWorkspace = struct {
+    w_work: []f64 = &.{},
+    x_tiles: []f32 = &.{},
+    stat_tmp: []i32 = &.{},
+    q_u8: []u8 = &.{},
+    err_blk: []f64 = &.{},
+    e_proj: []f64 = &.{},
+    states_im: []i64 = &.{},
+    st_per_mat: []i64 = &.{},
+    st_batch: []i64 = &.{},
+
+    fn ensure(comptime T: type, allocator: Allocator, slice: *[]T, need: usize) !void {
+        if (slice.len >= need) return;
+        if (slice.len > 0) allocator.free(slice.*);
+        slice.* = try allocator.alloc(T, need);
+    }
+
+    pub fn reserve(self: *QuantWorkspace, allocator: Allocator, batch_rows: usize, cols: usize, nsteps: usize) !void {
+        const tn_tot = batch_rows / 16;
+        const tk = cols / 16;
+        try ensure(f64, allocator, &self.w_work, batch_rows * cols);
+        try ensure(f32, allocator, &self.x_tiles, tn_tot * 256);
+        try ensure(i32, allocator, &self.stat_tmp, tn_tot);
+        try ensure(u8, allocator, &self.q_u8, tn_tot * 256);
+        try ensure(f64, allocator, &self.err_blk, batch_rows * 16);
+        try ensure(f64, allocator, &self.e_proj, batch_rows * 16);
+        try ensure(i64, allocator, &self.states_im, tk * tn_tot * nsteps);
+        try ensure(i64, allocator, &self.st_per_mat, tk * tn_tot * nsteps);
+        try ensure(i64, allocator, &self.st_batch, tn_tot * nsteps);
+    }
+
+    pub fn deinit(self: *QuantWorkspace, allocator: Allocator) void {
+        if (self.w_work.len > 0) allocator.free(self.w_work);
+        if (self.x_tiles.len > 0) allocator.free(self.x_tiles);
+        if (self.stat_tmp.len > 0) allocator.free(self.stat_tmp);
+        if (self.q_u8.len > 0) allocator.free(self.q_u8);
+        if (self.err_blk.len > 0) allocator.free(self.err_blk);
+        if (self.e_proj.len > 0) allocator.free(self.e_proj);
+        if (self.states_im.len > 0) allocator.free(self.states_im);
+        if (self.st_per_mat.len > 0) allocator.free(self.st_per_mat);
+        if (self.st_batch.len > 0) allocator.free(self.st_batch);
+        self.* = .{};
+    }
+};
+
+fn parallelForItems(count: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usize, usize) void) void {
+    if (count == 0) return;
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+    const n_threads = @min(@min(cpu_n, max_workers), count);
+    if (n_threads <= 1) {
+        body(ctx, 0, count);
+        return;
+    }
+    var threads: [max_workers]?std.Thread = @splat(null);
+    const chunk = (count + n_threads - 1) / n_threads;
+    var spawned: usize = 0;
+    for (1..n_threads) |ti| {
+        const start = ti * chunk;
+        if (start >= count) break;
+        const end = @min(count, start + chunk);
+        threads[spawned] = std.Thread.spawn(.{}, body, .{ ctx, start, end }) catch null;
+        if (threads[spawned] == null) {
+            body(ctx, start, end);
+        } else {
+            spawned += 1;
+        }
+    }
+    body(ctx, 0, @min(count, chunk));
+    for (threads[0..spawned]) |th| if (th) |t| t.join();
+}
+
+/// One-sided Block-LDLQ (`b = 16`) for a batch of `batch_size` matrices sharing `(rows, cols, PrecomputedIn, code)`.
+/// Packs all `batch_size * (rows/16)` tiles per column slab into ONE contiguous Metal 4 dispatch
+/// and runs CPU/AMX target prep, `s_row` RMS, error feedback (`cblas_dgemm`), and `--heal` across up to 16 workers.
+pub fn quantizePackedOneSidedBatch(
+    allocator: Allocator,
+    ws: *QuantWorkspace,
+    pre_in: *const PrecomputedIn,
+    w_rot_batch: []const f32, // [batch_size * rows * cols]
+    batch_size: usize,
+    rows: usize,
+    cols: usize,
+    cfg: QuantConfig,
+    streams_out: []u32, // [batch_size * (cols/16) * (rows/16) * W]
+    s_row_out: []f32, // [batch_size * rows]
+    q_rot_out: ?[]f32, // optional [batch_size * rows * cols]
+) !void {
+    if (batch_size == 0 or rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0) return error.InvalidShape;
+    if (pre_in.cols != cols) return error.InvalidShape;
+    const s = cfg.code.spec();
+    const nsteps = s.steps();
+    const unit = s.unit32();
+    const tn = rows / 16;
+    const tk = cols / 16;
+    const batch_rows = batch_size * rows;
+    const tn_tot = batch_size * tn;
+
+    if (w_rot_batch.len != batch_rows * cols or
+        s_row_out.len != batch_rows or
+        streams_out.len != tk * tn_tot * @as(usize, s.W))
+    {
+        return error.InvalidShape;
+    }
+
+    try ws.reserve(allocator, batch_rows, cols, nsteps);
+    const w_work = ws.w_work[0 .. batch_rows * cols];
+    const x_tiles = ws.x_tiles[0 .. tn_tot * 256];
+    const stat_tmp = ws.stat_tmp[0..tn_tot];
+    const q_u8 = ws.q_u8[0 .. tn_tot * 256];
+    const err_blk = ws.err_blk[0 .. batch_rows * 16];
+    const e_proj = ws.e_proj[0 .. batch_rows * 16];
+    const states_im = ws.states_im[0 .. tk * tn_tot * nsteps];
+
+    const InitCtx = struct { w_dst: []f64, w_src: []const f32, sr: []f32, cols: usize };
+    parallelForItems(batch_rows, InitCtx{ .w_dst = w_work, .w_src = w_rot_batch, .sr = s_row_out, .cols = cols }, struct {
+        fn run(ctx: InitCtx, r0: usize, r1: usize) void {
+            for (r0..r1) |r| {
+                const off = r * ctx.cols;
+                var sq: f64 = 0.0;
+                for (0..ctx.cols) |j| {
+                    const v: f64 = ctx.w_src[off + j];
+                    ctx.w_dst[off + j] = v;
+                    sq += v * v;
+                }
+                const rms: f32 = @floatCast(@sqrt(sq / @as(f64, @floatFromInt(ctx.cols))));
+                ctx.sr[r] = if (rms == 0.0 or !fmt.isNormalPositiveF32(@bitCast(rms))) fmt.fp16_scale_floor else rms;
+            }
+        }
+    }.run);
+
+    const q_rot_buf: ?[]f32 = if (q_rot_out) |qo| qo else if (cfg.heal or cfg.energy_preserve)
+        try allocator.alloc(f32, batch_rows * cols)
+    else
+        null;
+    defer if (q_rot_out == null) {
+        if (q_rot_buf) |qb| allocator.free(qb);
+    };
+
+    for (0..tk) |c| {
+        const c0 = c * 16;
+        const PackSlabCtx = struct { x: []f32, w: []const f64, sr: []const f32, cols: usize, c0: usize };
+        parallelForItems(tn_tot, PackSlabCtx{ .x = x_tiles, .w = w_work, .sr = s_row_out, .cols = cols, .c0 = c0 }, struct {
+            fn run(ctx: PackSlabCtx, t0: usize, t1: usize) void {
+                for (t0..t1) |t_r| {
+                    for (0..16) |rr| {
+                        const row = t_r * 16 + rr;
+                        const inv_s = 1.0 / @as(f64, ctx.sr[row]);
+                        for (0..16) |cc| {
+                            ctx.x[t_r * 256 + rr * 16 + cc] = @floatCast(ctx.w[row * ctx.cols + ctx.c0 + cc] * inv_s);
+                        }
+                    }
+                }
+            }
+        }.run);
+
+        // ONE batched Metal 4 Viterbi dispatch across all `batch_size * tn` tiles!
+        const st_dst = states_im[c * tn_tot * nsteps ..][0 .. tn_tot * nsteps];
+        try encodeTileBatch(allocator, cfg, x_tiles, tn_tot, unit, st_dst, stat_tmp, q_u8);
+
+        const ErrCtx = struct { q_u8: []const u8, w: []const f64, q_rot: ?[]f32, err: []f64, sr: []const f32, s: fmt.Spec, unit: f32, cols: usize, c0: usize };
+        parallelForItems(tn_tot, ErrCtx{ .q_u8 = q_u8, .w = w_work, .q_rot = q_rot_buf, .err = err_blk, .sr = s_row_out, .s = s, .unit = unit, .cols = cols, .c0 = c0 }, struct {
+            fn run(ctx: ErrCtx, t0: usize, t1: usize) void {
+                for (t0..t1) |t_r| {
+                    for (0..16) |rr| {
+                        const row = t_r * 16 + rr;
+                        const sr = ctx.sr[row];
+                        for (0..16) |cc| {
+                            const wq = fmt.dequantWeightF32(ctx.s, ctx.q_u8[t_r * 256 + rr * 16 + cc], ctx.unit, sr);
+                            if (ctx.q_rot) |qr| qr[row * ctx.cols + ctx.c0 + cc] = wq;
+                            ctx.err[row * 16 + cc] = ctx.w[row * ctx.cols + ctx.c0 + cc] - @as(f64, wq);
+                        }
+                    }
+                }
+            }
+        }.run);
+
+        if (c + 1 < tk) {
+            // AMX IEEE FP64 OBS column feedback:
+            //   E_proj = err_blk * U_cc^-1
+            //   W[:, rest] -= E_proj * U[c0:c0+16, rest]
+            hess.dgemm(false, false, batch_rows, 16, 16, 1.0, err_blk, 16, pre_in.ubinv[c * 256 ..][0..256], 16, 0.0, e_proj, 16);
+            const rest = cols - (c0 + 16);
+            const u_slice = pre_in.u[c0 * cols + c0 + 16 ..];
+            const ObsCtx = struct { e_proj: []const f64, u: []const f64, w: []f64, rows: usize, cols: usize, c0: usize, rest: usize };
+            parallelForItems(batch_size, ObsCtx{ .e_proj = e_proj, .u = u_slice, .w = w_work, .rows = rows, .cols = cols, .c0 = c0, .rest = rest }, struct {
+                fn run(ctx: ObsCtx, bi0: usize, bi1: usize) void {
+                    const r_start = bi0 * ctx.rows;
+                    const r_cnt = (bi1 - bi0) * ctx.rows;
+                    hess.dgemm(
+                        false,
+                        false,
+                        r_cnt,
+                        ctx.rest,
+                        16,
+                        -1.0,
+                        ctx.e_proj[r_start * 16 ..],
+                        16,
+                        ctx.u,
+                        ctx.cols,
+                        1.0,
+                        ctx.w[r_start * ctx.cols + ctx.c0 + 16 ..],
+                        ctx.cols,
+                    );
+                }
+            }.run);
+        }
+    }
+
+    // Reorder states from [tk, batch_size, tn, nsteps] into per-matrix input-major [batch_size, tk, tn, nsteps].
+    const st_per_mat = ws.st_per_mat[0 .. tk * tn_tot * nsteps];
+    const tile_stride = tn * nsteps;
+    for (0..batch_size) |bi| {
+        for (0..tk) |c| {
+            const src = states_im[(c * tn_tot + bi * tn) * nsteps ..][0..tile_stride];
+            const dst = st_per_mat[(bi * tk + c) * tile_stride ..][0..tile_stride];
+            @memcpy(dst, src);
+        }
+    }
+    try packTileStreamInputMajor(cfg, st_per_mat, tk * tn_tot, streams_out);
+
+    if (q_rot_buf) |qb| {
+        if (cfg.heal or cfg.energy_preserve) {
+            for (0..batch_size) |bi| {
+                const m_off = bi * rows * cols;
+                const s_off = bi * rows;
+                if (cfg.heal) {
+                    _ = try healRowScales(allocator, w_rot_batch[m_off..][0 .. rows * cols], qb[m_off..][0 .. rows * cols], pre_in.h_in, null, s_row_out[s_off..][0..rows], rows, cols, cfg.heal_steps, cfg.metal);
+                }
+                if (cfg.energy_preserve) {
+                    try applyEnergyPreservingSrow(allocator, w_rot_batch[m_off..][0 .. rows * cols], qb[m_off..][0 .. rows * cols], pre_in.h_in, s_row_out[s_off..][0..rows], rows, cols, cfg.max_gamma);
+                }
+            }
+        }
+    }
+}
+
 /// One-sided Block-LDLQ (`b = 16`) for rotated weight `w_rot [rows, cols]` and prepared `h_in [cols, cols]`.
 pub fn quantizePackedOneSided(
     allocator: Allocator,
@@ -830,99 +1080,32 @@ pub fn quantizePackedOneSided(
     cols: usize,
     cfg: QuantConfig,
 ) !PackedResult {
-    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0) return error.InvalidShape;
-    if (w_rot_in.len != rows * cols or h_in_prepared.len != cols * cols) return error.InvalidShape;
+    var pre = try PrecomputedIn.init(allocator, h_in_prepared, cols);
+    defer pre.deinit(allocator);
+    var ws: QuantWorkspace = .{};
+    defer ws.deinit(allocator);
+    return quantizePackedOneSidedWithPre(allocator, &ws, &pre, w_rot_in, rows, cols, cfg);
+}
 
+pub fn quantizePackedOneSidedWithPre(
+    allocator: Allocator,
+    ws: *QuantWorkspace,
+    pre_in: *const PrecomputedIn,
+    w_rot_in: []const f32,
+    rows: usize,
+    cols: usize,
+    cfg: QuantConfig,
+) !PackedResult {
     const s = cfg.code.spec();
-    const nsteps = s.steps();
-    const unit = s.unit32();
-    const centre = s.centre32();
     const tn = rows / 16;
     const tk = cols / 16;
-
-    const w_work = try allocator.alloc(f64, rows * cols);
-    defer allocator.free(w_work);
-    for (w_work, w_rot_in) |*d, v| d.* = v;
-
-    const u = try hess.hinvCholOnepassFp64(allocator, h_in_prepared, cols);
-    defer allocator.free(u);
-    const ubinv = try hess.diagBlockInvUpper(allocator, u, cols, 16);
-    defer allocator.free(ubinv);
-
-    const s_row = try allocator.alloc(f32, rows);
-    errdefer allocator.free(s_row);
-    try computeRowRmsSrow(w_rot_in, rows, cols, s_row);
-
-    const q_rot = try allocator.alloc(f32, rows * cols);
-    errdefer allocator.free(q_rot);
-    const states_im = try allocator.alloc(i64, tk * tn * nsteps);
-    defer allocator.free(states_im);
-
-    const x_tiles = try allocator.alloc(f32, tn * 256);
-    defer allocator.free(x_tiles);
-    const stat_tmp = try allocator.alloc(i32, tn);
-    defer allocator.free(stat_tmp);
-    const q_u8 = try allocator.alloc(u8, tn * 256);
-    defer allocator.free(q_u8);
-    const err_blk = try allocator.alloc(f64, rows * 16);
-    defer allocator.free(err_blk);
-    const e_proj = try allocator.alloc(f64, rows * 16);
-    defer allocator.free(e_proj);
-
-    for (0..tk) |c| {
-        const c0 = c * 16;
-        // Pack 16-column slab into [tn, 16, 16] normalized targets.
-        for (0..tn) |t_r| {
-            for (0..16) |rr| {
-                const row = t_r * 16 + rr;
-                const inv_s = 1.0 / @as(f64, s_row[row]);
-                for (0..16) |cc| {
-                    x_tiles[t_r * 256 + rr * 16 + cc] = @floatCast(w_work[row * cols + c0 + cc] * inv_s);
-                }
-            }
-        }
-        const st_dst = states_im[c * tn * nsteps ..][0 .. tn * nsteps];
-        try encodeTileBatch(allocator, cfg, x_tiles, tn, unit, st_dst, stat_tmp, q_u8);
-
-        for (0..tn) |t_r| {
-            for (0..16) |rr| {
-                const row = t_r * 16 + rr;
-                const sr = s_row[row];
-                for (0..16) |cc| {
-                    const qv = q_u8[t_r * 256 + rr * 16 + cc];
-                    const wq = fmt.dequantWeightF32(s, qv, unit, sr);
-                    q_rot[row * cols + c0 + cc] = wq;
-                    err_blk[row * 16 + cc] = w_work[row * cols + c0 + cc] - @as(f64, wq);
-                }
-            }
-        }
-        if (c + 1 < tk) {
-            // OBS update: W[:, rest] -= (err_blk * U_cc^-1) * U[c0:c0+16, rest]
-            hess.dgemm(false, false, rows, 16, 16, 1.0, err_blk, 16, ubinv[c * 256 ..][0..256], 16, 0.0, e_proj, 16);
-            const rest = cols - (c0 + 16);
-            for (0..rows) |r| {
-                const dst = w_work[r * cols + c0 + 16 ..][0..rest];
-                for (0..16) |p| {
-                    const ep = e_proj[r * 16 + p];
-                    const u_row = u[(c0 + p) * cols + c0 + 16 ..][0..rest];
-                    for (0..rest) |j| dst[j] -= ep * u_row[j];
-                }
-            }
-        }
-    }
-
-    if (cfg.heal) {
-        _ = try healRowScales(allocator, w_rot_in, q_rot, h_in_prepared, null, s_row, rows, cols, cfg.heal_steps, cfg.metal);
-    }
-    if (cfg.energy_preserve) {
-        try applyEnergyPreservingSrow(allocator, w_rot_in, q_rot, h_in_prepared, s_row, rows, cols, cfg.max_gamma);
-    }
-    _ = centre;
-
     const streams = try allocator.alloc(u32, tk * tn * @as(usize, s.W));
     errdefer allocator.free(streams);
-    try packTileStreamInputMajor(cfg, states_im, tk * tn, streams);
-
+    const s_row = try allocator.alloc(f32, rows);
+    errdefer allocator.free(s_row);
+    const q_rot = try allocator.alloc(f32, rows * cols);
+    errdefer allocator.free(q_rot);
+    try quantizePackedOneSidedBatch(allocator, ws, pre_in, w_rot_in, 1, rows, cols, cfg, streams, s_row, q_rot);
     return .{
         .streams = streams,
         .s_row = s_row,
@@ -948,8 +1131,25 @@ pub fn quantizePackedTwoSided(
     cols: usize,
     cfg: QuantConfig,
 ) !PackedResult {
+    var pre_in = try PrecomputedIn.init(allocator, h_in_prepared, cols);
+    defer pre_in.deinit(allocator);
+    var ws: QuantWorkspace = .{};
+    defer ws.deinit(allocator);
+    return quantizePackedTwoSidedWithPre(allocator, &ws, &pre_in, w_rot_in, h_out_prepared, rows, cols, cfg);
+}
+
+pub fn quantizePackedTwoSidedWithPre(
+    allocator: Allocator,
+    ws: *QuantWorkspace,
+    pre_in: *const PrecomputedIn,
+    w_rot_in: []const f32,
+    h_out_prepared: []const f64,
+    rows: usize,
+    cols: usize,
+    cfg: QuantConfig,
+) !PackedResult {
     if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0) return error.InvalidShape;
-    if (w_rot_in.len != rows * cols or h_in_prepared.len != cols * cols or h_out_prepared.len != rows * rows) {
+    if (pre_in.cols != cols or w_rot_in.len != rows * cols or h_out_prepared.len != rows * rows) {
         return error.InvalidShape;
     }
 
@@ -960,12 +1160,12 @@ pub fn quantizePackedTwoSided(
     const tk = cols / 16;
     const n_diag = tn + tk - 1;
 
-    const ui = try hess.hinvCholOnepassFp64(allocator, h_in_prepared, cols);
-    defer allocator.free(ui);
+    try ws.reserve(allocator, rows, cols, nsteps);
+    const ui = pre_in.u;
+    const uibinv = pre_in.ubinv;
+    const h_in_prepared = pre_in.h_in;
     const uo = try hess.hinvCholOnepassFp64(allocator, h_out_prepared, rows);
     defer allocator.free(uo);
-    const uibinv = try hess.diagBlockInvUpper(allocator, ui, cols, 16);
-    defer allocator.free(uibinv);
     const uobinv = try hess.diagBlockInvUpper(allocator, uo, rows, 16);
     defer allocator.free(uobinv);
 
@@ -1044,9 +1244,8 @@ pub fn quantizePackedTwoSided(
             }
         }
 
-        // ONE batched Metal 4 Viterbi dispatch across all tiles on this anti-diagonal!
-        const st_batch = try allocator.alloc(i64, t_cnt * nsteps);
-        defer allocator.free(st_batch);
+        // ONE batched Metal 4 Viterbi dispatch across all tiles on this anti-diagonal (pooled scratch)!
+        const st_batch = ws.st_batch[0 .. t_cnt * nsteps];
         try encodeTileBatch(allocator, cfg, x_tiles[0 .. t_cnt * 256], t_cnt, unit, st_batch, stat_tmp[0..t_cnt], q_u8[0 .. t_cnt * 256]);
 
         for (0..t_cnt) |ti| {
