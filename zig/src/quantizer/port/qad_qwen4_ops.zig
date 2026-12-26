@@ -57,6 +57,21 @@ pub inline fn siluGradF64(x: f64) f64 {
     return s * (1.0 + x * (1.0 - s));
 }
 
+pub inline fn sigmoidF32(x: f32) f32 {
+    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
+    const e = @exp(x);
+    return e / (1.0 + e);
+}
+
+pub inline fn siluF32(x: f32) f32 {
+    return x * sigmoidF32(x);
+}
+
+pub inline fn siluGradF32(x: f32) f32 {
+    const s = sigmoidF32(x);
+    return s * (1.0 + x * (1.0 - s));
+}
+
 /// Computes `y = x @ w^T` (`x: [m, k]`, `w: [n, k]`, `y: [m, n]`).
 pub fn matmulNt(
     x: []const f32,
