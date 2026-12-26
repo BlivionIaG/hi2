@@ -40,6 +40,8 @@ extern fn cblas_sgemm(
     ldc: c_int,
 ) void;
 
+extern fn vvexpf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
+
 pub inline fn sigmoidF64(x: f64) f64 {
     if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
     const e = @exp(x);
@@ -569,6 +571,8 @@ pub fn gdnForward(
 
 /// QSA causal attention with `q_gate` interleaved `[q, gate]` layout per head,
 /// Gemma `q_norm`/`k_norm`, partial NeoX RoPE, and sigmoid output gate.
+/// Uses head-major layout, causal-trapezoid tiled `cblas_sgemm` (`q_blk=256`),
+/// and SIMD/Accelerate `vvexpf` row softmax (portable `f32` fallback off macOS).
 pub fn qsaAttnForward(
     allocator: Allocator,
     q_gate: []const f32,
@@ -585,58 +589,170 @@ pub fn qsaAttnForward(
     rope_theta: f32,
     eps: f32,
 ) !void {
+    if (m == 0) return;
     const g_ratio = n_q_heads / n_kv_heads;
-    const q_buf = try allocator.alloc(f32, m * n_q_heads * head_dim);
-    defer allocator.free(q_buf);
-    const k_buf = try allocator.alloc(f32, m * n_kv_heads * head_dim);
-    defer allocator.free(k_buf);
-    const scores = try allocator.alloc(f64, m);
-    defer allocator.free(scores);
-    const inv_sqrt_d = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+    const q_hm = try allocator.alloc(f32, n_q_heads * m * head_dim);
+    defer allocator.free(q_hm);
+    const k_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(k_hm);
+    const v_hm = try allocator.alloc(f32, n_kv_heads * m * head_dim);
+    defer allocator.free(v_hm);
+
+    const inv_sqrt_d: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(head_dim))));
 
     for (0..m) |t| {
         for (0..n_q_heads) |h| {
             const q_src = q_gate[(t * n_q_heads + h) * 2 * head_dim ..][0..head_dim];
-            const q_dst = q_buf[(t * n_q_heads + h) * head_dim ..][0..head_dim];
+            const q_dst = q_hm[(h * m + t) * head_dim ..][0..head_dim];
             gemmaRmsNorm(q_src, q_norm, q_dst, eps);
             partialNeoxRopeInplace(q_dst, t, rotary_dim, rope_theta);
         }
         for (0..n_kv_heads) |h| {
             const k_src = k_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
-            const k_dst = k_buf[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
+            const k_dst = k_hm[(h * m + t) * head_dim ..][0..head_dim];
             gemmaRmsNorm(k_src, k_norm, k_dst, eps);
             partialNeoxRopeInplace(k_dst, t, rotary_dim, rope_theta);
+            const v_src = v_in[(t * n_kv_heads + h) * head_dim ..][0..head_dim];
+            const v_dst = v_hm[(h * m + t) * head_dim ..][0..head_dim];
+            @memcpy(v_dst, v_src);
         }
     }
 
-    for (0..m) |t| {
-        for (0..n_q_heads) |h| {
-            const hk = h / g_ratio;
-            const qv = q_buf[(t * n_q_heads + h) * head_dim ..][0..head_dim];
-            var max_s: f64 = -std.math.inf(f64);
-            for (0..t + 1) |s_pos| {
-                const kv = k_buf[(s_pos * n_kv_heads + hk) * head_dim ..][0..head_dim];
-                var dot: f64 = 0.0;
-                for (0..head_dim) |d| dot += @as(f64, qv[d]) * @as(f64, kv[d]);
-                const sc = dot * inv_sqrt_d;
-                scores[s_pos] = sc;
-                max_s = @max(max_s, sc);
-            }
-            var sum_e: f64 = 0.0;
-            for (0..t + 1) |s_pos| {
-                const e = @exp(scores[s_pos] - max_s);
-                scores[s_pos] = e;
-                sum_e += e;
-            }
-            const inv_e = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-            const gate_src = q_gate[((t * n_q_heads + h) * 2 + 1) * head_dim ..][0..head_dim];
-            const dst = out[(t * n_q_heads + h) * head_dim ..][0..head_dim];
-            for (0..head_dim) |d| {
-                var acc: f64 = 0.0;
-                for (0..t + 1) |s_pos| {
-                    acc += scores[s_pos] * inv_e * @as(f64, v_in[(s_pos * n_kv_heads + hk) * head_dim + d]);
+    const q_blk: usize = @min(m, 256);
+    const scores = try allocator.alloc(f32, q_blk * m);
+    defer allocator.free(scores);
+    const o_blk = try allocator.alloc(f32, q_blk * head_dim);
+    defer allocator.free(o_blk);
+    const Vec8 = @Vector(8, f32);
+
+    for (0..n_q_heads) |h| {
+        const hk = h / g_ratio;
+        const q_h = q_hm[h * m * head_dim ..][0 .. m * head_dim];
+        const k_h = k_hm[hk * m * head_dim ..][0 .. m * head_dim];
+        const v_h = v_hm[hk * m * head_dim ..][0 .. m * head_dim];
+
+        var t0: usize = 0;
+        while (t0 < m) : (t0 += q_blk) {
+            const bm = @min(q_blk, m - t0);
+            const k_len = t0 + bm;
+            const q_sub = q_h[t0 * head_dim ..][0 .. bm * head_dim];
+            const k_sub = k_h[0 .. k_len * head_dim];
+            const v_sub = v_h[0 .. k_len * head_dim];
+            const s_sub = scores[0 .. bm * k_len];
+
+            if (comptime use_cblas) {
+                cblas_sgemm(
+                    CblasRowMajor,
+                    CblasNoTrans,
+                    CblasTrans,
+                    @intCast(bm),
+                    @intCast(k_len),
+                    @intCast(head_dim),
+                    inv_sqrt_d,
+                    q_sub.ptr,
+                    @intCast(head_dim),
+                    k_sub.ptr,
+                    @intCast(head_dim),
+                    0.0,
+                    s_sub.ptr,
+                    @intCast(k_len),
+                );
+            } else {
+                for (0..bm) |i| {
+                    const qv = q_sub[i * head_dim ..][0..head_dim];
+                    const row = s_sub[i * k_len ..][0..k_len];
+                    for (0..t0 + i + 1) |s_pos| {
+                        const kv = k_sub[s_pos * head_dim ..][0..head_dim];
+                        var dot: f32 = 0.0;
+                        for (0..head_dim) |d| dot += qv[d] * kv[d];
+                        row[s_pos] = dot * inv_sqrt_d;
+                    }
                 }
-                dst[d] = @floatCast(acc * sigmoidF64(gate_src[d]));
+            }
+
+            for (0..bm) |i| {
+                const valid = t0 + i + 1;
+                const row = s_sub[i * k_len ..][0..k_len];
+                var max_v: Vec8 = @splat(-std.math.inf(f32));
+                var j: usize = 0;
+                while (j + 8 <= valid) : (j += 8) {
+                    max_v = @max(max_v, @as(Vec8, row[j..][0..8].*));
+                }
+                var max_s: f32 = @reduce(.Max, max_v);
+                while (j < valid) : (j += 1) max_s = @max(max_s, row[j]);
+
+                const max_splat: Vec8 = @splat(max_s);
+                j = 0;
+                while (j + 8 <= valid) : (j += 8) {
+                    const vv: Vec8 = row[j..][0..8].*;
+                    row[j..][0..8].* = vv - max_splat;
+                }
+                while (j < valid) : (j += 1) row[j] -= max_s;
+
+                if (comptime use_cblas) {
+                    const n_c: c_int = @intCast(valid);
+                    vvexpf(row.ptr, row.ptr, &n_c);
+                } else {
+                    for (row[0..valid]) |*e| e.* = @exp(e.*);
+                }
+
+                var sum_v: Vec8 = @splat(0.0);
+                j = 0;
+                while (j + 8 <= valid) : (j += 8) {
+                    sum_v += @as(Vec8, row[j..][0..8].*);
+                }
+                var sum_e: f32 = @reduce(.Add, sum_v);
+                while (j < valid) : (j += 1) sum_e += row[j];
+                const inv_e: f32 = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
+                const inv_splat: Vec8 = @splat(inv_e);
+                j = 0;
+                while (j + 8 <= valid) : (j += 8) {
+                    const vv: Vec8 = row[j..][0..8].*;
+                    row[j..][0..8].* = vv * inv_splat;
+                }
+                while (j < valid) : (j += 1) row[j] *= inv_e;
+                if (valid < k_len) @memset(row[valid..k_len], 0.0);
+            }
+
+            const o_sub = o_blk[0 .. bm * head_dim];
+            if (comptime use_cblas) {
+                cblas_sgemm(
+                    CblasRowMajor,
+                    CblasNoTrans,
+                    CblasNoTrans,
+                    @intCast(bm),
+                    @intCast(head_dim),
+                    @intCast(k_len),
+                    1.0,
+                    s_sub.ptr,
+                    @intCast(k_len),
+                    v_sub.ptr,
+                    @intCast(head_dim),
+                    0.0,
+                    o_sub.ptr,
+                    @intCast(head_dim),
+                );
+            } else {
+                @memset(o_sub, 0.0);
+                for (0..bm) |i| {
+                    const row = s_sub[i * k_len ..][0..k_len];
+                    const dst = o_sub[i * head_dim ..][0..head_dim];
+                    for (0..t0 + i + 1) |s_pos| {
+                        const wt = row[s_pos];
+                        const vv = v_sub[s_pos * head_dim ..][0..head_dim];
+                        for (0..head_dim) |d| dst[d] += wt * vv[d];
+                    }
+                }
+            }
+
+            for (0..bm) |i| {
+                const t = t0 + i;
+                const gate_src = q_gate[((t * n_q_heads + h) * 2 + 1) * head_dim ..][0..head_dim];
+                const src = o_sub[i * head_dim ..][0..head_dim];
+                const dst = out[(t * n_q_heads + h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| {
+                    dst[d] = @floatCast(@as(f64, src[d]) * sigmoidF64(gate_src[d]));
+                }
             }
         }
     }
@@ -895,4 +1011,92 @@ test "qad_qwen4_ops collapsed HC target identity and SwiGLU finite-diff (unit ma
         const fd = (lp - lm) / (2.0 * eps);
         try std.testing.expectApproxEqAbs(fd, @as(f64, gw2[idx]), 2e-3);
     }
+}
+
+test "qsaAttnForward tiled cblas_sgemm matches scalar f64 reference" {
+    const alloc = std.testing.allocator;
+    const m: usize = 291; // Crosses `q_blk=256` boundary cleanly.
+    const n_qh: usize = 8;
+    const n_kvh: usize = 2;
+    const hd: usize = 32;
+    const rot: usize = 16;
+    const eps: f32 = 1e-6;
+    const theta: f32 = 10000.0;
+    var prng = std.Random.DefaultPrng.init(0xA77E4D01);
+    const rng = prng.random();
+
+    const q_gate = try alloc.alloc(f32, m * n_qh * 2 * hd);
+    defer alloc.free(q_gate);
+    const k_in = try alloc.alloc(f32, m * n_kvh * hd);
+    defer alloc.free(k_in);
+    const v_in = try alloc.alloc(f32, m * n_kvh * hd);
+    defer alloc.free(v_in);
+    const qn = try alloc.alloc(f32, hd);
+    defer alloc.free(qn);
+    const kn = try alloc.alloc(f32, hd);
+    defer alloc.free(kn);
+    const out_fast = try alloc.alloc(f32, m * n_qh * hd);
+    defer alloc.free(out_fast);
+    const out_ref = try alloc.alloc(f32, m * n_qh * hd);
+    defer alloc.free(out_ref);
+    for (q_gate) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    for (k_in) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    for (v_in) |*v| v.* = rng.floatNorm(f32) * 0.5;
+    for (qn) |*v| v.* = rng.floatNorm(f32) * 0.2;
+    for (kn) |*v| v.* = rng.floatNorm(f32) * 0.2;
+
+    try qsaAttnForward(alloc, q_gate, k_in, v_in, qn, kn, out_fast, m, n_qh, n_kvh, hd, rot, theta, eps);
+
+    // Scalar f64 reference matching pre-optimization loop.
+    const q_buf = try alloc.alloc(f32, m * n_qh * hd);
+    defer alloc.free(q_buf);
+    const k_buf = try alloc.alloc(f32, m * n_kvh * hd);
+    defer alloc.free(k_buf);
+    const scores = try alloc.alloc(f64, m);
+    defer alloc.free(scores);
+    const g_ratio = n_qh / n_kvh;
+    const inv_sqrt_d = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+    for (0..m) |t| {
+        for (0..n_qh) |h| {
+            const dst = q_buf[(t * n_qh + h) * hd ..][0..hd];
+            gemmaRmsNorm(q_gate[(t * n_qh + h) * 2 * hd ..][0..hd], qn, dst, eps);
+            partialNeoxRopeInplace(dst, t, rot, theta);
+        }
+        for (0..n_kvh) |h| {
+            const dst = k_buf[(t * n_kvh + h) * hd ..][0..hd];
+            gemmaRmsNorm(k_in[(t * n_kvh + h) * hd ..][0..hd], kn, dst, eps);
+            partialNeoxRopeInplace(dst, t, rot, theta);
+        }
+    }
+    for (0..m) |t| {
+        for (0..n_qh) |h| {
+            const hk = h / g_ratio;
+            const qv = q_buf[(t * n_qh + h) * hd ..][0..hd];
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..t + 1) |sp| {
+                const kv = k_buf[(sp * n_kvh + hk) * hd ..][0..hd];
+                var dot: f64 = 0.0;
+                for (0..hd) |d| dot += @as(f64, qv[d]) * @as(f64, kv[d]);
+                scores[sp] = dot * inv_sqrt_d;
+                max_s = @max(max_s, scores[sp]);
+            }
+            var sum_e: f64 = 0.0;
+            for (0..t + 1) |sp| {
+                scores[sp] = @exp(scores[sp] - max_s);
+                sum_e += scores[sp];
+            }
+            const inv_e = 1.0 / sum_e;
+            const gs = q_gate[((t * n_qh + h) * 2 + 1) * hd ..][0..hd];
+            const dst = out_ref[(t * n_qh + h) * hd ..][0..hd];
+            for (0..hd) |d| {
+                var acc: f64 = 0.0;
+                for (0..t + 1) |sp| acc += scores[sp] * inv_e * @as(f64, v_in[(sp * n_kvh + hk) * hd + d]);
+                dst[d] = @floatCast(acc * sigmoidF64(gs[d]));
+            }
+        }
+    }
+
+    var max_err: f32 = 0.0;
+    for (out_ref, out_fast) |a, b| max_err = @max(max_err, @abs(a - b));
+    try std.testing.expect(max_err < 1e-5);
 }
