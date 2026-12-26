@@ -508,6 +508,12 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                     .numel = @as(u64, tm.shape[0]) * @as(u64, tm.shape[1]),
                     .sensitivity = sens,
                 });
+            } else if (tm.ndim == 3 and isFusedMoeExpertLocal(pl.local) and tm.shape[1] % 16 == 0 and tm.shape[2] % 16 == 0) {
+                try b_names.append(allocator, tm.name);
+                try b_items.append(allocator, .{
+                    .numel = @as(u64, tm.shape[0]) * @as(u64, tm.shape[1]) * @as(u64, tm.shape[2]),
+                    .sensitivity = 1.0,
+                });
             }
         }
         if (b_items.items.len > 0) {
@@ -544,15 +550,24 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
     // Reusable grow-only quantizer scratch & layer-scoped H_in Cholesky cache (evicted on layer switch).
     var ws: fq.QuantWorkspace = .{};
     defer ws.deinit(allocator);
-    const CachedPreIn = struct { h_in: []f64, pre: fq.PrecomputedIn };
+    const CachedPreIn = struct {
+        h_in: []f64,
+        pre: fq.PrecomputedIn,
+        dead_cols: []usize = &.{},
+        fn deinitEntry(self: *const @This(), alloc: Allocator) void {
+            var pre = self.pre;
+            pre.deinit(alloc);
+            alloc.free(self.h_in);
+            if (self.dead_cols.len > 0) alloc.free(self.dead_cols);
+        }
+    };
     var pre_in_layer: i64 = -1;
     var pre_in_cache: std.StringHashMapUnmanaged(CachedPreIn) = .empty;
     defer {
         var pit = pre_in_cache.iterator();
         while (pit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            e.value_ptr.pre.deinit(allocator);
-            allocator.free(e.value_ptr.h_in);
+            e.value_ptr.deinitEntry(allocator);
         }
         pre_in_cache.deinit(allocator);
     }
@@ -577,8 +592,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                 var pit = pre_in_cache.iterator();
                 while (pit.next()) |e| {
                     allocator.free(e.key_ptr.*);
-                    e.value_ptr.pre.deinit(allocator);
-                    allocator.free(e.value_ptr.h_in);
+                    e.value_ptr.deinitEntry(allocator);
                 }
                 pre_in_cache.clearRetainingCapacity();
                 pre_in_layer = pl.layer;
@@ -644,7 +658,7 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
             const n_exp = tm.shape[0];
             const n_out = tm.shape[1];
             const k_in = tm.shape[2];
-            const code = opts.expert_code orelse opts.code;
+            const code = budget_codes.get(tm.name) orelse (opts.expert_code orelse opts.code);
             const rot_in: usize = if (opts.rot_in == 0) fmt.largestPow2Divisor(k_in, 16384) else fmt.largestPow2Divisor(k_in, opts.rot_in);
             const rot_out: usize = if (opts.rot_out <= 1) 1 else fmt.largestPow2Divisor(n_out, @min(opts.rot_out, 128));
             const s_name_in = if (rot_in > 1)
@@ -675,9 +689,9 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                 try std.fmt.allocPrint(allocator, "exp:{d}:{d}:{d}", .{ pl.layer, k_in, rot_in });
             var exp_key_owned = true;
             defer if (exp_key_owned) allocator.free(exp_key);
-            const pre_ptr: *const fq.PrecomputedIn = if (pre_in_cache.getPtr(exp_key)) |entry| blk: {
+            const exp_entry: *const CachedPreIn = if (pre_in_cache.getPtr(exp_key)) |entry| blk: {
                 cholesky_reused += 1;
-                break :blk &entry.pre;
+                break :blk entry;
             } else blk: {
                 const h_in = if (has_specific_hin) hblk: {
                     const src = cached_hin.?.get(expert_stem).?;
@@ -687,14 +701,30 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                     break :hblk copy;
                 } else try identityHessian(allocator, k_in);
                 errdefer allocator.free(h_in);
+                var dead_list: std.ArrayList(usize) = .empty;
+                errdefer dead_list.deinit(allocator);
+                if (has_specific_hin) {
+                    for (0..k_in) |j| {
+                        if (h_in[j * k_in + j] <= 0.0) try dead_list.append(allocator, j);
+                    }
+                }
+                const dead_cols: []usize = if (dead_list.items.len > 0)
+                    try dead_list.toOwnedSlice(allocator)
+                else blk2: {
+                    dead_list.deinit(allocator);
+                    break :blk2 &.{};
+                };
+                errdefer if (dead_cols.len > 0) allocator.free(dead_cols);
                 _ = try hess.prepareHessianIn(h_in, k_in, null, 0, opts.damp);
                 var pre = try fq.PrecomputedIn.init(allocator, h_in, k_in);
                 errdefer pre.deinit(allocator);
-                try pre_in_cache.put(allocator, exp_key, .{ .h_in = h_in, .pre = pre });
+                try pre_in_cache.put(allocator, exp_key, .{ .h_in = h_in, .pre = pre, .dead_cols = dead_cols });
                 exp_key_owned = false;
                 cholesky_factored += 1;
-                break :blk &pre_in_cache.getPtr(exp_key).?.pre;
+                break :blk pre_in_cache.getPtr(exp_key).?;
             };
+            const pre_ptr: *const fq.PrecomputedIn = &exp_entry.pre;
+            const expert_dead_cols: []const usize = exp_entry.dead_cols;
             if (n_exp > 1) cholesky_reused += n_exp - 1;
 
             const keep: usize = if (opts.keep > 0) opts.keep else if (std.mem.eql(u8, opts.effort, "fast")) code.spec().fast_keep else code.spec().default_keep;
@@ -735,6 +765,11 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                             defer allocator.free(tmp64);
                             hess.rotateWeightF64(tmp64, dst, n_out, k_in, 1, null, rot_out, sout_w);
                             for (dst, tmp64) |*d, v| d.* = @floatCast(v);
+                        }
+                    }
+                    if (expert_dead_cols.len > 0) {
+                        for (expert_dead_cols) |j| {
+                            for (0..n_out) |r| dst[r * k_in + j] = 0.0;
                         }
                     }
                 }
@@ -1327,4 +1362,145 @@ test "fitq2-convert honors --hin on fused MoE experts and copies tokenizer asset
         defer alloc.free(got);
         try std.testing.expectEqualStrings(ta.data, got);
     }
+}
+
+test "fitq2-convert includes fused experts in --budget-bpw and masks dead H_in columns" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..rlen];
+
+    const in_dir = try std.fs.path.join(alloc, &.{ root, "in_budget_dead" });
+    defer alloc.free(in_dir);
+    const hin_dead = try std.fs.path.join(alloc, &.{ root, "hin_dead" });
+    defer alloc.free(hin_dead);
+    const out_budget = try std.fs.path.join(alloc, &.{ root, "out_budget" });
+    defer alloc.free(out_budget);
+    const out_dead = try std.fs.path.join(alloc, &.{ root, "out_dead" });
+    defer alloc.free(out_dead);
+    const out_dead_zeroed = try std.fs.path.join(alloc, &.{ root, "out_dead_zeroed" });
+    defer alloc.free(out_dead_zeroed);
+    try Io.Dir.cwd().createDirPath(io, in_dir);
+    try Io.Dir.cwd().createDirPath(io, hin_dead);
+
+    const cfg_path = try std.fs.path.join(alloc, &.{ in_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":1,\"hidden_size\":16,\"vocab_size\":16}" });
+
+    const sw = @import("safetensors_write");
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const e_cnt: usize = 2;
+    const n_gu: usize = 16;
+    const k_in: usize = 16;
+    const gu_f32 = try alloc.alloc(f32, e_cnt * n_gu * k_in);
+    defer alloc.free(gu_f32);
+    for (gu_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const q_f32 = try alloc.alloc(f32, n_gu * k_in);
+    defer alloc.free(q_f32);
+    for (q_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+
+    const in_st = try std.fs.path.join(alloc, &.{ in_dir, "model.safetensors" });
+    defer alloc.free(in_st);
+    const gu_sh = [_]usize{ e_cnt, n_gu, k_in };
+    const q_sh = [_]usize{ n_gu, k_in };
+    try sw.write(alloc, io, in_st, &.{
+        .{ .name = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight", .dtype = "F32", .shape = &gu_sh, .data = std.mem.sliceAsBytes(gu_f32) },
+        .{ .name = "model.language_model.layers.0.self_attn.q_proj.weight", .dtype = "F32", .shape = &q_sh, .data = std.mem.sliceAsBytes(q_f32) },
+    });
+
+    // 1) --budget-bpw with tight target must override default expert_code=fq5 down below fq5.
+    _ = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_budget,
+        .code = .fq5,
+        .expert_code = .fq5,
+        .budget_bpw = 2.0,
+        .keep = 4,
+        .rot_in = 1,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    const man_path = try std.fs.path.join(alloc, &.{ out_budget, "fitq_manifest.json" });
+    defer alloc.free(man_path);
+    const man = try Io.Dir.cwd().readFileAlloc(io, man_path, alloc, .limited(1024 * 1024));
+    defer alloc.free(man);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, man, .{});
+    defer parsed.deinit();
+    const exp0 = parsed.value.object.get("tensors").?.object.get("model.language_model.layers.0.mlp.experts.0.gate_up").?.object;
+    const exp_code_str = exp0.get("code").?.string;
+    try std.testing.expect(!std.mem.eql(u8, exp_code_str, "fq5"));
+
+    // 2) Dead-channel H_in (col 0 = 0.0) must match quantizing weights with col 0 pre-zeroed.
+    const hname = "mlp.experts.gate_up_proj";
+    const triu_len = (k_in * (k_in + 1)) / 2;
+    const triu = try alloc.alloc(f32, triu_len);
+    defer alloc.free(triu);
+    var ti: usize = 0;
+    for (0..k_in) |i| {
+        for (i..k_in) |j| {
+            triu[ti] = if (i == j) (if (i == 0) 0.0 else 1.0) else 0.0;
+            ti += 1;
+        }
+    }
+    var haw: std.Io.Writer.Allocating = .init(alloc);
+    defer haw.deinit();
+    try haw.writer.writeAll("H2HT");
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, hname.len, .little);
+    try haw.writer.writeInt(u32, k_in, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeAll(hname);
+    try haw.writer.writeAll(std.mem.sliceAsBytes(triu));
+    const hbin_path = try std.fs.path.join(alloc, &.{ hin_dead, "layer000.bin" });
+    defer alloc.free(hbin_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hbin_path, .data = haw.written() });
+    const hman_path = try std.fs.path.join(alloc, &.{ hin_dead, "manifest.json" });
+    defer alloc.free(hman_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hman_path, .data = "{\"files\":{\"layer000.bin\":\"\"}}" });
+
+    const r_dead = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_dead,
+        .code = .fq2,
+        .keep = 4,
+        .hin_dir = hin_dead,
+        .rot_in = 1,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    // Rewrite input with col 0 explicitly zeroed and confirm bit-identical weights_sha256.
+    const in_zero = try std.fs.path.join(alloc, &.{ root, "in_zero" });
+    defer alloc.free(in_zero);
+    try Io.Dir.cwd().createDirPath(io, in_zero);
+    const cfg_zero = try std.fs.path.join(alloc, &.{ in_zero, "config.json" });
+    defer alloc.free(cfg_zero);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_zero, .data = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":1,\"hidden_size\":16,\"vocab_size\":16}" });
+    for (0..e_cnt) |ei| {
+        for (0..n_gu) |r| gu_f32[(ei * n_gu + r) * k_in + 0] = 0.0;
+    }
+    const in_zero_st = try std.fs.path.join(alloc, &.{ in_zero, "model.safetensors" });
+    defer alloc.free(in_zero_st);
+    try sw.write(alloc, io, in_zero_st, &.{
+        .{ .name = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight", .dtype = "F32", .shape = &gu_sh, .data = std.mem.sliceAsBytes(gu_f32) },
+        .{ .name = "model.language_model.layers.0.self_attn.q_proj.weight", .dtype = "F32", .shape = &q_sh, .data = std.mem.sliceAsBytes(q_f32) },
+    });
+    const r_zeroed = try convert(alloc, io, .{
+        .input_dir = in_zero,
+        .output_dir = out_dead_zeroed,
+        .code = .fq2,
+        .keep = 4,
+        .hin_dir = hin_dead,
+        .rot_in = 1,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    try std.testing.expectEqualStrings(&r_zeroed.weights_sha256, &r_dead.weights_sha256);
 }
