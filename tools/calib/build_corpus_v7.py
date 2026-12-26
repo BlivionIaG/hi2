@@ -22,6 +22,8 @@ SECRET_PATTERNS = [
     re.compile(r"(sk-[A-Za-z0-9\-_]{20,})"),
     re.compile(r"(AKIA[0-9A-Z]{16})"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)(authorization\s*[:=]\s*['\"]?bearer)\s+([^\s\"';,]+)"),
+    re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{16,})"),
     re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?([A-Za-z0-9/+=_\-]{16,})['\"]?"),
 ]
 
