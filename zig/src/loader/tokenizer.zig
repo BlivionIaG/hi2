@@ -105,7 +105,14 @@ pub const BpeTokenizer = struct {
         }
         const tok_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
         defer allocator.free(tok_path);
-        const data = try readFilePortable(allocator, io, tok_path, 128 * 1024 * 1024);
+        const data = readFilePortable(allocator, io, tok_path, 128 * 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                const compat_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer-compat", "tokenizer.json" });
+                defer allocator.free(compat_path);
+                break :blk try readFilePortable(allocator, io, compat_path, 128 * 1024 * 1024);
+            },
+            else => return err,
+        };
         defer allocator.free(data);
         return loadFromSlice(allocator, data);
     }
