@@ -407,7 +407,21 @@ fn identityHessian(allocator: Allocator, n: usize) ![]f64 {
 }
 
 fn copyOptionalMetaFiles(allocator: Allocator, io: Io, in_dir: []const u8, out_dir: []const u8) !void {
-    const files = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "generation_config.json" };
+    const files = [_][]const u8{
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "vocab.json",
+        "vocab.txt",
+        "merges.txt",
+        "spiece.model",
+        "generation_config.json",
+        "chat_template.jinja",
+        "processor_config.json",
+        "preprocessor_config.json",
+    };
     for (files) |fnm| {
         const src = try std.fs.path.join(allocator, &.{ in_dir, fnm });
         defer allocator.free(src);
@@ -621,15 +635,33 @@ pub fn convert(allocator: Allocator, io: Io, opts: ConvertOptions) !fmt.WriteRec
                 sparts[0] = .{ .logical = "bits", .st_name = try std.fmt.allocPrint(aa, "{s}.signs", .{sn}), .dtype = "U32", .shape = try aa.dupe(usize, &.{(k_in + 31) / 32}), .bytes = std.mem.sliceAsBytes(sw) };
                 try out_entries.append(allocator, .{ .name = sn, .kind = .signs, .layer = pl.layer, .role = "signs", .shape = try aa.dupe(usize, &.{k_in}), .group = "experts", .block = @intCast(rot_in), .n = k_in, .parts = sparts });
             }
-            // Factor shared H_in Cholesky ONCE per (layer, k_in, rot_in) and reuse across all E experts.
-            const exp_key = try std.fmt.allocPrint(allocator, "exp:{d}:{d}:{d}", .{ pl.layer, k_in, rot_in });
+            // Stream per-layer H_in if provided.
+            if (hin_reader) |*hr| {
+                if (cached_hin_layer != pl.layer) {
+                    if (cached_hin) |*ch| ch.deinit();
+                    cached_hin = try hr.loadLayer(io, @intCast(pl.layer));
+                    cached_hin_layer = pl.layer;
+                }
+            }
+            const has_specific_hin = cached_hin != null and cached_hin.?.get(expert_stem) != null;
+            // Factor shared H_in Cholesky ONCE per (layer, expert_stem/k_in, rot_in) and reuse across all E experts.
+            const exp_key = if (has_specific_hin)
+                try std.fmt.allocPrint(allocator, "exp:{d}:{s}:{d}:{d}", .{ pl.layer, expert_stem, k_in, rot_in })
+            else
+                try std.fmt.allocPrint(allocator, "exp:{d}:{d}:{d}", .{ pl.layer, k_in, rot_in });
             var exp_key_owned = true;
             defer if (exp_key_owned) allocator.free(exp_key);
             const pre_ptr: *const fq.PrecomputedIn = if (pre_in_cache.getPtr(exp_key)) |entry| blk: {
                 cholesky_reused += 1;
                 break :blk &entry.pre;
             } else blk: {
-                const h_in = try identityHessian(allocator, k_in);
+                const h_in = if (has_specific_hin) hblk: {
+                    const src = cached_hin.?.get(expert_stem).?;
+                    if (src.dim != k_in) return error.DimensionMismatch;
+                    const copy = try allocator.dupe(f64, src.data);
+                    if (rot_in > 1) hess.rotateHessianInPlace(copy, k_in, rot_in, sin_words.?);
+                    break :hblk copy;
+                } else try identityHessian(allocator, k_in);
                 errdefer allocator.free(h_in);
                 _ = try hess.prepareHessianIn(h_in, k_in, null, 0, opts.damp);
                 var pre = try fq.PrecomputedIn.init(allocator, h_in, k_in);
@@ -1152,4 +1184,132 @@ test "isFusedMoeExpertLocal and convert match .weight-suffixed fused MoE tensors
     }
     try std.testing.expect(tensors.get("model.language_model.layers.0.mlp.experts.gate_up_proj.weight") == null);
     try std.testing.expect(tensors.get("model.language_model.layers.0.mlp.experts.down_proj.weight") == null);
+}
+
+test "fitq2-convert honors --hin on fused MoE experts and copies tokenizer assets" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const rlen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..rlen];
+
+    const in_dir = try std.fs.path.join(alloc, &.{ root, "in_moe_hin" });
+    defer alloc.free(in_dir);
+    const hin_dir = try std.fs.path.join(alloc, &.{ root, "hin" });
+    defer alloc.free(hin_dir);
+    const out_id = try std.fs.path.join(alloc, &.{ root, "out_id" });
+    defer alloc.free(out_id);
+    const out_hin = try std.fs.path.join(alloc, &.{ root, "out_hin" });
+    defer alloc.free(out_hin);
+    try Io.Dir.cwd().createDirPath(io, in_dir);
+    try Io.Dir.cwd().createDirPath(io, hin_dir);
+
+    const cfg_path = try std.fs.path.join(alloc, &.{ in_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":1,\"hidden_size\":32,\"vocab_size\":16}" });
+
+    // Populate SentencePiece + auxiliary tokenizer assets (no tokenizer.json).
+    const tok_assets = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "tokenizer.model", .data = "SPM_FAKE_MODEL_BYTES" },
+        .{ .name = "special_tokens_map.json", .data = "{\"eos_token\":\"</s>\"}" },
+        .{ .name = "added_tokens.json", .data = "{\"<extra>\":15}" },
+        .{ .name = "vocab.json", .data = "{\"a\":0}" },
+        .{ .name = "merges.txt", .data = "#version: 0.2\n" },
+        .{ .name = "tokenizer_config.json", .data = "{\"tokenizer_class\":\"LlamaTokenizer\"}" },
+    };
+    for (tok_assets) |ta| {
+        const p = try std.fs.path.join(alloc, &.{ in_dir, ta.name });
+        defer alloc.free(p);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = ta.data });
+    }
+
+    const sw = @import("safetensors_write");
+    var prng = std.Random.DefaultPrng.init(0x2026_1228);
+    const rng = prng.random();
+    const e_cnt: usize = 2;
+    const n_gu: usize = 16;
+    const k_in: usize = 32;
+    const gu_f32 = try alloc.alloc(f32, e_cnt * n_gu * k_in);
+    defer alloc.free(gu_f32);
+    for (gu_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.4;
+    const in_st = try std.fs.path.join(alloc, &.{ in_dir, "model.safetensors" });
+    defer alloc.free(in_st);
+    const gu_sh = [_]usize{ e_cnt, n_gu, k_in };
+    try sw.write(alloc, io, in_st, &.{
+        .{ .name = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight", .dtype = "F32", .shape = &gu_sh, .data = std.mem.sliceAsBytes(gu_f32) },
+    });
+
+    // Write strongly anisotropic H2HT H_in for mlp.experts.gate_up_proj (32x32).
+    const hname = "mlp.experts.gate_up_proj";
+    const triu_len = (k_in * (k_in + 1)) / 2;
+    const triu = try alloc.alloc(f32, triu_len);
+    defer alloc.free(triu);
+    var ti: usize = 0;
+    for (0..k_in) |i| {
+        for (i..k_in) |j| {
+            triu[ti] = if (i == j)
+                (if (i < 8) 100.0 else 0.05)
+            else if (j == i + 1 and j < 8)
+                25.0
+            else if (j == i + 1)
+                0.0
+            else
+                0.0;
+            ti += 1;
+        }
+    }
+    var haw: std.Io.Writer.Allocating = .init(alloc);
+    defer haw.deinit();
+    try haw.writer.writeAll("H2HT");
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeInt(u32, hname.len, .little);
+    try haw.writer.writeInt(u32, k_in, .little);
+    try haw.writer.writeInt(u32, 1, .little);
+    try haw.writer.writeAll(hname);
+    try haw.writer.writeAll(std.mem.sliceAsBytes(triu));
+    const hbin_path = try std.fs.path.join(alloc, &.{ hin_dir, "layer000.bin" });
+    defer alloc.free(hbin_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hbin_path, .data = haw.written() });
+    const hman_path = try std.fs.path.join(alloc, &.{ hin_dir, "manifest.json" });
+    defer alloc.free(hman_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = hman_path, .data = "{\"files\":{\"layer000.bin\":\"\"}}" });
+
+    const r_id = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_id,
+        .code = .fq4,
+        .expert_code = .fq2,
+        .keep = 4,
+        .rot_in = 16,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+    const r_hin = try convert(alloc, io, .{
+        .input_dir = in_dir,
+        .output_dir = out_hin,
+        .code = .fq4,
+        .expert_code = .fq2,
+        .keep = 4,
+        .hin_dir = hin_dir,
+        .rot_in = 16,
+        .rot_out = 1,
+        .shard_bytes = 0,
+        .use_metal = false,
+    });
+
+    // Supplied anisotropic H_in must actually change expert quantization vs identity H_in.
+    try std.testing.expect(!std.mem.eql(u8, &r_id.weights_sha256, &r_hin.weights_sha256));
+
+    // All present tokenizer assets must be copied verbatim to the output directory.
+    for (tok_assets) |ta| {
+        const dst = try std.fs.path.join(alloc, &.{ out_hin, ta.name });
+        defer alloc.free(dst);
+        const got = try Io.Dir.cwd().readFileAlloc(io, dst, alloc, .limited(4096));
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(ta.data, got);
+    }
 }
