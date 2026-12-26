@@ -287,7 +287,10 @@ pub fn runCliWithEncoder(
             sr.count(),
         },
     );
-    try calib_m.writeProvenanceJson(w, opts.manifest_sha, &train_toks, &eval_toks);
+    var plan_paths = try calib_m.resolveCorpusPaths(allocator, opts.corpus_path);
+    defer plan_paths.deinit(allocator);
+    const plan_prov = try calib_m.verifyCorpusBundle(allocator, io, opts.corpus_path, plan_paths, opts.manifest_sha);
+    try calib_m.writeProvenanceJson(w, &plan_prov, &train_toks, &eval_toks);
     try w.writeAll("}\n");
 
     const pf = if (std.fs.path.isAbsolute(plan_path))

@@ -131,6 +131,7 @@ pub const RealDomainSplits = struct {
     seq_len: usize,
     per_cat_train_tokens: [calib_m.DOMAIN_WEIGHTS.len]usize,
     per_cat_eval_tokens: [calib_m.DOMAIN_WEIGHTS.len]usize,
+    provenance: calib_m.Provenance,
 
     pub fn deinit(self: *RealDomainSplits) void {
         self.allocator.free(self.train_tokens);
@@ -156,6 +157,7 @@ pub fn loadRealDomainSplits(
     allocator: Allocator,
     io: std.Io,
     corpus_path: []const u8,
+    manifest_sha: []const u8,
     tok: *const tok_mod.BpeTokenizer,
     n_train: usize,
     n_eval: usize,
@@ -164,12 +166,10 @@ pub fn loadRealDomainSplits(
     try calib_m.enforceTokenFloor(n_train * seq_len, true);
     if (n_eval == 0 or seq_len < 2) return error.InvalidSplitConfig;
 
-    const base_dir = if (std.mem.endsWith(u8, corpus_path, ".txt"))
-        std.fs.path.dirname(corpus_path) orelse "."
-    else
-        corpus_path;
-    const cat_dir = try std.fs.path.join(allocator, &.{ base_dir, "categories" });
-    defer allocator.free(cat_dir);
+    var paths = try calib_m.resolveCorpusPaths(allocator, corpus_path);
+    defer paths.deinit(allocator);
+    const cat_dir = paths.cat_dir;
+    const provenance = try calib_m.verifyCorpusBundle(allocator, io, corpus_path, paths, manifest_sha);
 
     var train_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
     var eval_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
@@ -254,6 +254,7 @@ pub fn loadRealDomainSplits(
         .seq_len = seq_len,
         .per_cat_train_tokens = per_cat_tr,
         .per_cat_eval_tokens = per_cat_ev,
+        .provenance = provenance,
     };
 }
 
@@ -3122,7 +3123,7 @@ pub fn runFullQwen4Pipeline(
     var tok = try tok_mod.BpeTokenizer.loadAutoFromDirIo(allocator, io, model_dir);
     defer tok.deinit();
 
-    var splits = try loadRealDomainSplits(allocator, io, corpus_path, &tok, n_train, n_eval, seq_len);
+    var splits = try loadRealDomainSplits(allocator, io, corpus_path, manifest_sha, &tok, n_train, n_eval, seq_len);
     defer splits.deinit();
 
     var sr = try shards.SourceReader.open(allocator, io, model_dir, .{});
@@ -3292,7 +3293,7 @@ pub fn runFullQwen4Pipeline(
         "{{\"schema\":\"qad_qwen4_run_v1\",\"recipe\":\"{s}\",\"layers\":{d},\"steps\":{d},\"batch\":{d},\"seq_len\":{d},\"rfs_a\":{d:.3},\"l2_reg\":{e:.3},\"eval_every\":{d},\"final_kl_enabled\":{},\"provenance\":",
         .{ rcfg.recipe.name(), cfg.num_hidden_layers, rcfg.steps, rcfg.batch, seq_len, rcfg.rfs_a, rcfg.l2_reg, rcfg.eval_every, rcfg.final_kl },
     );
-    try calib_m.writeProvenanceJson(w, manifest_sha, &splits.per_cat_train_tokens, &splits.per_cat_eval_tokens);
+    try calib_m.writeProvenanceJson(w, &splits.provenance, &splits.per_cat_train_tokens, &splits.per_cat_eval_tokens);
     if (final_kl_res) |fkl| {
         try w.print(
             ",\"final_kl\":{{\"init_tr_kl\":{d:.6},\"final_tr_kl\":{d:.6},\"init_val_kl\":{d:.6},\"best_val_kl\":{d:.6},\"best_step\":{d},\"steps_run\":{d},\"applied\":{}}}",
