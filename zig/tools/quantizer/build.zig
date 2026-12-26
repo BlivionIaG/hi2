@@ -634,6 +634,38 @@ pub fn build(b: *std.Build) void {
     const fitq2_format_tests = b.addTest(.{ .root_module = fitq2_format });
     test_step.dependOn(&b.addRunArtifact(fitq2_format_tests).step);
 
+    const fitq2_hessian = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/fitq2_hessian.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (is_macos) {
+        fitq2_hessian.linkFramework("Accelerate", .{ .needed = true });
+    }
+    const fitq2_hessian_tests = b.addTest(.{ .root_module = fitq2_hessian });
+    test_step.dependOn(&b.addRunArtifact(fitq2_hessian_tests).step);
+
+    const fitq2_quantize = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/fitq2_quantize.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (is_macos) {
+        fitq2_quantize.addCSourceFile(.{
+            .file = b.path("../../tools/kir-metal/fitq2_metal_host.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        fitq2_quantize.linkFramework("Accelerate", .{ .needed = true });
+        fitq2_quantize.linkFramework("Metal", .{ .needed = true });
+        fitq2_quantize.linkFramework("Foundation", .{ .needed = true });
+        fitq2_quantize.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const fitq2_quantize_tests = b.addTest(.{ .root_module = fitq2_quantize });
+    test_step.dependOn(&b.addRunArtifact(fitq2_quantize_tests).step);
+
     const v7_loader = b.createModule(.{
         .root_source_file = b.path("../../src/loader/hi2_v7.zig"),
         .target = target,
