@@ -984,19 +984,18 @@ pub fn writeCheckpoint(
         return error.BadSnapshot;
     }
 
-    // Create output directory and guard against overwriting a live checkpoint.
+    // Create output directory and guard against overwriting any non-empty directory.
     try Io.Dir.cwd().createDirPath(io, out_dir);
     var dir = if (std.fs.path.isAbsolute(out_dir))
-        try Io.Dir.openDirAbsolute(io, out_dir, .{})
+        try Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true })
     else
-        try Io.Dir.cwd().openDir(io, out_dir, .{});
+        try Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
     defer dir.close(io);
 
     if (!opts.allow_overwrite) {
-        if (dir.statFile(io, manifest_filename, .{})) |_| {
+        var it = dir.iterate();
+        if ((try it.next(io)) != null) {
             return error.RefuseOverwrite;
-        } else |err| if (err != error.FileNotFound) {
-            return err;
         }
     }
 
@@ -1714,6 +1713,17 @@ test "writeCheckpoint preserves single-vs-multi-shard weights_sha256 and alignme
     try std.testing.expect(r2.n_shards >= 2);
     try std.testing.expectEqualStrings(&r1.weights_sha256, &r2.weights_sha256);
     try std.testing.expectEqual(@as(u64, 0), r1.total_shard_bytes % align_shard);
-    // Crash-safe overwrite guard.
+    // Crash-safe overwrite guard (both FITQ and non-FITQ non-empty directories).
     try std.testing.expectError(error.RefuseOverwrite, writeCheckpoint(alloc, io, dir1, &entries, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0 }));
+
+    const dir_hf = try std.fs.path.join(alloc, &.{ root, "existing_hf" });
+    defer alloc.free(dir_hf);
+    try Io.Dir.cwd().createDirPath(io, dir_hf);
+    const existing_st = try std.fs.path.join(alloc, &.{ dir_hf, "model.safetensors" });
+    defer alloc.free(existing_st);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = existing_st, .data = "existing" });
+    try std.testing.expectError(error.RefuseOverwrite, writeCheckpoint(alloc, io, dir_hf, &entries, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0 }));
+    const r_ow = try writeCheckpoint(alloc, io, dir_hf, &entries, .{ .config_sha256 = cfg_sha, .model_type = "qwen3_5", .names = names, .shard_bytes = 0, .allow_overwrite = true });
+    try std.testing.expectEqual(@as(usize, 1), r_ow.n_shards);
+    try std.testing.expectEqualStrings(&r1.weights_sha256, &r_ow.weights_sha256);
 }
