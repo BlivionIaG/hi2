@@ -535,6 +535,21 @@ pub fn build(b: *std.Build) void {
         qwen35_eval_mod.linkFramework("Accelerate", .{ .needed = true });
     }
     root.addImport("qwen35_eval", qwen35_eval_mod);
+    const qwen4_eval_mod = b.createModule(.{
+        .root_source_file = b.path("qwen4_eval.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    qwen4_eval_mod.addImport("hi2_v6", v6);
+    qwen4_eval_mod.addImport("hi2_v7", v7_loader_exe);
+    qwen4_eval_mod.addImport("safetensors_shards", sf_shards);
+    qwen4_eval_mod.addImport("eval_v7", eval_v7_mod);
+    qwen4_eval_mod.addImport("port_mod", port_mod);
+    if (is_macos) {
+        qwen4_eval_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
+    root.addImport("qwen4_eval", qwen4_eval_mod);
     root.addImport("hi2_v6", v6);
     root.addImport("vocab_head", vocab_head_mod);
     root.addImport("hi2_v6_profiles", v6_profiles);
@@ -699,6 +714,10 @@ pub fn build(b: *std.Build) void {
 
     const qwen35_eval_tests = b.addTest(.{ .root_module = qwen35_eval_mod });
     test_step.dependOn(&b.addRunArtifact(qwen35_eval_tests).step);
+
+    const qwen4_eval_tests = b.addTest(.{ .root_module = qwen4_eval_mod });
+    qwen4_eval_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(qwen4_eval_tests).step);
 
     const calib_manifest_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/calib_manifest.zig"),
