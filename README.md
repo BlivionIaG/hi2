@@ -109,8 +109,9 @@ Metal 4 Objective-C host bridges on macOS). Standalone helper toolkits under
 ## Credits, Citations & Original Work
 
 `hi2` builds on foundational quantization research and open-weight ecosystem
-tools. Full authors, venues, arXiv IDs, dataset licenses, and the breakdown of
-prior art vs original work live in [**REFERENCES.md**](REFERENCES.md) (and
+tools. Verified authors, venues, arXiv IDs, public & non-public calibration
+source terms, and the breakdown of prior art vs original work live in
+[**REFERENCES.md**](REFERENCES.md) (and
 [`docs/specs/hi4.md` §8](docs/specs/hi4.md#8-references--attribution) for the
 W4A4/HI4 bibliography).
 
