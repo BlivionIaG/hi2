@@ -3416,6 +3416,9 @@ pub fn loadDequantizedHi4(
     const cfg_params = try parseHi4ConfigParams(allocator, config_json);
     const is_v1 = cfg_params.version == .v1;
     const is_v2 = cfg_params.version == .v2;
+    if (is_v2 and rotation == .none) {
+        return error.UnsupportedHi4V2Rotation;
+    }
     const pre_fwht_esc = is_v1 or is_v2;
     const use_midrise = cfg_params.midrise16;
     const had_block = cfg_params.had_block;
@@ -7094,6 +7097,12 @@ test "hi4-v2 encoder: midrise16, had_block {32,64,128}, APEX4 g in {32,128}, and
     try std.testing.expectError(error.InvalidHi4Group, quantizeMatrixHi4V2(alloc, wv, .{ .group = 16 }));
     try std.testing.expectError(error.InvalidHi4Options, quantizeMatrixHi4V2(alloc, wv, .{ .k_out = 5 }));
     try std.testing.expectError(error.AutoSmoothUnsupported, quantizeMatrixHi4V2(alloc, wv, .{ .auto_smooth = true }));
+
+    // Reject rotation="none" on hi4-v2 (quantizeMatrixHi4V2 always rotates weights).
+    try std.testing.expectError(
+        error.UnsupportedHi4V2Rotation,
+        loadDequantizedHi4(alloc, "{\"quantization_config\":{\"version\":\"hi4-v2\",\"rotation\":\"none\"}}", &.{}),
+    );
 }
 
 test "hi4-v2 CDQuant coordinate descent and Qronos A4-aware LDLQ strictly improve error" {
