@@ -325,8 +325,10 @@ pub fn forwardQuantExpertSoftcap(
 
 /// Evaluates normalized MSE (and optional exact analytic `row_scale` gradients
 /// with softcapped SwiGLU backward) across a microbatch of pooled `(seq, visit)`
-/// samples. Reuses `qad_qwen4_layer.QuantExpertPair` directly; `plain8` experts
-/// stay strictly frozen (`isTrainable() == false`).
+/// samples using **expert-grouped batched** `forwardBatch`/`backwardBatch` calls
+/// (`m = count_e` across the entire microbatch — eliminating `m=1` dispatch overhead).
+/// Reuses `qad_qwen4_layer.QuantExpertPair` directly; `plain8` experts stay strictly
+/// frozen (`isTrainable() == false`).
 pub fn evalSoftcapMoeMicrobatch(
     allocator: Allocator,
     pairs: []q4_layer.QuantExpertPair,
@@ -341,122 +343,189 @@ pub fn evalSoftcapMoeMicrobatch(
     if (sample_idxs.len == 0 or pairs.len == 0) return 0.0;
     const h = pairs[0].w2.rows;
     const inter = pairs[0].w2.cols;
-    var total_loss: f64 = 0.0;
+    const n_exp = pairs.len;
+    const n_samples_b = sample_idxs.len;
 
-    for (sample_idxs) |si| {
+    // 1. Per-sample denominators, zeroed predictions, and global expert counts.
+    const denoms = try allocator.alloc(f64, n_samples_b);
+    defer allocator.free(denoms);
+    const y_preds = try allocator.alloc([]f32, n_samples_b);
+    var yp_alloc: usize = 0;
+    defer {
+        for (y_preds[0..yp_alloc]) |p| allocator.free(p);
+        allocator.free(y_preds);
+    }
+    const counts = try allocator.alloc(usize, n_exp);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+
+    var total_pairs: usize = 0;
+    for (sample_idxs, 0..) |si, bi| {
         const s = samples[si];
-        const tl = s.seq_len;
-        const tk = s.top_k;
-        const y_pred = try allocator.alloc(f32, tl * h);
-        defer allocator.free(y_pred);
-        @memset(y_pred, 0.0);
-
-        const y_e = try allocator.alloc(f32, h);
-        defer allocator.free(y_e);
-        const gu = try allocator.alloc(f32, 2 * inter);
-        defer allocator.free(gu);
-        const gu_raw = try allocator.alloc(f32, 2 * inter);
-        defer allocator.free(gu_raw);
-        const x13_g = try allocator.alloc(f32, h);
-        defer allocator.free(x13_g);
-        const mid = try allocator.alloc(f32, inter);
-        defer allocator.free(mid);
-        const y2_raw = try allocator.alloc(f32, h);
-        defer allocator.free(y2_raw);
-        const x2_g = try allocator.alloc(f32, inter);
-        defer allocator.free(x2_g);
-
-        // First compute denominator sum_t ||y_target[t]||^2 + eps.
         var tgt_sq: f64 = 0.0;
         for (s.y_target) |v| tgt_sq += @as(f64, v) * @as(f64, v);
-        const denom: f64 = tgt_sq + 1.0e-12;
+        denoms[bi] = tgt_sq + 1.0e-12;
+        y_preds[bi] = try allocator.alloc(f32, s.seq_len * h);
+        yp_alloc += 1;
+        @memset(y_preds[bi], 0.0);
+        const np = s.seq_len * s.top_k;
+        total_pairs += np;
+        for (s.route_ids[0..np]) |eid| counts[eid] += 1;
+    }
+    if (total_pairs == 0) return 0.0;
 
-        // Forward pass saving per-token routed intermediate states if doing backward.
-        const n_pairs = tl * tk;
-        var empty_f32: [0]f32 = .{};
-        const saved_gu: []f32 = if (do_backward) try allocator.alloc(f32, n_pairs * 2 * inter) else empty_f32[0..];
-        defer if (do_backward) allocator.free(saved_gu);
-        const saved_gu_raw: []f32 = if (do_backward) try allocator.alloc(f32, n_pairs * 2 * inter) else empty_f32[0..];
-        defer if (do_backward) allocator.free(saved_gu_raw);
-        const saved_mid: []f32 = if (do_backward) try allocator.alloc(f32, n_pairs * inter) else empty_f32[0..];
-        defer if (do_backward) allocator.free(saved_mid);
-        const saved_y2_raw: []f32 = if (do_backward) try allocator.alloc(f32, n_pairs * h) else empty_f32[0..];
-        defer if (do_backward) allocator.free(saved_y2_raw);
-        const saved_x2_g: []f32 = if (do_backward) try allocator.alloc(f32, n_pairs * inter) else empty_f32[0..];
-        defer if (do_backward) allocator.free(saved_x2_g);
+    // 2. CSR-group every `(bi, t, k)` routed pair by expert `ei` across the microbatch.
+    const offsets = try allocator.alloc(usize, n_exp + 1);
+    defer allocator.free(offsets);
+    offsets[0] = 0;
+    var max_c: usize = 0;
+    for (0..n_exp) |e| {
+        offsets[e + 1] = offsets[e] + counts[e];
+        if (counts[e] > max_c) max_c = counts[e];
+    }
+    const cursor = try allocator.alloc(usize, n_exp);
+    defer allocator.free(cursor);
+    @memcpy(cursor, offsets[0..n_exp]);
 
-        for (0..tl) |t| {
-            const x_t = s.x_in[t * h ..][0..h];
-            for (0..tk) |k| {
-                const p_idx = t * tk + k;
-                const ei: usize = s.route_ids[p_idx];
-                const rw: f32 = s.route_wts[p_idx];
-                const ep = &pairs[ei];
-                if (do_backward) {
-                    const gu_s = saved_gu[p_idx * 2 * inter ..][0 .. 2 * inter];
-                    const gur_s = saved_gu_raw[p_idx * 2 * inter ..][0 .. 2 * inter];
-                    const mid_s = saved_mid[p_idx * inter ..][0..inter];
-                    const y2r_s = saved_y2_raw[p_idx * h ..][0..h];
-                    const x2g_s = saved_x2_g[p_idx * inter ..][0..inter];
-                    try ep.w13.forwardBatch(allocator, x_t, 1, gu_s, gur_s, x13_g, rfs_a);
-                    i2_ops.softcappedSwiGluForwardSplit(gu_s, mid_s, 1, inter, gate_cap, up_cap);
-                    try ep.w2.forwardBatch(allocator, mid_s, 1, y_e, y2r_s, x2g_s, rfs_a);
-                } else {
-                    try ep.w13.forwardBatch(allocator, x_t, 1, gu, null, null, rfs_a);
-                    i2_ops.softcappedSwiGluForwardSplit(gu, mid, 1, inter, gate_cap, up_cap);
-                    try ep.w2.forwardBatch(allocator, mid, 1, y_e, null, null, rfs_a);
-                }
-                const dst = y_pred[t * h ..][0..h];
-                for (0..h) |d| dst[d] += rw * y_e[d];
+    const grp_b = try allocator.alloc(u32, total_pairs);
+    defer allocator.free(grp_b);
+    const grp_t = try allocator.alloc(u32, total_pairs);
+    defer allocator.free(grp_t);
+    const grp_w = try allocator.alloc(f32, total_pairs);
+    defer allocator.free(grp_w);
+
+    for (sample_idxs, 0..) |si, bi| {
+        const s = samples[si];
+        for (0..s.seq_len) |t| {
+            for (0..s.top_k) |k| {
+                const p_idx = t * s.top_k + k;
+                const e: usize = s.route_ids[p_idx];
+                const dst = cursor[e];
+                cursor[e] = dst + 1;
+                grp_b[dst] = @intCast(bi);
+                grp_t[dst] = @intCast(t);
+                grp_w[dst] = s.route_wts[p_idx];
             }
         }
+    }
 
+    // 3. Allocate reusable per-expert scratch (and saved activations across experts iff `do_backward`).
+    const x_pack = try allocator.alloc(f32, max_c * h);
+    defer allocator.free(x_pack);
+    const gu_pack = try allocator.alloc(f32, max_c * 2 * inter);
+    defer allocator.free(gu_pack);
+    const mid_pack = try allocator.alloc(f32, max_c * inter);
+    defer allocator.free(mid_pack);
+    const ye_pack = try allocator.alloc(f32, max_c * h);
+    defer allocator.free(ye_pack);
+
+    var empty_f32: [0]f32 = .{};
+    const saved_gu: []f32 = if (do_backward) try allocator.alloc(f32, total_pairs * 2 * inter) else empty_f32[0..];
+    defer if (do_backward) allocator.free(saved_gu);
+    const saved_gu_raw: []f32 = if (do_backward) try allocator.alloc(f32, total_pairs * 2 * inter) else empty_f32[0..];
+    defer if (do_backward) allocator.free(saved_gu_raw);
+    const saved_y2_raw: []f32 = if (do_backward) try allocator.alloc(f32, total_pairs * h) else empty_f32[0..];
+    defer if (do_backward) allocator.free(saved_y2_raw);
+    const saved_x2_g: []f32 = if (do_backward) try allocator.alloc(f32, total_pairs * inter) else empty_f32[0..];
+    defer if (do_backward) allocator.free(saved_x2_g);
+
+    // 4. Batched forward per expert (`m = c`), scatter-add into `y_preds[bi]`.
+    for (0..n_exp) |ei| {
+        const c = counts[ei];
+        if (c == 0) continue;
+        const s0 = offsets[ei];
+        const ep = &pairs[ei];
+        for (0..c) |i| {
+            const bi: usize = grp_b[s0 + i];
+            const t: usize = grp_t[s0 + i];
+            @memcpy(x_pack[i * h ..][0..h], samples[sample_idxs[bi]].x_in[t * h ..][0..h]);
+        }
+        const xp = x_pack[0 .. c * h];
+        const mp = mid_pack[0 .. c * inter];
+        const yp = ye_pack[0 .. c * h];
+        if (do_backward) {
+            const gu_s = saved_gu[s0 * 2 * inter ..][0 .. c * 2 * inter];
+            const gur_s = saved_gu_raw[s0 * 2 * inter ..][0 .. c * 2 * inter];
+            const y2r_s = saved_y2_raw[s0 * h ..][0 .. c * h];
+            const x2g_s = saved_x2_g[s0 * inter ..][0 .. c * inter];
+            try ep.w13.forwardBatch(allocator, xp, c, gu_s, gur_s, null, rfs_a);
+            i2_ops.softcappedSwiGluForwardSplit(gu_s, mp, c, inter, gate_cap, up_cap);
+            try ep.w2.forwardBatch(allocator, mp, c, yp, y2r_s, x2g_s, rfs_a);
+        } else {
+            const gp = gu_pack[0 .. c * 2 * inter];
+            try ep.w13.forwardBatch(allocator, xp, c, gp, null, null, rfs_a);
+            i2_ops.softcappedSwiGluForwardSplit(gp, mp, c, inter, gate_cap, up_cap);
+            try ep.w2.forwardBatch(allocator, mp, c, yp, null, null, rfs_a);
+        }
+        for (0..c) |i| {
+            const bi: usize = grp_b[s0 + i];
+            const t: usize = grp_t[s0 + i];
+            const rw: f32 = grp_w[s0 + i];
+            const src = yp[i * h ..][0..h];
+            const dst = y_preds[bi][t * h ..][0..h];
+            for (0..h) |d| dst[d] += rw * src[d];
+        }
+    }
+
+    // 5. Normalized MSE across the microbatch.
+    var total_loss: f64 = 0.0;
+    for (sample_idxs, 0..) |si, bi| {
+        const s = samples[si];
         var diff_sq: f64 = 0.0;
-        for (0..tl * h) |i| {
-            const d: f64 = @as(f64, y_pred[i]) - @as(f64, s.y_target[i]);
+        for (0..s.seq_len * h) |i| {
+            const d: f64 = @as(f64, y_preds[bi][i]) - @as(f64, s.y_target[i]);
             diff_sq += d * d;
         }
-        total_loss += diff_sq / denom;
+        total_loss += diff_sq / denoms[bi];
+    }
 
-        if (do_backward) {
-            const d_y = try allocator.alloc(f32, h);
-            defer allocator.free(d_y);
-            const d_mid = try allocator.alloc(f32, inter);
-            defer allocator.free(d_mid);
-            const d_gu = try allocator.alloc(f32, 2 * inter);
-            defer allocator.free(d_gu);
-            const coeff: f64 = (2.0 * loss_scale) / denom;
-            for (0..tl) |t| {
-                for (0..tk) |k| {
-                    const p_idx = t * tk + k;
-                    const ei: usize = s.route_ids[p_idx];
-                    const rw: f64 = s.route_wts[p_idx];
-                    const ep = &pairs[ei];
-                    if (!ep.w13.isTrainable() and !ep.w2.isTrainable()) continue;
-                    for (0..h) |d| {
-                        const err_d: f64 = @as(f64, y_pred[t * h + d]) - @as(f64, s.y_target[t * h + d]);
-                        d_y[d] = @floatCast(coeff * rw * err_d);
-                    }
-                    const gu_s = saved_gu[p_idx * 2 * inter ..][0 .. 2 * inter];
-                    const gur_s = saved_gu_raw[p_idx * 2 * inter ..][0 .. 2 * inter];
-                    const y2r_s = saved_y2_raw[p_idx * h ..][0..h];
-                    const x2g_s = saved_x2_g[p_idx * inter ..][0..inter];
-                    if (ep.w13.isTrainable()) {
-                        try ep.w2.backwardBatch(allocator, d_y, 1, y2r_s, x2g_s, d_mid);
-                        i2_ops.softcappedSwiGluBackward(
-                            gu_s[0..inter],
-                            gu_s[inter..][0..inter],
-                            d_mid,
-                            d_gu[0..inter],
-                            d_gu[inter..][0..inter],
-                            gate_cap,
-                            up_cap,
-                        );
-                        try ep.w13.backwardBatch(allocator, d_gu, 1, gur_s, null, null);
-                    } else {
-                        try ep.w2.backwardBatch(allocator, d_y, 1, y2r_s, x2g_s, null);
-                    }
+    // 6. Batched backward per trainable expert (`m = c`).
+    if (do_backward) {
+        const d_y_pack = try allocator.alloc(f32, max_c * h);
+        defer allocator.free(d_y_pack);
+        const d_mid_pack = try allocator.alloc(f32, max_c * inter);
+        defer allocator.free(d_mid_pack);
+        const d_gu_pack = try allocator.alloc(f32, max_c * 2 * inter);
+        defer allocator.free(d_gu_pack);
+        for (0..n_exp) |ei| {
+            const c = counts[ei];
+            if (c == 0) continue;
+            const ep = &pairs[ei];
+            if (!ep.w13.isTrainable() and !ep.w2.isTrainable()) continue;
+            const s0 = offsets[ei];
+            for (0..c) |i| {
+                const bi: usize = grp_b[s0 + i];
+                const t: usize = grp_t[s0 + i];
+                const rw: f64 = grp_w[s0 + i];
+                const coeff: f64 = (2.0 * loss_scale) / denoms[bi];
+                const pred_t = y_preds[bi][t * h ..][0..h];
+                const tgt_t = samples[sample_idxs[bi]].y_target[t * h ..][0..h];
+                const dy_row = d_y_pack[i * h ..][0..h];
+                for (0..h) |d| dy_row[d] = @floatCast(coeff * rw * (@as(f64, pred_t[d]) - @as(f64, tgt_t[d])));
+            }
+            const dyp = d_y_pack[0 .. c * h];
+            const y2r_s = saved_y2_raw[s0 * h ..][0 .. c * h];
+            const x2g_s = saved_x2_g[s0 * inter ..][0 .. c * inter];
+            if (ep.w13.isTrainable()) {
+                const dmp = d_mid_pack[0 .. c * inter];
+                const dgp = d_gu_pack[0 .. c * 2 * inter];
+                const gu_s = saved_gu[s0 * 2 * inter ..][0 .. c * 2 * inter];
+                const gur_s = saved_gu_raw[s0 * 2 * inter ..][0 .. c * 2 * inter];
+                try ep.w2.backwardBatch(allocator, dyp, c, y2r_s, x2g_s, dmp);
+                for (0..c) |i| {
+                    i2_ops.softcappedSwiGluBackward(
+                        gu_s[i * 2 * inter ..][0..inter],
+                        gu_s[i * 2 * inter + inter ..][0..inter],
+                        dmp[i * inter ..][0..inter],
+                        dgp[i * 2 * inter ..][0..inter],
+                        dgp[i * 2 * inter + inter ..][0..inter],
+                        gate_cap,
+                        up_cap,
+                    );
                 }
+                try ep.w13.backwardBatch(allocator, dgp, c, gur_s, null, null);
+            } else {
+                try ep.w2.backwardBatch(allocator, dyp, c, y2r_s, x2g_s, null);
             }
         }
     }
@@ -569,7 +638,7 @@ pub fn quantizeAndTrainLayerFromVisits(
     var n_tok_tr: usize = 0;
     var max_tl: usize = 1;
     for (ordered[0..n_train]) |s| max_tl = @max(max_tl, s.seq_len);
-    const blk_buf = try allocator.alloc(f64, max_tl * rot_in);
+    const blk_buf = try allocator.alloc(f64, @max(max_tl, 512) * rot_in);
     defer allocator.free(blk_buf);
 
     for (ordered[0..n_train]) |s| {
@@ -625,10 +694,6 @@ pub fn quantizeAndTrainLayerFromVisits(
     defer allocator.free(sum_sq_w2);
     const act_rms_w2 = try allocator.alloc(f64, inter);
     defer allocator.free(act_rms_w2);
-    const gu_one = try allocator.alloc(f32, 2 * inter);
-    defer allocator.free(gu_one);
-    const mid_one = try allocator.alloc(f32, inter);
-    defer allocator.free(mid_one);
 
     const enc_w13s = try allocator.alloc(hi2_v7_quant.MatrixEncodedV7, n_exp);
     var enc_w13_inited: usize = 0;
@@ -652,10 +717,19 @@ pub fn quantizeAndTrainLayerFromVisits(
     var layer_bpw_sum: f64 = 0.0;
     var n_p8: usize = 0;
     var dead_w2_tot: usize = 0;
+    const h_blk_cap: usize = 512;
+    const x_h_pack = try allocator.alloc(f32, h_blk_cap * h);
+    defer allocator.free(x_h_pack);
+    const gu_h_pack = try allocator.alloc(f32, h_blk_cap * 2 * inter);
+    defer allocator.free(gu_h_pack);
+    const mid_h_pack = try allocator.alloc(f32, h_blk_cap * inter);
+    defer allocator.free(mid_h_pack);
+
     for (0..n_exp) |ei| {
         @memset(h_in_w2, 0.0);
         @memset(sum_sq_w2, 0.0);
         var n_tr_e: usize = 0;
+        var b_fill: usize = 0;
         for (ordered[0..n_train]) |s| {
             for (0..s.seq_len) |t| {
                 const x_t = s.x_in[t * h ..][0..h];
@@ -667,12 +741,30 @@ pub fn quantizeAndTrainLayerFromVisits(
                     }
                 }
                 if (!hit) continue;
-                i2_ops.matmulNt(x_t, w13_weights[ei], gu_one, 1, 2 * inter, h);
-                i2_ops.softcappedSwiGluForwardSplit(gu_one, mid_one, 1, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
-                try q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_one, 1, inter, rot_in);
-                for (0..inter) |j| sum_sq_w2[j] += @as(f64, mid_one[j]) * @as(f64, mid_one[j]);
-                n_tr_e += 1;
+                @memcpy(x_h_pack[b_fill * h ..][0..h], x_t);
+                b_fill += 1;
+                if (b_fill == h_blk_cap) {
+                    i2_ops.matmulNt(x_h_pack, w13_weights[ei], gu_h_pack, b_fill, 2 * inter, h);
+                    i2_ops.softcappedSwiGluForwardSplit(gu_h_pack, mid_h_pack, b_fill, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+                    try q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_h_pack, b_fill, inter, rot_in);
+                    for (0..b_fill) |bi| {
+                        const row = mid_h_pack[bi * inter ..][0..inter];
+                        for (0..inter) |j| sum_sq_w2[j] += @as(f64, row[j]) * @as(f64, row[j]);
+                    }
+                    n_tr_e += b_fill;
+                    b_fill = 0;
+                }
             }
+        }
+        if (b_fill > 0) {
+            i2_ops.matmulNt(x_h_pack[0 .. b_fill * h], w13_weights[ei], gu_h_pack[0 .. b_fill * 2 * inter], b_fill, 2 * inter, h);
+            i2_ops.softcappedSwiGluForwardSplit(gu_h_pack[0 .. b_fill * 2 * inter], mid_h_pack[0 .. b_fill * inter], b_fill, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+            try q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_h_pack[0 .. b_fill * inter], b_fill, inter, rot_in);
+            for (0..b_fill) |bi| {
+                const row = mid_h_pack[bi * inter ..][0..inter];
+                for (0..inter) |j| sum_sq_w2[j] += @as(f64, row[j]) * @as(f64, row[j]);
+            }
+            n_tr_e += b_fill;
         }
         q4_model.symmetrizeInputHessianBlocks(h_in_w2, inter, rot_in);
         const arms_w2_opt: ?[]const f64 = if (rcfg.dead_neuron_rms_thresh > 0.0 and n_tr_e > 0) blk: {
