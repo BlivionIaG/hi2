@@ -985,6 +985,121 @@ fn ensureBlockStore(
     return &list.items[idx];
 }
 
+inline fn f32ToBf16Local(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    if ((u & 0x7F80_0000) == 0x7F80_0000 and (u & 0x007F_FFFF) != 0) return @truncate((u >> 16) | 0x0040);
+    const lsb: u32 = (u >> 16) & 1;
+    return @truncate((u +% 0x7FFF +% lsb) >> 16);
+}
+
+inline fn bf16ToF32Local(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn readBf16SeqPos(store: *const q4_engine.Bf16CalibStore, seq_idx: usize, bf16_tmp: []u16, out_f32: []f32) !void {
+    const elems = store.seq_len * store.dim;
+    const off: u64 = @as(u64, seq_idx) * @as(u64, elems) * 2;
+    const n = try store.file.readPositionalAll(store.io, std.mem.sliceAsBytes(bf16_tmp), off);
+    if (n != elems * 2) return error.TruncatedCalibStore;
+    for (0..elems) |i| out_f32[i] = bf16ToF32Local(bf16_tmp[i]);
+}
+
+fn writeBf16SeqPos(store: *const q4_engine.Bf16CalibStore, seq_idx: usize, bf16_tmp: []u16, in_f32: []const f32) !void {
+    const elems = store.seq_len * store.dim;
+    for (0..elems) |i| bf16_tmp[i] = f32ToBf16Local(in_f32[i]);
+    const off: u64 = @as(u64, seq_idx) * @as(u64, elems) * 2;
+    try store.file.writePositionalAll(store.io, std.mem.sliceAsBytes(bf16_tmp), off);
+}
+
+/// Evaluates routed MoE across one sequence using expert-grouped batched `matmulNt`
+/// (Accelerate `cblas_sgemm` on macOS) instead of per-token `m=1` GEMVs.
+fn evalMoEGroupedBatched(
+    allocator: Allocator,
+    x_mlp: []const f32,
+    w13_list: []const []const f32,
+    w2_list: []const []const f32,
+    rids: []const u16,
+    rwts: []const f32,
+    y_moe: []f32,
+    seq_len: usize,
+    h: usize,
+    inter: usize,
+    n_exp: usize,
+    top_k: usize,
+    gate_cap: f32,
+    up_cap: f32,
+) !void {
+    const n_pairs = seq_len * top_k;
+    const counts = try allocator.alloc(usize, n_exp);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    for (rids[0..n_pairs]) |eid| counts[eid] += 1;
+
+    var max_c: usize = 0;
+    for (counts) |c| if (c > max_c) {
+        max_c = c;
+    };
+    if (max_c == 0) {
+        @memset(y_moe, 0.0);
+        return;
+    }
+
+    const offsets = try allocator.alloc(usize, n_exp + 1);
+    defer allocator.free(offsets);
+    offsets[0] = 0;
+    for (0..n_exp) |e| offsets[e + 1] = offsets[e] + counts[e];
+
+    const cursor = try allocator.alloc(usize, n_exp);
+    defer allocator.free(cursor);
+    @memcpy(cursor, offsets[0..n_exp]);
+
+    const tok_idx = try allocator.alloc(u32, n_pairs);
+    defer allocator.free(tok_idx);
+    const pair_wt = try allocator.alloc(f32, n_pairs);
+    defer allocator.free(pair_wt);
+
+    for (0..seq_len) |t| {
+        for (0..top_k) |k| {
+            const p = t * top_k + k;
+            const e: usize = rids[p];
+            const dst = cursor[e];
+            cursor[e] = dst + 1;
+            tok_idx[dst] = @intCast(t);
+            pair_wt[dst] = rwts[p];
+        }
+    }
+
+    const x_pack = try allocator.alloc(f32, max_c * h);
+    defer allocator.free(x_pack);
+    const gu_pack = try allocator.alloc(f32, max_c * 2 * inter);
+    defer allocator.free(gu_pack);
+    const mid_pack = try allocator.alloc(f32, max_c * inter);
+    defer allocator.free(mid_pack);
+    const out_pack = try allocator.alloc(f32, max_c * h);
+    defer allocator.free(out_pack);
+
+    @memset(y_moe, 0.0);
+    for (0..n_exp) |e| {
+        const c = counts[e];
+        if (c == 0) continue;
+        const s0 = offsets[e];
+        for (0..c) |i| {
+            const t: usize = tok_idx[s0 + i];
+            @memcpy(x_pack[i * h ..][0..h], x_mlp[t * h ..][0..h]);
+        }
+        i2_ops.matmulNt(x_pack[0 .. c * h], w13_list[e], gu_pack[0 .. c * 2 * inter], c, 2 * inter, h);
+        i2_ops.softcappedSwiGluForwardSplit(gu_pack[0 .. c * 2 * inter], mid_pack[0 .. c * inter], c, inter, gate_cap, up_cap);
+        i2_ops.matmulNt(mid_pack[0 .. c * inter], w2_list[e], out_pack[0 .. c * h], c, h, inter);
+        for (0..c) |i| {
+            const t: usize = tok_idx[s0 + i];
+            const rw = pair_wt[s0 + i];
+            const src = out_pack[i * h ..][0..h];
+            const dst = y_moe[t * h ..][0..h];
+            for (0..h) |d| dst[d] += rw * src[d];
+        }
+    }
+}
+
 fn deinitBlockStores(allocator: Allocator, io: std.Io, list: *std.ArrayList(q4_engine.Bf16CalibStore)) void {
     for (list.items) |*s| {
         const p_dup = allocator.dupe(u8, s.path) catch null;
@@ -1389,175 +1504,366 @@ pub fn runInkling2Pipeline(
             _ = try ensureBlockStore(allocator, io, &block_stores, n_blocks, scratch_dir, "inkling2-blk", total_seqs, seq_len, h);
         }
 
-        // Allocate per-sequence block-state read buffers for Stage A / Stage D3 attn_res + cross-pass messages.
-        const blk_bufs = try allocator.alloc([]f32, n_blocks);
-        var blk_alloc: usize = 0;
-        defer {
-            for (blk_bufs[0..blk_alloc]) |p| allocator.free(p);
-            allocator.free(blk_bufs);
-        }
-        for (0..n_blocks) |bi| {
-            blk_bufs[bi] = try allocator.alloc(f32, seq_len * h);
-            blk_alloc += 1;
-        }
-        const blk_const = try allocator.alloc([]const f32, n_blocks);
-        defer allocator.free(blk_const);
-        for (0..n_blocks) |bi| blk_const[bi] = blk_bufs[bi];
-        const blk_mlp_const = try allocator.alloc([]const f32, n_blocks + @as(usize, if (visit.is_boundary) 1 else 0));
-        defer allocator.free(blk_mlp_const);
-        for (0..n_blocks) |bi| blk_mlp_const[bi] = blk_bufs[bi];
-        if (visit.is_boundary) blk_mlp_const[n_blocks] = seq_buf;
+        // Parallelize per-sequence forward across worker threads (each owns disjoint scratch buffers
+        // and reads/writes disjoint sequence offsets via positional pread/pwrite).
+        const VisitWorkerCtx = struct {
+            alloc: Allocator,
+            io: std.Io,
+            cfg: i2_cfg.Config,
+            visit: i2_cfg.VisitEntry,
+            l: usize,
+            total_seqs: usize,
+            seq_len: usize,
+            h: usize,
+            inter: usize,
+            q_dim: usize,
+            kv_dim: usize,
+            n_exp: usize,
+            top_k: usize,
+            n_blocks: usize,
+            n_prev: usize,
+            cur_store: *const q4_engine.Bf16CalibStore,
+            prev_store: *const q4_engine.Bf16CalibStore,
+            block_stores: []const q4_engine.Bf16CalibStore,
+            prev_block_stores: []const q4_engine.Bf16CalibStore,
+            x_store: *const q4_engine.Bf16CalibStore,
+            y_store: *const q4_engine.Bf16CalibStore,
+            rids_f: std.Io.File,
+            rwts_f: std.Io.File,
+            msg_queries: ?[]const f32,
+            msg_kv_queries: ?[]const f32,
+            attn_ar_q: ?[]const f32,
+            mlp_ar_q: []const f32,
+            ctrls_qkv: ?[3]MsgControllerWeights,
+            ctrl_mlp: ?MsgControllerWeights,
+            attn_norm_w: ?[]const f32,
+            q_norm_w: ?[]const f32,
+            k_norm_w: ?[]const f32,
+            v_norm_w: ?[]const f32,
+            mlp_norm_w: []const f32,
+            w_q: []const f32,
+            w_k: []const f32,
+            w_v: []const f32,
+            w_o: []const f32,
+            w_gate: []const f32,
+            w_rel: []const f32,
+            w_sink: []const f32,
+            q_sc: []const f32,
+            r_sc: []const f32,
+            rel_proj_t: []const f32,
+            pa_conv_w: []const f32,
+            pm_conv_w: []const f32,
+            k_sw: []const f32,
+            v_sw: []const f32,
+            k_dw_proj: ?[]const f32,
+            v_dw_proj: ?[]const f32,
+            w_router: []const f32,
+            router_bias: []const f32,
+            w13_list: []const []const f32,
+            w2_list: []const []const f32,
+            next_si: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            err_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            err_mu: std.Io.Mutex = .init,
+            first_err: ?anyerror = null,
 
-        const prev_blk_bufs = try allocator.alloc([]f32, if (visit.has_msgs) n_prev else 0);
-        var pblk_alloc: usize = 0;
-        defer {
-            for (prev_blk_bufs[0..pblk_alloc]) |p| allocator.free(p);
-            allocator.free(prev_blk_bufs);
-        }
-        const prev_blk_const = try allocator.alloc([]const f32, prev_blk_bufs.len);
-        defer allocator.free(prev_blk_const);
-        for (0..prev_blk_bufs.len) |bi| {
-            prev_blk_bufs[bi] = try allocator.alloc(f32, seq_len * h);
-            pblk_alloc += 1;
-            prev_blk_const[bi] = prev_blk_bufs[bi];
-        }
-
-        var empty_dyn: [0]f32 = .{};
-        const dyn_buf: []f32 = if (!visit.is_sliding) try allocator.alloc(f32, seq_len * cfg.num_key_value_heads * 4) else empty_dyn[0..];
-        defer if (!visit.is_sliding) allocator.free(dyn_buf);
-        for (0..total_seqs) |si| {
-            try cur_store.readSeqInto(si, seq_buf);
-            for (0..n_blocks) |bi| try block_stores.items[bi].readSeqInto(si, blk_bufs[bi]);
-            var msgs_const: ?[4][]const f32 = null;
-            if (visit.has_msgs) {
-                const cpq = msg_queries orelse return error.MissingCrossPassQueries;
-                const cpkvq = msg_kv_queries orelse return error.MissingCrossPassKvQueries;
-                try prev_store.readSeqInto(si, prev_hid_buf);
-                for (0..n_prev) |bi| try prev_block_stores.items[bi].readSeqInto(si, prev_blk_bufs[bi]);
-                try i2_ops.assembleCrossPassMessages(
-                    allocator,
-                    prev_blk_const,
-                    prev_hid_buf,
-                    cpq,
-                    cpkvq,
-                    l - cfg.loop_start,
-                    msg_bufs,
-                    seq_len,
-                    h,
-                    cfg.rms_norm_eps,
-                );
-                msgs_const = .{ msg_bufs[0], msg_bufs[1], msg_bufs[2], msg_bufs[3] };
-            }
-            try evalStageAAttnInput(
-                allocator,
-                l,
-                visit.is_sliding,
-                visit.has_msgs,
-                seq_buf,
-                blk_const,
-                attn_ar_q,
-                msgs_const,
-                ctrls_qkv,
-                attn_norm_w,
-                q_norm_w,
-                k_norm_w,
-                v_norm_w,
-                hq_buf,
-                hk_buf,
-                hv_buf,
-                seq_len,
-                h,
-                cfg.loop_gate_rank,
-                cfg.rms_norm_eps,
-            );
-            i2_ops.matmulNt(hq_buf, w_q, q_raw, seq_len, q_dim, h);
-            i2_ops.matmulNt(hk_buf, w_k, k_raw, seq_len, kv_dim, h);
-            i2_ops.matmulNt(hv_buf, w_v, v_raw, seq_len, kv_dim, h);
-            i2_ops.matmulNt(hq_buf, w_gate, gate_raw, seq_len, q_dim, h);
-            i2_ops.matmulNt(hq_buf, w_rel, rel_raw, seq_len, cfg.num_attention_heads * cfg.d_rel, h);
-            i2_ops.matmulNt(hq_buf, w_sink, sinks, seq_len, cfg.num_attention_heads, h);
-            if (visit.is_sliding) {
-                i2_ops.staticCausalSconv(k_raw, k_sw, k_conv, seq_len, kv_dim);
-                i2_ops.staticCausalSconv(v_raw, v_sw, v_conv, seq_len, kv_dim);
-            } else {
-                i2_ops.matmulNt(hk_buf, k_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
-                i2_ops.dynamicCausalSconv(k_raw, k_sw, dyn_buf, k_conv, seq_len, kv_dim, cfg.num_key_value_heads);
-                i2_ops.matmulNt(hv_buf, v_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
-                i2_ops.dynamicCausalSconv(v_raw, v_sw, dyn_buf, v_conv, seq_len, kv_dim, cfg.num_key_value_heads);
-            }
-            try i2_ops.relAttnForward(
-                allocator,
-                q_raw,
-                k_conv,
-                v_conv,
-                q_sc,
-                rel_raw,
-                r_sc,
-                rel_proj_t,
-                sinks,
-                gate_raw,
-                ao_buf,
-                seq_len,
-                cfg.num_attention_heads,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-                cfg.d_rel,
-                cfg.rel_extent,
-                if (visit.is_sliding) cfg.sliding_window_size else 0,
-                cfg.qk_l2_clip_threshold,
-                cfg.rel_l2_clip_threshold,
-                cfg.log_scaling_alpha,
-                @floatFromInt(cfg.log_scaling_n_floor),
-                cfg.rms_norm_eps,
-            );
-            i2_ops.matmulNt(ao_buf, w_o, o_buf, seq_len, h, q_dim);
-            i2_ops.staticCausalSconv(o_buf, pa_conv_w, o_conv, seq_len, h);
-            if (visit.is_boundary) {
-                try block_stores.items[n_blocks].writeSeq(si, seq_buf);
-                @memcpy(residual_buf, o_conv);
-            } else {
-                for (0..seq_len * h) |i| residual_buf[i] = seq_buf[i] + o_conv[i];
+            fn run(self: *@This()) void {
+                self.runInner() catch |err| {
+                    self.err_mu.lockUncancelable(self.io);
+                    if (self.first_err == null) self.first_err = err;
+                    self.err_mu.unlock(self.io);
+                    self.err_flag.store(true, .release);
+                };
             }
 
-            try evalStageD3MlpInput(
-                allocator,
-                visit.has_msgs,
-                residual_buf,
-                blk_mlp_const,
-                mlp_ar_q,
-                if (msgs_const) |ms| ms[3] else null,
-                ctrl_mlp,
-                mlp_norm_w,
-                x_mlp_buf,
-                seq_len,
-                h,
-                cfg.loop_gate_rank,
-                cfg.rms_norm_eps,
-            );
-            try i2_ops.sigmoidRouterTopk(allocator, x_mlp_buf, w_router, router_bias, rids_buf, rwts_buf, seq_len, h, n_exp, top_k, cfg.route_scale);
+            fn runInner(self: *@This()) !void {
+                const a = self.alloc;
+                const sl = self.seq_len;
+                const hh = self.h;
+                const bf16_tmp = try a.alloc(u16, sl * hh);
+                defer a.free(bf16_tmp);
+                const s_buf = try a.alloc(f32, sl * hh);
+                defer a.free(s_buf);
+                const hq = try a.alloc(f32, sl * hh);
+                defer a.free(hq);
+                const hk = try a.alloc(f32, sl * hh);
+                defer a.free(hk);
+                const hv = try a.alloc(f32, sl * hh);
+                defer a.free(hv);
+                const res = try a.alloc(f32, sl * hh);
+                defer a.free(res);
+                const ph = try a.alloc(f32, sl * hh);
+                defer a.free(ph);
+                const qr = try a.alloc(f32, sl * self.q_dim);
+                defer a.free(qr);
+                const kr = try a.alloc(f32, sl * self.kv_dim);
+                defer a.free(kr);
+                const vr = try a.alloc(f32, sl * self.kv_dim);
+                defer a.free(vr);
+                const kc = try a.alloc(f32, sl * self.kv_dim);
+                defer a.free(kc);
+                const vc = try a.alloc(f32, sl * self.kv_dim);
+                defer a.free(vc);
+                const gr = try a.alloc(f32, sl * self.q_dim);
+                defer a.free(gr);
+                const rr = try a.alloc(f32, sl * self.cfg.num_attention_heads * self.cfg.d_rel);
+                defer a.free(rr);
+                const sk = try a.alloc(f32, sl * self.cfg.num_attention_heads);
+                defer a.free(sk);
+                const ao = try a.alloc(f32, sl * self.q_dim);
+                defer a.free(ao);
+                const ob = try a.alloc(f32, sl * hh);
+                defer a.free(ob);
+                const oc = try a.alloc(f32, sl * hh);
+                defer a.free(oc);
+                const mc = try a.alloc(f32, sl * hh);
+                defer a.free(mc);
+                const xm = try a.alloc(f32, sl * hh);
+                defer a.free(xm);
+                const ym = try a.alloc(f32, sl * hh);
+                defer a.free(ym);
+                const ri_b = try a.alloc(u16, sl * self.top_k);
+                defer a.free(ri_b);
+                const rw_b = try a.alloc(f32, sl * self.top_k);
+                defer a.free(rw_b);
+                var mb: [4][]f32 = undefined;
+                for (0..4) |mi| mb[mi] = try a.alloc(f32, sl * hh);
+                defer for (0..4) |mi| a.free(mb[mi]);
 
-            @memset(y_moe_buf, 0.0);
-            for (0..seq_len) |t| {
-                const xt = x_mlp_buf[t * h ..][0..h];
-                const dst = y_moe_buf[t * h ..][0..h];
-                for (0..top_k) |k| {
-                    const ei: usize = rids_buf[t * top_k + k];
-                    const rw: f32 = rwts_buf[t * top_k + k];
-                    i2_ops.matmulNt(xt, w13_list[ei], gu_tmp, 1, 2 * inter, h);
-                    i2_ops.softcappedSwiGluForwardSplit(gu_tmp, mid_tmp, 1, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
-                    i2_ops.matmulNt(mid_tmp, w2_list[ei], ye_tmp, 1, h, inter);
-                    for (0..h) |d| dst[d] += rw * ye_tmp[d];
+                var empty_d: [0]f32 = .{};
+                const db: []f32 = if (!self.visit.is_sliding) try a.alloc(f32, sl * self.cfg.num_key_value_heads * 4) else empty_d[0..];
+                defer if (!self.visit.is_sliding) a.free(db);
+
+                const bb = try a.alloc([]f32, self.n_blocks);
+                var ba: usize = 0;
+                defer {
+                    for (bb[0..ba]) |p| a.free(p);
+                    a.free(bb);
+                }
+                for (0..self.n_blocks) |bi| {
+                    bb[bi] = try a.alloc(f32, sl * hh);
+                    ba += 1;
+                }
+                const bc = try a.alloc([]const f32, self.n_blocks);
+                defer a.free(bc);
+                for (0..self.n_blocks) |bi| bc[bi] = bb[bi];
+                const bmc = try a.alloc([]const f32, self.n_blocks + @as(usize, if (self.visit.is_boundary) 1 else 0));
+                defer a.free(bmc);
+                for (0..self.n_blocks) |bi| bmc[bi] = bb[bi];
+                if (self.visit.is_boundary) bmc[self.n_blocks] = s_buf;
+
+                const pbb = try a.alloc([]f32, if (self.visit.has_msgs) self.n_prev else 0);
+                var pba: usize = 0;
+                defer {
+                    for (pbb[0..pba]) |p| a.free(p);
+                    a.free(pbb);
+                }
+                const pbc = try a.alloc([]const f32, pbb.len);
+                defer a.free(pbc);
+                for (0..pbb.len) |bi| {
+                    pbb[bi] = try a.alloc(f32, sl * hh);
+                    pba += 1;
+                    pbc[bi] = pbb[bi];
+                }
+
+                while (!self.err_flag.load(.acquire)) {
+                    const si = self.next_si.fetchAdd(1, .monotonic);
+                    if (si >= self.total_seqs) break;
+                    try readBf16SeqPos(self.cur_store, si, bf16_tmp, s_buf);
+                    for (0..self.n_blocks) |bi| try readBf16SeqPos(&self.block_stores[bi], si, bf16_tmp, bb[bi]);
+                    var msgs_const: ?[4][]const f32 = null;
+                    if (self.visit.has_msgs) {
+                        const cpq = self.msg_queries orelse return error.MissingCrossPassQueries;
+                        const cpkvq = self.msg_kv_queries orelse return error.MissingCrossPassKvQueries;
+                        try readBf16SeqPos(self.prev_store, si, bf16_tmp, ph);
+                        for (0..self.n_prev) |bi| try readBf16SeqPos(&self.prev_block_stores[bi], si, bf16_tmp, pbb[bi]);
+                        try i2_ops.assembleCrossPassMessages(a, pbc, ph, cpq, cpkvq, self.l - self.cfg.loop_start, mb, sl, hh, self.cfg.rms_norm_eps);
+                        msgs_const = .{ mb[0], mb[1], mb[2], mb[3] };
+                    }
+                    try evalStageAAttnInput(
+                        a,
+                        self.l,
+                        self.visit.is_sliding,
+                        self.visit.has_msgs,
+                        s_buf,
+                        bc,
+                        self.attn_ar_q,
+                        msgs_const,
+                        self.ctrls_qkv,
+                        self.attn_norm_w,
+                        self.q_norm_w,
+                        self.k_norm_w,
+                        self.v_norm_w,
+                        hq,
+                        hk,
+                        hv,
+                        sl,
+                        hh,
+                        self.cfg.loop_gate_rank,
+                        self.cfg.rms_norm_eps,
+                    );
+                    i2_ops.matmulNt(hq, self.w_q, qr, sl, self.q_dim, hh);
+                    i2_ops.matmulNt(hk, self.w_k, kr, sl, self.kv_dim, hh);
+                    i2_ops.matmulNt(hv, self.w_v, vr, sl, self.kv_dim, hh);
+                    i2_ops.matmulNt(hq, self.w_gate, gr, sl, self.q_dim, hh);
+                    i2_ops.matmulNt(hq, self.w_rel, rr, sl, self.cfg.num_attention_heads * self.cfg.d_rel, hh);
+                    i2_ops.matmulNt(hq, self.w_sink, sk, sl, self.cfg.num_attention_heads, hh);
+                    if (self.visit.is_sliding) {
+                        i2_ops.staticCausalSconv(kr, self.k_sw, kc, sl, self.kv_dim);
+                        i2_ops.staticCausalSconv(vr, self.v_sw, vc, sl, self.kv_dim);
+                    } else {
+                        i2_ops.matmulNt(hk, self.k_dw_proj.?, db, sl, self.cfg.num_key_value_heads * 4, hh);
+                        i2_ops.dynamicCausalSconv(kr, self.k_sw, db, kc, sl, self.kv_dim, self.cfg.num_key_value_heads);
+                        i2_ops.matmulNt(hv, self.v_dw_proj.?, db, sl, self.cfg.num_key_value_heads * 4, hh);
+                        i2_ops.dynamicCausalSconv(vr, self.v_sw, db, vc, sl, self.kv_dim, self.cfg.num_key_value_heads);
+                    }
+                    try i2_ops.relAttnForward(
+                        a,
+                        qr,
+                        kc,
+                        vc,
+                        self.q_sc,
+                        rr,
+                        self.r_sc,
+                        self.rel_proj_t,
+                        sk,
+                        gr,
+                        ao,
+                        sl,
+                        self.cfg.num_attention_heads,
+                        self.cfg.num_key_value_heads,
+                        self.cfg.head_dim,
+                        self.cfg.d_rel,
+                        self.cfg.rel_extent,
+                        if (self.visit.is_sliding) self.cfg.sliding_window_size else 0,
+                        self.cfg.qk_l2_clip_threshold,
+                        self.cfg.rel_l2_clip_threshold,
+                        self.cfg.log_scaling_alpha,
+                        @floatFromInt(self.cfg.log_scaling_n_floor),
+                        self.cfg.rms_norm_eps,
+                    );
+                    i2_ops.matmulNt(ao, self.w_o, ob, sl, hh, self.q_dim);
+                    i2_ops.staticCausalSconv(ob, self.pa_conv_w, oc, sl, hh);
+                    if (self.visit.is_boundary) {
+                        try writeBf16SeqPos(&self.block_stores[self.n_blocks], si, bf16_tmp, s_buf);
+                        @memcpy(res, oc);
+                    } else {
+                        for (0..sl * hh) |i| res[i] = s_buf[i] + oc[i];
+                    }
+                    try evalStageD3MlpInput(
+                        a,
+                        self.visit.has_msgs,
+                        res,
+                        bmc,
+                        self.mlp_ar_q,
+                        if (msgs_const) |ms| ms[3] else null,
+                        self.ctrl_mlp,
+                        self.mlp_norm_w,
+                        xm,
+                        sl,
+                        hh,
+                        self.cfg.loop_gate_rank,
+                        self.cfg.rms_norm_eps,
+                    );
+                    try i2_ops.sigmoidRouterTopk(a, xm, self.w_router, self.router_bias, ri_b, rw_b, sl, hh, self.n_exp, self.top_k, self.cfg.route_scale);
+                    try evalMoEGroupedBatched(
+                        a,
+                        xm,
+                        self.w13_list,
+                        self.w2_list,
+                        ri_b,
+                        rw_b,
+                        ym,
+                        sl,
+                        hh,
+                        self.inter,
+                        self.n_exp,
+                        self.top_k,
+                        self.cfg.mlp_gate_softcap,
+                        self.cfg.mlp_up_softcap,
+                    );
+                    try writeBf16SeqPos(self.x_store, si, bf16_tmp, xm);
+                    try writeBf16SeqPos(self.y_store, si, bf16_tmp, ym);
+                    try self.rids_f.writePositionalAll(self.io, std.mem.sliceAsBytes(ri_b), @as(u64, si) * ri_b.len * 2);
+                    try self.rwts_f.writePositionalAll(self.io, std.mem.sliceAsBytes(rw_b), @as(u64, si) * rw_b.len * 4);
+                    i2_ops.staticCausalSconv(ym, self.pm_conv_w, mc, sl, hh);
+                    for (0..sl * hh) |i| s_buf[i] = res[i] + mc[i];
+                    try writeBf16SeqPos(self.cur_store, si, bf16_tmp, s_buf);
                 }
             }
-            try x_store.writeSeq(si, x_mlp_buf);
-            try y_store.writeSeq(si, y_moe_buf);
-            try rids_f.writePositionalAll(io, std.mem.sliceAsBytes(rids_buf), @as(u64, si) * rids_buf.len * 2);
-            try rwts_f.writePositionalAll(io, std.mem.sliceAsBytes(rwts_buf), @as(u64, si) * rwts_buf.len * 4);
+        };
 
-            i2_ops.staticCausalSconv(y_moe_buf, pm_conv_w, m_conv, seq_len, h);
-            for (0..seq_len * h) |i| seq_buf[i] = residual_buf[i] + m_conv[i];
-            try cur_store.writeSeq(si, seq_buf);
+        var wctx = VisitWorkerCtx{
+            .alloc = allocator,
+            .io = io,
+            .cfg = cfg,
+            .visit = visit,
+            .l = l,
+            .total_seqs = total_seqs,
+            .seq_len = seq_len,
+            .h = h,
+            .inter = inter,
+            .q_dim = q_dim,
+            .kv_dim = kv_dim,
+            .n_exp = n_exp,
+            .top_k = top_k,
+            .n_blocks = n_blocks,
+            .n_prev = n_prev,
+            .cur_store = &cur_store,
+            .prev_store = &prev_store,
+            .block_stores = block_stores.items,
+            .prev_block_stores = prev_block_stores.items,
+            .x_store = &x_store,
+            .y_store = &y_store,
+            .rids_f = rids_f,
+            .rwts_f = rwts_f,
+            .msg_queries = msg_queries,
+            .msg_kv_queries = msg_kv_queries,
+            .attn_ar_q = attn_ar_q,
+            .mlp_ar_q = mlp_ar_q,
+            .ctrls_qkv = ctrls_qkv,
+            .ctrl_mlp = ctrl_mlp,
+            .attn_norm_w = attn_norm_w,
+            .q_norm_w = q_norm_w,
+            .k_norm_w = k_norm_w,
+            .v_norm_w = v_norm_w,
+            .mlp_norm_w = mlp_norm_w,
+            .w_q = w_q,
+            .w_k = w_k,
+            .w_v = w_v,
+            .w_o = w_o,
+            .w_gate = w_gate,
+            .w_rel = w_rel,
+            .w_sink = w_sink,
+            .q_sc = q_sc,
+            .r_sc = r_sc,
+            .rel_proj_t = rel_proj_t,
+            .pa_conv_w = pa_conv_w,
+            .pm_conv_w = pm_conv_w,
+            .k_sw = k_sw,
+            .v_sw = v_sw,
+            .k_dw_proj = k_dw_proj,
+            .v_dw_proj = v_dw_proj,
+            .w_router = w_router,
+            .router_bias = router_bias,
+            .w13_list = @ptrCast(w13_list),
+            .w2_list = @ptrCast(w2_list),
+        };
+        const n_workers: usize = if (total_seqs >= 8) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+        if (n_workers <= 1) {
+            wctx.run();
+        } else {
+            const threads = try allocator.alloc(std.Thread, n_workers);
+            defer allocator.free(threads);
+            var spawned: usize = 0;
+            errdefer for (threads[0..spawned]) |th| th.join();
+            for (0..n_workers) |wi| {
+                threads[wi] = try std.Thread.spawn(.{}, VisitWorkerCtx.run, .{&wctx});
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |th| th.join();
+            spawned = 0;
         }
+        if (wctx.first_err) |err| return err;
         if (visit.is_boundary) n_blocks += 1;
 
         try pools[l].x_stores.append(allocator, x_store);

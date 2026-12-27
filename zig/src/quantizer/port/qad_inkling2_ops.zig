@@ -219,7 +219,8 @@ pub fn dynamicCausalSconv(
 
 /// Inkling-2 relative-position GQA attention with L2-clipped Q/K/rel, unit-RMS-normed V,
 /// optional log scaling (full attention when `window == 0`), attention sinks, and sigmoid gate.
-/// Matches `hix2/src/model/inkling2/layer0.zig:evalKvPrep` + `evalRelAttnF64`.
+/// Uses head-major tiled BLAS (`matmulNt`/`matmulNn`, Accelerate `cblas_sgemm` on macOS)
+/// matching `hix2/src/model/inkling2/layer0.zig:evalKvPrep` + `evalRelAttnF64`.
 pub fn relAttnForward(
     allocator: Allocator,
     q_raw: []const f32, // [m, nh * hd]
@@ -232,6 +233,178 @@ pub fn relAttnForward(
     sinks: []const f32, // [m, nh]
     gate_raw: []const f32, // [m, nh * hd]
     out: []f32, // [m, nh * hd]
+    m: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    rel_extent: usize,
+    window: usize,
+    qk_clip: f32,
+    rel_clip: f32,
+    log_alpha: f32,
+    log_n_floor: f32,
+    rms_eps: f32,
+) !void {
+    if (m == 0) return;
+    const groups = num_heads / num_kv_heads;
+    const attn_scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+    const qkc: f64 = qk_clip;
+    const rlc: f64 = rel_clip;
+    const eps: f64 = rms_eps;
+
+    // Head-major prepared Q, R, K, V buffers.
+    const q_hm = try allocator.alloc(f32, num_heads * m * head_dim);
+    defer allocator.free(q_hm);
+    const r_hm = try allocator.alloc(f32, num_heads * m * d_rel);
+    defer allocator.free(r_hm);
+    const k_hm = try allocator.alloc(f32, num_kv_heads * m * head_dim);
+    defer allocator.free(k_hm);
+    const v_hm = try allocator.alloc(f32, num_kv_heads * m * head_dim);
+    defer allocator.free(v_hm);
+
+    for (0..m) |t| {
+        const tau: f64 = if (window == 0)
+            1.0 + @as(f64, log_alpha) * @log(@max(@as(f64, @floatFromInt(t + 1)) / @as(f64, log_n_floor), 1.0))
+        else
+            1.0;
+        for (0..num_kv_heads) |kh| {
+            const off = (t * num_kv_heads + kh) * head_dim;
+            const dst = (kh * m + t) * head_dim;
+            var k_sq: f64 = 0.0;
+            var v_sq: f64 = 0.0;
+            for (0..head_dim) |d| {
+                const kv: f64 = k_conv[off + d];
+                const vv: f64 = v_conv[off + d];
+                k_sq += kv * kv;
+                v_sq += vv * vv;
+            }
+            const ks = @min(1.0, qkc / (@sqrt(k_sq) + 1.0e-6));
+            const vi = 1.0 / @sqrt(v_sq / @as(f64, @floatFromInt(head_dim)) + eps);
+            for (0..head_dim) |d| {
+                k_hm[dst + d] = @floatCast(@as(f64, k_conv[off + d]) * ks);
+                v_hm[dst + d] = @floatCast(@as(f64, v_conv[off + d]) * vi);
+            }
+        }
+        for (0..num_heads) |qh| {
+            const q_off = (t * num_heads + qh) * head_dim;
+            const qs_off = qh * head_dim;
+            const q_dst = (qh * m + t) * head_dim;
+            var q_sq: f64 = 0.0;
+            for (0..head_dim) |d| {
+                const v = @as(f64, q_raw[q_off + d]) * @as(f64, q_scale[qs_off + d]);
+                q_hm[q_dst + d] = @floatCast(v);
+                q_sq += v * v;
+            }
+            const qm = @min(1.0, qkc / (@sqrt(q_sq) + 1.0e-6)) * tau * attn_scale;
+            for (0..head_dim) |d| q_hm[q_dst + d] = @floatCast(@as(f64, q_hm[q_dst + d]) * qm);
+
+            const r_off = (t * num_heads + qh) * d_rel;
+            const rs_off = qh * d_rel;
+            const r_dst = (qh * m + t) * d_rel;
+            var r_sq: f64 = 0.0;
+            for (0..d_rel) |d| {
+                const v = @as(f64, rel_raw[r_off + d]) * @as(f64, rel_scale[rs_off + d]);
+                r_hm[r_dst + d] = @floatCast(v);
+                r_sq += v * v;
+            }
+            const rm = @min(1.0, rlc / (@sqrt(r_sq) + 1.0e-6)) * tau;
+            for (0..d_rel) |d| r_hm[r_dst + d] = @floatCast(@as(f64, r_hm[r_dst + d]) * rm);
+        }
+    }
+
+    const q_blk: usize = @min(m, 256);
+    const max_k_len: usize = if (window > 0) @min(m, window + q_blk) else m;
+    const scores = try allocator.alloc(f32, q_blk * max_k_len);
+    defer allocator.free(scores);
+    const max_rel_span: usize = @min(rel_extent, max_k_len);
+    const r_bias = try allocator.alloc(f32, if (max_rel_span > 0) q_blk * max_rel_span else 1);
+    defer allocator.free(r_bias);
+    const o_blk = try allocator.alloc(f32, q_blk * head_dim);
+    defer allocator.free(o_blk);
+
+    for (0..num_heads) |qh| {
+        const kh = qh / groups;
+        const q_h = q_hm[qh * m * head_dim ..][0 .. m * head_dim];
+        const r_h = r_hm[qh * m * d_rel ..][0 .. m * d_rel];
+        const k_h = k_hm[kh * m * head_dim ..][0 .. m * head_dim];
+        const v_h = v_hm[kh * m * head_dim ..][0 .. m * head_dim];
+
+        var t0: usize = 0;
+        while (t0 < m) : (t0 += q_blk) {
+            const bm = @min(q_blk, m - t0);
+            const lo_blk: usize = if (window > 0 and t0 >= window) t0 - window + 1 else 0;
+            const hi_blk: usize = t0 + bm;
+            const k_len: usize = hi_blk - lo_blk;
+            const q_sub = q_h[t0 * head_dim ..][0 .. bm * head_dim];
+            const k_sub = k_h[lo_blk * head_dim ..][0 .. k_len * head_dim];
+            const v_sub = v_h[lo_blk * head_dim ..][0 .. k_len * head_dim];
+            const s_sub = scores[0 .. bm * k_len];
+
+            matmulNt(q_sub, k_sub, s_sub, bm, k_len, head_dim);
+
+            const rel_span: usize = @min(rel_extent, k_len);
+            if (rel_span > 0 and d_rel > 0) {
+                const r_sub = r_h[t0 * d_rel ..][0 .. bm * d_rel];
+                const rp_sub = rel_proj_t[0 .. rel_span * d_rel];
+                matmulNt(r_sub, rp_sub, r_bias[0 .. bm * rel_span], bm, rel_span, d_rel);
+            }
+
+            for (0..bm) |i| {
+                const t = t0 + i;
+                const lo_t: usize = if (window > 0 and t >= window) t - window + 1 else 0;
+                const row = s_sub[i * k_len ..][0..k_len];
+                const sink_v: f64 = sinks[t * num_heads + qh];
+                var m_max: f64 = sink_v;
+                const c0 = lo_t - lo_blk;
+                const c1 = t - lo_blk + 1;
+                for (c0..c1) |c| {
+                    const p = lo_blk + c;
+                    const dist = t - p;
+                    var sc: f64 = row[c];
+                    if (dist < rel_span) sc += r_bias[i * rel_span + dist];
+                    row[c] = @floatCast(sc);
+                    if (sc > m_max) m_max = sc;
+                }
+                var l_sum: f64 = @exp(sink_v - m_max);
+                for (0..c0) |c| row[c] = 0.0;
+                for (c0..c1) |c| {
+                    const ev = @exp(@as(f64, row[c]) - m_max);
+                    row[c] = @floatCast(ev);
+                    l_sum += ev;
+                }
+                for (c1..k_len) |c| row[c] = 0.0;
+                const inv_l: f64 = 1.0 / l_sum;
+                for (c0..c1) |c| row[c] = @floatCast(@as(f64, row[c]) * inv_l);
+            }
+
+            const o_sub = o_blk[0 .. bm * head_dim];
+            matmulNn(s_sub, v_sub, o_sub, bm, head_dim, k_len);
+            for (0..bm) |i| {
+                const t = t0 + i;
+                const o_off = (t * num_heads + qh) * head_dim;
+                for (0..head_dim) |d| {
+                    const g = sigmoidF64(gate_raw[o_off + d]);
+                    out[o_off + d] = @floatCast(@as(f64, o_sub[i * head_dim + d]) * g);
+                }
+            }
+        }
+    }
+}
+
+/// Scalar f64 reference for `relAttnForward` parity verification.
+fn relAttnForwardScalarRef(
+    allocator: Allocator,
+    q_raw: []const f32,
+    k_conv: []const f32,
+    v_conv: []const f32,
+    q_scale: []const f32,
+    rel_raw: []const f32,
+    rel_scale: []const f32,
+    rel_proj_t: []const f32,
+    sinks: []const f32,
+    gate_raw: []const f32,
+    out: []f32,
     m: usize,
     num_heads: usize,
     num_kv_heads: usize,
@@ -511,4 +684,56 @@ test "softcappedSwiGluBackward matches finite differences and router sums to rou
     try std.testing.expectApproxEqAbs(@as(f32, -30.0), logits[0], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), logits[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 30.0), logits[2], 1e-3);
+}
+
+test "relAttnForward tiled BLAS matches scalar f64 reference (sliding and full)" {
+    const alloc = std.testing.allocator;
+    var rng = common.TestRng{};
+    const m: usize = 300; // > q_blk=256 to exercise multi-tile sliding + causal boundaries
+    const nh: usize = 4;
+    const nkv: usize = 2;
+    const hd: usize = 16;
+    const d_rel: usize = 8;
+    const rel_ext: usize = 48;
+
+    const q_raw = try alloc.alloc(f32, m * nh * hd);
+    defer alloc.free(q_raw);
+    const k_conv = try alloc.alloc(f32, m * nkv * hd);
+    defer alloc.free(k_conv);
+    const v_conv = try alloc.alloc(f32, m * nkv * hd);
+    defer alloc.free(v_conv);
+    const q_scale = try alloc.alloc(f32, nh * hd);
+    defer alloc.free(q_scale);
+    const rel_raw = try alloc.alloc(f32, m * nh * d_rel);
+    defer alloc.free(rel_raw);
+    const rel_scale = try alloc.alloc(f32, nh * d_rel);
+    defer alloc.free(rel_scale);
+    const rel_proj_t = try alloc.alloc(f32, rel_ext * d_rel);
+    defer alloc.free(rel_proj_t);
+    const sinks = try alloc.alloc(f32, m * nh);
+    defer alloc.free(sinks);
+    const gate_raw = try alloc.alloc(f32, m * nh * hd);
+    defer alloc.free(gate_raw);
+    const out_fast = try alloc.alloc(f32, m * nh * hd);
+    defer alloc.free(out_fast);
+    const out_ref = try alloc.alloc(f32, m * nh * hd);
+    defer alloc.free(out_ref);
+
+    rng.fill(q_raw, -1.5, 1.5);
+    rng.fill(k_conv, -1.5, 1.5);
+    rng.fill(v_conv, -1.5, 1.5);
+    rng.fill(q_scale, 0.5, 1.5);
+    rng.fill(rel_raw, -1.0, 1.0);
+    rng.fill(rel_scale, 0.5, 1.5);
+    rng.fill(rel_proj_t, -0.5, 0.5);
+    rng.fill(sinks, -2.0, 1.0);
+    rng.fill(gate_raw, -2.0, 2.0);
+
+    for ([_]usize{ 32, 0 }) |win| {
+        try relAttnForward(alloc, q_raw, k_conv, v_conv, q_scale, rel_raw, rel_scale, rel_proj_t, sinks, gate_raw, out_fast, m, nh, nkv, hd, d_rel, rel_ext, win, 4.0, 2.0, 0.1, 64.0, 1e-6);
+        try relAttnForwardScalarRef(alloc, q_raw, k_conv, v_conv, q_scale, rel_raw, rel_scale, rel_proj_t, sinks, gate_raw, out_ref, m, nh, nkv, hd, d_rel, rel_ext, win, 4.0, 2.0, 0.1, 64.0, 1e-6);
+        for (0..out_fast.len) |i| {
+            try std.testing.expectApproxEqAbs(out_ref[i], out_fast[i], 1e-4);
+        }
+    }
 }
