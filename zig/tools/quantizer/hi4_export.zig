@@ -547,7 +547,7 @@ const PreservedCounts = struct {
     }
 };
 
-fn buildHessianBlocks(
+pub fn buildHessianBlocks(
     allocator: std.mem.Allocator,
     mean_h: []const f64,
     cols: usize,
@@ -567,7 +567,7 @@ fn buildHessianBlocks(
     return out;
 }
 
-fn prepareRotatedQronosActivations(
+pub fn prepareRotatedQronosActivations(
     allocator: std.mem.Allocator,
     x_raw: []const f32,
     n_rows: usize,

@@ -2459,6 +2459,8 @@ fn quantizeHi4CalibratedLayerRaw(
     had_block: usize,
     k_out: u16,
     use_asym_zp: bool,
+    use_signrot: bool,
+    use_qronos: bool,
     cd_passes: u8,
     do_qad: bool,
     damp: f64,
@@ -2471,8 +2473,12 @@ fn quantizeHi4CalibratedLayerRaw(
     defer allocator.free(mean);
     var trace: f64 = 0.0;
     var frob_sq: f64 = 0.0;
+    const act_rms = try allocator.alloc(f64, cols);
+    defer allocator.free(act_rms);
     for (0..cols) |r| {
-        trace += mean[r * cols + r];
+        const d = mean[r * cols + r];
+        trace += d;
+        act_rms[r] = @sqrt(@max(0.0, d));
         for (0..cols) |c| {
             const v = mean[r * cols + c];
             frob_sq += v * v;
@@ -2481,14 +2487,45 @@ fn quantizeHi4CalibratedLayerRaw(
     if (!std.math.isFinite(trace) or !std.math.isFinite(frob_sq)) {
         return error.InvalidCalibrationHessian;
     }
-    const h_rot = try hi4_calib.rotateHessianF64(
-        allocator,
-        mean,
-        cols,
-        hi4.HI4_SEED_COL,
-        0,
-    );
-    defer allocator.free(h_rot);
+
+    const use_block_path = use_signrot or had_block != hi4.HI4_ROT;
+    var h_blocks: []f64 = &.{};
+    defer if (h_blocks.len != 0) allocator.free(h_blocks);
+    var h_rot: []f64 = &.{};
+    defer if (h_rot.len != 0) allocator.free(h_rot);
+    if (use_block_path) {
+        h_blocks = try hi4_export.buildHessianBlocks(allocator, mean, cols, had_block);
+    } else {
+        h_rot = try hi4_calib.rotateHessianF64(allocator, mean, cols, hi4.HI4_SEED_COL, 0);
+    }
+
+    const rot_signs_q: []i8 = if (use_signrot)
+        try hi4_act_qad.computeSignRotSigns(allocator, act.data, act.rows, cols, had_block, hi4.HI4_SEED_COL)
+    else blk: {
+        const s = try allocator.alloc(i8, cols);
+        try hi4_act_qad.fillRotationSigns(cols, hi4.HI4_SEED_COL, s);
+        break :blk s;
+    };
+    defer allocator.free(rot_signs_q);
+
+    var qronos_fp: []f32 = &.{};
+    defer if (qronos_fp.len != 0) allocator.free(qronos_fp);
+    var qronos_q: []f32 = &.{};
+    defer if (qronos_q.len != 0) allocator.free(qronos_q);
+    if (use_qronos) {
+        const qr = try hi4_export.prepareRotatedQronosActivations(
+            allocator,
+            act.data,
+            act.rows,
+            cols,
+            group_size,
+            had_block,
+            rot_signs_q,
+            use_asym_zp,
+        );
+        qronos_fp = qr.x_fp;
+        qronos_q = qr.x_q;
+    }
 
     // Canonical single-version HI4 encoder (`midrise16 = true`, pre-FWHT `esc_cols`).
     const res = try hi4.quantizeMatrixHi4V2(
@@ -2503,7 +2540,12 @@ fn quantizeHi4CalibratedLayerRaw(
             .dense_damp = damp,
             .cd_passes = cd_passes,
             .qad = do_qad,
-            .h_rot = .{ .f64 = try hi4.F64View.init(h_rot, cols, cols) },
+            .h_rot = if (!use_block_path) .{ .f64 = try hi4.F64View.init(h_rot, cols, cols) } else null,
+            .h_in_blocks = if (use_block_path) h_blocks else null,
+            .act_rms = if (use_block_path) act_rms else null,
+            .qronos_x_fp = if (use_qronos) qronos_fp else null,
+            .qronos_x_q = if (use_qronos) qronos_q else null,
+            .signrot_calib_x = if (use_signrot) act.data else null,
         },
     );
     if (res.packed_input_major.len != 0) tensor_allocator.free(res.packed_input_major);
@@ -2806,6 +2848,8 @@ fn quantizeTensorHi4(
         opts.hi4_had_block,
         opts.hi4_k_out orelse hi4.recommendedKOutForLayer(tensor_name),
         opts.hi4_use_asym_zp,
+        opts.hi4_signrot,
+        opts.hi4_qronos,
         opts.hi4_cd_passes,
         opts.qad,
         opts.hi4_damp,
@@ -7625,6 +7669,43 @@ test "quantize-tensor hi4 output loads finite through loadDequantizedHi4" {
         }
     }
     try std.testing.expect(mid_err < twos_err);
+
+    // Verify --had-block 32 with SignRot+Qronos routes through the block Hessian path
+    // and differs from SignRot=false/Qronos=false.
+    const out_b32_on = try std.fmt.allocPrint(allocator, "{s}/out_b32_on.safetensors", .{dir_path});
+    defer allocator.free(out_b32_on);
+    const out_b32_off = try std.fmt.allocPrint(allocator, "{s}/out_b32_off.safetensors", .{dir_path});
+    defer allocator.free(out_b32_off);
+    const opts_b32_on = QuantOptions{
+        .format = .hi4,
+        .hessian = acts_path,
+        .hessian_accumulate = true,
+        .hi4_had_block = 32,
+        .hi4_group_size = 32,
+        .hi4_signrot = true,
+        .hi4_qronos = true,
+    };
+    const opts_b32_off = QuantOptions{
+        .format = .hi4,
+        .hessian = acts_path,
+        .hessian_accumulate = true,
+        .hi4_had_block = 32,
+        .hi4_group_size = 32,
+        .hi4_signrot = false,
+        .hi4_qronos = false,
+    };
+    try quantizeTensorHi4(allocator, std.testing.io, src_path, "layer.weight", out_b32_on, &opts_b32_on);
+    try quantizeTensorHi4(allocator, std.testing.io, src_path, "layer.weight", out_b32_off, &opts_b32_off);
+    var loaded_on = try readSafetensorsFields(allocator, std.testing.io, out_b32_on);
+    defer loaded_on.deinit();
+    var loaded_off = try readSafetensorsFields(allocator, std.testing.io, out_b32_off);
+    defer loaded_off.deinit();
+    const cfg_b32 = "{\"quantization_config\":{\"quant_method\":\"hi4\",\"version\":\"hi4\",\"rotation\":\"had\",\"had_block\":32}}";
+    var state_b32 = try hi4.loadDequantizedHi4(allocator, cfg_b32, loaded_on.fields);
+    defer state_b32.deinit();
+    const w_b32 = (try state_b32.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
+    for (w_b32) |v| try std.testing.expect(std.math.isFinite(v));
+    try std.testing.expect(!std.mem.eql(u8, loaded_on.field("layer.hi4_weight").?.data, loaded_off.field("layer.hi4_weight").?.data));
 }
 
 test "quantize-model hi4 writes tensor layout, config, and report manifest" {
