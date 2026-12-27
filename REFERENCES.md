@@ -98,7 +98,7 @@ commercial redistribution should check upstream dataset terms — in particular
 | Tatoeba (`eng`/`fra`/`deu`/`spa`/`nld`) | Multilingual calibration categories | CC BY 2.0/4.0 or CC BY-SA (per sentence) |
 | Wikipedia extracts (`fr`/`de`/`es`/`nl`) | Multilingual long-form calibration | CC BY-SA 4.0 |
 | arXiv abstracts (`cs.LG`, physics/chem/control/robotics) | `research` and `science` calibration | arXiv metadata/abstracts |
-| CISA KEV catalog + local security docs | `security` calibration category | U.S. public record (KEV) / repo-local internal docs (not redistributed) |
+| CISA KEV catalog + local security docs | `security` calibration category *(currently `public_source: true` in `corpus_v7_manifest.json` — pinned to `manifest_sha256` `71040917...`)* | U.S. public record (KEV) / repo-local internal docs; do **not** redistribute mixed `categories/security.txt` as purely public via `--public-only` until a future manifest revision splits or reclassifies it |
 | Local redacted agent transcripts (`~/.cursor/projects/**/agent-transcripts/**/*.jsonl`) | `agentic` calibration category (`public_source: false`) | Private / local only; not redistributed in repo |
 | Local `gfx1030_optimized` source tree | `code` calibration category (`public_source: false`) | Private / local repo source; verify component licenses before redistribution |
 | Local agentic bench tasks, plans, and repo design docs | `complex_tasks` calibration category (`public_source: false`) | Private / local only; not redistributed in repo |
