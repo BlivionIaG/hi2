@@ -21,7 +21,7 @@
 
 ## 1. Upstream Snapshot & Strategy (2026-12-06)
 
-Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.2` addresses:
+Both scalar `HI2 v5.0` (historical default as of 2026-12-06; now superseded by `HI2 v6.2`/`v7.0`) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.2` addresses:
 
 | System | Upstream Receipt | Measured Quality | Decode Throughput (`4x V620`) | Heavy Prefill / TTFT (`4x V620`) | Bottleneck Addressed by `v6` |
 |---|---|---|---|---|---|
@@ -33,7 +33,7 @@ Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeo
 
 ```mermaid
 flowchart LR
-    DEF["Active Default: HI2 v5.0 Scalar + HI2 v4.1 / FITQ v1"] --> PROD["Production vLLM Serving on 4x V620"]
+    DEF["Active Default: HI2 v6.2 (hi2v6_*) / HI2 v7.0"] --> PROD["Production Serving on V620"]
     G0["Gate 0: CPU SQNR & Pareto Frontier (PASS)"] --> G1A["Gate 1A: gfx1030 HIP Viterbi ISA + LFM3-1.7B E2E Eval (PASS)"]
     G1A --> G1B["Gate 1B: Standalone gfx1030 Decode + Scratchpad Prefill Microbench"]
     G1B --> G2["Gate 2: Scale MoE Export + qheal Calibration Study"]

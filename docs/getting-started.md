@@ -237,8 +237,13 @@ Expected plan: the selected explicit device, calibration sequences, no QAD, no
 sensitivity probe, and the separate `out/smoke`/`work/smoke` locations. Planning
 does not prove a model forward, free-memory sufficiency or native compatibility.
 
-Expected execution artifacts: HI2 safetensors shards/index, `config.json` with
-`quant_method: "hi2"` (`format_version: "4.1"`), `hi2v4_report.json`, a workdir
+> **Legacy note:** The Python `hi2` / `v4.1` flow below is historical and no
+> longer supported in `hi2-zig` (which rejects `format_version` `4.0`/`4.1`/`hi2v4*`
+> with `error.UnsupportedFormatVersion`). Active quantization targets HI2 v6.2 / v7.0
+> and Hi4.
+
+Expected execution artifacts (legacy v4.1 CLI): HI2 safetensors shards/index,
+`config.json` with `quant_method: "hi2"` (`format_version: "4.1"`), `hi2v4_report.json`, a workdir
 run record, and a successful `hi2_run.json` after structural validation. The
 numerical sample must check at least one tensor; the size report must show
 quantized linears. Do not reuse its work/output paths for the full recipe or

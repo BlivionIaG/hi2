@@ -54,16 +54,6 @@ pub const KernelVTable = struct {
     swiglu_softcap_f16: *const fn (gate: [*]const f32, up: [*]const f32, out: [*]u16, n: usize, gate_cap: f32, up_cap: f32) callconv(.c) void,
     add_f16: *const fn (a: [*]const u16, b: [*]const u16, out: [*]u16, n: usize) callconv(.c) void,
     fwht128_f32: *const fn (buf: [*]f32, scale: f32) callconv(.c) void,
-    hi2_v4_gemv_rows: *const fn (
-        x_f16: [*]const u16,
-        packed_w: [*]const u8,
-        scales_f16: [*]const u16,
-        out_f32: [*]f32,
-        k: usize,
-        bpw: u32,
-        row_start: usize,
-        row_end: usize,
-    ) callconv(.c) void,
     hi2_v5_gemv_i8_rows: *const fn (
         x_i8: [*]const i8,
         x_scales: [*]const f32,
@@ -76,22 +66,7 @@ pub const KernelVTable = struct {
     ) callconv(.c) void,
 };
 
-pub const GAUSS_LM_2 = codebooks.GAUSS_LM_2;
-pub const GAUSS_LM_3 = codebooks.GAUSS_LM_3;
-pub const GAUSS_LM_4 = codebooks.GAUSS_LM_4;
 pub const GAUSS_LM_I8_4 = codebooks.GAUSS_LM_I8_4;
-
-fn buildF32Table(comptime N: usize, comptime cb: [N]u16) [N]f32 {
-    var out: [N]f32 = undefined;
-    for (0..N) |i| {
-        out[i] = @floatCast(@as(f16, @bitCast(cb[i])));
-    }
-    return out;
-}
-
-const CB2_F32 = buildF32Table(4, GAUSS_LM_2);
-const CB3_F32 = buildF32Table(8, GAUSS_LM_3);
-const CB4_F32 = buildF32Table(16, GAUSS_LM_4);
 
 const GAUSS_LM_U8_4: [16]u8 = blk: {
     var out: [16]u8 = undefined;
@@ -847,108 +822,6 @@ pub fn Impl(comptime W: comptime_int) type {
             }
         }
 
-        pub fn hi2_v4_gemv_rows(
-            x_f16: [*]const u16,
-            packed_w: [*]const u8,
-            scales_f16: [*]const u16,
-            out_f32: [*]f32,
-            k: usize,
-            bpw: u32,
-            row_start: usize,
-            row_end: usize,
-        ) callconv(.c) void {
-            if (row_start >= row_end) return;
-            if (bpw != 2 and bpw != 3 and bpw != 4) {
-                for (row_start..row_end) |r| out_f32[r] = 0.0;
-                return;
-            }
-            const row_bytes: usize = (k * bpw) / 8;
-
-            for (row_start..row_end) |row| {
-                const rp = packed_w + row * row_bytes;
-                var acc: VecF32 = @splat(0.0);
-                var scalar_tail: f32 = 0.0;
-
-                switch (bpw) {
-                    2 => {
-                        const nw = k / 16;
-                        for (0..nw) |wi| {
-                            const w = std.mem.readInt(u32, rp[wi * 4 ..][0..4], .little);
-                            var dw: [16]f32 = undefined;
-                            inline for (0..16) |i| {
-                                dw[i] = CB2_F32[(w >> @intCast(i * 2)) & 3];
-                            }
-                            const j = wi * 16;
-                            inline for (0..(16 / W)) |c| {
-                                const vw: VecF32 = dw[c * W ..][0..W].*;
-                                const vx = loadF16AsF32(x_f16 + j + c * W);
-                                acc = @mulAdd(VecF32, vw, vx, acc);
-                            }
-                        }
-                    },
-                    3 => {
-                        const ng = k / 32;
-                        for (0..ng) |g| {
-                            const gptr = rp + g * 12;
-                            const w0 = std.mem.readInt(u32, gptr[0..4], .little);
-                            const w1 = std.mem.readInt(u32, gptr[4..8], .little);
-                            const w2 = std.mem.readInt(u32, gptr[8..12], .little);
-                            var dw: [32]f32 = undefined;
-                            inline for (0..16) |i| {
-                                const mag: u32 = (w0 >> @intCast(2 * i)) & 3;
-                                const sign = ((w2 >> @intCast(i)) & 1) != 0;
-                                const code: usize = if (sign) (3 - mag) else (4 + mag);
-                                dw[i] = CB3_F32[code];
-                            }
-                            inline for (16..32) |i| {
-                                const mag: u32 = (w1 >> @intCast(2 * (i - 16))) & 3;
-                                const sign = ((w2 >> @intCast(i)) & 1) != 0;
-                                const code: usize = if (sign) (3 - mag) else (4 + mag);
-                                dw[i] = CB3_F32[code];
-                            }
-                            const j = g * 32;
-                            inline for (0..(32 / W)) |c| {
-                                const vw: VecF32 = dw[c * W ..][0..W].*;
-                                const vx = loadF16AsF32(x_f16 + j + c * W);
-                                acc = @mulAdd(VecF32, vw, vx, acc);
-                            }
-                        }
-                    },
-                    4 => {
-                        const nw = k / 8;
-                        var wi: usize = 0;
-                        while (wi + 2 <= nw) : (wi += 2) {
-                            const w0 = std.mem.readInt(u32, rp[wi * 4 ..][0..4], .little);
-                            const w1 = std.mem.readInt(u32, rp[(wi + 1) * 4 ..][0..4], .little);
-                            var dw: [16]f32 = undefined;
-                            inline for (0..8) |i| {
-                                dw[i] = CB4_F32[(w0 >> @intCast(4 * i)) & 0xF];
-                                dw[8 + i] = CB4_F32[(w1 >> @intCast(4 * i)) & 0xF];
-                            }
-                            const j = wi * 8;
-                            inline for (0..(16 / W)) |c| {
-                                const vw: VecF32 = dw[c * W ..][0..W].*;
-                                const vx = loadF16AsF32(x_f16 + j + c * W);
-                                acc = @mulAdd(VecF32, vw, vx, acc);
-                            }
-                        }
-                        if (wi < nw) {
-                            const w = std.mem.readInt(u32, rp[wi * 4 ..][0..4], .little);
-                            const j = wi * 8;
-                            inline for (0..8) |i| {
-                                const wv = CB4_F32[(w >> @intCast(4 * i)) & 0xF];
-                                scalar_tail = @mulAdd(f32, wv, f16BitsToF32(x_f16[j + i]), scalar_tail);
-                            }
-                        }
-                    },
-                    else => unreachable,
-                }
-
-                const dot = @reduce(.Add, acc) + scalar_tail;
-                out_f32[row] = dot * f16BitsToF32(scales_f16[row]);
-            }
-        }
-
         // --- HI2 v5.0 SIMD LUT + Integer Dot Product Helpers ---
 
         inline fn unpackNibbles32(rp: [*]const u8) @Vector(32, u8) {
@@ -1230,7 +1103,6 @@ pub fn makeVtable(comptime W: comptime_int) KernelVTable {
         .swiglu_softcap_f16 = I.swiglu_softcap_f16,
         .add_f16 = I.add_f16,
         .fwht128_f32 = I.fwht128_f32,
-        .hi2_v4_gemv_rows = I.hi2_v4_gemv_rows,
         .hi2_v5_gemv_i8_rows = I.hi2_v5_gemv_i8_rows,
     };
 }

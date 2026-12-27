@@ -13491,6 +13491,18 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     defer bad_ver_doc.deinit(alloc);
     try std.testing.expectError(error.UnsupportedFormatVersion, configFromDict(alloc, &bad_ver_doc, null));
 
+    for ([_][]const u8{ "4", "4.0", "4.1", "v4", "v4.1", "hi2v4", "hi2v4.1" }) |legacy_v4| {
+        const legacy_json = try std.fmt.allocPrint(
+            alloc,
+            "{{\"schema_version\":1,\"config\":{{\"src\":\"m\",\"dst\":\"d\",\"format_version\":\"{s}\"}}}}",
+            .{legacy_v4},
+        );
+        defer alloc.free(legacy_json);
+        var legacy_doc = try parseJson(alloc, legacy_json);
+        defer legacy_doc.deinit(alloc);
+        try std.testing.expectError(error.UnsupportedFormatVersion, configFromDict(alloc, &legacy_doc, null));
+    }
+
     const raw_calib_path = try pathJoin(alloc, root, "raw_acts.f32");
     defer alloc.free(raw_calib_path);
     const raw_sample = [_]f32{ 1.0, 2.0, 3.0, 4.0 };

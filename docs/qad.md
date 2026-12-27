@@ -1,6 +1,10 @@
 # HI2 quantization-aware distillation (QAD)
 
-Tool-side distillation stage for **HI2 v4.1** (`format-spec-v4.md`,
+> **Note:** Legacy HI2 v4.1 (`format_version: "4.0"`/`"4.1"`/`hi2v4*`) is rejected
+> by `hi2-zig` with `error.UnsupportedFormatVersion`; see the authoritative v6.2/v6.3
+> QAD section below.
+
+Tool-side distillation stage for legacy **HI2 v4.1** (`format-spec-v4.md`,
 implemented in `hi2/qad_v4.py` and
 `hi2/qad_looped_v4.py`).
 QAD refines the stored `2/3/4`-bit codes, `fp16` `row_scale` values, optional
