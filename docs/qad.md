@@ -79,9 +79,10 @@ Expected cost on one Radeon PRO V620 (gfx1030), model in RAM:
 | Qwen3.5-0.8B (24 layers) | 8-13 min | 41 min (about 1.7 min per layer) | 17 min | 1.4 GiB | about 15 GiB |
 | Qwen3.5-4B (32 layers) | 50 min | 3.1 h (about 5.5 min per layer) | about 1.3 h (estimate) | 6.0 GiB | about 46 GiB |
 
-These historical QAD timings describe layer-wise training, not the subsequently
-default-on final-KL phase. For example, the completed 27B `default` run took
-247 minutes layer-wise **plus 470.8 minutes final-KL**.
+These historical QAD timings describe layer-wise training, not the optional
+final-KL phase (now **disabled by default and not recommended**). For example,
+the completed 27B `default` run took 247 minutes layer-wise **plus 470.8 minutes
+final-KL**.
 
 The first trained layer of a run also pays the one-time Triton autotune of the
 linear-attention backward kernels (about 10 minutes on this box, cached afterwards).
@@ -171,8 +172,12 @@ how much the previous layers gained (clamped to 0.5x..2x, the first layer 2x), a
 early stop ends a layer when one evaluation interval improves its held-out nMSE by less
 than `min_gain`. `--qad-budget F` sets the budget alone, `--qad-config file.json` sets
 any field (`{"budget": 0.75, "min_gain": 0.005, "buffer_dtype": "float32"}`), and
-`--qad-final-kl STEPS` sets the final whole-network logit-KL phase (the `fast` preset
-leaves it off, `default` and `thorough` set 200).
+`--qad-final-kl STEPS` sets the optional final whole-network logit-KL phase
+(**disabled by default (`0`) and not recommended** in the native Zig pipeline;
+in `qad-qwen4` it tunes only `final_hc.norm + lm_head.row_scale`, adds ~74 min,
+and val-gated to `best_step=0, applied=false` in prior runs `qwen4_390` and
+`qwen4_350_kfc`). Historical Python presets `default`/`thorough` previously set
+200.
 
 **The early stop is mostly inert at the 27B.** It can only act on an evaluation step that
 is at least `min_steps` (75) old and before the layer's last step, and the evaluation

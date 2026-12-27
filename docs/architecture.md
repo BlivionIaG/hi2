@@ -86,7 +86,8 @@ rules; see [specs/hi4.md](specs/hi4.md) and
 | `zig/src/loader/hi2_v6_profiles.zig` | v6.2 codec set and version parsing |
 | `zig/src/loader/hi2_v7.zig` | v7.0 (`HI2BLOB7`) codec registry (`CODES_V7`), `input_major` indexing, `OutlierStrip`, `MicroExpU4`, `QadDeltaOverlay` (`#166`) |
 | `zig/src/quantizer/hi2_v7.zig` | v7.0 outlier-channel stripper, `u4` micro-exponents, act-order Hessian ranking, KFC Fisher curvature |
-| `zig/tools/quantizer/eval_v7.zig` | `eval-v7` 6-pillar verification and ablation harness |
+| `zig/tools/quantizer/eval_v7.zig` | `eval-v7` 6-pillar verification and ablation harness (`--kfc-kl-steps` defaults to `0`, opt-in warning) |
+| `zig/src/quantizer/port/qad_eval.zig` | QAD quality gate + shared `final-KL` / `--kfc-kl-steps` opt-in warning helper (`FINAL_KL_OPT_IN_REASON`, `formatFinalKlWarning`, `warnFinalKlOptIn`) |
 | `zig/src/quantizer/fitq2_format.zig` | FITQ 2.0 codec/bitpacker, `StreamingWriter`, sharded safetensors & manifest writer (`#169`) |
 | `zig/src/quantizer/fitq2_hessian.zig` | FITQ 2.0 Accelerate IEEE FP64 linear algebra + pure-Zig fallback |
 | `zig/src/quantizer/fitq2_quantize.zig` | FITQ 2.0 CPU reference + Metal 4 Viterbi/FWHT/heal dispatch |

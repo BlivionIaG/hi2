@@ -27,6 +27,33 @@ pub const DEFAULT_BOOTSTRAP_BLOCK_TOKENS: usize = 64;
 /// Shared with the LFM3 quality gate so both gates draw the same block order.
 pub const DEFAULT_BOOTSTRAP_SEED: u64 = 0x48495832_2026_0001;
 
+pub const FINAL_KL_OPT_IN_REASON =
+    "final-KL calibration is disabled by default and not recommended " ++
+    "(in qad-qwen4 it tunes only final_hc.norm + lm_head.row_scale, adds ~74 min, " ++
+    "and val-gated to best_step=0, applied=false in prior production runs qwen4_390 and qwen4_350_kfc).";
+
+pub fn formatFinalKlWarning(buf: []u8, flag: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "WARNING: {s} enabled — {s}\n", .{ flag, FINAL_KL_OPT_IN_REASON }) catch
+        "WARNING: final-KL enabled — " ++ FINAL_KL_OPT_IN_REASON ++ "\n";
+}
+
+pub fn warnFinalKlOptIn(flag: []const u8) void {
+    var buf: [512]u8 = undefined;
+    std.debug.print("{s}", .{formatFinalKlWarning(&buf, flag)});
+}
+
+test "formatFinalKlWarning includes flag and opt-in rationale" {
+    var buf: [512]u8 = undefined;
+    const msg = formatFinalKlWarning(&buf, "--final-kl");
+    try std.testing.expect(std.mem.indexOf(u8, msg, "--final-kl") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "disabled by default") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "not recommended") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "final_hc.norm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "lm_head.row_scale") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qwen4_390") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "qwen4_350_kfc") != null);
+}
+
 // ---------------------------------------------------------------------------
 // Shapes, options and report types
 // ---------------------------------------------------------------------------

@@ -5071,6 +5071,18 @@ fn logWrite(allocator: std.mem.Allocator, sink: ?LogSink, comptime fmt: []const 
     s.emit(allocator, msg);
 }
 
+fn logOrWarnFinalKl(allocator: std.mem.Allocator, sink: ?LogSink, flag: []const u8) bool {
+    if (sink) |s| {
+        if (s.func != null) {
+            var wbuf: [512]u8 = undefined;
+            logWrite(allocator, s, "{s}", .{qad_eval.formatFinalKlWarning(&wbuf, flag)});
+            return true;
+        }
+    }
+    qad_eval.warnFinalKlOptIn(flag);
+    return false;
+}
+
 fn optRegexPtr(opt: *?Regex) ?*const Regex {
     if (opt.* == null) return null;
     return &opt.*.?;
@@ -6378,6 +6390,9 @@ pub fn resolveConfig(
     }
     if (cfg.calib_seqs <= 0 or cfg.seq_len <= 0 or cfg.qad_batch <= 0 or cfg.final_batch <= 0 or cfg.eval_seqs <= 0) return error.InvalidConfig;
     if (cfg.refine_passes < 0 or cfg.qad_steps < 0 or cfg.qad_val < 0 or cfg.qad_kl_layers < 0 or cfg.final_kl < 0) return error.InvalidConfig;
+    if (cfg.final_kl > 0) {
+        _ = logOrWarnFinalKl(allocator, options.log, "final_kl");
+    }
     const zero_float_fields = [_]f64{
         cfg.smooth,       cfg.damp,       cfg.qad_lr_w,    cfg.qad_lr_p,
         cfg.qad_lr_cb,    cfg.qad_rfs_amp, cfg.final_lr_p, cfg.final_lr_cb,
@@ -13989,4 +14004,33 @@ test "quantizeRunBackend text-only skips engram shard and writes accounting" {
     }
     try std.testing.expect(sf.entries.contains("layers.0.self_attn.q_proj.hi2v6_codes"));
     try std.testing.expect(sf.entries.contains("layers.0.norm.weight"));
+}
+
+test "RunConfig.final_kl defaults to 0 and opt-in emits shared warning via LogSink" {
+    var rc = RunConfig{
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .child_allocator = std.testing.allocator,
+        .src = "src",
+        .dst = "dst",
+    };
+    defer rc.arena.deinit();
+    try std.testing.expectEqual(@as(i64, 0), rc.final_kl);
+    const Capture = struct {
+        saw_warn: bool = false,
+        fn onLog(ctx: ?*anyopaque, msg: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.indexOf(u8, msg, "final_kl") != null and
+                std.mem.indexOf(u8, msg, "disabled by default") != null and
+                std.mem.indexOf(u8, msg, "not recommended") != null)
+            {
+                self.saw_warn = true;
+            }
+        }
+    };
+    var cap = Capture{};
+    const sink = LogSink{ .context = &cap, .func = Capture.onLog };
+    try std.testing.expect(logOrWarnFinalKl(std.testing.allocator, sink, "final_kl"));
+    try std.testing.expect(cap.saw_warn);
+    try std.testing.expect(!logOrWarnFinalKl(std.testing.allocator, null, "final_kl"));
+    try std.testing.expect(!logOrWarnFinalKl(std.testing.allocator, LogSink{}, "final_kl"));
 }
