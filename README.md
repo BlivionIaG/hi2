@@ -105,3 +105,49 @@ make test
 The core quantizer and CLI are pure Zig (`zig/tools/quantizer`, plus optional
 Metal 4 Objective-C host bridges on macOS). Standalone helper toolkits under
 `tools/spotlight/` are dependency-free Python 3.
+
+## Credits, Citations & Original Work
+
+`hi2` builds on foundational quantization research and open-weight ecosystem
+tools. Full authors, venues, arXiv IDs, dataset licenses, and the breakdown of
+prior art vs original work live in [**REFERENCES.md**](REFERENCES.md) (and
+[`docs/specs/hi4.md` §8](docs/specs/hi4.md#8-references--attribution) for the
+W4A4/HI4 bibliography).
+
+- **Prior art implemented/integrated:** [QuIP](https://arxiv.org/abs/2307.13304) /
+  [QuIP#](https://arxiv.org/abs/2402.04396) / [QuaRot](https://arxiv.org/abs/2404.00456)
+  (randomized FWHT), [QTIP](https://arxiv.org/abs/2406.11235) & TCQ (Marcellin &
+  Fischer, 1990) + Viterbi (1967) + Lloyd–Max (1960/1982),
+  [OBQ](https://arxiv.org/abs/2208.11580) / [GPTQ](https://arxiv.org/abs/2210.17323) /
+  [GPTAQ](https://arxiv.org/abs/2504.02692) / [Qronos](https://arxiv.org/abs/2505.11695) /
+  [CDQuant](https://arxiv.org/abs/2406.17542),
+  [SmoothQuant](https://arxiv.org/abs/2211.10438) / [AWQ](https://arxiv.org/abs/2306.00978) /
+  [SpQR](https://arxiv.org/abs/2306.03078) / [SqueezeLLM](https://arxiv.org/abs/2306.07629),
+  K-FAC (Martens & Grosse, 2015) / [YAQA](https://arxiv.org/abs/2505.22988) /
+  [KronQ](https://arxiv.org/abs/2607.07964), [BRECQ](https://arxiv.org/abs/2102.05426),
+  [QuEST](https://arxiv.org/abs/2502.05003), [RFS-Act](https://arxiv.org/abs/2612.00568),
+  [SignRot](https://arxiv.org/abs/2611.16502), [Block Rotation](https://arxiv.org/abs/2511.04214),
+  [APEX4](https://arxiv.org/abs/2606.08761), and [INT v.s. FP](https://arxiv.org/abs/2510.25602).
+- **Upstream formats, specs & baselines:**
+  [FITQ 2.0](https://github.com/Morrowmake/fitq) (Apache-2.0 code / CC BY 4.0 spec),
+  [EXLR8](https://github.com/kindlingai/exlr8) (MIT / Apache-2.0),
+  [ExLlamaV3 / EXL3](https://github.com/turboderp-org/exllamav3) (MIT),
+  [OCP MX v1.0](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf),
+  [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT), and
+  [Unsloth Dynamic GGUF](https://unsloth.ai/docs/basics/dynamic-3.0-ggufs).
+- **Original to `hi2`:** the zero-mean unsigned `__umul24` (`<= 12 VALU/4w`)
+  `u24_tri_*` / `u24_p3sum_*` RDNA2 trellis families, the `HI2BLOB7` container
+  with pre-FWHT `K_out` outlier column stripping + `k_out == 0`-guarded
+  `OUTER_SVH` + probe-gated `u4` micro-exponents + `sel`-safe `6 VALU/4w`
+  `v_perm_b32` LUT16 decode, Wave32 `HI4` (`midrise16` × `sym15` + `hi4_sumq`),
+  `int8row` PLE n-gram compression, the native Zig/Metal 4/KFD toolchain, and
+  empirical ablations/eval harnesses (`eval-v7`). Two-sided Kronecker-Fisher
+  QAD and `fitq2-convert` synthesize prior art (K-FAC/YAQA/KronQ, RFS-Act,
+  FITQ 2.0) into `hi2`'s frozen-code pipeline.
+
+## License
+
+Code in this repository is licensed under [Apache-2.0](LICENSE). Derivative
+quantized checkpoints and Spotlight adapters inherit the license of their base
+model, and calibration datasets carry their own terms (notably `no_robots` is
+`CC BY-NC 4.0` — see [REFERENCES.md](REFERENCES.md#3-calibration--evaluation-datasets)).
