@@ -1,18 +1,30 @@
-//! HI4 v0 -> FP16 dequantization for the pack-time fallback path.
+//! HI4 v0/v1/v2 -> FP16 dequantization for the pack-time fallback path.
 //!
 //! The native HI4 W4A4 kernels live in `kernels/hip/quant/hi4_gemm.hip`.
 //! This module reconstructs the dense weights so the existing LFM3 FP16
 //! dispatch can serve a HI4 checkpoint until native HI4 is wired per model.
-//! It implements the reference semantics in `hi2.hi4.dequantize_hi4` plus
-//! `hi2.transform.unrot_1d` (in-row normalized FWHT-128 and Rademacher signs).
+//! Supports:
+//! - `hi4-v0` (default): `twos16 [-8, 7]`, post-FWHT `esc_cols`, `H_128`.
+//! - `hi4-v1`: `twos16 [-8, 7]`, pre-FWHT `esc_cols` overwrite, `H_128`.
+//! - `hi4-v2`: `midrise16 (q + 0.5)`, pre-FWHT `esc_cols` overwrite,
+//!   block-aligned FWHT (`had_block` in `{32, 64, 128}`, ICML 2026 arXiv:2511.04214).
 
 const std = @import("std");
+
+pub const Version = enum {
+    v0,
+    v1,
+    v2,
+};
 
 pub const Params = struct {
     rows: usize,
     cols: usize,
     group: usize,
     rotation: bool,
+    version: Version = .v0,
+    had_block: usize = 128,
+    midrise16: bool = false,
 };
 
 pub const Parts = struct {
@@ -27,7 +39,9 @@ pub const Parts = struct {
     esc_col_scale: ?[]const u8 = null,
 };
 
-const fwht_scale: f32 = 0.08838834764831845; // 1 / sqrt(128)
+fn isSupportedHadBlock(had_block: usize) bool {
+    return had_block == 32 or had_block == 64 or had_block == 128;
+}
 
 fn checkLen(what: []const u8, actual: usize, expected: usize) !void {
     if (actual != expected) {
@@ -74,11 +88,12 @@ pub fn e4m3ToF32(b: u8) f32 {
     return if (neg) -v else v;
 }
 
-fn fwht128(v: *[128]f32) void {
+fn fwhtBlock(v: []f32) void {
+    const n = v.len;
     var len: usize = 1;
-    while (len < 128) : (len *= 2) {
+    while (len < n) : (len *= 2) {
         var i: usize = 0;
-        while (i < 128) : (i += 2 * len) {
+        while (i < n) : (i += 2 * len) {
             var j: usize = 0;
             while (j < len) : (j += 1) {
                 const a = v[i + j];
@@ -88,17 +103,19 @@ fn fwht128(v: *[128]f32) void {
             }
         }
     }
-    for (v) |*x| x.* *= fwht_scale;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
+    for (v) |*x| x.* *= scale;
 }
 
-fn applyRotation(row: []f32, rot_signs: []const u8) void {
-    std.debug.assert(row.len % 128 == 0);
+fn applyRotationBlock(row: []f32, rot_signs: []const u8, had_block: usize) void {
+    std.debug.assert(row.len % had_block == 0);
+    std.debug.assert(had_block <= 128);
+    var v: [128]f32 = undefined;
     var block: usize = 0;
-    while (block < row.len) : (block += 128) {
-        var v: [128]f32 = undefined;
-        @memcpy(&v, row[block..][0..128]);
-        fwht128(&v);
-        for (0..128) |j| {
+    while (block < row.len) : (block += had_block) {
+        @memcpy(v[0..had_block], row[block..][0..had_block]);
+        fwhtBlock(v[0..had_block]);
+        for (0..had_block) |j| {
             const sign = i8At(rot_signs, block + j);
             row[block + j] = v[j] * @as(f32, @floatFromInt(sign));
         }
@@ -108,8 +125,11 @@ fn applyRotation(row: []f32, rot_signs: []const u8) void {
 /// Returns FP16 little-endian bytes, shape `[rows, cols]` row-major.
 pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
     if (p.rows == 0 or p.cols == 0) return error.InvalidHi4Tensor;
-    if (p.cols % 128 != 0) return error.InvalidHi4Tensor;
+    if (!isSupportedHadBlock(p.had_block)) return error.InvalidHi4HadBlock;
+    if (p.cols % p.had_block != 0) return error.InvalidHi4Tensor;
     if (p.group == 0 or p.cols % p.group != 0) return error.InvalidHi4Tensor;
+    const use_midrise = p.midrise16 or p.version == .v2;
+    const pre_fwht_esc = p.version == .v1 or p.version == .v2;
     const words_per_row = p.cols / 8;
     const groups_per_row = p.cols / p.group;
     try checkLen("hi4_weight", parts.weight.len, p.rows * words_per_row * 4);
@@ -117,7 +137,7 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
     try checkLen("hi4_group_scale", parts.group_scale.len, p.rows * groups_per_row);
     if (p.rotation) {
         const signs = parts.rot_signs orelse return error.MissingHi4RotSigns;
-        try checkLen("hi4_rot_signs", signs.len, (p.cols / 128) * 128);
+        try checkLen("hi4_rot_signs", signs.len, p.cols);
     }
 
     var row_esc = try allocator.alloc(i32, p.rows);
@@ -168,11 +188,13 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
                 const idx = @as(usize, @intCast(row_escape_idx)) * p.cols + c;
                 val = @floatFromInt(i8At(parts.esc_weight8.?, idx));
             } else {
-                val = @floatFromInt(int4At(parts.weight, words_per_row, r, c));
+                const qf: f32 = @floatFromInt(int4At(parts.weight, words_per_row, r, c));
+                // hi4-v2 midrise16: stored nibble q in [-8, 7] represents q + 0.5.
+                val = if (use_midrise) qf + 0.5 else qf;
             }
             const g = e4m3ToF32(parts.group_scale[r * groups_per_row + c / p.group]);
             val *= s1 * g;
-            if (!is_row_escaped) {
+            if (!pre_fwht_esc and !is_row_escaped) {
                 const ce = col_esc[c];
                 if (ce >= 0) {
                     const e: usize = @intCast(ce);
@@ -183,7 +205,17 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
             }
             row_buf[c] = val;
         }
-        if (p.rotation) applyRotation(row_buf, parts.rot_signs.?);
+        if (p.rotation) applyRotationBlock(row_buf, parts.rot_signs.?, p.had_block);
+        if (pre_fwht_esc and !is_row_escaped and n_ec > 0) {
+            const cw = parts.esc_col_weight8.?;
+            const cs = parts.esc_col_scale.?;
+            for (0..n_ec) |e| {
+                const c: usize = @intCast(i32At(parts.esc_cols.?, e));
+                // Overwrite (not +=) so FWHT quantization leakage never
+                // multiplies onto massive outlier activations.
+                row_buf[c] = @as(f32, @floatFromInt(i8At(cw, r * n_ec + e))) * f16At(cs, e);
+            }
+        }
         for (0..p.cols) |c| {
             const h: f16 = @floatCast(row_buf[c]);
             std.mem.writeInt(u16, out[(r * p.cols + c) * 2 ..][0..2], @as(u16, @bitCast(h)), .little);
