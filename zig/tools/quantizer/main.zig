@@ -29,6 +29,7 @@ const hi4_calib = port.hi4_calib;
 const hi4_act_qad = port.hi4_act_qad;
 const lfm3_feed = @import("lfm3_activation_feed");
 const expert_plan = @import("expert_plan.zig");
+const hi4_v2_export = @import("hi4_v2_export.zig");
 const build_options = @import("build_options");
 const kfd_encoder = if (build_options.kfd_available) @import("kfd_encoder") else struct {
     const StubBatchRuntime = struct {
@@ -805,6 +806,46 @@ const QuantFormat = enum {
     hi4,
 };
 
+fn parseHi4VersionToken(s: []const u8) !hi4.Hi4Version {
+    if (std.ascii.eqlIgnoreCase(s, "hi4-v0") or std.ascii.eqlIgnoreCase(s, "v0")) return .v0;
+    if (std.ascii.eqlIgnoreCase(s, "hi4-v2") or std.ascii.eqlIgnoreCase(s, "v2")) return .v2;
+    return error.InvalidValueForVersionOption;
+}
+
+fn parseHi4GroupSizeToken(s: []const u8) !usize {
+    const v = std.fmt.parseInt(usize, s, 10) catch return error.InvalidHi4Group;
+    if (!hi4.groupSupportedV2(v)) return error.InvalidHi4Group;
+    return v;
+}
+
+fn parseHi4HadBlockToken(s: []const u8) !usize {
+    const v = std.fmt.parseInt(usize, s, 10) catch return error.InvalidHi4HadBlock;
+    if (!hi4.hadBlockSupported(v)) return error.InvalidHi4HadBlock;
+    return v;
+}
+
+fn parseHi4KOutToken(s: []const u8) !u16 {
+    const v = std.fmt.parseInt(u16, s, 10) catch return error.InvalidHi4KOut;
+    if (!hi4_v2_export.isValidKOut(v)) return error.InvalidHi4KOut;
+    return v;
+}
+
+fn parseHi4CdPassesToken(s: []const u8) !u8 {
+    const v = std.fmt.parseInt(u8, s, 10) catch return error.InvalidHi4CdPasses;
+    if (v > hi4.HI4_V2_MAX_CD_PASSES) return error.InvalidHi4CdPasses;
+    return v;
+}
+
+fn parseHi4DampToken(s: []const u8) !f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return error.InvalidHi4Damp;
+    if (!std.math.isFinite(v) or !(v > 0.0)) return error.InvalidHi4Damp;
+    return v;
+}
+
+fn parseHi4QadStepsToken(s: []const u8) !usize {
+    return std.fmt.parseInt(usize, s, 10) catch return error.InvalidValueForQadStepsOption;
+}
+
 fn parseQuantFormatToken(s: []const u8) !QuantFormat {
     if (std.ascii.eqlIgnoreCase(s, "hi4")) return .hi4;
     if (std.mem.eql(u8, s, "v6.2") or
@@ -856,6 +897,24 @@ const QuantCli = struct {
     vocab_freq_path: ?[]const u8 = null,
     quant_mtp_set: bool = false,
     quant_mtp: bool = false,
+    hi4_version_set: bool = false,
+    hi4_version: hi4.Hi4Version = .v0,
+    hi4_midrise16_set: bool = false,
+    hi4_midrise16: bool = true,
+    hi4_group_size_set: bool = false,
+    hi4_group_size: usize = hi4.HI4_GROUP,
+    hi4_had_block_set: bool = false,
+    hi4_had_block: usize = hi4.HI4_ROT,
+    hi4_k_out: ?u16 = null,
+    hi4_use_asym_zp: bool = false,
+    hi4_signrot_set: bool = false,
+    hi4_signrot: bool = true,
+    hi4_qronos_set: bool = false,
+    hi4_qronos: bool = true,
+    hi4_cd_passes: u8 = hi4_v2_export.HI4_V2_DEFAULT_CD_PASSES,
+    hi4_damp: f64 = hi4.HI4_V1_DEFAULT_DENSE_DAMP,
+    hi4_qad_steps: usize = hi4_v2_export.HI4_V2_DEFAULT_QAD_STEPS,
+    hi4_manifest_sha256: ?[]const u8 = null,
 
     fn deinit(self: *QuantCli, allocator: std.mem.Allocator) void {
         self.positional.deinit(allocator);
@@ -977,6 +1036,18 @@ const QuantOptions = struct {
     vocab_head: bool = false,
     vocab_freq_path: ?[]const u8 = null,
     quant_mtp: bool = false,
+    hi4_version: hi4.Hi4Version = .v0,
+    hi4_midrise16: bool = false,
+    hi4_group_size: usize = hi4.HI4_GROUP,
+    hi4_had_block: usize = hi4.HI4_ROT,
+    hi4_k_out: ?u16 = null,
+    hi4_use_asym_zp: bool = false,
+    hi4_signrot: bool = true,
+    hi4_qronos: bool = true,
+    hi4_cd_passes: u8 = hi4_v2_export.HI4_V2_DEFAULT_CD_PASSES,
+    hi4_damp: f64 = hi4.HI4_V1_DEFAULT_DENSE_DAMP,
+    hi4_qad_steps: usize = hi4_v2_export.HI4_V2_DEFAULT_QAD_STEPS,
+    hi4_manifest_sha256: ?[]const u8 = null,
 };
 
 fn parseMistral5ProfileToken(s: []const u8) !port.mistral5_config.PlanProfile {
@@ -1325,6 +1396,89 @@ fn parseQuantCli(allocator: std.mem.Allocator, raw: []const []const u8) !QuantCl
             const eq = std.mem.indexOfScalar(u8, a, '=').?;
             cli.quant_mtp_set = true;
             cli.quant_mtp = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--version")) {
+            if (i + 1 >= raw.len) return error.MissingValueForVersionOption;
+            i += 1;
+            cli.hi4_version_set = true;
+            cli.hi4_version = try parseHi4VersionToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--version=")) {
+            cli.hi4_version_set = true;
+            cli.hi4_version = try parseHi4VersionToken(a["--version=".len..]);
+        } else if (std.mem.eql(u8, a, "--midrise16")) {
+            cli.hi4_midrise16_set = true;
+            cli.hi4_midrise16 = true;
+        } else if (std.mem.startsWith(u8, a, "--midrise16=")) {
+            cli.hi4_midrise16_set = true;
+            cli.hi4_midrise16 = try parseQadToken(a["--midrise16=".len..]);
+        } else if (std.mem.eql(u8, a, "--group-size") or std.mem.eql(u8, a, "--group_size")) {
+            if (i + 1 >= raw.len) return error.MissingValueForGroupSizeOption;
+            i += 1;
+            cli.hi4_group_size_set = true;
+            cli.hi4_group_size = try parseHi4GroupSizeToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--group-size=") or std.mem.startsWith(u8, a, "--group_size=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_group_size_set = true;
+            cli.hi4_group_size = try parseHi4GroupSizeToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--had-block") or std.mem.eql(u8, a, "--had_block")) {
+            if (i + 1 >= raw.len) return error.MissingValueForHadBlockOption;
+            i += 1;
+            cli.hi4_had_block_set = true;
+            cli.hi4_had_block = try parseHi4HadBlockToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--had-block=") or std.mem.startsWith(u8, a, "--had_block=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_had_block_set = true;
+            cli.hi4_had_block = try parseHi4HadBlockToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--k-out") or std.mem.eql(u8, a, "--k_out")) {
+            if (i + 1 >= raw.len) return error.MissingValueForKOutOption;
+            i += 1;
+            cli.hi4_k_out = try parseHi4KOutToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--k-out=") or std.mem.startsWith(u8, a, "--k_out=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_k_out = try parseHi4KOutToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--use-asym-zp") or std.mem.eql(u8, a, "--use_asym_zp")) {
+            cli.hi4_use_asym_zp = true;
+        } else if (std.mem.startsWith(u8, a, "--use-asym-zp=") or std.mem.startsWith(u8, a, "--use_asym_zp=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_use_asym_zp = try parseQadToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--signrot")) {
+            cli.hi4_signrot_set = true;
+            cli.hi4_signrot = true;
+        } else if (std.mem.startsWith(u8, a, "--signrot=")) {
+            cli.hi4_signrot_set = true;
+            cli.hi4_signrot = try parseQadToken(a["--signrot=".len..]);
+        } else if (std.mem.eql(u8, a, "--qronos")) {
+            cli.hi4_qronos_set = true;
+            cli.hi4_qronos = true;
+        } else if (std.mem.startsWith(u8, a, "--qronos=")) {
+            cli.hi4_qronos_set = true;
+            cli.hi4_qronos = try parseQadToken(a["--qronos=".len..]);
+        } else if (std.mem.eql(u8, a, "--cd-passes") or std.mem.eql(u8, a, "--cd_passes")) {
+            if (i + 1 >= raw.len) return error.MissingValueForCdPassesOption;
+            i += 1;
+            cli.hi4_cd_passes = try parseHi4CdPassesToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--cd-passes=") or std.mem.startsWith(u8, a, "--cd_passes=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_cd_passes = try parseHi4CdPassesToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--damp")) {
+            if (i + 1 >= raw.len) return error.MissingValueForDampOption;
+            i += 1;
+            cli.hi4_damp = try parseHi4DampToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--damp=")) {
+            cli.hi4_damp = try parseHi4DampToken(a["--damp=".len..]);
+        } else if (std.mem.eql(u8, a, "--qad-steps") or std.mem.eql(u8, a, "--qad_steps")) {
+            if (i + 1 >= raw.len) return error.MissingValueForQadStepsOption;
+            i += 1;
+            cli.hi4_qad_steps = try parseHi4QadStepsToken(raw[i]);
+        } else if (std.mem.startsWith(u8, a, "--qad-steps=") or std.mem.startsWith(u8, a, "--qad_steps=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_qad_steps = try parseHi4QadStepsToken(a[eq + 1 ..]);
+        } else if (std.mem.eql(u8, a, "--manifest-sha256") or std.mem.eql(u8, a, "--manifest_sha256")) {
+            if (i + 1 >= raw.len) return error.MissingValueForManifestShaOption;
+            i += 1;
+            cli.hi4_manifest_sha256 = raw[i];
+        } else if (std.mem.startsWith(u8, a, "--manifest-sha256=") or std.mem.startsWith(u8, a, "--manifest_sha256=")) {
+            const eq = std.mem.indexOfScalar(u8, a, '=').?;
+            cli.hi4_manifest_sha256 = a[eq + 1 ..];
         } else if (std.mem.startsWith(u8, a, "--")) {
             std.debug.print("quantizer error: unknown option {s}\n", .{a});
             return error.UnknownOptionForQuantizerCli;
@@ -1367,6 +1521,18 @@ fn resolveQuantOptions(cli: *const QuantCli, required: usize) !QuantOptions {
         .vocab_head = if (cli.vocab_head_set) cli.vocab_head else (cli.mistral5_profile == .option_c4),
         .vocab_freq_path = cli.vocab_freq_path,
         .quant_mtp = if (cli.quant_mtp_set) cli.quant_mtp else (cli.mistral5_profile == .option_c4),
+        .hi4_version = cli.hi4_version,
+        .hi4_midrise16 = if (cli.hi4_midrise16_set) cli.hi4_midrise16 else (cli.hi4_version == .v2),
+        .hi4_group_size = if (cli.hi4_group_size_set) cli.hi4_group_size else hi4.HI4_GROUP,
+        .hi4_had_block = if (cli.hi4_had_block_set) cli.hi4_had_block else hi4.HI4_ROT,
+        .hi4_k_out = cli.hi4_k_out,
+        .hi4_use_asym_zp = cli.hi4_use_asym_zp,
+        .hi4_signrot = if (cli.hi4_signrot_set) cli.hi4_signrot else true,
+        .hi4_qronos = if (cli.hi4_qronos_set) cli.hi4_qronos else true,
+        .hi4_cd_passes = cli.hi4_cd_passes,
+        .hi4_damp = cli.hi4_damp,
+        .hi4_qad_steps = cli.hi4_qad_steps,
+        .hi4_manifest_sha256 = cli.hi4_manifest_sha256,
     };
     if (optional.len > 0) {
         const spec = try parseBlkKToken(optional[0]);
@@ -6112,6 +6278,7 @@ pub fn main(init: std.process.Init) !void {
         }
         _ = try profiles.requireWritableVersion(OUTPUT_FORMAT_VERSION);
         if (opts.format == .hi4) {
+            if (opts.hi4_version == .v2) return error.Hi4V2RequiresQuantizeModel;
             try quantizeTensorHi4(alloc, init.io, path, tensor_name, out_path, &opts);
             return;
         }
@@ -6274,6 +6441,27 @@ pub fn main(init: std.process.Init) !void {
         try enforceProductionPolicy(&opts);
         if (opts.format == .hi4) {
             if (opts.text_only or opts.exclude_tensors != null) return error.TextOnlyRequiresHi2V62;
+            if (opts.hi4_version == .v2) {
+                const v2_opts: hi4_v2_export.Hi4V2ExportOptions = .{
+                    .allow_nonproduction = opts.allow_nonproduction,
+                    .calib_path = opts.calib,
+                    .manifest_sha256 = opts.hi4_manifest_sha256,
+                    .midrise16 = opts.hi4_midrise16,
+                    .group_size = opts.hi4_group_size,
+                    .had_block = opts.hi4_had_block,
+                    .k_out = opts.hi4_k_out,
+                    .use_asym_zp = opts.hi4_use_asym_zp,
+                    .signrot = opts.hi4_signrot,
+                    .qronos = opts.hi4_qronos,
+                    .cd_passes = opts.hi4_cd_passes,
+                    .damp = opts.hi4_damp,
+                    .qad = opts.qad,
+                    .qad_steps = opts.hi4_qad_steps,
+                    .shard_bytes = opts.shard_bytes,
+                };
+                _ = try hi4_v2_export.quantizeModelHi4V2(alloc, init.io, src_st, src_cfg, out_st, out_cfg, &v2_opts);
+                return;
+            }
             try quantizeModelHi4(alloc, init.io, src_st, src_cfg, out_st, out_cfg, &opts);
             return;
         }
@@ -7225,6 +7413,103 @@ test "parseQuantCli selects hi4 format explicitly and keeps v6.2 default" {
             "src.safetensors", "tensor", "out.safetensors", "--format", "nope",
         }),
     );
+}
+
+test "parseQuantCli handles hi4-v2 flags and rejects invalid group_size/had_block/version" {
+    const allocator = std.testing.allocator;
+    var cli = try parseQuantCli(allocator, &.{
+        "src.safetensors",
+        "config.json",
+        "out.safetensors",
+        "out.json",
+        "--format",
+        "hi4",
+        "--version",
+        "hi4-v2",
+        "--group-size",
+        "128",
+        "--had-block",
+        "64",
+        "--k-out",
+        "16",
+        "--cd-passes",
+        "3",
+        "--damp",
+        "0.05",
+        "--qad-steps",
+        "8",
+        "--use-asym-zp",
+        "--signrot=false",
+        "--qronos=false",
+        "--midrise16=true",
+        "--calib",
+        "corpus.txt",
+        "--manifest-sha256",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    defer cli.deinit(allocator);
+    const opts = try resolveQuantOptions(&cli, 4);
+    try std.testing.expectEqual(QuantFormat.hi4, opts.format);
+    try std.testing.expectEqual(hi4.Hi4Version.v2, opts.hi4_version);
+    try std.testing.expectEqual(@as(usize, 128), opts.hi4_group_size);
+    try std.testing.expectEqual(@as(usize, 64), opts.hi4_had_block);
+    try std.testing.expectEqual(@as(?u16, 16), opts.hi4_k_out);
+    try std.testing.expectEqual(@as(u8, 3), opts.hi4_cd_passes);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.05), opts.hi4_damp, 1e-12);
+    try std.testing.expectEqual(@as(usize, 8), opts.hi4_qad_steps);
+    try std.testing.expect(opts.hi4_use_asym_zp);
+    try std.testing.expect(!opts.hi4_signrot);
+    try std.testing.expect(!opts.hi4_qronos);
+    try std.testing.expect(opts.hi4_midrise16);
+    try std.testing.expectEqualStrings("corpus.txt", opts.calib.?);
+    try std.testing.expectEqualStrings(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        opts.hi4_manifest_sha256.?,
+    );
+
+    // Defaults for --format hi4 --version hi4-v2.
+    var dcli = try parseQuantCli(allocator, &.{
+        "src.safetensors", "config.json", "out.safetensors", "out.json", "--format=hi4", "--version=hi4-v2",
+    });
+    defer dcli.deinit(allocator);
+    const dopts = try resolveQuantOptions(&dcli, 4);
+    try std.testing.expect(dopts.hi4_midrise16);
+    try std.testing.expectEqual(@as(usize, 32), dopts.hi4_group_size);
+    try std.testing.expectEqual(@as(usize, 128), dopts.hi4_had_block);
+    try std.testing.expect(dopts.hi4_k_out == null);
+    try std.testing.expect(!dopts.hi4_use_asym_zp);
+    try std.testing.expect(dopts.hi4_signrot);
+    try std.testing.expect(dopts.hi4_qronos);
+
+    // Reject invalid values.
+    try std.testing.expectError(
+        error.InvalidValueForVersionOption,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v9" }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v2", "--group-size", "64" }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4HadBlock,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v2", "--had-block", "16" }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4KOut,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v2", "--k-out", "7" }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4CdPasses,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v2", "--cd-passes", "12" }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4Damp,
+        parseQuantCli(allocator, &.{ "s", "c", "o", "j", "--format", "hi4", "--version", "hi4-v2", "--damp", "-1.0" }),
+    );
+}
+
+test {
+    std.testing.refAllDecls(hi4_v2_export);
 }
 
 test "quantize-tensor hi4 output loads finite through loadDequantizedHi4" {

@@ -3966,6 +3966,27 @@ pub fn runJointQadHi4V2(
     return res;
 }
 
+/// Exposed optimizer entrypoint for trusted exporter-side pipelines that
+/// perform their own on-disk manifest verification, tokenization, and disjoint
+/// train/val activation extraction. Always returns `qad_verified = false` and
+/// `requires_joint_qad = true`; callers must never clear the export gate
+/// without independently verifying on-disk corpus provenance and token floors.
+pub fn optimizeJointQadHi4V2(
+    allocator: std.mem.Allocator,
+    w_rot_fp: []const f32,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    config: JointQadConfig,
+    s1: []const f32,
+    s2_in: []const f32,
+    q_w: []const i8,
+) !JointQadResult {
+    return runJointQadHi4V2Core(allocator, w_rot_fp, x_train_rot, x_val_rot, rows, cols, group, config, s1, s2_in, q_w);
+}
+
 /// Internal optimizer core (never clears `requires_joint_qad` / `qad_verified`).
 fn runJointQadHi4V2Core(
     allocator: std.mem.Allocator,
