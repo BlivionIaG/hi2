@@ -1143,6 +1143,39 @@ class SpotlightToolkitTests(unittest.TestCase):
             head.head_weights != init_weights or head.logit_bias != init_bias,
             "Expected optimizer updates to be preserved when eval_data is empty",
         )
+        # hix2-serve must skip eval extraction when held-out split is empty (e.g. --corpus-eval-examples 0).
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp) / "adapters"
+            fake_ex = train_adapter.SpotlightExample(
+                query="q", items=["a", "b"], hard_labels=[1.0, 0.0], source_id="c0", timestamp=1
+            )
+            with (
+                mock.patch.object(train_adapter.datasets, "load_corpus_v7_examples", return_value=([fake_ex], [], {"bundle_id": "v7"})),
+                mock.patch.object(train_adapter.calibrate_heads, "discover_attention_layer", return_value=2),
+                mock.patch.object(train_adapter, "extract_pooled_from_hix2_serve", return_value=(tr_p, 2, 2)) as spy_ext,
+            ):
+                rc = train_adapter.main(
+                    [
+                        "--backend",
+                        "hix2-serve",
+                        "--url",
+                        "http://127.0.0.1:9999",
+                        "--base-model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--calib-dir",
+                        str(tmp),
+                        "--corpus-eval-examples",
+                        "0",
+                        "--mlp-hidden",
+                        "0",
+                        "--epochs",
+                        "2",
+                        "--out-root",
+                        str(out_root),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(spy_ext.call_count, 1)
 
 
 if __name__ == "__main__":

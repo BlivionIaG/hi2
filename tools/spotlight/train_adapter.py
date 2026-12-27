@@ -2087,14 +2087,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_zstd=args.zstd,
                 timeout=args.timeout,
             )
-            eval_pooled, _eval_g, _eval_q = extract_pooled_from_hix2_serve(
-                args.url,
-                eval_ex,
-                expected_shape=(det_g, det_q),
-                bypass_layer=eff_bypass,
-                use_zstd=args.zstd,
-                timeout=args.timeout,
-            )
+            if eval_ex:
+                eval_pooled, _eval_g, _eval_q = extract_pooled_from_hix2_serve(
+                    args.url,
+                    eval_ex,
+                    expected_shape=(det_g, det_q),
+                    bypass_layer=eff_bypass,
+                    use_zstd=args.zstd,
+                    timeout=args.timeout,
+                )
+            else:
+                eval_pooled = []
             n_global, n_q = det_g, det_q
             if args.cache_features is not None:
                 for pe in train_pooled:
