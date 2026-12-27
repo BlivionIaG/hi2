@@ -81,6 +81,7 @@ rules; see [specs/hi4.md](specs/hi4.md) and
 | `zig/src/quantizer/port/qad_dsv41_layer.zig` | DSV4.1 layer bridge + `FrozenPrefixCache` (`#165`) |
 | `zig/src/quantizer/port/qad_dsv41_model.zig` | Checkpoint load/capture/export, teacher snapshots, `FrozenPrefixCache` LRU pool |
 | `zig/src/quantizer/port/qad_dsv41_run.zig` | `qad-dsv41` orchestration, windows, layer loop, report |
+| `zig/src/quantizer/port/qad_qwen4_engine.zig` | Qwen4-35B-A3B Full-KFC + layerwise QAD (`qad-qwen4`); executes PLE (`pleForwardInplace`) **before** `attn_hc` (`hcSublayerIn`) in forward and reverses (`hcSublayerInBackward` on `s_post_ple` before `pleBackwardInplace`) in backward, matching `hix2/src/model/qwen4/forward.zig:10729-10742` |
 | `zig/src/quantizer/port/mistral5_config.zig` | Mistral-5-Nano `params.json` parser, Option C4 `2.625 bpw` & `3.90 bpw` planners (`#164`) |
 | `zig/src/quantizer/port/qad_mistral5_*.zig` | Mistral-5-Nano GDP/DSA/Wide-Residual/Shortcut-MoE layerwise QAD (`qad-mistral5`) |
 | `zig/src/loader/hi2_v6.zig` | v6.2 codec table and checkpoint validation |

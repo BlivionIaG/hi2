@@ -288,3 +288,13 @@ has task-specific endpoint requirements, optional datasets, incomplete-run
 reporting and generated-code execution risks. A generic chat endpoint may not
 provide `/tokenize` or prompt log-probabilities. Code-task execution is not a
 security sandbox; read the safety guidance before enabling it.
+
+### Qwen4-35B-A3B (`eval-qwen4`) layer ordering
+
+In `zig/tools/quantizer/qwen4_eval.zig` (`evalPleThenAttnHc`), per-layer
+embeddings (`pleForwardInplace`) execute **before** `attn_hc` (`hcSublayerIn`),
+matching `qad_qwen4_engine.zig` and the canonical runtime order in
+`hix2/src/model/qwen4/forward.zig:10729-10742`. Applying `attn_hc` before PLE
+shifts BF16 reference perplexity (e.g., pooled `6.67` vs HF `transformers`
+reference `4.8414` on WikiText-2 window 1; fixed `hi2-zig` FP32 measures
+`4.81`).
