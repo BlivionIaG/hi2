@@ -21,6 +21,7 @@ const v62 = @import("hi2_v62");
 const v7 = @import("hi2_v7");
 const v7q = @import("hi2_v7_quant");
 const tok_mod = @import("tokenizer");
+const eval_common = @import("eval_common");
 const eval_v7 = @import("eval_v7");
 const glimmer = @import("glimmer_eval");
 
@@ -129,16 +130,7 @@ fn parseArgs(args: []const []const u8) !Config {
     return cfg;
 }
 
-fn loadF32Raw(alloc: std.mem.Allocator, raw: []const u8, is_bf16: bool) ![]f32 {
-    const n = if (is_bf16) raw.len / 2 else raw.len / 4;
-    const out = try alloc.alloc(f32, n);
-    if (is_bf16) {
-        glimmer.decodeBf16ToF32Slice(raw, out);
-    } else {
-        for (0..n) |i| out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
-    }
-    return out;
-}
+const loadF32Raw = eval_common.loadF32Raw;
 
 inline fn silu(x: f32) f32 {
     return x / (1.0 + @exp(-x));
@@ -349,53 +341,25 @@ fn quantizeOneProj(
     elems_tot: *f64,
     q_sec_tot: *f64,
 ) !void {
-    const elems_f: f64 = @floatFromInt(rows * cols);
-    if (arm == .bf16) {
-        @memcpy(w_out[0 .. rows * cols], w_f32[0 .. rows * cols]);
-        bits_tot.* += 16.0 * elems_f;
-        elems_tot.* += elems_f;
-        return;
-    }
-    const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-    if (arm == .v62_ptq) {
-        const b: ?v62.BatchEncoder = if (metal_ctx_p != null and v62.batchSupportsCodec(v62_cid))
-            .{ .ctx = @ptrCast(metal_ctx_p.?), .encode_fn = eval_v7.metalUnweightedBatchEncode }
-        else
-            null;
-        var enc = try v62.encodeMatrixBlkWith(alloc, v62_cid, rows, cols, w_f32[0 .. rows * cols], 0, b);
-        const t1 = std.Io.Clock.Timestamp.now(io, .awake);
-        defer enc.deinit(alloc);
-        q_sec_tot.* += @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) * 1e-9;
-        bits_tot.* += @floatFromInt(enc.codes.len * 32 + enc.row_scale.len * 32 + enc.tile_code_id.len * 8);
-        elems_tot.* += elems_f;
-        try glimmer.decodeV62MatrixF32(alloc, v62_cid, rows, cols, enc, w_out[0 .. rows * cols]);
-        return;
-    }
-    const h_blocks: ?[]f64 = if ((cols % 128) == 0) try glimmer.accumHessianBlocks(alloc, x_tr_ref, n_tr_tok, cols, 128) else null;
-    defer if (h_blocks) |hb| alloc.free(hb);
-    const use_grid = (cfg.v7_cid == v7.V7_W4NL_PERM_CODE_ID or cfg.v7_cid == v6.PLAIN8_CODE_ID);
-    const use_metal = (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid));
-    var enc = try v7q.quantizeMatrixV7(alloc, .{
-        .cid = cfg.v7_cid,
-        .rot_in = 128,
-        .h_in_blocks = h_blocks,
+    return eval_common.quantizeOneProj(alloc, io, .{
+        .arm = switch (arm) {
+            .bf16 => .bf16,
+            .v62_ptq => .v62_ptq,
+            .v7_base_ptq => .v7_base_ptq,
+        },
+        .v62_cid = v62_cid,
+        .v7_cid = cfg.v7_cid,
         .damp = cfg.damp,
         .beam_width = cfg.beam_width,
-        .use_ldlq = true,
-        .hessian_weighted = true,
-        .scale_grid_init = use_grid,
         .scale_iters = cfg.scale_iters,
-        .trellis_batch_fn = if (use_metal) eval_v7.metalWeightedBatchEncode else null,
-        .trellis_batch_ctx = if (use_metal) @ptrCast(metal_ctx_p.?) else null,
-    }, @intCast(rows), @intCast(cols), w_f32[0 .. rows * cols]);
-    const t1 = std.Io.Clock.Timestamp.now(io, .awake);
-    defer enc.deinit(alloc);
-    q_sec_tot.* += @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) * 1e-9;
-    bits_tot.* += (try enc.effectiveBpw()) * elems_f;
-    elems_tot.* += elems_f;
-    const dq = try v7q.dequantizeMatrixV7(alloc, enc);
-    defer alloc.free(dq);
-    for (dq, 0..) |v, i| w_out[i] = @floatCast(v);
+        .require_col_mult_128 = true,
+        .metal = if (metal_ctx_p) |m| .{
+            .ctx = @ptrCast(m),
+            .unweighted_fn = eval_v7.metalUnweightedBatchEncode,
+            .weighted_fn = eval_v7.metalWeightedBatchEncode,
+            .supports_v7_fn = eval_v7.metalSupportsV7Codec,
+        } else null,
+    }, w_f32[0 .. rows * cols], w_out[0 .. rows * cols], rows, cols, x_tr_ref, n_tr_tok, bits_tot, elems_tot, q_sec_tot);
 }
 
 fn runOneArm(
@@ -721,34 +685,7 @@ fn runOneArm(
     return ev_logits;
 }
 
-fn loadTokenWindowsBin(alloc: std.mem.Allocator, io: std.Io, path: []const u8, n_windows: usize, seq_len: usize) ![][]u32 {
-    const f = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    const need_elems = n_windows * seq_len;
-    const raw = try alloc.alloc(u8, need_elems * 4);
-    defer alloc.free(raw);
-    const n_read = try f.readPositionalAll(io, raw, 0);
-    if (n_read != raw.len) return error.TruncatedTokenBin;
-    const wins = try alloc.alloc([]u32, n_windows);
-    var built: usize = 0;
-    errdefer {
-        for (wins[0..built]) |w| alloc.free(w);
-        alloc.free(wins);
-    }
-    for (0..n_windows) |wi| {
-        const w = try alloc.alloc(u32, seq_len);
-        for (0..seq_len) |t| {
-            const off = (wi * seq_len + t) * 4;
-            w[t] = std.mem.readInt(u32, raw[off..][0..4], .little);
-        }
-        wins[wi] = w;
-        built = wi + 1;
-    }
-    return wins;
-}
+const loadTokenWindowsBin = eval_common.loadTokenWindowsBin;
 
 pub fn runCli(alloc: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
     const cfg = parseArgs(raw_args) catch |err| switch (err) {

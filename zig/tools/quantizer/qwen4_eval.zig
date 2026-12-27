@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const hi2_v6 = @import("hi2_v6");
 const hi2_v7 = @import("hi2_v7");
 const shards = @import("safetensors_shards");
+const eval_common = @import("eval_common");
 const eval_v7 = @import("eval_v7");
 const port = @import("port_mod");
 
@@ -82,22 +83,8 @@ fn parseArgs(args: []const []const u8) !Config {
     return cfg;
 }
 
-fn openFileFlex(io: std.Io, path: []const u8) !std.Io.File {
-    if (std.fs.path.isAbsolute(path)) return std.Io.Dir.openFileAbsolute(io, path, .{});
-    return std.Io.Dir.cwd().openFile(io, path, .{});
-}
-
-fn loadTokensBinFlat(alloc: Allocator, io: std.Io, path: []const u8, count: usize) ![]u32 {
-    const f = try openFileFlex(io, path);
-    defer f.close(io);
-    const raw = try alloc.alloc(u8, count * 4);
-    defer alloc.free(raw);
-    const n = try f.readPositionalAll(io, raw, 0);
-    if (n != raw.len) return error.TruncatedTokenBin;
-    const out = try alloc.alloc(u32, count);
-    for (0..count) |i| out[i] = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-    return out;
-}
+const openFileFlex = eval_common.openFileFlex;
+const loadTokensBinFlat = eval_common.loadTokensBinFlat;
 
 fn readF32Opt(alloc: Allocator, sr: *shards.SourceReader, name: []const u8) !?[]f32 {
     const f = sr.getField(name) orelse return null;
