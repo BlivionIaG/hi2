@@ -14,9 +14,14 @@
 //! - Final logit softcapping (`cap * tanh(x / cap)`, `cap=30.0`)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const common = @import("qad_ops_common.zig");
 const q4_ops = @import("qad_qwen4_ops.zig");
+
+const use_vforce = (builtin.os.tag == .macos);
+extern fn vvexpf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
+extern fn vvtanhf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
 
 pub const matmulNt = q4_ops.matmulNt;
 pub const matmulNn = q4_ops.matmulNn;
@@ -526,6 +531,7 @@ pub fn softcappedSwiGlu(gate: f64, up: f64, gate_cap: f64, up_cap: f64) f64 {
 }
 
 /// Forward + exact analytic backward for Inkling-2 softcapped SwiGLU.
+/// Uses L1-resident Accelerate `vvtanhf`/`vvexpf` on macOS (portable f64 fallback elsewhere).
 pub fn softcappedSwiGluBackward(
     gate: []const f32,
     up: []const f32,
@@ -535,10 +541,45 @@ pub fn softcappedSwiGluBackward(
     gate_cap: f32,
     up_cap: f32,
 ) void {
-    const gc: f64 = gate_cap;
-    const uc: f64 = up_cap;
     std.debug.assert(gate.len == up.len and gate.len == grad_out.len and
         gate.len == grad_gate.len and gate.len == grad_up.len);
+    if (comptime use_vforce) {
+        const CHUNK: usize = 1024;
+        var tg_b: [CHUNK]f32 = undefined;
+        var tu_b: [CHUNK]f32 = undefined;
+        var eg_b: [CHUNK]f32 = undefined;
+        const inv_gc: f32 = 1.0 / gate_cap;
+        const inv_uc: f32 = 1.0 / up_cap;
+        var idx0: usize = 0;
+        while (idx0 < gate.len) : (idx0 += CHUNK) {
+            const n = @min(CHUNK, gate.len - idx0);
+            for (0..n) |k| {
+                const g = gate[idx0 + k];
+                tg_b[k] = g * inv_gc;
+                tu_b[k] = up[idx0 + k] * inv_uc;
+                eg_b[k] = std.math.clamp(-g, -88.0, 88.0);
+            }
+            const nc: c_int = @intCast(n);
+            vvtanhf(&tg_b, &tg_b, &nc);
+            vvtanhf(&tu_b, &tu_b, &nc);
+            vvexpf(&eg_b, &eg_b, &nc);
+            for (0..n) |k| {
+                const tg = tg_b[k];
+                const tu = tu_b[k];
+                const sg = 1.0 / (1.0 + eg_b[k]);
+                const cg = gate_cap * tg;
+                const cu = up_cap * tu;
+                const go = grad_out[idx0 + k];
+                const dg_act = (1.0 - tg * tg) * sg + cg * sg * (1.0 - sg);
+                const du_act = 1.0 - tu * tu;
+                grad_gate[idx0 + k] = go * dg_act * cu;
+                grad_up[idx0 + k] = go * cg * sg * du_act;
+            }
+        }
+        return;
+    }
+    const gc: f64 = gate_cap;
+    const uc: f64 = up_cap;
     for (0..gate.len) |i| {
         const g: f64 = gate[i];
         const u: f64 = up[i];
@@ -556,6 +597,7 @@ pub fn softcappedSwiGluBackward(
 }
 
 /// Softcapped SwiGLU forward on interleaved `[m, 2 * inter]` rows (`[gate; up]` layout).
+/// Uses L1-resident Accelerate `vvtanhf`/`vvexpf` on macOS (portable f64 fallback elsewhere).
 pub fn softcappedSwiGluForwardSplit(
     gate_up: []const f32, // [m, 2 * inter], first half gate, second half up
     out: []f32, // [m, inter]
@@ -564,6 +606,38 @@ pub fn softcappedSwiGluForwardSplit(
     gate_cap: f32,
     up_cap: f32,
 ) void {
+    if (comptime use_vforce) {
+        const CHUNK: usize = 1024;
+        var tg_b: [CHUNK]f32 = undefined;
+        var tu_b: [CHUNK]f32 = undefined;
+        var eg_b: [CHUNK]f32 = undefined;
+        const inv_gc: f32 = 1.0 / gate_cap;
+        const inv_uc: f32 = 1.0 / up_cap;
+        for (0..m) |t| {
+            const g = gate_up[t * 2 * inter ..][0..inter];
+            const u = gate_up[t * 2 * inter + inter ..][0..inter];
+            const dst = out[t * inter ..][0..inter];
+            var j0: usize = 0;
+            while (j0 < inter) : (j0 += CHUNK) {
+                const n = @min(CHUNK, inter - j0);
+                for (0..n) |k| {
+                    const gv = g[j0 + k];
+                    tg_b[k] = gv * inv_gc;
+                    tu_b[k] = u[j0 + k] * inv_uc;
+                    eg_b[k] = std.math.clamp(-gv, -88.0, 88.0);
+                }
+                const nc: c_int = @intCast(n);
+                vvtanhf(&tg_b, &tg_b, &nc);
+                vvtanhf(&tu_b, &tu_b, &nc);
+                vvexpf(&eg_b, &eg_b, &nc);
+                for (0..n) |k| {
+                    const sg = 1.0 / (1.0 + eg_b[k]);
+                    dst[j0 + k] = (gate_cap * tg_b[k]) * sg * (up_cap * tu_b[k]);
+                }
+            }
+        }
+        return;
+    }
     const gc: f64 = gate_cap;
     const uc: f64 = up_cap;
     for (0..m) |t| {
