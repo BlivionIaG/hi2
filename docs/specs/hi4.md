@@ -267,7 +267,7 @@ on the two-pass `HI2 v7` bridge; native `HI4` pays `0.000 ms`.)*
 | **A11** `FC2`/`down_proj` protection (`K_out=16`) & `APEX4` mixed `g ∈ {32, 128}` | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`isDownProjHi4V2`, `recommendedKOutForLayer`, `HI4_V2_GROUPS`), `hi4_act_qad.zig` |
 | **B1–B6** Tier-B conditional escalations (`FlatQuant`, `ParoQuant`, `IntactKV`/`PrefixQuant`/`MILLION`, `SVDQuant`/`ResQ`/`MiLo`, `BitNet a4.8`, `DuQuant`) | Normative Spec — Conditional Phase 2 | §4 |
 | **S1–S4** 2-kernel fused RDNA2/RDNA3 pipeline (`hi4_fused_act_prep` + `hi4_gemm_fused_epilogue`) | Normative Spec — Kernel Phase 2 | §5 (`hix2`) |
-| Mandatory real-text joint `(s2, sa, zp)` QAD gate (`QuEST` TGE + `calib_manifest.zig` + SHA-256 payload binding + token floor + `steps > 0`) | **Implemented in `hi2` Phase 2 (unit-tested; exporter wiring pending)** | `hi4_act_qad.zig` (`verifyJointQadManifest`, `verifyJointQadActivationBinding`, `activationScaleDeriv`, `trustGradientEstimate`, `runJointQadHi4V2`) |
+| Mandatory real-text joint `(s2, sa, zp)` QAD gate (`QuEST` TGE + `calib_manifest.zig` + SHA-256 payload checks + token floor + `steps > 0`) | **Partial — optimizer & fail-closed checks in `hi2` Phase 2** (clearing `requires_joint_qad` awaits trusted exporter-side extraction from verified on-disk corpus) | `hi4_act_qad.zig` (`verifyJointQadManifest`, `verifyJointQadActivationBinding`, `activationScaleDeriv`, `trustGradientEstimate`, `runJointQadHi4V2` keeps `requires_joint_qad = true` on pre-extracted slices) |
 | Two-pass `HI2 v7 → decode_to_i4 → w4a4_prefill` bridge | **Merged** (separate repo) | `hix2#393` (`feat/hi2v7-optin-w4a4-prefill`) |
 
 ---

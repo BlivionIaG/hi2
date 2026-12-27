@@ -3735,6 +3735,12 @@ pub const JointQadResult = struct {
     sqnr_after_db: f64,
     steps_run: usize,
     steps_accepted: usize,
+    /// True iff manifest, payload SHA-256, finiteness, disjointness, token-floor,
+    /// and `steps_run > 0` preconditions all passed on the caller-supplied slices.
+    payload_binding_checked: bool = false,
+    /// Always `false` when called on caller-supplied pre-extracted slices: only
+    /// trusted exporter-side extraction from the verified on-disk corpus may clear
+    /// `requires_joint_qad` / attest `qad_verified = true`.
     qad_verified: bool = false,
     requires_joint_qad: bool = true,
 
@@ -3762,7 +3768,7 @@ pub const JointQadActivationBinding = struct {
     is_moe: bool = false,
 };
 
-pub fn sha256F32SliceHex(data: []const f32) [64]u8 {
+fn sha256F32SliceHex(data: []const f32) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(data), &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
@@ -3919,9 +3925,17 @@ fn evalJointOutputMseSqnr(
 /// Fails closed unless:
 /// - `prov` carries `verified == true`, `real_text_only == true`,
 ///   `synthetic_tokens == 0`, and a corpus SHA-256;
-/// - `binding` cryptographically binds `x_train_rot` / `x_val_rot` to `prov`,
-///   confirms disjoint finite splits, and meets the real-token floor;
+/// - `binding` matches `prov.corpus_sha256`, `x_train_rot` / `x_val_rot`
+///   SHA-256 digests, finiteness, disjointness, and the real-token floor;
 /// - `config.steps > 0` and at least one optimization step completes.
+///
+/// Zero-overclaim invariant: because this function accepts caller-supplied
+/// pre-extracted `f32` activation slices (rather than performing trusted
+/// on-disk corpus tokenization and forward-pass extraction itself), it records
+/// `payload_binding_checked = true` but **never** clears `requires_joint_qad`
+/// or sets `qad_verified = true`. Clearing the export gate belongs strictly to
+/// the trusted exporter path that extracts activations directly from the
+/// verified real-text corpus on disk.
 pub fn runJointQadHi4V2(
     allocator: std.mem.Allocator,
     w_rot_fp: []const f32,
@@ -3944,8 +3958,11 @@ pub fn runJointQadHi4V2(
         res.deinit();
         return error.ZeroQadSteps;
     }
-    res.qad_verified = true;
-    res.requires_joint_qad = false;
+    // Caller-supplied pre-extracted slices cannot prove corpus extraction;
+    // keep qad_verified = false and requires_joint_qad = true.
+    res.payload_binding_checked = true;
+    res.qad_verified = false;
+    res.requires_joint_qad = true;
     return res;
 }
 
@@ -4479,8 +4496,53 @@ test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and impro
         error.ActivationSplitNotDisjoint,
         verifyJointQadActivationBindingWithFloor(&good_prov, &alias_b, x_tr, x_tr, cols, n_train + n_train),
     );
-    // Valid binding passes at the exact matching floor.
+    // Valid binding passes at the exact matching floor, yet even a forged
+    // caller-constructed binding over pre-extracted slices must never clear
+    // the gate (runJointQadHi4V2 enforces floor AND preserves requires_joint_qad).
     try verifyJointQadActivationBindingWithFloor(&good_prov, &good_binding, x_tr, x_va, cols, n_train + n_val);
+    try std.testing.expect(!res_sym.payload_binding_checked);
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    // Double-check forged binding on a separate result never flips qad_verified.
+    res_sym.payload_binding_checked = true;
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    // Real public API check: caller-supplied slices cannot satisfy corpus floor or clear gate.
+    try std.testing.expectError(
+        error.CalibTokensBelowFloor,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 2 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
+    // Even if a caller passes >= MIN_DENSE_TOKENS synthetic rows with self-computed
+    // hashes, runJointQadHi4V2 still must keep qad_verified=false / requires_joint_qad=true.
+    {
+        const rows_s: usize = 1;
+        const cols_s: usize = 32;
+        const grp_s: usize = 32;
+        const n_tr_s: usize = calib_manifest.MIN_DENSE_TOKENS - 1;
+        const n_va_s: usize = 1;
+        const w_s: [cols_s]f32 = @splat(0.1);
+        const q_s: [cols_s]i8 = @splat(1);
+        const s1_s = [_]f32{1.0};
+        const s2_s = [_]f32{0.1};
+        const xtr_s = try alloc.alloc(f32, n_tr_s * cols_s);
+        defer alloc.free(xtr_s);
+        @memset(xtr_s, 0.25);
+        const xva_s = try alloc.alloc(f32, n_va_s * cols_s);
+        defer alloc.free(xva_s);
+        @memset(xva_s, 0.5);
+        const forged_binding: JointQadActivationBinding = .{
+            .corpus_sha256 = good_prov.corpus_sha256,
+            .train_payload_sha256 = sha256F32SliceHex(xtr_s),
+            .val_payload_sha256 = sha256F32SliceHex(xva_s),
+            .disjoint_verified = true,
+            .is_moe = false,
+        };
+        var forged_res = try runJointQadHi4V2(alloc, &w_s, xtr_s, xva_s, rows_s, cols_s, grp_s, .{ .steps = 1 }, &good_prov, &forged_binding, &s1_s, &s2_s, &q_s);
+        defer forged_res.deinit();
+        try std.testing.expect(forged_res.payload_binding_checked);
+        try std.testing.expect(!forged_res.qad_verified);
+        try std.testing.expect(forged_res.requires_joint_qad);
+    }
 }
 
 test "hi4-v2 asym zp activationScaleDeriv matches finite differences" {
