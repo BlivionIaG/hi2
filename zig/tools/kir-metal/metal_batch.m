@@ -59,6 +59,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <stdatomic.h>
 
 #include "msl_include.h"
 
@@ -110,27 +111,39 @@ static const BatchCodecSpec *codec_find(uint32_t cid) {
 }
 
 // ---------------------------------------------------------------------------
-// Process-wide Metal context: one device and one command queue.
+// Process-wide Metal context: one device and a ring of independent command
+// queues (session and preprocess stay pinned to g_queues[0]).
 // ---------------------------------------------------------------------------
 
+#define KIR_NUM_QUEUES 8u
+
 static id<MTLDevice> g_device = nil;
-static id<MTLCommandQueue> g_queue = nil;
+static id<MTLCommandQueue> g_queues[KIR_NUM_QUEUES];
+static _Atomic uint32_t g_queue_rr = 0u;
 
 static bool metal_context(char *err, size_t err_cap) {
-    if (g_device != nil && g_queue != nil) return true;
+    if (g_device != nil && g_queues[0] != nil) return true;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (dev == nil) {
         set_error(err, err_cap, @"no Metal device");
         return false;
     }
-    id<MTLCommandQueue> q = [dev newCommandQueue];
-    if (q == nil) {
-        set_error(err, err_cap, @"failed to create command queue");
-        return false;
+    id<MTLCommandQueue> queues[KIR_NUM_QUEUES];
+    for (uint32_t i = 0u; i < KIR_NUM_QUEUES; i++) {
+        queues[i] = [dev newCommandQueue];
+        if (queues[i] == nil) {
+            set_error(err, err_cap, @"failed to create command queue");
+            return false;
+        }
     }
     g_device = dev;
-    g_queue = q;
+    for (uint32_t i = 0u; i < KIR_NUM_QUEUES; i++) g_queues[i] = queues[i];
     return true;
+}
+
+static id<MTLCommandQueue> next_batch_queue(void) {
+    const uint32_t idx = atomic_fetch_add_explicit(&g_queue_rr, 1u, memory_order_relaxed);
+    return g_queues[idx % KIR_NUM_QUEUES];
 }
 
 static int g_trace = -1;
@@ -154,10 +167,10 @@ static void trace_cb(const char *what, id<MTLCommandBuffer> cb, double wait_s) {
 // command buffer that uses it has completed (or was never committed).
 // Contents of a reused buffer are not cleared: every caller either uploads
 // all of it or uses it only as a kernel output that the kernel fully writes
-// (the Viterbi words output is still zeroed, it is small).
+// (every Viterbi kernel writes all 0..NW-1 words unconditionally per tile).
 // ---------------------------------------------------------------------------
 
-#define KIR_POOL_SLOTS 64
+#define KIR_POOL_SLOTS 256
 #define KIR_POOL_ALIGN ((size_t)1 << 16)
 
 typedef struct {
@@ -390,13 +403,16 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to read MSL");
         return NULL;
     }
+    // Legacy 256-thread compiles never launch the simd32 entry point, so keep
+    // KIR_NSG at 1u for them so the simd32 threadgroup static_assert passes.
+    const uint32_t msl_nsg = use_simd32 ? nsg : 1u;
     NSString *source = [NSString stringWithFormat:
         @"#define KIR_KS %uu\n#define KIR_NW %uu\n#define KIR_FAM %uu\n"
         @"#define KIR_FB %uu\n#define KIR_DELTA %uu\n"
         @"#define KIR_BEAM %uu\n#define KIR_HT_N %uu\n#define KIR_NSG %uu\n"
         @"#define KIR_WEIGHTED %uu\n%@",
         spec->ks, spec->nw, spec->fam, spec->fb, spec->delta,
-        beam, ht_n, nsg, weighted ? 1u : 0u, body];
+        beam, ht_n, msl_nsg, weighted ? 1u : 0u, body];
     id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&e];
     if (lib == nil) {
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to compile MSL");
@@ -569,7 +585,7 @@ int kir_metal_session_begin(char *err, size_t err_cap) {
     }
     @autoreleasepool {
         if (!metal_context(err, err_cap)) return 2;
-        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLCommandBuffer> cb = [g_queues[0] commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
             return 2;
@@ -652,12 +668,16 @@ static int encode_batch_impl(const char *msl_path,
         const size_t w_bytes = (size_t)n_tiles * nw * sizeof(uint32_t);
 
         id<MTLBuffer> bs = nil;
+        bool need_src_copy = true;
         if (in_session) {
             const int found = session_take_target_buffer(src, src_bytes);
-            if (found >= 0) bs = g_session.buffers[found];
+            if (found >= 0) {
+                bs = g_session.buffers[found];
+                need_src_copy = false;
+            }
         }
         if (bs == nil) {
-            bs = shared_buffer(src_bytes, src, false, err, err_cap);
+            bs = pool_acquire(src_bytes, err, err_cap);
             if (bs == nil) {
                 if (in_session) session_clear();
                 pthread_mutex_unlock(&g_metal_lock);
@@ -675,8 +695,8 @@ static int encode_batch_impl(const char *msl_path,
                 call_hold(&held, bs);
             }
         }
-        // The kernels write every q byte; q needs no clearing.
-        id<MTLBuffer> bq = shared_buffer(q_bytes, NULL, false, err, err_cap);
+        // The kernels write every q byte and every word [0..NW-1]; no clearing needed.
+        id<MTLBuffer> bq = pool_acquire(q_bytes, err, err_cap);
         if (bq == nil) {
             if (in_session) session_clear();
             call_release(&held);
@@ -694,7 +714,7 @@ static int encode_batch_impl(const char *msl_path,
         } else {
             call_hold(&held, bq);
         }
-        id<MTLBuffer> bw = shared_buffer(w_bytes, NULL, true, err, err_cap);
+        id<MTLBuffer> bw = pool_acquire(w_bytes, err, err_cap);
         if (bw == nil) {
             if (in_session) session_clear();
             call_release(&held);
@@ -719,14 +739,14 @@ static int encode_batch_impl(const char *msl_path,
         uint32_t n_tgs = n_tiles;
         uint32_t tpg = 256u;
         if (c->simd32) {
-            const uint32_t max_tgs = (c->beam <= 64u) ? 384u : 512u;
+            const uint32_t max_tgs = (c->beam <= 64u) ? 384u : 1024u;
             const uint32_t need_tgs = (n_tiles + c->nsg - 1u) / c->nsg;
             n_tgs = need_tgs < max_tgs ? need_tgs : max_tgs;
             if (n_tgs == 0u) n_tgs = 1u;
             tpg = c->nsg * 32u;
             const size_t total_sg = (size_t)n_tgs * (size_t)c->nsg;
             const size_t bt_bytes = total_sg * 64u * (size_t)c->beam * sizeof(uint32_t);
-            bbt = shared_buffer(bt_bytes, NULL, false, err, err_cap);
+            bbt = pool_acquire(bt_bytes, err, err_cap);
             if (bbt == nil) {
                 if (in_session) session_clear();
                 call_release(&held);
@@ -748,7 +768,7 @@ static int encode_batch_impl(const char *msl_path,
 
         id<MTLBuffer> bwt = nil;
         if (weighted) {
-            bwt = shared_buffer(src_bytes, weights, false, err, err_cap);
+            bwt = pool_acquire(src_bytes, err, err_cap);
             if (bwt == nil) {
                 if (in_session) session_clear();
                 call_release(&held);
@@ -767,20 +787,42 @@ static int encode_batch_impl(const char *msl_path,
                 call_hold(&held, bwt);
             }
         }
-        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
+
+        // Release g_metal_lock before host<->shared memcpy and command encoding
+        // on non-session calls so 16+ workers overlap copies and GPU dispatches.
+        id<MTLCommandQueue> batch_queue = nil;
+        if (!in_session) {
+            batch_queue = next_batch_queue();
+            pthread_mutex_unlock(&g_metal_lock);
+        }
+
+        if (need_src_copy) memcpy([bs contents], src, src_bytes);
+        if (weighted) memcpy([bwt contents], weights, src_bytes);
+
+        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [batch_queue commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
-            if (in_session) session_clear();
-            call_release(&held);
-            pthread_mutex_unlock(&g_metal_lock);
+            if (in_session) {
+                session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
+            } else {
+                pthread_mutex_lock(&g_metal_lock);
+                call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
+            }
             return 4;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             set_error(err, err_cap, @"failed to create compute encoder");
-            if (in_session) session_clear();
-            call_release(&held);
-            pthread_mutex_unlock(&g_metal_lock);
+            if (in_session) {
+                session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
+            } else {
+                pthread_mutex_lock(&g_metal_lock);
+                call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
+            }
             return 4;
         }
         [enc setComputePipelineState:c->pipeline];
@@ -810,7 +852,6 @@ static int encode_batch_impl(const char *msl_path,
         }
         [cb commit];
         const bool trace = metal_trace();
-        pthread_mutex_unlock(&g_metal_lock);
         const double t0 = trace ? CACurrentMediaTime() : 0.0;
         [cb waitUntilCompleted];
         if (trace) trace_cb("encode", cb, CACurrentMediaTime() - t0);
@@ -1161,7 +1202,7 @@ static int kir_metal_preprocess_rows_impl(const char *msl_path,
             (void)map_idx;
         }
 
-        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
+        id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queues[0] commandBuffer];
         if (cb == nil) {
             set_error(error_buf, error_cap, @"failed to create command buffer");
             KIR_PRE_FAIL(4);

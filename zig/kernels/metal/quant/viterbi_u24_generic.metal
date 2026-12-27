@@ -262,7 +262,7 @@ static inline void fill_sd(uint tid, threadgroup const float* yt, threadgroup fl
 #endif
 }
 
-template <bool SQUARED>
+template <bool SQUARED, bool P3SUM_128 = false>
 static inline float eval_lut_fam(uint a_cur, uint b_cur, threadgroup const float* s_d) {
 #if KIR_FAM == 0
     (void)b_cur;
@@ -278,10 +278,19 @@ static inline float eval_lut_fam(uint a_cur, uint b_cur, threadgroup const float
     const float d3 = s_d[192u + (u >> 24u)];
 #elif KIR_FAM == 3
     (void)b_cur;
-    const float d0 = s_d[((a_cur >> 2u) & 0x38u) | ((a_cur >> 1u) & 0x7u)];
-    const float d1 = s_d[64u + (((a_cur >> 10u) & 0x38u) | ((a_cur >> 9u) & 0x7u))];
-    const float d2 = s_d[128u + (((a_cur >> 18u) & 0x38u) | ((a_cur >> 17u) & 0x7u))];
-    const float d3 = s_d[192u + (((a_cur >> 26u) & 0x38u) | ((a_cur >> 25u) & 0x7u))];
+    float d0, d1, d2, d3;
+    if (P3SUM_128) {
+        const uint a1 = a_cur >> 1u;
+        d0 = s_d[a1 & 0x7Fu];
+        d1 = s_d[128u + ((a1 >> 8u) & 0x7Fu)];
+        d2 = s_d[256u + ((a1 >> 16u) & 0x7Fu)];
+        d3 = s_d[384u + ((a1 >> 24u) & 0x7Fu)];
+    } else {
+        d0 = s_d[((a_cur >> 2u) & 0x38u) | ((a_cur >> 1u) & 0x7u)];
+        d1 = s_d[64u + (((a_cur >> 10u) & 0x38u) | ((a_cur >> 9u) & 0x7u))];
+        d2 = s_d[128u + (((a_cur >> 18u) & 0x38u) | ((a_cur >> 17u) & 0x7u))];
+        d3 = s_d[192u + (((a_cur >> 26u) & 0x38u) | ((a_cur >> 25u) & 0x7u))];
+    }
 #elif KIR_FAM == 9
     (void)b_cur;
     const float d0 = s_d[(a_cur >> 4u) & 0xFu];
@@ -545,14 +554,19 @@ static inline void s32_fill_sd_sq(uint lane, float4 yt, float4 wt, threadgroup f
     for (uint idx = lane; idx < 256u; idx += 32u) {
         const uint v = idx >> 6u;
         const uint idx6 = idx & 63u;
-        const int c = CB3_A[idx6 >> 3u] + CB3_B[idx6 & 7u];
+        const uint a_hi = idx6 >> 3u;
+        const uint b_lo = idx6 & 7u;
+        const int c = CB3_A[a_hi] + CB3_B[b_lo];
         const float d = (float)kir_fine_tot(c, yt[v], nullptr, 0u) - yt[v];
 #if KIR_WEIGHTED
-        s_d2[idx] = wt[v] * d * d;
+        const float e = wt[v] * d * d;
 #else
         (void)wt;
-        s_d2[idx] = d * d;
+        const float e = d * d;
 #endif
+        const uint slot = (v << 7u) | (a_hi << 4u) | b_lo;
+        s_d2[slot] = e;
+        s_d2[slot | 8u] = e;
     }
 #elif KIR_FAM == 9
     for (uint idx = lane; idx < 64u; idx += 32u) {
@@ -582,6 +596,29 @@ static inline void s32_fill_sd_sq(uint lane, float4 yt, float4 wt, threadgroup f
 #endif
 }
 
+#if KIR_FAM == 3
+constant uint S32_SD_LEN = 512u;
+struct S32SgScratch {
+    // Overlap 128-entry-per-lane p3sum LUT (2048 B) with Top-K selection scratch
+    // (tie[128]+beam_c[<=128]+beam_sm[<=128]+hist[64] <= 1792 B) and post-backtrace
+    // win[64]+fw[64] (384 B). Total for BEAM=128 is 10,240 B (3 * 10,240 = 30,720 B < 32 KB).
+    union {
+        float d2[S32_SD_LEN];
+        struct {
+            uint tie[128];
+            uint beam_c[S32_BEAM];
+            uint beam_sm[S32_BEAM];
+            atomic_uint hist[64];
+        } sel;
+    } u;
+    atomic_uint ht_st[S32_HT_N];
+    atomic_uint ht_min[S32_HT_N];
+};
+#define KIR_S32_D2(S) ((S)->u.d2)
+#define KIR_S32_BEAM_C(S) ((S)->u.sel.beam_c)
+#define KIR_S32_BEAM_SM(S) ((S)->u.sel.beam_sm)
+#define KIR_S32_HIST(S) ((S)->u.sel.hist)
+#else
 struct S32SgScratch {
     // d2 is >= 128 floats (512 B): reused as tie_c[64]+tie_sm[64] in Top-K
     // and as win[64] (128 B) + fw[64] (256 B) after pass 1 backtrace.
@@ -592,6 +629,13 @@ struct S32SgScratch {
     uint beam_c[S32_BEAM];
     uint beam_sm[S32_BEAM];
 };
+#define KIR_S32_D2(S) ((S)->d2)
+#define KIR_S32_BEAM_C(S) ((S)->beam_c)
+#define KIR_S32_BEAM_SM(S) ((S)->beam_sm)
+#define KIR_S32_HIST(S) ((S)->hist)
+#endif
+static_assert(sizeof(S32SgScratch) * S32_NSG <= 32768u,
+              "S32SgScratch threadgroup memory exceeds 32 KB");
 
 // One 32-lane Metal simdgroup per 16x16 tile for generic u24 families 0,1,3,4,9.
 kernel void kir_metal_viterbi_u24_generic_simd32(
@@ -617,8 +661,8 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
     device uint* bt_buf = bt_scratch + (size_t)sg_global * (64u * S32_BEAM);
     threadgroup atomic_uint* ht_st = s->ht_st;
     threadgroup atomic_uint* ht_min = s->ht_min;
-    threadgroup ushort* win_buf = (threadgroup ushort*)s->d2;
-    threadgroup uint* fw_buf = (threadgroup uint*)(s->d2 + 32u);
+    threadgroup ushort* win_buf = (threadgroup ushort*)KIR_S32_D2(s);
+    threadgroup uint* fw_buf = (threadgroup uint*)(KIR_S32_D2(s) + 32u);
 
     for (uint i = lane; i < S32_HT_N; i += 32u) {
         atomic_store_explicit(&ht_st[i], 0u, memory_order_relaxed);
@@ -664,10 +708,18 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                     simd_shuffle(wt_src.z, owner_lane),
                     simd_shuffle(wt_src.w, owner_lane));
                 const uint k0 = K0[t & 3u];
+#if KIR_FAM == 1
                 const uint k1 = K1[t & 3u];
+#else
+                const uint k1 = 0u;
+#endif
 
                 if (t > 0u) {
-                    s32_fill_sd_sq(lane, yt, wt, s->d2);
+#if KIR_FAM == 3
+                    // Separate prior step's u.sel.beam_c/beam_sm reads from u.d2 writes.
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+                    s32_fill_sd_sq(lane, yt, wt, KIR_S32_D2(s));
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
 
@@ -696,7 +748,7 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                                 uint b0 = 0xFFFFFFFFu, b1 = 0xFFFFFFFFu, b2 = 0xFFFFFFFFu, b3 = 0xFFFFFFFFu;
                                 for (uint br = 0u; br < BRANCH_N; br++, a_cur += k0) {
                                     if (req_mask != 0u && ((br & req_mask) != req_val)) continue;
-                                    const float ea = eval_lut_fam<true>(a_cur, 0u, s->d2);
+                                    const float ea = eval_lut_fam<true, false>(a_cur, 0u, KIR_S32_D2(s));
                                     if (ea < e3) {
                                         if (ea < e2) {
                                             e3 = e2; b3 = b2;
@@ -719,34 +771,78 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                             for (uint h = 0u; h < 2u; h++) {
                                 const uint b_start = h * HALF_N;
                                 uint a_cur = (base_win + b_start) * k0;
+#if KIR_FAM == 1
                                 uint b_cur = (base_win + b_start) * k1;
+#endif
                                 float e0 = inf, e1 = inf;
                                 uint b0 = 0xFFFFFFFFu, b1 = 0xFFFFFFFFu;
                                 if (req_mask == 0u) {
+#if KIR_FAM == 1
                                     for (uint b = 0u; b < HALF_N; b += 2u, a_cur += 2u * k0, b_cur += 2u * k1) {
-                                        const float ea = eval_lut_fam<true>(a_cur, b_cur, s->d2);
+                                        const float ea = eval_lut_fam<true, false>(a_cur, b_cur, KIR_S32_D2(s));
                                         if (ea < e1) {
                                             const uint br0 = b_start + b;
                                             if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = br0; }
                                             else { e1 = ea; b1 = br0; }
                                         }
-                                        const float eb = eval_lut_fam<true>(a_cur + k0, b_cur + k1, s->d2);
+                                        const float eb = eval_lut_fam<true, false>(a_cur + k0, b_cur + k1, KIR_S32_D2(s));
                                         if (eb < e1) {
                                             const uint br1 = b_start + b + 1u;
                                             if (eb < e0) { e1 = e0; b1 = b0; e0 = eb; b0 = br1; }
                                             else { e1 = eb; b1 = br1; }
                                         }
                                     }
+#else
+                                    // HALF_N >= 32 (KIR_KS >= 6), always divisible by 4.
+                                    for (uint b = 0u; b < HALF_N; b += 4u, a_cur += 4u * k0) {
+                                        const float e_0 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur, 0u, KIR_S32_D2(s));
+                                        const float e_1 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + k0, 0u, KIR_S32_D2(s));
+                                        const float e_2 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + 2u * k0, 0u, KIR_S32_D2(s));
+                                        const float e_3 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + 3u * k0, 0u, KIR_S32_D2(s));
+                                        if (e_0 < e1) {
+                                            const uint br = b_start + b;
+                                            if (e_0 < e0) { e1 = e0; b1 = b0; e0 = e_0; b0 = br; }
+                                            else { e1 = e_0; b1 = br; }
+                                        }
+                                        if (e_1 < e1) {
+                                            const uint br = b_start + b + 1u;
+                                            if (e_1 < e0) { e1 = e0; b1 = b0; e0 = e_1; b0 = br; }
+                                            else { e1 = e_1; b1 = br; }
+                                        }
+                                        if (e_2 < e1) {
+                                            const uint br = b_start + b + 2u;
+                                            if (e_2 < e0) { e1 = e0; b1 = b0; e0 = e_2; b0 = br; }
+                                            else { e1 = e_2; b1 = br; }
+                                        }
+                                        if (e_3 < e1) {
+                                            const uint br = b_start + b + 3u;
+                                            if (e_3 < e0) { e1 = e0; b1 = b0; e0 = e_3; b0 = br; }
+                                            else { e1 = e_3; b1 = br; }
+                                        }
+                                    }
+#endif
                                 } else {
+#if KIR_FAM == 1
                                     for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
                                         const uint branch = b_start + b;
                                         if ((branch & req_mask) != req_val) continue;
-                                        const float ea = eval_lut_fam<true>(a_cur, b_cur, s->d2);
+                                        const float ea = eval_lut_fam<true, false>(a_cur, b_cur, KIR_S32_D2(s));
                                         if (ea < e1) {
                                             if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = branch; }
                                             else { e1 = ea; b1 = branch; }
                                         }
                                     }
+#else
+                                    for (uint b = 0u; b < HALF_N; b++, a_cur += k0) {
+                                        const uint branch = b_start + b;
+                                        if ((branch & req_mask) != req_val) continue;
+                                        const float ea = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur, 0u, KIR_S32_D2(s));
+                                        if (ea < e1) {
+                                            if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = branch; }
+                                            else { e1 = ea; b1 = branch; }
+                                        }
+                                    }
+#endif
                                 }
                                 const uint out_base = s_idx * 4u + h * 2u;
                                 if (b0 != 0xFFFFFFFFu) {
@@ -764,7 +860,7 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                 }
 
                 KIR_S32_DEDUP_SELECT_STORE(lane, t, pass, tag_seq, cc, sm, beam_c, beam_sm,
-                                           s->d2, s->beam_c, s->beam_sm, s->hist,
+                                           KIR_S32_D2(s), KIR_S32_BEAM_C(s), KIR_S32_BEAM_SM(s), KIR_S32_HIST(s),
                                            ht_st, ht_min, bt_buf);
             }
 

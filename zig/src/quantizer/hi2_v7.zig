@@ -1275,13 +1275,6 @@ fn runEncodePass(
             defer allocator.free(w_eff_all);
             const err_all = try allocator.alloc(f64, total_elems);
             defer allocator.free(err_all);
-            const all_targets = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
-            defer allocator.free(all_targets);
-            const all_weights = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
-            defer allocator.free(all_weights);
-            const all_q = try allocator.alloc(i8, n_rt * v7.TILE_ELEMS_V7);
-            defer allocator.free(all_q);
-
             @memcpy(w_eff_all, work_orig);
             @memset(err_all, 0.0);
 
@@ -1373,6 +1366,7 @@ fn runEncodePass(
                                         }
                                     }
                                     const t_base = (bi * pc.n_rt + rt) * v7.TILE_ELEMS_V7;
+                                    var tw_buf: [v7.TILE_ELEMS_V7]f64 = undefined;
                                     var max_tw: f64 = 0.0;
                                     for (0..v7.TILE_H_V7) |tr| {
                                         const r = r_base + tr;
@@ -1385,28 +1379,16 @@ fn runEncodePass(
                                                 v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
                                             else
                                                 rs;
-                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
-                                            pc.b_targets[idx] = if (eff > 0.0) @floatCast(pc.w_eff_all[r * pc.cols + col] / eff) else 0.0;
+                                            const local_idx = tr * v7.TILE_W_V7 + tc;
+                                            pc.b_targets[t_base + local_idx] = if (eff > 0.0) @floatCast(pc.w_eff_all[r * pc.cols + col] / eff) else 0.0;
                                             const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
+                                            tw_buf[local_idx] = tw;
                                             max_tw = @max(max_tw, tw);
                                         }
                                     }
                                     const inv_max_tw: f64 = if (max_tw > 0.0) 1.0 / max_tw else 0.0;
-                                    for (0..v7.TILE_H_V7) |tr| {
-                                        const r = r_base + tr;
-                                        const rs: f64 = if (pc.dead_rows[r]) 0.0 else pc.row_scale[r];
-                                        const rw_raw: f64 = if (pc.dead_rows[r]) 0.0 else if (pc.h_out_ldls) |ol| ol[rt].d[tr] else pc.row_weight[r];
-                                        const row_exp: ?[]const u8 = if (pc.blk_k > 0) pc.exp_u4[r * (pc.n_blk / 2) ..][0 .. pc.n_blk / 2] else null;
-                                        for (0..v7.TILE_W_V7) |tc| {
-                                            const col = c0 + tc;
-                                            const eff: f64 = if (row_exp) |eb|
-                                                v7.MicroExpU4.effectiveScale(rs, v7.MicroExpU4.unpack(eb, col / pc.blk_k))
-                                            else
-                                                rs;
-                                            const idx = t_base + tr * v7.TILE_W_V7 + tc;
-                                            const tw = if (rw_raw > 0.0) rw_raw * pc.diag_w[col] * eff * eff else 0.0;
-                                            pc.b_weights[idx] = @floatCast(tw * inv_max_tw);
-                                        }
+                                    for (0..v7.TILE_ELEMS_V7) |local_idx| {
+                                        pc.b_weights[t_base + local_idx] = @floatCast(tw_buf[local_idx] * inv_max_tw);
                                     }
                                 }
                             }
@@ -1476,6 +1458,13 @@ fn runEncodePass(
                     }
                 }
             } else {
+                const all_targets = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+                defer allocator.free(all_targets);
+                const all_weights = try allocator.alloc(f32, n_rt * v7.TILE_ELEMS_V7);
+                defer allocator.free(all_weights);
+                const all_q = try allocator.alloc(i8, n_rt * v7.TILE_ELEMS_V7);
+                defer allocator.free(all_q);
+
                 var kt: usize = n_kt;
                 while (kt > 0) {
                     kt -= 1;

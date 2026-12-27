@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the hix2 project
 //! Qwen4-35B-A3B configuration, `config.json` parser, HI2 v7 rate ladders
-//! (`3.9 bpw` and `3.5 bpw`), projection protection, and per-codec QAD LR map.
+//! (`3.9`, `3.75`, `3.5`, and `2.75 bpw`), projection protection, and per-codec QAD LR map.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +30,17 @@ pub const LADDER_390 = [_]u8{
     CID_PLAIN8,
 };
 
+/// Routed-expert uniform codec ladder for the `3.75 bpw` HI2 v7 recipe
+/// (target knapsack mean `3.52` code bpw; top 1.25% outlier experts -> `plain8`).
+pub const LADDER_375 = [_]u8{
+    CID_U24_TRI_K3,
+    CID_U24_P3SUM_K3P25,
+    CID_U24_P3SUM_K3P5,
+    CID_U24_P3SUM_K3P75,
+    CID_U24_TRI_K4,
+    CID_PLAIN8,
+};
+
 /// Routed-expert uniform codec ladder for the `3.5 bpw` HI2 v7 recipe
 /// (target knapsack mean `3.27` code bpw; top 1% outlier experts -> `plain8`).
 pub const LADDER_350 = [_]u8{
@@ -55,11 +66,13 @@ pub const LADDER_275 = [_]u8{
 
 pub const Recipe = enum {
     bpw_390,
+    bpw_375,
     bpw_350,
     bpw_275,
 
     pub fn parse(s: []const u8) !Recipe {
         if (std.mem.eql(u8, s, "3.9") or std.mem.eql(u8, s, "3.90") or std.mem.eql(u8, s, "390")) return .bpw_390;
+        if (std.mem.eql(u8, s, "3.75") or std.mem.eql(u8, s, "375")) return .bpw_375;
         if (std.mem.eql(u8, s, "3.5") or std.mem.eql(u8, s, "3.50") or std.mem.eql(u8, s, "350")) return .bpw_350;
         if (std.mem.eql(u8, s, "2.75") or std.mem.eql(u8, s, "275")) return .bpw_275;
         return error.UnsupportedQwen4Recipe;
@@ -68,6 +81,7 @@ pub const Recipe = enum {
     pub fn name(self: Recipe) []const u8 {
         return switch (self) {
             .bpw_390 => "3.9bpw",
+            .bpw_375 => "3.75bpw",
             .bpw_350 => "3.5bpw",
             .bpw_275 => "2.75bpw",
         };
@@ -76,6 +90,7 @@ pub const Recipe = enum {
     pub fn ladder(self: Recipe) []const u8 {
         return switch (self) {
             .bpw_390 => &LADDER_390,
+            .bpw_375 => &LADDER_375,
             .bpw_350 => &LADDER_350,
             .bpw_275 => &LADDER_275,
         };
@@ -84,6 +99,7 @@ pub const Recipe = enum {
     pub fn routedMeanTargetBpw(self: Recipe) f64 {
         return switch (self) {
             .bpw_390 => 3.69,
+            .bpw_375 => 3.52,
             .bpw_350 => 3.27,
             .bpw_275 => 2.55,
         };
@@ -92,6 +108,7 @@ pub const Recipe = enum {
     pub fn outlierPromoteFrac(self: Recipe) f64 {
         return switch (self) {
             .bpw_390 => 0.015, // top 1-2% outlier experts -> plain8
+            .bpw_375 => 0.0125, // top 1.25% outlier experts -> plain8
             .bpw_350 => 0.010, // top 1% outlier experts -> plain8
             .bpw_275 => 0.010, // top 1% outlier experts -> plain8
         };
@@ -100,6 +117,7 @@ pub const Recipe = enum {
     pub fn defaultLrNorm(self: Recipe) f32 {
         return switch (self) {
             .bpw_390 => 5e-5,
+            .bpw_375 => 7.5e-5,
             .bpw_350 => 1e-4,
             .bpw_275 => 1.5e-4,
         };
@@ -108,6 +126,7 @@ pub const Recipe = enum {
     pub fn defaultLrCb(self: Recipe) f32 {
         return switch (self) {
             .bpw_390 => 5e-3,
+            .bpw_375 => 7.5e-3,
             .bpw_350 => 1e-2,
             .bpw_275 => 1.5e-2,
         };
@@ -120,6 +139,7 @@ pub fn lrForCodec(cid: u8, bpw_x100: u16, recipe: Recipe) f32 {
     if (cid == CID_PLAIN8) return 0.0;
     return switch (recipe) {
         .bpw_390 => if (bpw_x100 >= 400) 5e-5 else 1e-4,
+        .bpw_375 => if (bpw_x100 >= 400) 5e-5 else 1e-4,
         .bpw_350 => if (bpw_x100 >= 300) 1e-4 else 3e-4,
         .bpw_275 => if (bpw_x100 >= 275) 1.5e-4 else 4e-4,
     };
@@ -430,6 +450,12 @@ test "qwen4_config parses nested text_config, validates recipes, and maps LRs" {
     try std.testing.expect(!cfg.isFullAttnLayer(0));
     try std.testing.expect(!cfg.output_gate_is_silu);
 
+    try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("3.75"));
+    try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("375"));
+    try std.testing.expectEqualStrings("3.75bpw", Recipe.bpw_375.name());
+    try std.testing.expectEqual(@as(f32, 0.0), lrForCodec(CID_PLAIN8, 800, .bpw_375));
+    try std.testing.expectEqual(@as(f32, 5e-5), lrForCodec(CID_U24_TRI_K4, 400, .bpw_375));
+    try std.testing.expectEqual(@as(f32, 1e-4), lrForCodec(CID_U24_P3SUM_K3P5, 350, .bpw_375));
     try std.testing.expectEqual(@as(f32, 0.0), lrForCodec(CID_PLAIN8, 800, .bpw_390));
     try std.testing.expectEqual(@as(f32, 5e-5), lrForCodec(CID_U24_TRI_K4, 400, .bpw_390));
     try std.testing.expectEqual(@as(f32, 1e-4), lrForCodec(CID_U24_P3SUM_K3P5, 350, .bpw_390));

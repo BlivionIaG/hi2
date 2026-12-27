@@ -200,7 +200,7 @@ pub fn quantizeRowsSymI8(
 }
 
 /// Plans per-expert uniform codec IDs via `hi2_v7_quant.allocateRatesKnapsack`
-/// using the recipe ladder (`LADDER_390` or `LADDER_350`) and promoting the
+/// using the recipe ladder (`LADDER_390`, `LADDER_375`, `LADDER_350`, or `LADDER_275`) and promoting the
 /// top `1–2%` (`3.9`) / `1%` (`3.5`) outlier experts uniformly to `plain8` (`23`).
 pub fn planRoutedExpertCodecs(
     allocator: Allocator,
@@ -789,6 +789,20 @@ test "qad_qwen4_model expert knapsack promotes top 1-2% to plain8 and honors rec
         sum_bpw += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
     }
     try std.testing.expect(sum_bpw / 128.0 <= q4_cfg.Recipe.bpw_390.routedMeanTargetBpw() + 0.05);
+
+    const cids_375 = try planRoutedExpertCodecs(alloc, &energies, .bpw_375);
+    defer alloc.free(cids_375);
+    try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cids_375[127]);
+    try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cids_375[126]);
+    var sum_bpw_375: f64 = 0.0;
+    for (cids_375) |cid| {
+        const spec = try hi2_v7.codeSpecV7(cid);
+        if (cid != q4_cfg.CID_PLAIN8) {
+            try std.testing.expect(spec.bpw_x100 >= 300 and spec.bpw_x100 <= 400);
+        }
+        sum_bpw_375 += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
+    }
+    try std.testing.expect(sum_bpw_375 / 128.0 <= q4_cfg.Recipe.bpw_375.routedMeanTargetBpw() + 0.05);
 
     const cids_350 = try planRoutedExpertCodecs(alloc, &energies, .bpw_350);
     defer alloc.free(cids_350);
