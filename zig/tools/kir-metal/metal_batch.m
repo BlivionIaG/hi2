@@ -60,6 +60,8 @@
 #include <stdlib.h>
 #include <pthread.h>
 
+#include "msl_include.h"
+
 static pthread_mutex_t g_metal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void set_error(char *buf, size_t cap, NSString *msg) {
@@ -383,7 +385,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
 
     NSError *e = nil;
     NSString *p = [NSString stringWithUTF8String:path];
-    NSString *body = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:&e];
+    NSString *body = kir_metal_load_msl_with_includes(p, &e);
     if (body == nil) {
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to read MSL");
         return NULL;
