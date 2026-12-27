@@ -793,18 +793,31 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                                         }
                                     }
 #else
-                                    for (uint b = 0u; b < HALF_N; b += 2u, a_cur += 2u * k0) {
-                                        const float ea = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur, 0u, KIR_S32_D2(s));
-                                        if (ea < e1) {
-                                            const uint br0 = b_start + b;
-                                            if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = br0; }
-                                            else { e1 = ea; b1 = br0; }
+                                    // HALF_N >= 32 (KIR_KS >= 6), always divisible by 4.
+                                    for (uint b = 0u; b < HALF_N; b += 4u, a_cur += 4u * k0) {
+                                        const float e_0 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur, 0u, KIR_S32_D2(s));
+                                        const float e_1 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + k0, 0u, KIR_S32_D2(s));
+                                        const float e_2 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + 2u * k0, 0u, KIR_S32_D2(s));
+                                        const float e_3 = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + 3u * k0, 0u, KIR_S32_D2(s));
+                                        if (e_0 < e1) {
+                                            const uint br = b_start + b;
+                                            if (e_0 < e0) { e1 = e0; b1 = b0; e0 = e_0; b0 = br; }
+                                            else { e1 = e_0; b1 = br; }
                                         }
-                                        const float eb = eval_lut_fam<true, (KIR_FAM == 3)>(a_cur + k0, 0u, KIR_S32_D2(s));
-                                        if (eb < e1) {
-                                            const uint br1 = b_start + b + 1u;
-                                            if (eb < e0) { e1 = e0; b1 = b0; e0 = eb; b0 = br1; }
-                                            else { e1 = eb; b1 = br1; }
+                                        if (e_1 < e1) {
+                                            const uint br = b_start + b + 1u;
+                                            if (e_1 < e0) { e1 = e0; b1 = b0; e0 = e_1; b0 = br; }
+                                            else { e1 = e_1; b1 = br; }
+                                        }
+                                        if (e_2 < e1) {
+                                            const uint br = b_start + b + 2u;
+                                            if (e_2 < e0) { e1 = e0; b1 = b0; e0 = e_2; b0 = br; }
+                                            else { e1 = e_2; b1 = br; }
+                                        }
+                                        if (e_3 < e1) {
+                                            const uint br = b_start + b + 3u;
+                                            if (e_3 < e0) { e1 = e0; b1 = b0; e0 = e_3; b0 = br; }
+                                            else { e1 = e_3; b1 = br; }
                                         }
                                     }
 #endif
