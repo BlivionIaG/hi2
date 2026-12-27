@@ -156,6 +156,7 @@ pub fn build(b: *std.Build) void {
     port_hi4.addImport("kir_compute", kir_compute);
     port_hi4.addImport("safetensors_write", sfw);
     port_hi4.addImport("safetensors_shards", sf_shards);
+    port_hi4.addImport("hi2_hessian", hess);
     const port_hi4_calib = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/hi4_calib.zig"),
         .target = target,
@@ -166,6 +167,7 @@ pub fn build(b: *std.Build) void {
     port_hi4_calib.addImport("kir_compute", kir_compute);
     port_hi4_calib.addImport("safetensors_write", sfw);
     port_hi4_calib.addImport("safetensors_shards", sf_shards);
+    port_hi4_calib.addImport("hi2_hessian", hess);
     const port_hi4_act_qad = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/hi4_act_qad.zig"),
         .target = target,
@@ -407,6 +409,7 @@ pub fn build(b: *std.Build) void {
     port_pipeline.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_pipeline.addImport("qad_run", port_qad_run);
     port_pipeline.addImport("qad_eval", port_qad_eval);
+    port_pipeline.addImport("hi2_hessian", hess);
     const port_service = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/service.zig"),
         .target = target,
@@ -423,6 +426,7 @@ pub fn build(b: *std.Build) void {
     port_service.addImport("qad_lfm3_model", port_qad_lfm3_model);
     port_service.addImport("qad_run", port_qad_run);
     port_service.addImport("qad_eval", port_qad_eval);
+    port_service.addImport("hi2_hessian", hess);
     const port_mod = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/mod.zig"),
         .target = target,
@@ -479,6 +483,11 @@ pub fn build(b: *std.Build) void {
     v7_quant_exe.addImport("hi2_hessian", hess);
     port_mod.addImport("hi2_v7", v7_loader_exe);
     port_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    port_mod.addImport("hi2_hessian", hess);
+    port_hi4.addImport("hi2_v7_quant", v7_quant_exe);
+    port_hi4_calib.addImport("hi2_v7_quant", v7_quant_exe);
+    port_pipeline.addImport("hi2_v7_quant", v7_quant_exe);
+    port_service.addImport("hi2_v7_quant", v7_quant_exe);
     if (is_macos) {
         port_mod.linkFramework("Accelerate", .{ .needed = true });
     }

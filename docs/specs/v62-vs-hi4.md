@@ -2,7 +2,7 @@
 
 Status: measurement, 2026-12-14. Specs: v6.2 is
 [`format-spec-v6.md`](../format-spec-v6.md); Hi4 is
-[`hi4-v0.md`](hi4-v0.md).
+[`hi4.md`](hi4.md).
 
 ## Protocol
 

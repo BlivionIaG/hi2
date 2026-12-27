@@ -295,3 +295,10 @@ promoted outlier experts and protected projections), follow
 - Gate releases on the normative **6-pillar verification suite** in
   [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite)
   (including Pillar 3 MoE router top-k agreement & gate KL vs BF16).
+
+## HI4 (W4A4) Note
+
+For **HI4** W4A4 checkpoints ([`docs/specs/hi4.md`](specs/hi4.md)), real-text
+joint `(s2, sa, zp)` QAD is a mandatory release gate (`docs/qad.md` §HI4): do
+not promote PTQ-only HI4 checkpoints to production, and require the same
+real-text provenance, zero synthetic tokens, and held-out verification floors.

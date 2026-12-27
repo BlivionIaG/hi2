@@ -343,3 +343,10 @@ order, `plain5`/`plain6`/`plain7` removed), follow
   stays **opt-in** until run at the full `>= 262,144`-token floor.
 - Qualify final checkpoints with the normative **6-pillar verification suite**
   in [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite).
+
+## HI4 (W4A4) Note
+
+For **HI4** W4A4 checkpoints ([`docs/specs/hi4.md`](specs/hi4.md)), real-text
+joint `(s2, sa, zp)` QAD is mandatory before production release (see
+[`docs/qad.md`](qad.md#hi4-w4a4-mandatory-joint-qad-gate)); PTQ-only outputs
+from parallel launchers are not release-qualified.

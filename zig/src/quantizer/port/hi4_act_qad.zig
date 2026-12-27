@@ -3053,3 +3053,103 @@ test "sharded output metadata round-trip and byte-stable sharding" {
         shardIndexToJson(allocator, fields[0..], &plan, dup_meta[0..]),
     );
 }
+
+// ---------------------------------------------------------------------------
+// HI4 v1 joint activation split (pre-FWHT K_out residual + int4 main stream)
+// ---------------------------------------------------------------------------
+
+pub const Hi4V1ActivationSplit = struct {
+    allocator: std.mem.Allocator,
+    main_q: ActivationQuantized,
+    /// Raw (or residual-path) activations at `esc_cols`, shape `[rows, k_out]`.
+    res_x: []f32,
+    k_out: usize,
+
+    pub fn deinit(self: *Hi4V1ActivationSplit) void {
+        self.main_q.deinit();
+        if (self.res_x.len != 0) self.allocator.free(self.res_x);
+        self.* = undefined;
+    }
+};
+
+/// Joint HI4 v1 activation preparation: extracts stripped `esc_cols` into the
+/// residual stream (`res_x [rows, esc_cols.len]`), zeroes those columns in the
+/// main activation buffer BEFORE signed FWHT-128 so massive outliers never
+/// inflate runtime `sa[m, g]`, then rotates and quantizes the main stream to
+/// `per_token_asym_int4`.
+pub fn quantizeActivationsHi4V1Split(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    signs: ?[]const i8,
+    esc_cols: []const i32,
+    qad: bool,
+) !Hi4V1ActivationSplit {
+    if (x.len != try mulSize(rows, cols)) return error.InvalidActivationShape;
+    if (cols == 0 or cols % ROT_TILE != 0) return error.InvalidRotationLength;
+
+    const k_out = esc_cols.len;
+    const x_main = try allocator.alloc(f32, x.len);
+    defer allocator.free(x_main);
+    @memcpy(x_main, x);
+
+    const res_x = try allocator.alloc(f32, try mulSize(rows, k_out));
+    errdefer allocator.free(res_x);
+
+    if (k_out > 0) {
+        for (esc_cols, 0..) |c_raw, e| {
+            if (c_raw < 0 or @as(usize, @intCast(c_raw)) >= cols) {
+                return error.InvalidHi4EscapeIndex;
+            }
+            const c: usize = @intCast(c_raw);
+            for (0..rows) |r| {
+                res_x[r * k_out + e] = x_main[r * cols + c];
+                x_main[r * cols + c] = 0.0;
+            }
+        }
+    }
+
+    try rotateActivationHad128InPlace(x_main, rows, cols, signs);
+    var main_q = try quantizeActivationsHi4(allocator, x_main, rows, cols, group, qad);
+    errdefer main_q.deinit();
+
+    return .{
+        .allocator = allocator,
+        .main_q = main_q,
+        .res_x = res_x,
+        .k_out = k_out,
+    };
+}
+
+test "quantizeActivationsHi4V1Split isolates outlier columns before FWHT and int4" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 2;
+    const cols: usize = 128;
+    const x = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(x);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            x[r * cols + c] = 0.25 * @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + c * 5) % 13)) - 6));
+        }
+    }
+    // Massive spike in column 3 and column 77.
+    x[0 * cols + 3] = 500.0;
+    x[1 * cols + 77] = -420.0;
+
+    const esc = [_]i32{ 3, 77 };
+    var split = try quantizeActivationsHi4V1Split(alloc, x, rows, cols, 32, null, &esc, true);
+    defer split.deinit();
+    var unsplit = try quantizeActivationsHi4V1Split(alloc, x, rows, cols, 32, null, &.{}, true);
+    defer unsplit.deinit();
+
+    try std.testing.expectEqual(@as(f32, 500.0), split.res_x[0]);
+    try std.testing.expectEqual(@as(f32, -420.0), split.res_x[3]);
+
+    var max_sa_split: f32 = 0.0;
+    var max_sa_unsplit: f32 = 0.0;
+    for (split.main_q.sa) |s| max_sa_split = @max(max_sa_split, s);
+    for (unsplit.main_q.sa) |s| max_sa_unsplit = @max(max_sa_unsplit, s);
+    try std.testing.expect(max_sa_split < max_sa_unsplit * 0.1);
+}

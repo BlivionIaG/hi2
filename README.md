@@ -10,7 +10,7 @@ AQL**, and **Apple Accelerate IEEE FP64** acceleration.
 | **HI2 v6.2** (`hi2v6_*`, `format_version: "6.2"`) | **Production** | [`hix2`](https://github.com/BlivionIaG/hix2), [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna) | [format-spec-v6.md](docs/format-spec-v6.md), [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
 | **HI2 v7.0** (`HI2BLOB7`) | Spec + loader + quantizer (`#166`; Full KFC QAD in active Draft `#167`) | [`hix2`](https://github.com/BlivionIaG/hix2) (RDNA1/2/3 + Metal 4) | [specs/hi2-v7.md](docs/specs/hi2-v7.md) |
 | **FITQ 2.0** (`fq0p5`..`fq6`, `plain8`, `int8row`) | Native Zig + Metal 4 + Accelerate FP64 `convert` + `--heal` (`#169`) | [`hix2`](https://github.com/BlivionIaG/hix2) | `hi2-zig fitq2-convert --help` |
-| **Hi4** (W4A4 int4 `v_dot8`) | Companion format | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna), [`hix2`](https://github.com/BlivionIaG/hix2) | [specs/hi4-v0.md](docs/specs/hi4-v0.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
+| **Hi4** (W4A4 int4 `v_dot8`) | Companion format | [`vllm-rdna`](https://github.com/opengfx1030/vllm-rdna), [`hix2`](https://github.com/BlivionIaG/hix2) | [specs/hi4.md](docs/specs/hi4.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
 | **Spotlight** sidecar adapter toolkit | Training, packaging, model-card & eval (`#168`) | [`hix2`](https://github.com/BlivionIaG/hix2) (`POST /v1/spotlight`) | [tools/spotlight/README.md](tools/spotlight/README.md) |
 
 Legacy HI2 v5, v6.0, v6.1, and v4 public formats have been removed from this
@@ -87,7 +87,7 @@ hi2 qad-mistral5 --help
 | Plan resources, resume, distribute | [operations.md](docs/operations.md) |
 | HI2 v6.2 spec & RDNA2 production policy | [format-spec-v6.md](docs/format-spec-v6.md), [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
 | HI2 v7.0 (`HI2BLOB7`) spec | [specs/hi2-v7.md](docs/specs/hi2-v7.md) |
-| Hi4 W4A4 spec & comparison vs v6.2 | [specs/hi4-v0.md](docs/specs/hi4-v0.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
+| Hi4 W4A4 spec & comparison vs v6.2 | [specs/hi4.md](docs/specs/hi4.md), [specs/v62-vs-hi4.md](docs/specs/v62-vs-hi4.md) |
 | Spotlight adapter toolkit | [tools/spotlight/README.md](tools/spotlight/README.md) |
 | Architecture & module map | [architecture.md](docs/architecture.md) |
 | MoE, QAD, cache & speed | [moe.md](docs/moe.md), [qad.md](docs/qad.md), [speed.md](docs/speed.md) |
