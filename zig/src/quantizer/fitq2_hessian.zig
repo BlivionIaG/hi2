@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const fmt = @import("fitq2_format.zig");
+const linalg_fwht = @import("linalg_fwht");
 
 pub const is_apple = builtin.os.tag == .macos;
 
@@ -400,30 +401,8 @@ pub fn prepareHoutBlocks(hb: []f64, nb: usize, b: usize, damp_out: f64) !usize {
 
 /// Pure-Zig IEEE FP64 lower Cholesky + lower-triangular inverse fallback (non-macOS).
 fn choleskyAndInvertLowerFallback(a_col: []f64, n: usize) Error!void {
-    // a_col is column-major [n, n]; lower triangle entry (i, j) with i >= j is a_col[j*n + i].
-    for (0..n) |i| {
-        for (0..i + 1) |j| {
-            var s = a_col[j * n + i];
-            for (0..j) |p| s -= a_col[p * n + i] * a_col[p * n + j];
-            if (i == j) {
-                if (s <= 0.0 or !std.math.isFinite(s)) return error.NotPositiveDefinite;
-                a_col[j * n + i] = @sqrt(s);
-            } else {
-                a_col[j * n + i] = s / a_col[j * n + j];
-            }
-        }
-    }
-    // Invert lower triangular L in place (col-major).
-    for (0..n) |j| {
-        const d = a_col[j * n + j];
-        if (d == 0.0 or !std.math.isFinite(d)) return error.SingularFactor;
-        a_col[j * n + j] = 1.0 / d;
-        for (j + 1..n) |i| {
-            var s: f64 = 0.0;
-            for (j..i) |p| s += a_col[p * n + i] * a_col[j * n + p];
-            a_col[j * n + i] = -s / a_col[i * n + i];
-        }
-    }
+    if (!linalg_fwht.choleskyLowerInPlace(a_col, n, true, true)) return error.NotPositiveDefinite;
+    if (!linalg_fwht.invertLowerInPlace(a_col, n, true, true)) return error.SingularFactor;
 }
 
 /// Single-pass exact IEEE FP64 reverse Cholesky + in-place TRTRI:
@@ -533,23 +512,13 @@ pub fn twoSidedDistortion(
 /// Applies orthonormal RHT `x_rot = blockdiag(H_b / sqrt(b)) * diag(signs) * x` on `[n, n]` Hessian:
 /// `H_tilde = U * H * U^T` in exact IEEE FP64.
 pub fn rotateHessianInPlace(h: []f64, n: usize, block: usize, signs: []const u32) void {
-    if (block <= 1) return;
-    // Left multiply columns: U * H = H_b * diag(s) * H
-    for (0..n) |i| {
-        const si = fmt.signMultiplier(signs, i);
-        for (0..n) |j| h[i * n + j] *= si;
-    }
-    var r0: usize = 0;
-    while (r0 < n) : (r0 += block) {
-        for (0..n) |c| fmt.hadamardF64(h[r0 * n + c ..], block, n);
-    }
-    // Right multiply rows: (U * H) * U^T = (U * H) * diag(s) * H_b
-    for (0..n) |i| {
-        const row = h[i * n ..][0..n];
-        for (row, 0..) |*v, j| v.* *= fmt.signMultiplier(signs, j);
-        var c0: usize = 0;
-        while (c0 < n) : (c0 += block) fmt.hadamardF64(row[c0..], block, 1);
-    }
+    const SignCtx = struct {
+        signs: []const u32,
+        fn sign(self: @This(), idx: usize) f64 {
+            return fmt.signMultiplier(self.signs, idx);
+        }
+    };
+    linalg_fwht.rotateSymmetricFwhtInPlace(h, n, block, SignCtx{ .signs = signs }, SignCtx.sign, fmt.hadamardF64);
 }
 
 /// Applies `W_tilde = V * W * U^T` on row-major `[rows, cols]` matrix in IEEE FP64.

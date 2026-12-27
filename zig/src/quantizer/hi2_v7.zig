@@ -16,6 +16,7 @@ const std = @import("std");
 const v6 = @import("hi2_v6");
 const v7 = @import("hi2_v7");
 const hess = @import("hi2_hessian");
+const linalg_fwht = @import("linalg_fwht");
 
 pub const DEFAULT_BEAM_WIDTH: u16 = 256;
 pub const MAX_BEAM_WIDTH: u16 = 512;
@@ -680,15 +681,20 @@ pub fn rotateHessianBlockFwht(
     const out = try allocator.alloc(f64, ku * ku);
     errdefer allocator.free(out);
     @memcpy(out, h);
-    forwardFwhtRowsOffset(out, k, k, rot_in, col_offset);
-    // Transpose, apply forwardFwhtRowsOffset again (= left-multiply by R_b), transpose back.
-    for (0..ku) |i| {
-        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
-    }
-    forwardFwhtRowsOffset(out, k, k, rot_in, col_offset);
-    for (0..ku) |i| {
-        for (i + 1..ku) |j| std.mem.swap(f64, &out[i * ku + j], &out[j * ku + i]);
-    }
+    const SignCtx = struct {
+        col_offset: usize,
+        fn sign(self: @This(), idx: usize) f64 {
+            return v6.pwSgnF64(@intCast(self.col_offset + idx), v7.SEED_COL);
+        }
+    };
+    linalg_fwht.rotateSymmetricFwhtInPlace(
+        out,
+        ku,
+        rot_in,
+        SignCtx{ .col_offset = col_offset },
+        SignCtx.sign,
+        linalg_fwht.hadamardStridedF64,
+    );
     return out;
 }
 

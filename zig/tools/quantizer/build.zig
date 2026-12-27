@@ -72,11 +72,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     vocab_head_mod.addImport("hi2_v6", v6);
+    const linalg_fwht = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/linalg_fwht.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hess = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/hi2_hessian.zig"),
         .target = target,
         .optimize = optimize,
     });
+    hess.addImport("linalg_fwht", linalg_fwht);
     const translate_abi = b.addTranslateC(.{
         .root_source_file = b.path("../../abi/hix2_abi.h"),
         .target = target,
@@ -481,6 +487,7 @@ pub fn build(b: *std.Build) void {
     v7_quant_exe.addImport("hi2_v7", v7_loader_exe);
     v7_quant_exe.addImport("hi2_v62", quant);
     v7_quant_exe.addImport("hi2_hessian", hess);
+    v7_quant_exe.addImport("linalg_fwht", linalg_fwht);
     port_mod.addImport("hi2_v7", v7_loader_exe);
     port_mod.addImport("hi2_v7_quant", v7_quant_exe);
     port_mod.addImport("hi2_hessian", hess);
@@ -530,6 +537,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    fitq2_quantize_mod.addImport("linalg_fwht", linalg_fwht);
     if (is_macos) {
         fitq2_quantize_mod.addCSourceFile(.{
             .file = b.path("../../tools/kir-metal/fitq2_metal_host.m"),
@@ -743,6 +751,9 @@ pub fn build(b: *std.Build) void {
     const run_vocab_head_tests = b.addRunArtifact(vocab_head_tests);
     test_step.dependOn(&run_vocab_head_tests.step);
 
+    const linalg_fwht_tests = b.addTest(.{ .root_module = linalg_fwht });
+    test_step.dependOn(&b.addRunArtifact(linalg_fwht_tests).step);
+
     const hess_tests = b.addTest(.{ .root_module = hess });
     test_step.dependOn(&b.addRunArtifact(hess_tests).step);
 
@@ -751,6 +762,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    fitq2_format.addImport("linalg_fwht", linalg_fwht);
     const fitq2_format_tests = b.addTest(.{ .root_module = fitq2_format });
     test_step.dependOn(&b.addRunArtifact(fitq2_format_tests).step);
 
@@ -760,6 +772,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    fitq2_hessian.addImport("linalg_fwht", linalg_fwht);
     if (is_macos) {
         fitq2_hessian.linkFramework("Accelerate", .{ .needed = true });
     }
@@ -793,6 +806,7 @@ pub fn build(b: *std.Build) void {
     v7_quant.addImport("hi2_v7", v7_loader);
     v7_quant.addImport("hi2_v62", quant);
     v7_quant.addImport("hi2_hessian", hess);
+    v7_quant.addImport("linalg_fwht", linalg_fwht);
     const v7_quant_tests = b.addTest(.{ .root_module = v7_quant });
     test_step.dependOn(&b.addRunArtifact(v7_quant_tests).step);
 
@@ -974,6 +988,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_config_tests).step);
     const port_qad_dsv41_layer_tests = b.addTest(.{ .root_module = port_qad_dsv41_layer });
     test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_layer_tests).step);
+    const port_qad_ops_common = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_ops_common.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const port_qad_ops_common_tests = b.addTest(.{ .root_module = port_qad_ops_common });
+    test_step.dependOn(&b.addRunArtifact(port_qad_ops_common_tests).step);
+
     const port_qad_dsv41_ops_tests = b.addTest(.{ .root_module = port_qad_dsv41_ops });
     test_step.dependOn(&b.addRunArtifact(port_qad_dsv41_ops_tests).step);
     const port_qad_dsv41_model_tests = b.addTest(.{ .root_module = port_qad_dsv41_model });
