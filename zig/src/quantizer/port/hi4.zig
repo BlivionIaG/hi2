@@ -6622,6 +6622,9 @@ pub fn quantizeMatrixHi4V2(
     if (!use_dense_h and options.pre_h_in != null and options.signrot_calib_x != null) {
         return error.PreFactoredHessianIncompatibleWithSignRot;
     }
+    if (options.h_rot != null and options.signrot_calib_x != null) {
+        return error.DenseHessianIncompatibleWithSignRot;
+    }
     if (options.qronos_x_fp != null and !use_dense_h and options.h_in_blocks == null) {
         return error.QronosRequiresHessian;
     }
@@ -7568,7 +7571,7 @@ test "hi4-v2 rotated Hessian basis parity (R H R^T), SignRot LDL factorization, 
     try std.testing.expect(res_qronos.used_qronos_a4);
     try std.testing.expect(!res_qronos.used_dense_h);
 
-    // Reject mixing pre_h_in with signrot_calib_x.
+    // Reject mixing pre_h_in or dense h_rot with signrot_calib_x.
     var pre128 = try v7q.factorInBlocksWithDeadCols(alloc, h128_blk, @intCast(k128), 64, 1.0, null, 0.0);
     defer pre128.deinit(alloc);
     try std.testing.expectError(
@@ -7578,6 +7581,21 @@ test "hi4-v2 rotated Hessian basis parity (R H R^T), SignRot LDL factorization, 
             .had_block = 64,
             .k_out = 0,
             .pre_h_in = &pre128,
+            .signrot_calib_x = x_fp_raw,
+        }),
+    );
+    const h_dense_dummy = try alloc.alloc(f64, k128 * k128);
+    defer alloc.free(h_dense_dummy);
+    @memset(h_dense_dummy, 0.0);
+    for (0..k128) |i| h_dense_dummy[i * k128 + i] = 1.0;
+    try std.testing.expectError(
+        error.DenseHessianIncompatibleWithSignRot,
+        quantizeMatrixHi4V2(alloc, wv, .{
+            .group = 32,
+            .had_block = 64,
+            .k_out = 0,
+            .h_rot = .{ .f64 = try F64View.init(h_dense_dummy, k128, k128) },
+            .x_max_kurt = 10.0,
             .signrot_calib_x = x_fp_raw,
         }),
     );
