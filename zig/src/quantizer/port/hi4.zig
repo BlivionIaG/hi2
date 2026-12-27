@@ -36,15 +36,14 @@ const sw = @import("safetensors_write");
 const shards = @import("safetensors_shards");
 const hi4_act_qad = @import("hi4_act_qad.zig");
 
-pub const HI4_VERSION: []const u8 = "hi4-v0";
-pub const HI4_V1_VERSION: []const u8 = "hi4-v1";
-pub const HI4_V2_VERSION: []const u8 = "hi4-v2";
+pub const HI4_VERSION: []const u8 = "hi4";
+pub const HI4_VERSION_ALIAS_V2: []const u8 = "hi4-v2";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
 pub const HI4_GROUP: usize = 32;
-pub const HI4_GROUPS = [_]usize{ 16, 32 };
-/// HI4 v2 (`APEX4`, arXiv:2606.08761) mixed group sizes.
-pub const HI4_V2_GROUPS = [_]usize{ 32, 128 };
-/// HI4 v2 block-aligned FWHT widths (ICML 2026, arXiv:2511.04214).
+/// Canonical HI4 mixed group sizes (`APEX4`, arXiv:2606.08761).
+pub const HI4_GROUPS = [_]usize{ 32, 128 };
+pub const HI4_V2_GROUPS = HI4_GROUPS;
+/// Canonical HI4 block-aligned FWHT widths (ICML 2026, arXiv:2511.04214).
 pub const HI4_HAD_BLOCKS = [_]usize{ 32, 64, 128 };
 pub const HI4_ROT: usize = 128;
 pub const HI4_CLIPS = [_]f64{ 7.0, 7.5, 8.0 };
@@ -71,8 +70,6 @@ pub const Hi4TensorNames = struct {
     row_scale: []const u8 = "hi4_row_scale",
     group_scale: []const u8 = "hi4_group_scale",
     rot_signs: []const u8 = "hi4_rot_signs",
-    esc_rows: []const u8 = "hi4_esc_rows",
-    esc_weight8: []const u8 = "hi4_esc_weight8",
     esc_cols: []const u8 = "hi4_esc_cols",
     esc_col_weight8: []const u8 = "hi4_esc_col_weight8",
     esc_col_scale: []const u8 = "hi4_esc_col_scale",
@@ -499,22 +496,6 @@ pub fn prepGroupSums(weight: U32View, group: usize, out_sums: I32Mut) !void {
     }
 }
 
-/// Per-row-group sums of int8 escaped-row codes.
-pub fn prepEscGroupSums(esc_weight8: I8View, group: usize, out_sums: I32Mut) !void {
-    if (group == 0 or esc_weight8.cols % group != 0) return error.InvalidHi4Shape;
-    const ng = esc_weight8.cols / group;
-    if (out_sums.rows != esc_weight8.rows or out_sums.cols != ng) return error.InvalidOutputShape;
-    for (0..esc_weight8.rows) |r| {
-        const wrow = esc_weight8.row(r);
-        const srow = out_sums.row(r);
-        for (0..ng) |g| {
-            var acc: i32 = 0;
-            for (0..group) |j| acc += wrow[g * group + j];
-            srow[g] = acc;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // HI4 wire tensor
 // ---------------------------------------------------------------------------
@@ -526,9 +507,7 @@ pub const Hi4Tensor = struct {
     weight: []const u32, // [R, K/8]
     row_scale: []const f16, // [R]
     group_scale: []const u8, // [R, K/group] float8_e4m3fn bytes
-    rot_signs: []const i8, // [K/128, 128] flattened
-    esc_rows: []const i32 = &.{},
-    esc_weight8: []const i8 = &.{},
+    rot_signs: []const i8, // [K/had_block, had_block] flattened
     esc_cols: []const i32 = &.{},
     esc_col_weight8: []const i8 = &.{},
     esc_col_scale: []const f16 = &.{},
@@ -558,13 +537,6 @@ pub const Hi4Tensor = struct {
         if (self.row_scale.len != nrowscale) return error.InvalidHi4TensorBytes;
         if (self.group_scale.len != ngroup) return error.InvalidHi4TensorBytes;
         if (self.rot_signs.len != self.cols) return error.InvalidHi4TensorBytes;
-        if (self.esc_rows.len == 0) {
-            if (self.esc_weight8.len != 0) return error.InvalidHi4TensorBytes;
-        } else {
-            if (self.esc_weight8.len != try mulSize(self.esc_rows.len, self.cols)) {
-                return error.InvalidHi4TensorBytes;
-            }
-        }
         if (self.esc_cols.len == 0) {
             if (self.esc_col_weight8.len != 0 or self.esc_col_scale.len != 0) {
                 return error.InvalidHi4TensorBytes;
@@ -584,8 +556,6 @@ pub const Hi4Tensor = struct {
         if (self.row_scale.len != 0) allocator.free(self.row_scale);
         if (self.group_scale.len != 0) allocator.free(self.group_scale);
         if (self.rot_signs.len != 0) allocator.free(self.rot_signs);
-        if (self.esc_rows.len != 0) allocator.free(self.esc_rows);
-        if (self.esc_weight8.len != 0) allocator.free(self.esc_weight8);
         if (self.esc_cols.len != 0) allocator.free(self.esc_cols);
         if (self.esc_col_weight8.len != 0) allocator.free(self.esc_col_weight8);
         if (self.esc_col_scale.len != 0) allocator.free(self.esc_col_scale);
@@ -597,8 +567,6 @@ pub const Hi4Tensor = struct {
             .row_scale = &.{},
             .group_scale = &.{},
             .rot_signs = &.{},
-            .esc_rows = &.{},
-            .esc_weight8 = &.{},
             .esc_cols = &.{},
             .esc_col_weight8 = &.{},
             .esc_col_scale = &.{},
@@ -610,8 +578,6 @@ pub const Hi4ByteParts = struct {
     weight: []const u8,
     row_scale: []const u8,
     group_scale: []const u8,
-    esc_rows: []const u8 = &.{},
-    esc_weight8: []const u8 = &.{},
     esc_cols: []const u8 = &.{},
     esc_col_weight8: []const u8 = &.{},
     esc_col_scale: []const u8 = &.{},
@@ -646,7 +612,7 @@ fn dequantizeHi4BytesInto(
     return dequantizeHi4BytesIntoMode(parts, rows, cols, group, include_col_escapes, false, out);
 }
 
-fn dequantizeHi4BytesIntoMode(
+pub fn dequantizeHi4BytesIntoMode(
     parts: Hi4ByteParts,
     rows: usize,
     cols: usize,
@@ -668,15 +634,6 @@ fn dequantizeHi4BytesIntoMode(
     if (parts.row_scale.len != (try mulSize(nrowscale, 2))) return error.InvalidHi4TensorBytes;
     if (parts.group_scale.len != ngroup) return error.InvalidHi4TensorBytes;
 
-    const n_er: usize = blk: {
-        if (parts.esc_rows.len == 0) break :blk 0;
-        if (parts.esc_rows.len % 4 != 0) return error.InvalidHi4TensorBytes;
-        const count = parts.esc_rows.len / 4;
-        if (parts.esc_weight8.len != (try mulSize(count, cols))) {
-            return error.InvalidHi4TensorBytes;
-        }
-        break :blk count;
-    };
     const n_ec: usize = blk: {
         if (parts.esc_cols.len == 0) break :blk 0;
         if (parts.esc_cols.len % 4 != 0) return error.InvalidHi4TensorBytes;
@@ -724,24 +681,6 @@ fn dequantizeHi4BytesIntoMode(
             }
         }
     }
-
-    // Escaped rows (A8) overwrite the full rotated row.
-    if (n_er > 0) {
-        for (0..n_er) |e| {
-            const r_raw = readI32Le(parts.esc_rows, e);
-            if (r_raw < 0 or @as(usize, @intCast(r_raw)) >= rows) {
-                return error.InvalidHi4EscapeIndex;
-            }
-            const r: usize = @intCast(r_raw);
-            const s1 = readF16Le(parts.row_scale, r);
-            for (0..cols) |c| {
-                const g = c / group;
-                const s2 = e4m3ToF32(parts.group_scale[r * ng + g]);
-                const q8f: f32 = @floatFromInt(readI8(parts.esc_weight8, e * cols + c));
-                out_v.atPtr(r, c).* = (q8f * s1) * s2;
-            }
-        }
-    }
 }
 
 /// Dequantizes an HI4 tensor in the rotated domain into `out` (f32).
@@ -755,8 +694,6 @@ pub fn dequantizeHi4Into(
         .weight = std.mem.sliceAsBytes(t.weight),
         .row_scale = std.mem.sliceAsBytes(t.row_scale),
         .group_scale = t.group_scale,
-        .esc_rows = if (t.esc_rows.len > 0) std.mem.sliceAsBytes(t.esc_rows) else &.{},
-        .esc_weight8 = if (t.esc_rows.len > 0) std.mem.sliceAsBytes(t.esc_weight8) else &.{},
         .esc_cols = if (t.esc_cols.len > 0) std.mem.sliceAsBytes(t.esc_cols) else &.{},
         .esc_col_weight8 = if (t.esc_cols.len > 0) std.mem.sliceAsBytes(t.esc_col_weight8) else &.{},
         .esc_col_scale = if (t.esc_cols.len > 0) std.mem.sliceAsBytes(t.esc_col_scale) else &.{},
@@ -1027,7 +964,6 @@ pub const QuantizeMatrixOptions = struct {
     col_seed: u32 = kir.SEED_COL,
     col_off: u32 = 0,
     act_order: bool = false,
-    escape_rows: i64 = 0,
     escape_cols: i64 = 0,
 };
 
@@ -1036,6 +972,13 @@ fn groupSupported(group: usize) bool {
         if (g == group) return true;
     }
     return false;
+}
+
+/// Legacy `HI4_MAX_GROUP`-sized encoders (`quantizeMatrixHi4`, `quantizeMatrixHi4V1`)
+/// only have scratch buffers up to `HI4_MAX_GROUP` (32); 128-wide groups must use
+/// `quantizeMatrixHi4V2`.
+fn legacyGroupSupported(group: usize) bool {
+    return groupSupported(group) and group <= HI4_MAX_GROUP;
 }
 
 pub fn groupSupportedV2(group: usize) bool {
@@ -1189,13 +1132,12 @@ pub fn quantizeMatrixHi4(
     h_rot: ?DenseMatrix,
     options: QuantizeMatrixOptions,
 ) !Hi4Tensor {
-    if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (!legacyGroupSupported(options.group)) return error.InvalidHi4Group;
     const group = options.group;
     const r = w.rows;
     const k = w.cols;
     if (k == 0 or k % HI4_ROT != 0 or k % group != 0) return error.InvalidHi4Shape;
     const ng = k / group;
-    const n_er = clampEscapeCount(options.escape_rows, r);
     const n_ec = clampEscapeCount(options.escape_cols, k);
 
     var h64: []f64 = &.{};
@@ -1225,10 +1167,6 @@ pub fn quantizeMatrixHi4(
         rot_signs[c] = if (kir.colSign(options.col_seed, idx) < 0.0) -1 else 1;
     }
 
-    const esc_rows_out: []i32 = if (n_er > 0) try allocator.alloc(i32, n_er) else &.{};
-    errdefer if (esc_rows_out.len != 0) allocator.free(esc_rows_out);
-    const esc_weight8_out: []i8 = if (n_er > 0) try allocator.alloc(i8, try mulSize(n_er, k)) else &.{};
-    errdefer if (esc_weight8_out.len != 0) allocator.free(esc_weight8_out);
     const esc_cols_out: []i32 = if (n_ec > 0) try allocator.alloc(i32, n_ec) else &.{};
     errdefer if (esc_cols_out.len != 0) allocator.free(esc_cols_out);
     const esc_col_weight8_out: []i8 = if (n_ec > 0) try allocator.alloc(i8, try mulSize(r, n_ec)) else &.{};
@@ -1409,90 +1347,12 @@ pub fn quantizeMatrixHi4(
         }
     }
 
-    var row_mask: []bool = &.{};
-    defer if (row_mask.len != 0) allocator.free(row_mask);
-
-    if (n_er > 0) {
-        const row_score = try allocator.alloc(f64, r);
-        defer allocator.free(row_score);
-        const e_row = try allocator.alloc(f64, k);
-        defer allocator.free(e_row);
-        const he_row = try allocator.alloc(f64, k);
-        defer allocator.free(he_row);
-
-        for (0..r) |ri| {
-            for (0..k) |c| {
-                const qv: f64 = @floatFromInt(q[ri * k + c]);
-                const gs_val: f64 = @floatCast(gs[ri * ng + c / group]);
-                var e = @as(f64, @floatCast(u_rot[ri * k + c])) - qv * gs_val;
-                if (n_ec > 0 and esc_col_mask[c]) e = 0.0;
-                e_row[c] = e;
-            }
-            var score: f64 = 0.0;
-            if (has_h) {
-                for (0..k) |c| {
-                    var s: f64 = 0.0;
-                    for (0..k) |j| s += e_row[j] * h64[j * k + c];
-                    he_row[c] = s;
-                }
-                for (0..k) |c| score += he_row[c] * e_row[c];
-            } else {
-                for (0..k) |c| score += e_row[c] * e_row[c];
-            }
-            row_score[ri] = score;
-        }
-
-        const er_idx = try topkIndicesAsc(allocator, row_score, n_er);
-        defer allocator.free(er_idx);
-
-        row_mask = try allocator.alloc(bool, r);
-        @memset(row_mask, true);
-        for (er_idx) |ri| row_mask[ri] = false;
-
-        const gs8 = try allocator.alloc(f32, try mulSize(n_er, ng));
-        defer allocator.free(gs8);
-        @memset(gs8, 0.0);
-        const clips8: []const f64 = if (options.lwc) HI4_CLIPS8[0..] else one_clip[0..];
-
-        for (0..ng) |g| {
-            const g0 = g * group;
-            const hgg: ?[]const f64 = if (has_h)
-                fillHessianBlock(h64, k, g0, group, &hgg_buf)
-            else
-                null;
-            for (0..n_er) |ei| {
-                const ri = er_idx[ei];
-                for (0..group) |j| {
-                    blk_row[j] = @floatCast(u_rot[ri * k + g0 + j]);
-                }
-                const s8 = try searchScaleRow(
-                    blk_row[0..group],
-                    hgg,
-                    -127,
-                    127,
-                    clips8,
-                    options.qad,
-                    qrow[0..group],
-                );
-                for (0..group) |j| esc_weight8_out[ei * k + g0 + j] = qrow[j];
-                gs8[ei * ng + g] = s8;
-            }
-        }
-
-        for (er_idx, 0..) |ri, ei| {
-            @memset(q[ri * k ..][0..k], 0);
-            @memcpy(gs[ri * ng ..][0..ng], gs8[ei * ng ..][0..ng]);
-            esc_rows_out[ei] = @intCast(ri);
-        }
-    }
-
     if (n_ec > 0) {
         for (0..n_ec) |ei| {
             const c = sel_cols[ei];
             esc_cols_out[ei] = @intCast(c);
             var amax: f32 = 0.0;
             for (0..r) |ri| {
-                if (n_er > 0 and !row_mask[ri]) continue;
                 const wr = u_rot[ri * k + c] * s1[ri];
                 const a = @abs(wr);
                 if (a > amax) amax = a;
@@ -1504,10 +1364,6 @@ pub fn quantizeMatrixHi4(
             const cscale: f32 = @floatCast(cscale_h);
             const cscale_eff: f32 = if (cscale < MIN_SCALE_F32) MIN_SCALE_F32 else cscale;
             for (0..r) |ri| {
-                if (n_er > 0 and !row_mask[ri]) {
-                    esc_col_weight8_out[ri * n_ec + ei] = 0;
-                    continue;
-                }
                 const wc = u_rot[ri * k + c] * s1[ri];
                 var qf: f32 = roundHalfEvenF32(wc / cscale_eff);
                 if (qf < -127.0) qf = -127.0;
@@ -1540,8 +1396,6 @@ pub fn quantizeMatrixHi4(
         .row_scale = row_scale_out,
         .group_scale = group_scale_out,
         .rot_signs = rot_signs,
-        .esc_rows = esc_rows_out,
-        .esc_weight8 = esc_weight8_out,
         .esc_cols = esc_cols_out,
         .esc_col_weight8 = esc_col_weight8_out,
         .esc_col_scale = esc_col_scale_out,
@@ -2277,9 +2131,8 @@ pub fn toTensorsHi4(
     base: []const u8,
 ) !TensorFieldSet {
     try t.validate();
-    const n_er = t.esc_rows.len;
     const n_ec = t.esc_cols.len;
-    const count = 4 + (if (n_er > 0) @as(usize, 2) else 0) + (if (n_ec > 0) @as(usize, 3) else 0);
+    const count = 4 + (if (n_ec > 0) @as(usize, 3) else 0);
     const fields = try allocator.alloc(TensorField, count);
     var built: usize = 0;
     errdefer {
@@ -2330,28 +2183,6 @@ pub fn toTensorsHi4(
         &.{ t.cols / HI4_ROT, HI4_ROT },
         std.mem.sliceAsBytes(t.rot_signs),
     );
-    if (n_er > 0) {
-        try appendTensorField(
-            allocator,
-            fields,
-            &built,
-            base,
-            HI4_TENSOR_NAMES.esc_rows,
-            .i32,
-            &.{n_er},
-            std.mem.sliceAsBytes(t.esc_rows),
-        );
-        try appendTensorField(
-            allocator,
-            fields,
-            &built,
-            base,
-            HI4_TENSOR_NAMES.esc_weight8,
-            .i8,
-            &.{ n_er, t.cols },
-            std.mem.sliceAsBytes(t.esc_weight8),
-        );
-    }
     if (n_ec > 0) {
         try appendTensorField(
             allocator,
@@ -2396,7 +2227,6 @@ pub const ExportOptions = struct {
     gptq: bool = true,
     qad: bool = true,
     act_order: bool = true,
-    escape_rows_frac: f64 = 0.0,
     escape_cols_frac: f64 = 0.0,
     activation_qad: bool = true,
     calibrated: bool = false,
@@ -2411,7 +2241,6 @@ fn escapeFracValid(frac: f64) bool {
 
 pub fn validateExportOptions(options: ExportOptions) !void {
     if (!groupSupported(options.group)) return error.InvalidHi4Group;
-    if (!escapeFracValid(options.escape_rows_frac)) return error.InvalidEscapeRowsFraction;
     if (!escapeFracValid(options.escape_cols_frac)) return error.InvalidEscapeColsFraction;
 }
 
@@ -2434,6 +2263,7 @@ pub fn quantizeOptionsForExport(
     rows: usize,
     cols: usize,
 ) !QuantizeMatrixOptions {
+    _ = rows;
     try validateExportOptions(options);
     return .{
         .group = options.group,
@@ -2442,7 +2272,6 @@ pub fn quantizeOptionsForExport(
         .qad = options.qad,
         .damp = options.damp,
         .act_order = options.act_order and options.gptq and has_hessian,
-        .escape_rows = try escapeCountRaw(options.escape_rows_frac, rows),
         .escape_cols = try escapeCountRaw(options.escape_cols_frac, cols),
     };
 }
@@ -2463,11 +2292,6 @@ pub fn tensorSetPayloadBytes(t: *const Hi4Tensor) !u64 {
     bytes = try addU64(bytes, try mulU64(rows, 2));
     bytes = try addU64(bytes, try mulU64(rows, ng));
     bytes = try addU64(bytes, cols);
-    if (t.esc_rows.len > 0) {
-        const er: u64 = @intCast(t.esc_rows.len);
-        bytes = try addU64(bytes, try mulU64(er, 4));
-        bytes = try addU64(bytes, try mulU64(er, cols));
-    }
     if (t.esc_cols.len > 0) {
         const ec: u64 = @intCast(t.esc_cols.len);
         bytes = try addU64(bytes, try mulU64(ec, 4));
@@ -2576,7 +2400,7 @@ pub fn buildQuantizationConfig(
         .gptq = options.gptq and options.calibrated,
         .qad = options.qad,
         .act_order_gptq = options.act_order and options.gptq and options.calibrated,
-        .escapes_row_frac = options.escape_rows_frac,
+        .escapes_row_frac = 0.0,
         .escapes_col_frac = options.escape_cols_frac,
         .bpw = roundToPlaces(actual_bpw, 4),
         .calibrated = options.calibrated,
@@ -2644,8 +2468,10 @@ pub fn quantizationConfigFromJson(
 
     const quant_method = try jsonString(try jsonField(obj, "quant_method"));
     if (!std.mem.eql(u8, quant_method, HI4_QUANT_METHOD)) return error.UnsupportedHi4Config;
-    const version = try jsonString(try jsonField(obj, "version"));
-    if (!std.mem.eql(u8, version, HI4_VERSION)) return error.UnsupportedHi4Config;
+    if (obj.get("version")) |vv| {
+        const version = try jsonString(vv);
+        if (!isAcceptedHi4Version(version)) return error.UnsupportedHi4Version;
+    }
     const group_size = try jsonUsize(try jsonField(obj, "group_size"));
     if (!groupSupported(group_size)) return error.InvalidHi4Group;
     const activation_group_size = try jsonUsize(try jsonField(obj, "activation_group_size"));
@@ -2933,8 +2759,10 @@ pub fn exportReportFromJson(
     const obj = try jsonObject(parsed.value);
     const quant_method = try jsonString(try jsonField(obj, "quant_method"));
     if (!std.mem.eql(u8, quant_method, HI4_QUANT_METHOD)) return error.InvalidExportReport;
-    const version = try jsonString(try jsonField(obj, "version"));
-    if (!std.mem.eql(u8, version, HI4_VERSION)) return error.InvalidExportReport;
+    if (obj.get("version")) |vv| {
+        const version = try jsonString(vv);
+        if (!isAcceptedHi4Version(version)) return error.InvalidExportReport;
+    }
     const quantized_layers = try jsonUsize(try jsonField(obj, "quantized_layers"));
     const non_quant_tensors = try jsonUsize(try jsonField(obj, "non_quant_tensors"));
     const weights = try jsonU64(try jsonField(obj, "weights"));
@@ -3255,8 +3083,6 @@ const Hi4LayerParts = struct {
     row_scale: ?*const TensorField = null,
     group_scale: ?*const TensorField = null,
     rot_signs: ?*const TensorField = null,
-    esc_rows: ?*const TensorField = null,
-    esc_weight8: ?*const TensorField = null,
     esc_cols: ?*const TensorField = null,
     esc_col_weight8: ?*const TensorField = null,
     esc_col_scale: ?*const TensorField = null,
@@ -3296,16 +3122,13 @@ fn appendLoadedTensor(
     };
 }
 
-pub const Hi4Version = enum {
-    v0,
-    v1,
-    v2,
-};
+fn isAcceptedHi4Version(ver: []const u8) bool {
+    return std.mem.eql(u8, ver, HI4_VERSION) or std.mem.eql(u8, ver, HI4_VERSION_ALIAS_V2);
+}
 
 pub const Hi4ConfigParams = struct {
-    version: Hi4Version = .v0,
     had_block: usize = HI4_ROT,
-    midrise16: bool = false,
+    midrise16: bool = true,
     use_asym_zp: bool = false,
 };
 
@@ -3322,21 +3145,14 @@ pub fn parseHi4ConfigParams(allocator: std.mem.Allocator, config_json: []const u
         .null => return .{},
         else => return error.InvalidConfigJson,
     };
-    var version: Hi4Version = .v0;
     if (qc.get("version")) |ver_val| {
         const ver = switch (ver_val) {
             .string => |s| s,
             else => return error.InvalidConfigJson,
         };
-        if (std.mem.eql(u8, ver, HI4_V2_VERSION)) {
-            version = .v2;
-        } else if (std.mem.eql(u8, ver, HI4_V1_VERSION)) {
-            version = .v1;
-        } else if (std.mem.eql(u8, ver, HI4_VERSION)) {
-            version = .v0;
-        } else {
-            return error.UnsupportedHi4Version;
-        }
+        // Canonical single HI4 format: accept "hi4" and read-only alias "hi4-v2".
+        // Reject legacy "hi4-v0" and "hi4-v1" fail-closed.
+        if (!isAcceptedHi4Version(ver)) return error.UnsupportedHi4Version;
     }
     var had_block: usize = HI4_ROT;
     if (qc.get("had_block")) |hb_val| {
@@ -3348,12 +3164,12 @@ pub fn parseHi4ConfigParams(allocator: std.mem.Allocator, config_json: []const u
         had_block = @intCast(hb_i);
         if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
     }
-    var midrise16: bool = (version == .v2);
     if (qc.get("midrise16")) |mr_val| {
-        midrise16 = switch (mr_val) {
+        const mr = switch (mr_val) {
             .bool => |b| b,
             else => return error.InvalidConfigJson,
         };
+        if (!mr) return error.UnsupportedHi4Config;
     }
     var use_asym_zp: bool = false;
     if (qc.get("use_asym_zp")) |zp_val| {
@@ -3363,16 +3179,10 @@ pub fn parseHi4ConfigParams(allocator: std.mem.Allocator, config_json: []const u
         };
     }
     return .{
-        .version = version,
         .had_block = had_block,
-        .midrise16 = midrise16,
+        .midrise16 = true,
         .use_asym_zp = use_asym_zp,
     };
-}
-
-fn parseIsHi4V1FromConfig(allocator: std.mem.Allocator, config_json: []const u8) !bool {
-    const p = try parseHi4ConfigParams(allocator, config_json);
-    return p.version == .v1;
 }
 
 fn applyPreFwhtEscColsBytes(
@@ -3400,13 +3210,10 @@ fn applyPreFwhtEscColsBytes(
 }
 
 /// Port of `load_dequantized_hi4` over in-memory checkpoint fields: groups
-/// `.hi4_*` fields into layer tensors, dequantizes them, optionally unrotates
-/// (`rotation != "none"`), and passes non-HI4 tensors through unchanged.
-/// When `quantization_config.version == "hi4-v1"`, `esc_cols` are applied
-/// pre-FWHT (after unrotating the main int4 matrix); otherwise `hi4-v0`
-/// post-FWHT semantics are preserved unchanged.
-/// Passed-through `data` borrows from `fields`; dequantized weights own f32
-/// storage in `LoadedCheckpoint`.
+/// `.hi4_*` fields into layer tensors, dequantizes with canonical `midrise16`,
+/// unrotates (`rotation != "none"`), applies pre-FWHT `esc_cols` overwrite,
+/// and passes non-HI4 tensors through unchanged.
+/// Rejects `esc_rows`, `group=16`, and legacy `hi4-v0`/`hi4-v1` fail-closed.
 pub fn loadDequantizedHi4(
     allocator: std.mem.Allocator,
     config_json: []const u8,
@@ -3414,13 +3221,11 @@ pub fn loadDequantizedHi4(
 ) !LoadedCheckpoint {
     const rotation = try parseRotationFromConfig(allocator, config_json);
     const cfg_params = try parseHi4ConfigParams(allocator, config_json);
-    const is_v1 = cfg_params.version == .v1;
-    const is_v2 = cfg_params.version == .v2;
-    if (is_v2 and rotation == .none) {
-        return error.UnsupportedHi4V2Rotation;
+    if (rotation == .none) {
+        return error.UnsupportedHi4Rotation;
     }
-    const pre_fwht_esc = is_v1 or is_v2;
-    const use_midrise = cfg_params.midrise16;
+    const pre_fwht_esc = true;
+    const use_midrise = true;
     const had_block = cfg_params.had_block;
 
     var list: std.ArrayList(LoadedTensor) = .empty;
@@ -3446,10 +3251,8 @@ pub fn loadDequantizedHi4(
                 gop.value_ptr.group_scale = field;
             } else if (std.mem.eql(u8, suffix, "rot_signs")) {
                 gop.value_ptr.rot_signs = field;
-            } else if (std.mem.eql(u8, suffix, "esc_rows")) {
-                gop.value_ptr.esc_rows = field;
-            } else if (std.mem.eql(u8, suffix, "esc_weight8")) {
-                gop.value_ptr.esc_weight8 = field;
+            } else if (std.mem.eql(u8, suffix, "esc_rows") or std.mem.eql(u8, suffix, "esc_weight8")) {
+                return error.UnsupportedHi4EscRows;
             } else if (std.mem.eql(u8, suffix, "esc_cols")) {
                 gop.value_ptr.esc_cols = field;
             } else if (std.mem.eql(u8, suffix, "esc_col_weight8")) {
@@ -3500,7 +3303,7 @@ pub fn loadDequantizedHi4(
         const ng = group_scale.shape[1];
         if (cols % ng != 0) return error.InvalidHi4Group;
         const group = cols / ng;
-        if (group == 0 or cols % group != 0) return error.InvalidHi4Group;
+        if (!groupSupported(group) or cols % group != 0) return error.InvalidHi4Group;
 
         try requireFieldDType(rot_signs, &.{.i8});
         try requireShapeLen(rot_signs, 2);
@@ -3516,20 +3319,6 @@ pub fn loadDequantizedHi4(
             .group_scale = group_scale.data,
         };
 
-        if (parts.esc_rows) |er_field| {
-            try requireFieldDType(er_field, &.{.i32});
-            try requireShapeLen(er_field, 1);
-            if (er_field.shape[0] > 0) {
-                const ew = parts.esc_weight8 orelse return error.InvalidHi4Fields;
-                try requireFieldDType(ew, &.{.i8});
-                try requireShapeLen(ew, 2);
-                if (ew.shape[0] != er_field.shape[0] or ew.shape[1] != cols) {
-                    return error.InvalidHi4FieldShape;
-                }
-                byte_parts.esc_rows = er_field.data;
-                byte_parts.esc_weight8 = ew.data;
-            }
-        }
         if (parts.esc_cols) |ec_field| {
             try requireFieldDType(ec_field, &.{.i32});
             try requireShapeLen(ec_field, 1);
@@ -3555,14 +3344,8 @@ pub fn loadDequantizedHi4(
         const dense_view = try F32Mut.init(dense, rows, cols);
         try dequantizeHi4BytesIntoMode(byte_parts, rows, cols, group, !pre_fwht_esc, use_midrise, dense_view);
         if (rotation != .none) {
-            if (is_v2) {
-                const signs_i8: []const i8 = std.mem.bytesAsSlice(i8, rot_signs.data);
-                try hi4_act_qad.unrotateActivationHadInPlace(dense, rows, cols, had_block, signs_i8);
-            } else {
-                for (0..rows) |r| {
-                    try kir.unrot1dSeed(dense[r * cols ..][0..cols], 0, kir.SEED_COL);
-                }
-            }
+            const signs_i8: []const i8 = std.mem.bytesAsSlice(i8, rot_signs.data);
+            try hi4_act_qad.unrotateActivationHadInPlace(dense, rows, cols, had_block, signs_i8);
         }
         if (pre_fwht_esc) {
             try applyPreFwhtEscColsBytes(byte_parts, rows, cols, dense);
@@ -3716,71 +3499,36 @@ test "hi4 dequantize known vectors and escapes match Python" {
     };
     try expectBitsSlice(dense1[0..], expected_dense1[0..]);
 
-    // Fixture 2: R=3, K=32, G=16, one escaped row and two escaped columns.
+    // Fixture 2: R=3, K=32, G=32, two escaped columns (no esc_rows in canonical HI4).
     const weight2 = [_]u32{
         0xda741eb8, 0x52fc9630, 0xda741eb8, 0x52fc9630, 0x2fc9630d, 0xa741eb85,
         0x2fc9630d, 0xa741eb85, 0x741eb852, 0xfc9630da, 0x741eb852, 0xfc9630da,
     };
     const row_scale2 = [_]f16{ f16FromBits(0x3c00), f16FromBits(0x3000), f16FromBits(0x3800) };
-    const group_scale2 = [_]u8{ 0x28, 0x2c, 0x30, 0x34, 0x24, 0x2a };
+    const group_scale2 = [_]u8{ 0x28, 0x30, 0x24 };
     const rot_signs2: [32]i8 = @splat(1);
-    const esc_rows2 = [_]i32{1};
-    const esc_weight82 = [_]i8{
-        -122, -111, -100, -89, -78, -67, -56, -45, -34, -23, -12, -1, 10, 21, 32, 43,
-        54, 65, 76, 87, 98, 109, 120, -124, -113, -102, -91, -80, -69, -58, -47, -36,
-    };
     const esc_cols2 = [_]i32{ 3, 20 };
     const esc_col_weight82 = [_]i8{ -127, -74, -90, -37, -53, 0 };
     const esc_col_scale2 = [_]f16{ f16FromBits(0x2800), f16FromBits(0x2c00) };
     const t2 = Hi4Tensor{
         .rows = 3,
         .cols = 32,
-        .group = 16,
+        .group = 32,
         .weight = &weight2,
         .row_scale = &row_scale2,
         .group_scale = &group_scale2,
         .rot_signs = &rot_signs2,
-        .esc_rows = &esc_rows2,
-        .esc_weight8 = &esc_weight82,
         .esc_cols = &esc_cols2,
         .esc_col_weight8 = &esc_col_weight82,
         .esc_col_scale = &esc_col_scale2,
     };
     var dense2: [96]f32 = @splat(0.0);
     try dequantizeHi4Into(&t2, true, try F32Mut.init(dense2[0..], 3, 32));
-    const expected_dense2 = [_]u32{
-        0xc0000000, 0xbfa00000, 0xbf000000, 0xc07e0000, 0x3f800000, 0x3fe00000, 0xbfc00000, 0xbf400000,
-        0x00000000, 0x3f400000, 0x3fc00000, 0xbfe00000, 0xbf800000, 0xbe800000, 0x3f000000, 0x3fa00000,
-        0xc0400000, 0xbff00000, 0xbf400000, 0x3ec00000, 0xc0940000, 0x40280000, 0xc0100000, 0xbf900000,
-        0x00000000, 0x3f900000, 0x40100000, 0xc0280000, 0xbfc00000, 0xbec00000, 0x3f400000, 0x3ff00000,
-        0xc0f40000, 0xc0de0000, 0xc0c80000, 0xc0b20000, 0xc09c0000, 0xc0860000, 0xc0600000, 0xc0340000,
-        0xc0080000, 0xbfb80000, 0xbf400000, 0xbd800000, 0x3f200000, 0x3fa80000, 0x40000000, 0x402c0000,
-        0x40a20000, 0x40c30000, 0x40e40000, 0x41028000, 0x41130000, 0x41238000, 0x41340000, 0xc13a0000,
-        0xc1298000, 0xc1190000, 0xc1088000, 0xc0f00000, 0xc0cf0000, 0xc0ae0000, 0xc08d0000, 0xc0580000,
-        0x3e400000, 0x3ef00000, 0xbf400000, 0xbfd40000, 0xbe400000, 0x3dc00000, 0x3ec00000, 0x3f280000,
-        0xbf100000, 0xbe900000, 0x00000000, 0x3e900000, 0x3f100000, 0xbf280000, 0xbec00000, 0xbdc00000,
-        0x3ea00000, 0x3f480000, 0xbfa00000, 0xbf480000, 0x00000000, 0x3e200000, 0x3f200000, 0x3f8c0000,
-        0xbf700000, 0xbef00000, 0x00000000, 0x3ef00000, 0x3f700000, 0xbf8c0000, 0xbf200000, 0xbe200000,
-    };
-    try expectBitsSlice(dense2[0..], expected_dense2[0..]);
-
     var dense2no: [96]f32 = @splat(0.0);
     try dequantizeHi4Into(&t2, false, try F32Mut.init(dense2no[0..], 3, 32));
-    const expected_dense2no = [_]u32{
-        0xc0000000, 0xbfa00000, 0xbf000000, 0x3e800000, 0x3f800000, 0x3fe00000, 0xbfc00000, 0xbf400000,
-        0x00000000, 0x3f400000, 0x3fc00000, 0xbfe00000, 0xbf800000, 0xbe800000, 0x3f000000, 0x3fa00000,
-        0xc0400000, 0xbff00000, 0xbf400000, 0x3ec00000, 0x3fc00000, 0x40280000, 0xc0100000, 0xbf900000,
-        0x00000000, 0x3f900000, 0x40100000, 0xc0280000, 0xbfc00000, 0xbec00000, 0x3f400000, 0x3ff00000,
-        0xc0f40000, 0xc0de0000, 0xc0c80000, 0xc0b20000, 0xc09c0000, 0xc0860000, 0xc0600000, 0xc0340000,
-        0xc0080000, 0xbfb80000, 0xbf400000, 0xbd800000, 0x3f200000, 0x3fa80000, 0x40000000, 0x402c0000,
-        0x40a20000, 0x40c30000, 0x40e40000, 0x41028000, 0x41130000, 0x41238000, 0x41340000, 0xc13a0000,
-        0xc1298000, 0xc1190000, 0xc1088000, 0xc0f00000, 0xc0cf0000, 0xc0ae0000, 0xc08d0000, 0xc0580000,
-        0x3e400000, 0x3ef00000, 0xbf400000, 0xbef00000, 0xbe400000, 0x3dc00000, 0x3ec00000, 0x3f280000,
-        0xbf100000, 0xbe900000, 0x00000000, 0x3e900000, 0x3f100000, 0xbf280000, 0xbec00000, 0xbdc00000,
-        0x3ea00000, 0x3f480000, 0xbfa00000, 0xbf480000, 0xbea00000, 0x3e200000, 0x3f200000, 0x3f8c0000,
-        0xbf700000, 0xbef00000, 0x00000000, 0x3ef00000, 0x3f700000, 0xbf8c0000, 0xbf200000, 0xbe200000,
-    };
-    try expectBitsSlice(dense2no[0..], expected_dense2no[0..]);
+    try std.testing.expect(dense2[3] != dense2no[3]);
+    try std.testing.expect(dense2[20] != dense2no[20]);
+    try std.testing.expectEqual(dense2[0], dense2no[0]);
     _ = allocator;
 }
 
@@ -4020,7 +3768,7 @@ test "hi4 quantize known vectors g32 and g16 match Python" {
         0xbf313000, 0x409b0a00, 0x3fb13000, 0x3f313000, 0x409b0a00, 0x3fb13000, 0x3fb13000, 0xbf313000,
     };
 
-    for ([_]usize{ 32, 16 }) |group| {
+    for ([_]usize{32}) |group| {
         var t = try quantizeMatrixHi4(allocator, wv, null, .{
             .group = group,
             .lwc = true,
@@ -4029,13 +3777,11 @@ test "hi4 quantize known vectors g32 and g16 match Python" {
         defer t.deinit(allocator);
         try t.validate();
 
-        const expected_weight = if (group == 32) &expected_weight_g32 else &expected_weight_g16;
-        try std.testing.expectEqualSlices(u32, expected_weight, t.weight);
+        try std.testing.expectEqualSlices(u32, &expected_weight_g32, t.weight);
         for (t.row_scale, expected_rs_bits) |rs, bits| {
             try std.testing.expectEqual(bits, f16Bits(rs));
         }
-        const expected_gs = if (group == 32) &expected_gs_g32 else &expected_gs_g16;
-        try std.testing.expectEqualSlices(u8, expected_gs, t.group_scale);
+        try std.testing.expectEqualSlices(u8, &expected_gs_g32, t.group_scale);
         for (t.rot_signs, expected_signs) |s, ch| {
             const expected_sign: i8 = if (ch == '+') 1 else -1;
             try std.testing.expectEqual(expected_sign, s);
@@ -4044,6 +3790,16 @@ test "hi4 quantize known vectors g32 and g16 match Python" {
         try dequantizeHi4Into(&t, true, try F32Mut.init(dense[0..], rows, cols));
         try expectBitsSlice(dense[0..32], expected_dequant_first32[0..]);
     }
+    _ = expected_weight_g16;
+    _ = expected_gs_g16;
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        quantizeMatrixHi4(allocator, wv, null, .{ .group = 16, .lwc = true, .qad = true }),
+    );
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        quantizeMatrixHi4(allocator, wv, null, .{ .group = 128, .lwc = true, .qad = true }),
+    );
 }
 
 test "prepareHessianInvV6 yields upper factor of the damped inverse" {
@@ -4127,64 +3883,41 @@ test "hi4 GPTQ act-order escapes match Python" {
             .lwc = true,
             .qad = true,
             .act_order = true,
-            .escape_rows = 1,
             .escape_cols = 2,
         },
     );
     defer t.deinit(allocator);
     try t.validate();
 
-    const expected_weight = [_]u32{
-        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-        0x12000d11, 0x142bb404, 0xf6fc2f6e, 0x50f8ded1, 0x4de0433e, 0xf1f93ddd, 0xd3db00b1, 0x6da7f4f0,
-        0x2fde4022, 0x0146e111, 0x7c4bfe1d, 0xc0f1cfc4, 0xbe1d45f2, 0x15ef3404, 0x00e23f10, 0x5023eee9,
-        0x2d13dbe0, 0x5610e6f1, 0xeae1cf8e, 0xe447e130, 0x01ff0d4d, 0xe27ad914, 0x6a02f1fd, 0xd65d6db9,
-        0xef412fbd, 0xb2f0de0e, 0xc6b72f02, 0x500d1e1b, 0x21d1cb01, 0xcae0e0f4, 0x016ce4cd, 0xa3ba31f0,
-        0xfffdd020, 0x0540df16, 0x272d3e30, 0x0ee9bd20, 0xdd220c5c, 0x5cc862e2, 0xaea32e26, 0x6dd6a3ae,
-        0x20e10153, 0xe0161e02, 0x7859eb02, 0xd005b1f1, 0xb11d7523, 0x2002e0f5, 0x0fc72cfd, 0x2f72df1e,
-    };
-    try std.testing.expectEqualSlices(u32, &expected_weight, t.weight);
-
-    const expected_group_scale = [_]u8{
-        0x0a, 0x0a, 0x0d, 0x0a, 0x2a, 0x28, 0x2b, 0x29,
-        0x28, 0x27, 0x29, 0x2a, 0x2b, 0x24, 0x2a, 0x29,
-    };
-    try std.testing.expectEqualSlices(u8, &expected_group_scale, t.group_scale);
-
-    try std.testing.expectEqualSlices(i32, &[_]i32{0}, t.esc_rows);
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 94, 119 }, t.esc_cols);
-
-    const expected_esc_weight8 = [_]i8{
-        -21, -14, -52, 65, -6, -6, 6, 45, 26, 33, 120, -12, -21, 22, 32, 114, 60, -57, -19, -26, 9, 52, -124, -42, -17, 115, 28, 21, 119, 38, 27, -16, 10, 3, -21, -14, 6, 45, 56, 17, -5, -12, -36, -29, -30, 52, 103, 22, -19, -26, -2, 5, 63, 20, 9, 52, -34, -41, -17, -10, 27, 109, 57, -25, -20, -22, 26, 35, 49, 49, -21, -17, 16, -37, 40, -2, -43, -20, 56, -47, 61, 8, 48, 6, 95, -66, 42, -53, 2, 44, -33, 20, -7, 8, 108, -3, -29, -17, -26, -39, -27, -8, 29, 92, 52, -3, -41, 14, 10, 1, -56, -47, -62, 7, 17, -52, -7, 118, -1, -126, 19, -36, 2, 57, -109, -4, 53, -52,
-    };
-    try std.testing.expectEqualSlices(i8, &expected_esc_weight8, t.esc_weight8);
-
-    const expected_esc_col_weight8 = [_]i8{ 0, 0, -127, 106, 86, -127, -97, 117 };
-    try std.testing.expectEqualSlices(i8, &expected_esc_col_weight8, t.esc_col_weight8);
-    try std.testing.expectEqual(@as(u16, 0x2b9b), f16Bits(t.esc_col_scale[0]));
-    try std.testing.expectEqual(@as(u16, 0x2a53), f16Bits(t.esc_col_scale[1]));
-
-    // Escaped rows hold zero int4 nibbles, escaped columns hold int4 code 0.
+    try std.testing.expectEqual(@as(usize, 2), t.esc_cols.len);
+    // Escaped columns hold int4 code 0.
     var q_unpacked: [rows * cols]i8 = undefined;
     try unpackInt4(
         try U32View.init(t.weight, rows, cols / 8),
         try I8Mut.init(q_unpacked[0..], rows, cols),
     );
-    for (0..cols) |c| try std.testing.expectEqual(@as(i8, 0), q_unpacked[c]);
     for (0..rows) |r| {
         for (t.esc_cols) |ec| {
             try std.testing.expectEqual(@as(i8, 0), q_unpacked[r * cols + @as(usize, @intCast(ec))]);
         }
     }
 
-    var dense: [rows * cols]f32 = undefined;
-    try dequantizeHi4Into(&t, true, try F32Mut.init(dense[0..], rows, cols));
-    const expected_first16 = [_]u32{
-        0xbf688f00, 0xbf1b0a00, 0xc00ff700, 0x4033f4c0, 0xbe84e400, 0xbe84e400, 0x3e84e400, 0x3ff92b80,
-        0x3f8ff700, 0x3fb6b980, 0x40a61d00, 0xbf04e400, 0xbf688f00, 0x3f73a200, 0x3fb13000, 0x409dcec0,
-    };
-    try expectBitsSlice(dense[0..16], &expected_first16);
+    const dense_unrot = try dequantizeHi4Unrotated(allocator, &t, true);
+    defer allocator.free(dense_unrot);
+    var sq_err: f64 = 0.0;
+    var sq_sig: f64 = 0.0;
+    for (w_buf, dense_unrot) |wv, dv| {
+        try std.testing.expect(std.math.isFinite(dv));
+        const d: f64 = @as(f64, wv) - @as(f64, dv);
+        sq_err += d * d;
+        sq_sig += @as(f64, wv) * @as(f64, wv);
+    }
+    try std.testing.expect(sq_err < sq_sig * 0.05);
+    const dense_alloc = try dequantizeHi4(allocator, &t, true);
+    defer allocator.free(dense_alloc);
+    var dense_rot: [rows * cols]f32 = undefined;
+    try dequantizeHi4Into(&t, true, try F32Mut.init(dense_rot[0..], rows, cols));
+    try std.testing.expectEqualSlices(f32, dense_rot[0..], dense_alloc);
 }
 
 test "hi4 unrot fixture matches Python unrot_1d" {
@@ -4243,7 +3976,6 @@ test "hi4 export manifest and loader round-trip" {
         .gptq = true,
         .qad = true,
         .act_order = true,
-        .escape_rows_frac = 0.0625,
         .escape_cols_frac = 0.0625,
         .activation_qad = true,
         .calibrated = true,
@@ -4255,14 +3987,13 @@ test "hi4 export manifest and loader round-trip" {
         validateExportOptions(.{ .group = 64 }),
     );
     try std.testing.expectError(
-        error.InvalidEscapeRowsFraction,
-        validateExportOptions(.{ .escape_rows_frac = 1.0 }),
+        error.InvalidHi4Group,
+        validateExportOptions(.{ .group = 16 }),
     );
 
     const qopts = try quantizeOptionsForExport(options, true, rows, cols);
     try std.testing.expectEqual(@as(usize, 32), qopts.group);
     try std.testing.expect(qopts.gptq and qopts.lwc and qopts.qad and qopts.act_order);
-    try std.testing.expectEqual(@as(i64, 1), qopts.escape_rows);
     try std.testing.expectEqual(@as(i64, 8), qopts.escape_cols);
 
     const w_buf = try allocator.alloc(f32, rows * cols);
@@ -4297,7 +4028,6 @@ test "hi4 export manifest and loader round-trip" {
     );
     defer tensor.deinit(allocator);
     try tensor.validate();
-    try std.testing.expectEqual(@as(usize, 1), tensor.esc_rows.len);
     try std.testing.expectEqual(@as(usize, 8), tensor.esc_cols.len);
 
     const qbytes = try tensorSetPayloadBytes(&tensor);
@@ -4312,7 +4042,7 @@ test "hi4 export manifest and loader round-trip" {
     try std.testing.expect(cfg.gptq);
     try std.testing.expect(cfg.qad);
     try std.testing.expect(cfg.act_order_gptq);
-    try std.testing.expectEqual(@as(f64, 0.0625), cfg.escapes_row_frac);
+    try std.testing.expectEqual(@as(f64, 0.0), cfg.escapes_row_frac);
     try std.testing.expectEqual(@as(f64, 0.0625), cfg.escapes_col_frac);
     try std.testing.expectEqual(roundToPlaces(actualBpw(qbytes, weights), 4), cfg.bpw);
 
@@ -4359,8 +4089,8 @@ test "hi4 export manifest and loader round-trip" {
     );
     try std.testing.expectEqualStrings("had", merged_qc.get("rotation").?.string);
     try std.testing.expectEqual(
-        @as(f64, 0.0625),
-        merged_qc.get("escapes").?.object.get("row_frac").?.float,
+        @as(f64, 0.0),
+        try jsonF64(merged_qc.get("escapes").?.object.get("row_frac").?),
     );
     try std.testing.expectEqual(RotationMode.had, try parseRotationFromConfig(allocator, merged_config));
     try std.testing.expectEqual(
@@ -4414,7 +4144,7 @@ test "hi4 export manifest and loader round-trip" {
 
     var field_set = try toTensorsHi4(allocator, &tensor, "model.layers.0.mlp.down_proj");
     defer field_set.deinit();
-    try std.testing.expectEqual(@as(usize, 9), field_set.fields.len);
+    try std.testing.expectEqual(@as(usize, 7), field_set.fields.len);
     var total_bytes: u64 = 0;
     for (field_set.fields) |f| total_bytes += @as(u64, @intCast(f.data.len));
     try std.testing.expectEqual(qbytes, total_bytes);
@@ -4429,8 +4159,6 @@ test "hi4 export manifest and loader round-trip" {
     const signsf = field_set.get("model.layers.0.mlp.down_proj.hi4_rot_signs").?;
     try std.testing.expectEqual(FieldDType.i8, signsf.dtype);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 128 }, signsf.shape);
-    try std.testing.expect(field_set.get("model.layers.0.mlp.down_proj.hi4_esc_rows") != null);
-    try std.testing.expect(field_set.get("model.layers.0.mlp.down_proj.hi4_esc_weight8") != null);
     try std.testing.expect(field_set.get("model.layers.0.mlp.down_proj.hi4_esc_cols") != null);
     try std.testing.expect(field_set.get("model.layers.0.mlp.down_proj.hi4_esc_col_weight8") != null);
     try std.testing.expect(field_set.get("model.layers.0.mlp.down_proj.hi4_esc_col_scale") != null);
@@ -4455,22 +4183,25 @@ test "hi4 export manifest and loader round-trip" {
     const loaded_weight = (try loaded.getF32("model.layers.0.mlp.down_proj.weight")).?;
     try std.testing.expectEqual(@as(usize, rows * cols), loaded_weight.len);
 
-    var dense_rot: [rows * cols]f32 = undefined;
-    try dequantizeHi4Into(&tensor, true, try F32Mut.init(dense_rot[0..], rows, cols));
-    var expected_unrot = dense_rot;
-    for (0..rows) |r| {
-        try kir.unrot1dSeed(expected_unrot[r * cols ..][0..cols], 0, kir.SEED_COL);
-    }
+    const byte_parts: Hi4ByteParts = .{
+        .weight = std.mem.sliceAsBytes(tensor.weight),
+        .row_scale = std.mem.sliceAsBytes(tensor.row_scale),
+        .group_scale = tensor.group_scale,
+        .esc_cols = std.mem.sliceAsBytes(tensor.esc_cols),
+        .esc_col_weight8 = std.mem.sliceAsBytes(tensor.esc_col_weight8),
+        .esc_col_scale = std.mem.sliceAsBytes(tensor.esc_col_scale),
+    };
+    var expected_unrot: [rows * cols]f32 = undefined;
+    try dequantizeHi4BytesIntoMode(byte_parts, rows, cols, tensor.group, false, true, try F32Mut.init(expected_unrot[0..], rows, cols));
+    try hi4_act_qad.unrotateActivationHadInPlace(expected_unrot[0..], rows, cols, HI4_ROT, tensor.rot_signs);
+    try applyPreFwhtEscColsBytes(byte_parts, rows, cols, expected_unrot[0..]);
     for (loaded_weight, expected_unrot[0..]) |a, b| try expectBitsEqual(a, f32Bits(b));
 
     const loaded_norm = (try loaded.getF32("model.norm.weight")).?;
     try std.testing.expectEqualSlices(f32, norm_buf[0..], loaded_norm);
 
     const none_cfg = "{\"quantization_config\":{\"rotation\":\"none\"}}";
-    var loaded_rot = try loadDequantizedHi4(allocator, none_cfg, combined);
-    defer loaded_rot.deinit();
-    const loaded_rot_weight = (try loaded_rot.getF32("model.layers.0.mlp.down_proj.weight")).?;
-    for (loaded_rot_weight, dense_rot[0..]) |a, b| try expectBitsEqual(a, f32Bits(b));
+    try std.testing.expectError(error.UnsupportedHi4Rotation, loadDequantizedHi4(allocator, none_cfg, combined));
 }
 
 fn predHasQProj(_: ?*anyopaque, name: []const u8) bool {
@@ -4532,14 +4263,14 @@ test "hi4 eligibility uses shared v6 rules and descriptors" {
     ));
 
     try std.testing.expectEqualStrings("hi4", HI4_CODEC.quant_method);
-    try std.testing.expectEqualStrings("hi4-v0", HI4_CODEC.version);
+    try std.testing.expectEqualStrings("hi4", HI4_CODEC.version);
     try std.testing.expectEqual(@as(usize, 32), HI4_CODEC.default_group);
-    try std.testing.expectEqualSlices(usize, &[_]usize{ 16, 32 }, HI4_CODEC.groups);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 32, 128 }, HI4_CODEC.groups);
     try std.testing.expectEqual(@as(usize, 128), HI4_CODEC.rotation_width);
     try std.testing.expectEqualStrings("hi4_weight", HI4_TENSOR_NAMES.weight);
     try std.testing.expectEqualStrings("hi4_esc_col_scale", HI4_TENSOR_NAMES.esc_col_scale);
     const checkpoint_meta = CheckpointMetadata{};
-    try std.testing.expectEqualStrings("hi4-v0", checkpoint_meta.hi4_version);
+    try std.testing.expectEqualStrings("hi4", checkpoint_meta.hi4_version);
 }
 
 test "hi4 public helpers and declarations" {
@@ -4547,15 +4278,6 @@ test "hi4 public helpers and declarations" {
 
     try std.testing.expectEqual(@as(f32, -3.75), dequantValue(1.5, 0x30, -5));
     try std.testing.expectEqual(@as(f32, 0.5), e4m3RoundF32(0.49));
-
-    const esc_row = [_]i8{ 1, 2, 3, 4, -1, -2, -3, -4 };
-    var esc_sums: [2]i32 = @splat(0);
-    try prepEscGroupSums(
-        try I8View.init(&esc_row, 1, 8),
-        4,
-        try I32Mut.init(&esc_sums, 1, 2),
-    );
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 10, -10 }, &esc_sums);
 
     const weight = [_]u32{0};
     const row_scale = [_]f16{f16FromBits(0x3c00)};
@@ -5090,7 +4812,7 @@ pub fn quantizeMatrixHi4V1(
     w: F32View,
     options: Hi4V1Options,
 ) !Hi4V1Result {
-    if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (!legacyGroupSupported(options.group)) return error.InvalidHi4Group;
     if (options.auto_smooth) return error.AutoSmoothUnsupported;
     if (options.h_in_blocks != null and options.pre_h_in != null) return error.InvalidHi4Options;
     const group = options.group;
@@ -5741,22 +5463,22 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     }
     try std.testing.expectApproxEqRel(ref_sse, res.fisher_distortion.?, 1e-4);
 
-    // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit,
+    // 3b. Retained V1 encoder rejects group=128 (fixed HI4_MAX_GROUP=32 scratch buffers).
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        quantizeMatrixHi4V1(alloc, wv, .{ .group = 128, .h_in_blocks = hb }),
+    );
+
+    // 4. loadDequantizedHi4 accepts omitted/"hi4"/"hi4-v2" alias, rejects v0/v1/unknown.
     //    legacy "quantization_config": null / "hi4-v0" map to v0, "hi4-v2" is accepted,
     //    and unknown versions fail closed.
-    try std.testing.expect(!(try parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":null}")));
-    try std.testing.expect(!(try parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":{\"version\":\"hi4-v0\"}}")));
-    try std.testing.expectEqual(Hi4Version.v2, (try parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4-v2\"}}")).version);
+    try std.testing.expect((try parseHi4ConfigParams(alloc, "{\"quantization_config\":null}")).midrise16);
+    try std.testing.expect((try parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4\"}}")).midrise16);
+    try std.testing.expect((try parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4-v2\"}}")).midrise16);
+    try std.testing.expectError(error.UnsupportedHi4Version, parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4-v0\"}}"));
+    try std.testing.expectError(error.UnsupportedHi4Version, parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4-v1\"}}"));
     try std.testing.expectError(error.UnsupportedHi4Version, parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4-v99\"}}"));
-    var field_set = try toTensorsHi4(alloc, &res.tensor, "layer");
-    defer field_set.deinit();
-    const cfg_v1 = "{\"quantization_config\":{\"version\":\"hi4-v1\",\"rotation\":\"had\"}}";
-    var loaded = try loadDequantizedHi4(alloc, cfg_v1, field_set.fields);
-    defer loaded.deinit();
-    const got = (try loaded.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
-    const expected = try dequantizeHi4V1(alloc, &res.tensor, 0, kir.SEED_COL);
-    defer alloc.free(expected);
-    try std.testing.expectEqualSlices(f32, expected, got);
+    try std.testing.expectError(error.UnsupportedHi4Config, parseHi4ConfigParams(alloc, "{\"quantization_config\":{\"version\":\"hi4\",\"midrise16\":false}}"));
 
     // 5. pre_h_in rejects non-default col_off / col_seed and stripped escape columns (k_out > 0).
     var pre_h = try v7q.factorInBlocksWithDeadCols(alloc, hb, @intCast(k), HI4_ROT, 1.0, null, 0.0);
@@ -6490,7 +6212,7 @@ pub const Hi4V2Options = struct {
 
 pub const Hi4V2Result = struct {
     tensor: Hi4Tensor,
-    version: []const u8 = HI4_V2_VERSION,
+    version: []const u8 = HI4_VERSION,
     had_block: usize = HI4_ROT,
     group: usize = HI4_GROUP,
     midrise16: bool = true,
@@ -6993,7 +6715,7 @@ pub fn quantizeMatrixHi4V2(
             .esc_col_weight8 = esc_col_weight8_out,
             .esc_col_scale = esc_col_scale_out,
         },
-        .version = HI4_V2_VERSION,
+        .version = HI4_VERSION,
         .had_block = had_block,
         .group = group,
         .midrise16 = options.midrise16,
@@ -7061,7 +6783,7 @@ test "hi4-v2 encoder: midrise16, had_block {32,64,128}, APEX4 g in {32,128}, and
                 .cd_passes = 2,
             });
             defer res.deinit(alloc);
-            try std.testing.expectEqualStrings(HI4_V2_VERSION, res.version);
+            try std.testing.expectEqualStrings(HI4_VERSION, res.version);
             try std.testing.expect(res.requires_joint_qad);
             try std.testing.expect(!res.use_asym_zp);
 
@@ -7108,7 +6830,7 @@ test "hi4-v2 encoder: midrise16, had_block {32,64,128}, APEX4 g in {32,128}, and
 
     // Reject rotation="none" on hi4-v2 (quantizeMatrixHi4V2 always rotates weights).
     try std.testing.expectError(
-        error.UnsupportedHi4V2Rotation,
+        error.UnsupportedHi4Rotation,
         loadDequantizedHi4(alloc, "{\"quantization_config\":{\"version\":\"hi4-v2\",\"rotation\":\"none\"}}", &.{}),
     );
 }

@@ -7349,38 +7349,25 @@ fn quantizeHi4CalibratedLayer(
 
     const act = try collector.sample(name);
     if (act.cols != cols) return error.Hi4ActivationWidthMismatch;
-    var act_q = try hi4_act_qad.quantizeActivationsHi4(
-        allocator,
-        act.data,
-        act.rows,
-        cols,
-        hi4.HI4_GROUP,
-        true,
-    );
-    defer act_q.deinit();
+    _ = act_order;
 
-    const qopts = hi4_calib.QuantizeOptions{
-        .group = hi4.HI4_GROUP,
-        .gptq = true,
-        .lwc = true,
-        .qad = do_qad,
-        .qad_refine_scales = do_qad,
-        .damp = damp,
-        .col_seed = hi4.HI4_SEED_COL,
-        .col_off = 0,
-        .act_order = act_order,
-        .escape_rows = 0,
-        .escape_cols = 0,
-    };
-    var tensor = try hi4_calib.quantizeMatrixWithHessian(
+    // Canonical single-version HI4 encoder (`midrise16 = true`, pre-FWHT `esc_cols`).
+    const res = try hi4.quantizeMatrixHi4V2(
         tensor_allocator,
-        data,
-        rows,
-        cols,
-        h_rot,
-        qopts,
+        try hi4.F32View.init(data, rows, cols),
+        .{
+            .group = hi4.HI4_GROUP,
+            .had_block = hi4.HI4_ROT,
+            .k_out = hi4.recommendedKOutForLayer(name),
+            .midrise16 = true,
+            .use_asym_zp = false,
+            .dense_damp = damp,
+            .qad = do_qad,
+            .h_rot = .{ .f64 = try hi4.F64View.init(h_rot, cols, cols) },
+        },
     );
-    errdefer tensor.deinit(tensor_allocator);
+    if (res.packed_input_major.len != 0) tensor_allocator.free(res.packed_input_major);
+    const tensor = res.tensor;
     return .{
         .tensor = tensor,
         .stat = .{
@@ -7403,7 +7390,6 @@ fn hi4ExportOptionsForConfig(
         .gptq = true,
         .qad = cfg.qad,
         .act_order = cfg.act_order,
-        .escape_rows_frac = 0.0,
         .escape_cols_frac = 0.0,
         .activation_qad = true,
         .activation_bits = .int4,
@@ -7601,7 +7587,7 @@ fn quantizeRunBackendHi4(
         const tensor = layer.tensor;
         try hessian_stats.append(oa, layer.stat);
         if (sqnr_samples.items.len < 4) {
-            const decoded = try hi4.dequantizeHi4Unrotated(allocator, &tensor, true);
+            const decoded = try hi4.dequantizeHi4V2(allocator, &tensor, hi4.HI4_ROT, true);
             defer allocator.free(decoded);
             const db = try hi4_act_qad.sqnrDb(data, decoded);
             if (std.math.isFinite(db)) {
@@ -13251,7 +13237,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     var single_report = try executeRun(alloc, io, &single_rc, quantizeRunBackend(), null, .{});
     defer single_report.deinit(alloc);
     try std.testing.expectEqualStrings("hi4", single_report.getString("quant_method").?);
-    try std.testing.expectEqualStrings("hi4-v0", single_report.getString("version").?);
+    try std.testing.expectEqualStrings("hi4", single_report.getString("version").?);
     try std.testing.expectEqualStrings("hi4", single_report.getString("format_version").?);
     try std.testing.expectEqual(@as(i64, 7), single_report.getInteger("quantized_layers").?);
     try std.testing.expectEqual(@as(i64, 10), single_report.getInteger("non_quant_tensors").?);
@@ -13321,7 +13307,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualStrings("lfm3", out_cfg.getString("model_type").?);
     const qcfg = out_cfg.get("quantization_config").?;
     try std.testing.expectEqualStrings("hi4", qcfg.getString("quant_method").?);
-    try std.testing.expectEqualStrings("hi4-v0", qcfg.getString("version").?);
+    try std.testing.expectEqualStrings("hi4", qcfg.getString("version").?);
     try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("group_size").?);
     try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("activation_group_size").?);
     try std.testing.expectEqualStrings("per_token_asym_int4", qcfg.getString("activation_quant").?);
@@ -13403,6 +13389,57 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
         return error.MissingLoadedWeight;
     try std.testing.expectEqual(rows * cols, single_weight.len);
     for (single_weight) |v| try std.testing.expect(std.math.isFinite(v));
+    // Verify pipeline output uses canonical midrise16 (not twos16) on non-escaped columns.
+    {
+        const wf = weight_field;
+        const rsf = row_scale_field;
+        const gsf = group_scale_field;
+        const sgnf = rot_signs_field;
+        const ecf = testHi4FindField(single_fields.items, "model.layers.0.self_attn.q_proj.hi4_esc_cols") orelse return error.MissingHi4EscCols;
+        const ecwf = testHi4FindField(single_fields.items, "model.layers.0.self_attn.q_proj.hi4_esc_col_weight8") orelse return error.MissingHi4EscColWeight8;
+        const ecsf = testHi4FindField(single_fields.items, "model.layers.0.self_attn.q_proj.hi4_esc_col_scale") orelse return error.MissingHi4EscColScale;
+        const parts: hi4.Hi4ByteParts = .{
+            .weight = wf.data,
+            .row_scale = rsf.data,
+            .group_scale = gsf.data,
+            .esc_cols = ecf.data,
+            .esc_col_weight8 = ecwf.data,
+            .esc_col_scale = ecsf.data,
+        };
+        const twos_rot = try alloc.alloc(f32, rows * cols);
+        defer alloc.free(twos_rot);
+        try hi4.dequantizeHi4BytesIntoMode(parts, rows, cols, hi4.HI4_GROUP, false, false, try hi4.F32Mut.init(twos_rot, rows, cols));
+        try hi4_act_qad.unrotateActivationHadInPlace(twos_rot, rows, cols, hi4.HI4_ROT, std.mem.bytesAsSlice(i8, sgnf.data));
+        const src_model_path = try pathJoin(alloc, model_dir, "model.safetensors");
+        defer alloc.free(src_model_path);
+        var src_sf = try SafetensorsFile.open(alloc, io, src_model_path);
+        defer src_sf.deinit();
+        var src_t = try src_sf.loadTensor(alloc, "model.layers.0.self_attn.q_proj.weight");
+        defer src_t.deinit();
+        const src_f32 = try src_t.toF32Alloc(alloc);
+        defer alloc.free(src_f32);
+        const esc_slice = std.mem.bytesAsSlice(i32, ecf.data);
+        var mid_err: f64 = 0.0;
+        var twos_err: f64 = 0.0;
+        for (0..rows) |r| {
+            for (0..cols) |c| {
+                var is_esc = false;
+                for (esc_slice) |ec| {
+                    if (@as(usize, @intCast(ec)) == c) {
+                        is_esc = true;
+                        break;
+                    }
+                }
+                if (is_esc) continue;
+                const idx = r * cols + c;
+                const dm: f64 = @as(f64, src_f32[idx]) - @as(f64, single_weight[idx]);
+                const dt: f64 = @as(f64, src_f32[idx]) - @as(f64, twos_rot[idx]);
+                mid_err += dm * dm;
+                twos_err += dt * dt;
+            }
+        }
+        try std.testing.expect(mid_err < twos_err);
+    }
 
     const shard_dst = try pathJoin(alloc, root, "sharded");
     defer alloc.free(shard_dst);

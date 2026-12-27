@@ -31,16 +31,15 @@ const calib_manifest = @import("calib_manifest.zig");
 // Format constants
 // ---------------------------------------------------------------------------
 
-pub const HI4_VERSION: []const u8 = "hi4-v0";
-pub const HI4_V1_VERSION: []const u8 = "hi4-v1";
-pub const HI4_V2_VERSION: []const u8 = "hi4-v2";
+pub const HI4_VERSION: []const u8 = "hi4";
+pub const HI4_VERSION_ALIAS_V2: []const u8 = "hi4-v2";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
 pub const HI4_REPORT_FILENAME: []const u8 = "hi4_report.json";
 pub const HI4_GROUP: usize = 32;
-pub const HI4_GROUPS = [_]usize{ 16, 32 };
-/// HI4 v2 (`APEX4`, arXiv:2606.08761) mixed group sizes.
-pub const HI4_V2_GROUPS = [_]usize{ 32, 128 };
-/// HI4 v2 block-aligned FWHT widths (ICML 2026, arXiv:2511.04214).
+pub const HI4_GROUPS = [_]usize{ 32, 128 };
+/// Canonical HI4 mixed group sizes (`APEX4`, arXiv:2606.08761).
+pub const HI4_V2_GROUPS = HI4_GROUPS;
+/// Canonical HI4 block-aligned FWHT widths (ICML 2026, arXiv:2511.04214).
 pub const HI4_HAD_BLOCKS = [_]usize{ 32, 64, 128 };
 pub const HI4_ACTIVATION_GROUP: usize = HI4_GROUP;
 pub const HI4_ACTIVATION_GROUPS = HI4_GROUPS;
@@ -1271,6 +1270,10 @@ fn jsonU64(v: std.json.Value) !u64 {
     };
 }
 
+fn isAcceptedHi4Version(version: []const u8) bool {
+    return std.mem.eql(u8, version, HI4_VERSION) or std.mem.eql(u8, version, HI4_VERSION_ALIAS_V2);
+}
+
 pub fn quantizationConfigFromJson(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -1282,8 +1285,10 @@ pub fn quantizationConfigFromJson(
 
     const quant_method = try jsonString(try jsonField(obj, "quant_method"));
     if (!std.mem.eql(u8, quant_method, HI4_QUANT_METHOD)) return error.UnsupportedHi4Config;
-    const version = try jsonString(try jsonField(obj, "version"));
-    if (!std.mem.eql(u8, version, HI4_VERSION)) return error.UnsupportedHi4Config;
+    if (obj.get("version")) |vv| {
+        const version = try jsonString(vv);
+        if (!isAcceptedHi4Version(version)) return error.UnsupportedHi4Version;
+    }
     const group_size = try jsonUsize(try jsonField(obj, "group_size"));
     if (!groupSupported(group_size)) return error.InvalidHi4Group;
     const activation_group_size = if (obj.get("activation_group_size")) |v|
@@ -1581,8 +1586,10 @@ pub fn exportReportFromJson(
     const obj = try jsonObject(parsed.value);
     const quant_method = try jsonString(try jsonField(obj, "quant_method"));
     if (!std.mem.eql(u8, quant_method, HI4_QUANT_METHOD)) return error.InvalidExportReport;
-    const version = try jsonString(try jsonField(obj, "version"));
-    if (!std.mem.eql(u8, version, HI4_VERSION)) return error.InvalidExportReport;
+    if (obj.get("version")) |vv| {
+        const version = try jsonString(vv);
+        if (!isAcceptedHi4Version(version)) return error.InvalidExportReport;
+    }
     const quantized_layers = try jsonUsize(try jsonField(obj, "quantized_layers"));
     const non_quant_tensors = try jsonUsize(try jsonField(obj, "non_quant_tensors"));
     const weights = try jsonU64(try jsonField(obj, "weights"));
@@ -2133,7 +2140,7 @@ test "hi4 activation round-trip all 16 int4 levels with QAD on/off" {
         const level: i32 = @as(i32, @intCast(i % 16)) - 8;
         x[i] = @floatFromInt(level);
     }
-    const groups = [_]usize{ 16, 32 };
+    const groups = [_]usize{ 32 };
     for (groups) |group| {
         const ng = x.len / group;
         const qad_modes = [_]bool{ false, true };
@@ -2234,7 +2241,7 @@ test "per-group int8 activation quantization round-trip and bounds" {
         const raw: i32 = @as(i32, @intCast((i * 13 + 5) % 53)) - 26;
         x[i] = @as(f32, @floatFromInt(raw)) / 8.0;
     }
-    const groups = [_]usize{ 16, 32 };
+    const groups = [_]usize{ 32 };
     for (groups) |group| {
         const qad_modes = [_]bool{ false, true };
         for (qad_modes) |qad| {
@@ -2408,11 +2415,11 @@ test "int4 nibble pack/unpack and packed dequantization" {
     var bad_words: [1]u32 = undefined;
     try std.testing.expectError(error.InvalidInt4Code, packInt4(bad[0..], 1, 8, bad_words[0..]));
 
-    const group = 16;
+    const group = 32;
     const ng_total = rows * (cols / group);
-    const sa = [_]f32{ 0.25, 0.5, 0.125, 0.75 };
-    const zp = [_]f32{ -0.125, 0.25, 0.0, -0.5 };
-    try std.testing.expectEqual(@as(usize, 4), ng_total);
+    const sa = [_]f32{ 0.25, 0.5 };
+    const zp = [_]f32{ -0.125, 0.25 };
+    try std.testing.expectEqual(@as(usize, 2), ng_total);
     var recon_packed: [rows * cols]f32 = undefined;
     try dequantizePackedInt4ActivationsInto(
         words[0..],
@@ -2566,11 +2573,11 @@ test "hi4 export manifest and report round-trip with flags and corpus hash" {
     }
 
     const opts = ExportOptions{
-        .group = 16,
+        .group = 32,
         .gptq = true,
         .qad = true,
         .act_order = true,
-        .escape_rows_frac = 0.0625,
+        .escape_rows_frac = 0.0,
         .escape_cols_frac = 0.0,
         .activation_qad = true,
         .activation_bits = .int4,
@@ -2580,8 +2587,8 @@ test "hi4 export manifest and report round-trip with flags and corpus hash" {
         .verify = true,
     };
     try validateExportOptions(opts);
-    try std.testing.expectEqual(@as(usize, 1), try escapeCount(opts.escape_rows_frac, 16));
     try std.testing.expectError(error.InvalidHi4Group, buildQuantizationConfig(.{ .group = 64 }, 4.0));
+    try std.testing.expectError(error.InvalidHi4Group, buildQuantizationConfig(.{ .group = 16 }, 4.0));
 
     var cfg = try buildQuantizationConfig(opts, 4.258);
     defer cfg.deinit(allocator);
@@ -2590,8 +2597,8 @@ test "hi4 export manifest and report round-trip with flags and corpus hash" {
     try std.testing.expect(cfg.qad);
     try std.testing.expect(cfg.act_order_gptq);
     try std.testing.expect(cfg.activation_qad);
-    try std.testing.expectEqual(@as(usize, 16), cfg.group_size);
-    try std.testing.expectEqual(@as(usize, 16), cfg.activation_group_size);
+    try std.testing.expectEqual(@as(usize, 32), cfg.group_size);
+    try std.testing.expectEqual(@as(usize, 32), cfg.activation_group_size);
     try std.testing.expectEqualStrings("per_token_asym_int4", cfg.activation_quant);
     try std.testing.expectEqualStrings(&hex, cfg.corpus_hash);
     try std.testing.expectEqual(@as(f64, 4.258), cfg.bpw);
@@ -2748,19 +2755,34 @@ test "hi4 export manifest and report round-trip with flags and corpus hash" {
         sqnrDb(&[_]f32{1.0}, &[_]f32{ 1.0, 2.0 }),
     );
 
-    // A legacy HI4 manifest without activation_group_size/calibrated/corpus_hash
-    // still parses with safe defaults.
+    // Canonical HI4 manifest without activation_group_size/calibrated/corpus_hash
+    // still parses with safe defaults; read-only alias "hi4-v2" accepted; v0/v1 rejected.
     const legacy_cfg_json =
-        \\{"quant_method":"hi4","version":"hi4-v0","group_size":32,
+        \\{"quant_method":"hi4","version":"hi4-v2","group_size":32,
         \\"activation_quant":"per_token_asym_int4","activation_qad":true,
         \\"rotation":"had","gptq":false,"qad":true,"act_order_gptq":false,
         \\"escapes":{"row_frac":0.0,"col_frac":0.0},"bpw":4.0}
     ;
     var legacy_cfg = try quantizationConfigFromJson(allocator, legacy_cfg_json);
     defer legacy_cfg.deinit(allocator);
+    try std.testing.expectEqualStrings(HI4_VERSION, legacy_cfg.version);
     try std.testing.expectEqual(@as(usize, 32), legacy_cfg.activation_group_size);
     try std.testing.expect(!legacy_cfg.calibrated);
     try std.testing.expectEqualStrings("", legacy_cfg.corpus_hash);
+    const v0_cfg_json =
+        \\{"quant_method":"hi4","version":"hi4-v0","group_size":32,
+        \\"activation_quant":"per_token_asym_int4","activation_qad":true,
+        \\"rotation":"had","gptq":false,"qad":true,"act_order_gptq":false,
+        \\"escapes":{"row_frac":0.0,"col_frac":0.0},"bpw":4.0}
+    ;
+    try std.testing.expectError(error.UnsupportedHi4Version, quantizationConfigFromJson(allocator, v0_cfg_json));
+    const v1_cfg_json =
+        \\{"quant_method":"hi4","version":"hi4-v1","group_size":32,
+        \\"activation_quant":"per_token_asym_int4","activation_qad":true,
+        \\"rotation":"had","gptq":false,"qad":true,"act_order_gptq":false,
+        \\"escapes":{"row_frac":0.0,"col_frac":0.0},"bpw":4.0}
+    ;
+    try std.testing.expectError(error.UnsupportedHi4Version, quantizationConfigFromJson(allocator, v1_cfg_json));
 
     // Legacy builder defaults (no verify samples, all flags off) round-trips.
     var legacy = try buildExportReport(allocator, 1, 2, 100, 60, 1.04, null);
@@ -3719,6 +3741,9 @@ pub const JointQadConfig = struct {
     max_sa_mult: f32 = 1.5,
     use_asym_zp: bool = false,
     midrise16: bool = true,
+    /// When false, keeps `sa_mult = 1.0` and `zp_bias = 0.0` so validation scores
+    /// match runtime dynamic activation quantization without sidecar parameters.
+    optimize_act_params: bool = true,
 };
 
 pub const JointQadResult = struct {
@@ -3966,6 +3991,27 @@ pub fn runJointQadHi4V2(
     return res;
 }
 
+/// Exposed optimizer entrypoint for trusted exporter-side pipelines that
+/// perform their own on-disk manifest verification, tokenization, and disjoint
+/// train/val activation extraction. Always returns `qad_verified = false` and
+/// `requires_joint_qad = true`; callers must never clear the export gate
+/// without independently verifying on-disk corpus provenance and token floors.
+pub fn optimizeJointQadHi4V2(
+    allocator: std.mem.Allocator,
+    w_rot_fp: []const f32,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    config: JointQadConfig,
+    s1: []const f32,
+    s2_in: []const f32,
+    q_w: []const i8,
+) !JointQadResult {
+    return runJointQadHi4V2Core(allocator, w_rot_fp, x_train_rot, x_val_rot, rows, cols, group, config, s1, s2_in, q_w);
+}
+
 /// Internal optimizer core (never clears `requires_joint_qad` / `qad_verified`).
 fn runJointQadHi4V2Core(
     allocator: std.mem.Allocator,
@@ -4146,14 +4192,19 @@ fn runJointQadHi4V2Core(
             s2_cur[i] = e4m3RoundF32Local(next_c);
         }
         for (0..ng) |g| {
-            const gsa = std.math.clamp(@as(f32, @floatCast(grad_sa[g])), -config.grad_clip, config.grad_clip);
-            const sign_sa: f32 = if (gsa > 0.0) 1.0 else if (gsa < 0.0) -1.0 else 0.0;
-            sa_mult_cur[g] = std.math.clamp(sa_mult_cur[g] * (1.0 - lr_sa * sign_sa), config.min_sa_mult, config.max_sa_mult);
-            if (config.use_asym_zp) {
-                const gzp = std.math.clamp(@as(f32, @floatCast(grad_zp[g])), -config.grad_clip, config.grad_clip);
-                const sign_zp: f32 = if (gzp > 0.0) 1.0 else if (gzp < 0.0) -1.0 else 0.0;
-                zp_bias_cur[g] -= lr_zp * sign_zp;
+            if (config.optimize_act_params) {
+                const gsa = std.math.clamp(@as(f32, @floatCast(grad_sa[g])), -config.grad_clip, config.grad_clip);
+                const sign_sa: f32 = if (gsa > 0.0) 1.0 else if (gsa < 0.0) -1.0 else 0.0;
+                sa_mult_cur[g] = std.math.clamp(sa_mult_cur[g] * (1.0 - lr_sa * sign_sa), config.min_sa_mult, config.max_sa_mult);
+                if (config.use_asym_zp) {
+                    const gzp = std.math.clamp(@as(f32, @floatCast(grad_zp[g])), -config.grad_clip, config.grad_clip);
+                    const sign_zp: f32 = if (gzp > 0.0) 1.0 else if (gzp < 0.0) -1.0 else 0.0;
+                    zp_bias_cur[g] -= lr_zp * sign_zp;
+                } else {
+                    zp_bias_cur[g] = 0.0;
+                }
             } else {
+                sa_mult_cur[g] = 1.0;
                 zp_bias_cur[g] = 0.0;
             }
         }
@@ -4584,4 +4635,49 @@ test "hi4-v2 asym zp activationScaleDeriv matches finite differences" {
         const sym_analytic: f64 = activationScaleDeriv(aqf, sa0, false, center_mul);
         try std.testing.expectApproxEqAbs(@as(f64, aqf * sa0), sym_analytic, 1e-6);
     }
+}
+
+test "optimizeJointQadHi4V2 with optimize_act_params=false keeps sa_mult=1 and zp_bias=0" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 2;
+    const cols: usize = 32;
+    const group: usize = 32;
+    const n_tr: usize = 4;
+    const n_va: usize = 2;
+    var w: [rows * cols]f32 = undefined;
+    var q: [rows * cols]i8 = undefined;
+    for (0..w.len) |i| {
+        const raw: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 3) % 15)) - 7));
+        w[i] = raw * 0.25;
+        q[i] = @intCast(std.math.clamp(@as(i32, @intFromFloat(@round(raw))), -8, 7));
+    }
+    var x_tr: [n_tr * cols]f32 = undefined;
+    var x_va: [n_va * cols]f32 = undefined;
+    for (&x_tr, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 1) % 17)) - 8)) * 0.3;
+    for (&x_va, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 4) % 17)) - 8)) * 0.3;
+    const s1 = [_]f32{ 1.0, 1.0 };
+    const s2 = [_]f32{ 0.5, 0.5 };
+    var res = try optimizeJointQadHi4V2(
+        alloc,
+        &w,
+        &x_tr,
+        &x_va,
+        rows,
+        cols,
+        group,
+        .{
+            .steps = 4,
+            .use_asym_zp = true,
+            .midrise16 = true,
+            .optimize_act_params = false,
+        },
+        &s1,
+        &s2,
+        &q,
+    );
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 4), res.steps_run);
+    for (res.sa_mult) |m| try std.testing.expectEqual(@as(f32, 1.0), m);
+    for (res.zp_bias) |b| try std.testing.expectEqual(@as(f32, 0.0), b);
+    try std.testing.expect(res.val_mse_after <= res.val_mse_before);
 }

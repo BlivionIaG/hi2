@@ -3446,7 +3446,7 @@ fn runHi4V1Ablation(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             .{ tcp.name, tcp.tensor_name, rows, k_dim, ast.max_kurt, if (ast.max_kurt < hi4.HI4_V1_KURT_GATE) "dense(0.01)" else "blk128(1.00)" },
         );
 
-        // Input Hessians (rotated for hi4-v0, block-diagonal unrotated for hi4-v1).
+        // Input Hessians (rotated dense and block-diagonal unrotated for ablation).
         const rot_signs = try alloc.alloc(i8, k_dim);
         defer alloc.free(rot_signs);
         for (0..k_dim) |c| {

@@ -1,9 +1,10 @@
 #pragma once
-// HIX2-KIR HI4 v0 codec primitives (pure host/device, no HIP runtime deps).
+// HIX2-KIR unified HI4 codec primitives (pure host/device, no HIP runtime deps).
 //
-// Wire contract: v62-study/docs/specs/hi4-v0.md §3, §5, §7.
-// These helpers are the single reference used by the device kernels and by the
-// build-time conformance test (kernels/ir/test_hi4_codec.py).
+// Canonical HI4 contract: midrise16 (q + 0.5) x sym15 (or opt-in asym16),
+// stage-2 E4M3FN scales with group_size in {32, 128}, block-aligned FWHT
+// had_block in {32, 64, 128}, pre-FWHT esc_cols (K_out <= 16).
+// These helpers are the single reference used by the device kernels.
 
 #include <math.h>
 #include <stdint.h>
@@ -44,16 +45,39 @@ HIX2_HI4_HD inline int hi4_word_sum(unsigned int w) {
            hi4_nibble(w, 4) + hi4_nibble(w, 5) + hi4_nibble(w, 6) + hi4_nibble(w, 7);
 }
 
-// Dequantized weight reference: s1 * round_e4m3(s2) * q.
-HIX2_HI4_HD inline float hi4_dequant(float s1, unsigned char s2, int q) {
-    return s1 * hi4_e4m3_to_f32(s2) * static_cast<float>(q);
+// Canonical HI4 midrise16 effective weight value: q in [-8, 7] -> q + 0.5.
+HIX2_HI4_HD inline float hi4_weight_val(int q) {
+    return static_cast<float>(q) + 0.5f;
 }
 
-// One group contribution: s1*s2*(sa*acc + zp*sumq), with a float grid
-// offset zp (reconstruction sa*q + zp).
+// Dequantized weight reference: s1 * round_e4m3(s2) * (q + 0.5).
+HIX2_HI4_HD inline float hi4_dequant(float s1, unsigned char s2, int q) {
+    return s1 * hi4_e4m3_to_f32(s2) * hi4_weight_val(q);
+}
+
+// Canonical HI4 activation sum bias term stored in half2(sa, sa_sum): 0.5 * sum_a * sa.
+HIX2_HI4_HD inline float hi4_sa_sum(float sa, int sum_a) {
+    return 0.5f * static_cast<float>(sum_a) * sa;
+}
+
+// Canonical HI4 group contribution (without hoisted row scale s1):
+//   sum (q_w + 0.5) * (sa * q_a + zp) = sa * acc + sa_sum + zp * (sum_w + 0.5 * G)
+// where sa_sum = 0.5 * sa * sum_a.
 HIX2_HI4_HD inline float hi4_group_out(
-    float s1, float s2, float sa, float zp, int sumq, int acc) {
-    return s1 * s2 * (sa * static_cast<float>(acc) + zp * static_cast<float>(sumq));
+    float s2,
+    float sa,
+    float sa_sum,
+    float zp,
+    int sum_w,
+    int group,
+    int acc,
+    bool use_asym_zp) {
+    float term = sa * static_cast<float>(acc) + sa_sum;
+    if (use_asym_zp) {
+        const float sw_eff = static_cast<float>(sum_w) + (0.5f * static_cast<float>(group));
+        term += zp * sw_eff;
+    }
+    return s2 * term;
 }
 
 // Pack four signed 8-bit values as little-endian bytes.
@@ -92,7 +116,7 @@ HIX2_HI4_HD inline int hi4_dot8(unsigned int a, unsigned int b, int c) {
 #endif
 }
 
-// int8 x int8 -> int32 dot of 4 packed lanes (A8 escaped-row path).
+// int8 x int8 -> int32 dot of 4 packed lanes.
 // Device: gfx1030 v_dot4_i32_i8 (sdot4). Host: exact integer reference.
 HIX2_HI4_HD inline int hi4_dot4_i8(unsigned int a, unsigned int b, int c) {
 #if defined(__HIP_DEVICE_COMPILE__) && ( \

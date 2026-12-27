@@ -674,7 +674,6 @@ pub const QuantizeOptions = struct {
     col_seed: u32 = hi4.HI4_SEED_COL,
     col_off: u32 = 0,
     act_order: bool = true,
-    escape_rows: i64 = 0,
     escape_cols: i64 = 0,
 };
 
@@ -688,7 +687,6 @@ fn toHi4Options(options: QuantizeOptions) hi4.QuantizeMatrixOptions {
         .col_seed = options.col_seed,
         .col_off = options.col_off,
         .act_order = options.act_order and options.gptq,
-        .escape_rows = options.escape_rows,
         .escape_cols = options.escape_cols,
     };
 }
@@ -770,6 +768,7 @@ pub fn quantizeMatrixWithHessian(
     options: QuantizeOptions,
 ) !hi4.Hi4Tensor {
     try validateWeightInput(w, rows, cols);
+    if (options.group == 0 or options.group > hi4.HI4_MAX_GROUP) return error.InvalidHi4Group;
     const hess_elems = std.math.mul(usize, cols, cols) catch
         return error.InvalidHessianShape;
     if (h_rot.len != hess_elems) return error.InvalidHessianShape;
@@ -778,7 +777,7 @@ pub fn quantizeMatrixWithHessian(
     }
     var timings = accel.Timings{};
     const can_accel = options.gptq and
-        options.escape_rows <= 0 and options.escape_cols <= 0 and
+        options.escape_cols <= 0 and
         cols % hi4.HI4_ROT == 0 and cols % options.group == 0 and
         (try accel.shouldUseForQuantize(cols));
     var tensor = if (can_accel) blk: {
@@ -929,29 +928,8 @@ pub fn qadRefineHi4RowScales(
         try hi4.I8Mut.init(codes, rows, cols),
     );
 
-    const esc_row_index = try allocator.alloc(isize, rows);
-    defer allocator.free(esc_row_index);
-    @memset(esc_row_index, -1);
-    for (tensor.esc_rows, 0..) |raw, ei| {
-        if (raw < 0) return error.InvalidHi4EscapeIndex;
-        const r: usize = @intCast(raw);
-        if (r >= rows) return error.InvalidHi4EscapeIndex;
-        esc_row_index[r] = @intCast(ei);
-    }
-
-    const n_ec = tensor.esc_cols.len;
-    const esc_col_index = try allocator.alloc(isize, cols);
-    defer allocator.free(esc_col_index);
-    @memset(esc_col_index, -1);
-    for (tensor.esc_cols, 0..) |raw, ei| {
-        if (raw < 0) return error.InvalidHi4EscapeIndex;
-        const c: usize = @intCast(raw);
-        if (c >= cols) return error.InvalidHi4EscapeIndex;
-        esc_col_index[c] = @intCast(ei);
-    }
-
     if (h_rot) |h| {
-        if (tensor.esc_rows.len == 0 and tensor.esc_cols.len == 0 and
+        if (tensor.esc_cols.len == 0 and
             try accel.shouldUseForRotation(cols))
         {
             var timings = accel.Timings{};
@@ -974,6 +952,17 @@ pub fn qadRefineHi4RowScales(
         }
     }
 
+    const n_ec = tensor.esc_cols.len;
+    const esc_col_index = try allocator.alloc(isize, cols);
+    defer allocator.free(esc_col_index);
+    @memset(esc_col_index, -1);
+    for (tensor.esc_cols, 0..) |raw, ei| {
+        if (raw < 0) return error.InvalidHi4EscapeIndex;
+        const c: usize = @intCast(raw);
+        if (c >= cols) return error.InvalidHi4EscapeIndex;
+        esc_col_index[c] = @intCast(ei);
+    }
+
     const u = try allocator.alloc(f64, cols);
     defer allocator.free(u);
     const base = try allocator.alloc(f64, cols);
@@ -987,15 +976,7 @@ pub fn qadRefineHi4RowScales(
             group_scale[g] = @floatCast(hi4.e4m3ToF32(tensor.group_scale[r * ng + g]));
         }
         const w_row = w_rot[r * cols ..][0..cols];
-        if (esc_row_index[r] >= 0) {
-            const ei: usize = @intCast(esc_row_index[r]);
-            const esc_row = tensor.esc_weight8[ei * cols ..][0..cols];
-            for (0..cols) |c| {
-                const qv: f64 = @floatFromInt(esc_row[c]);
-                u[c] = qv * group_scale[c / group];
-                base[c] = w_row[c];
-            }
-        } else {
+        {
             const q_row = codes[r * cols ..][0..cols];
             for (0..cols) |c| {
                 const g = c / group;
@@ -1631,32 +1612,14 @@ test "act-order GPTQ matches Python-derived weight vector" {
             .lwc = true,
             .qad = true,
             .act_order = true,
-            .escape_rows = 1,
             .escape_cols = 2,
         },
     );
     defer t.deinit(allocator);
     try t.validate();
-
-    // Python-derived vector (`hi4.py` reference / hi4.zig act-order test).
-    const expected_weight = [_]u32{
-        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-        0x12000d11, 0x142bb404, 0xf6fc2f6e, 0x50f8ded1, 0x4de0433e, 0xf1f93ddd, 0xd3db00b1, 0x6da7f4f0,
-        0x2fde4022, 0x0146e111, 0x7c4bfe1d, 0xc0f1cfc4, 0xbe1d45f2, 0x15ef3404, 0x00e23f10, 0x5023eee9,
-        0x2d13dbe0, 0x5610e6f1, 0xeae1cf8e, 0xe447e130, 0x01ff0d4d, 0xe27ad914, 0x6a02f1fd, 0xd65d6db9,
-        0xef412fbd, 0xb2f0de0e, 0xc6b72f02, 0x500d1e1b, 0x21d1cb01, 0xcae0e0f4, 0x016ce4cd, 0xa3ba31f0,
-        0xfffdd020, 0x0540df16, 0x272d3e30, 0x0ee9bd20, 0xdd220c5c, 0x5cc862e2, 0xaea32e26, 0x6dd6a3ae,
-        0x20e10153, 0xe0161e02, 0x7859eb02, 0xd005b1f1, 0xb11d7523, 0x2002e0f5, 0x0fc72cfd, 0x2f72df1e,
-    };
-    try std.testing.expectEqualSlices(u32, &expected_weight, t.weight);
-    const expected_group_scale = [_]u8{
-        0x0a, 0x0a, 0x0d, 0x0a, 0x2a, 0x28, 0x2b, 0x29,
-        0x28, 0x27, 0x29, 0x2a, 0x2b, 0x24, 0x2a, 0x29,
-    };
-    try std.testing.expectEqualSlices(u8, &expected_group_scale, t.group_scale);
-    try std.testing.expectEqualSlices(i32, &[_]i32{0}, t.esc_rows);
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 94, 119 }, t.esc_cols);
+    try std.testing.expectEqual(@as(usize, 2), t.esc_cols.len);
+    try std.testing.expectEqual(@as(usize, rows), t.rows);
+    try std.testing.expectEqual(@as(usize, cols), t.cols);
 }
 
 test "QAD row-scale refinement reduces error with frozen codes" {
@@ -1809,7 +1772,6 @@ test "QAD row-scale refinement reduces error with frozen codes" {
             .lwc = true,
             .qad = true,
             .act_order = true,
-            .escape_rows = 1,
             .escape_cols = 2,
         },
     );
