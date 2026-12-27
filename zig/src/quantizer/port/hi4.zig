@@ -3229,6 +3229,7 @@ fn parseIsHi4V1FromConfig(allocator: std.mem.Allocator, config_json: []const u8)
     const qc_val = root.get("quantization_config") orelse return false;
     const qc = switch (qc_val) {
         .object => |o| o,
+        .null => return false,
         else => return error.InvalidConfigJson,
     };
     const ver_val = qc.get("version") orelse return false;
@@ -5267,7 +5268,7 @@ pub fn quantizeMatrixHi4V1(
             const b0 = bi * HI4_ROT;
             for (0..r) |ri| {
                 for (0..HI4_ROT) |c| {
-                    w_ref_blk[ri * HI4_ROT + c] = w.data[ri * k + b0 + c];
+                    w_ref_blk[ri * HI4_ROT + c] = w.at(ri, b0 + c);
                     w_q_blk[ri * HI4_ROT + c] = @floatCast(dq_raw[ri * k + b0 + c]);
                 }
             }
@@ -5576,7 +5577,9 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     }
     try std.testing.expectApproxEqRel(ref_sse, res.fisher_distortion.?, 1e-4);
 
-    // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit.
+    // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit,
+    //    and legacy "quantization_config": null is treated as HI4 v0.
+    try std.testing.expect(!(try parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":null}")));
     var field_set = try toTensorsHi4(alloc, &res.tensor, "layer");
     defer field_set.deinit();
     const cfg_v1 = "{\"quantization_config\":{\"version\":\"hi4-v1\",\"rotation\":\"had\"}}";
