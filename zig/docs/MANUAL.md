@@ -1,5 +1,7 @@
 # `hix2` User and Operator Manual
 
+> **Archived mirror notice:** This manual documents the standalone **`hix2`** inference/serving engine, which lives in [`BlivionIaG/hix2`](https://github.com/BlivionIaG/hix2). In this repository (`BlivionIaG/hi2`), `zig/build.zig` builds the native **HI2 Zig quantizer** (`zig/tools/quantizer/zig-out/bin/hi2-zig`), not `./zig-out/bin/hix2`. See [`zig/README.md`](../README.md) and [`zig/tools/quantizer/README.md`](../tools/quantizer/README.md) for quantizer usage.
+
 `hix2` is a zero-ROCm bare-metal inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`, experimental, verified on `gfx1100`) GPUs, with x86_64 CPU SIMD support for diagnostics.
 It serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over an OpenAI- and Anthropic-compatible HTTP/SSE API with no ROCm runtime libraries required.
 

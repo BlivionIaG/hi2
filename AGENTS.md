@@ -78,7 +78,7 @@ zig build test --summary all
 - Multi-GPU KFD quantization (`--gpus 0,1,...,7`) strictly filters KFD nodes by `arch_filter = "gfx1030"` so Radeon PRO V620 runs never touch co-hosted `gfx1100` (W7800) devices on `par1-cs25`.
 - On Mistral-5-Nano (`params.json` + `tekken.json`), `quantize-model` drops `*.qscale_weight` without scaling, splits `mtp_*` into `mtp.safetensors`, synthesizes HF `config.json`, and seeds Stage 2 `hi2-zig qad-mistral5`.
 
-For documentation changes, update all of:
+When changing QAD, `--final-kl`, or DSV4.1 recipe behavior or flags, update all of:
 
 - `docs/architecture.md` (module and data flow),
 - `docs/qad.md` (authoritative QAD behavior),

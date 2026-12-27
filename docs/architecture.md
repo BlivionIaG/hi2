@@ -48,8 +48,9 @@ flowchart LR
 
 ## FITQ 2.0 path (`#169`)
 
-- **Codec & format:** `zig/src/quantizer/fitq2_format.zig` +
-  `zig/kernels/hip/quant/hix2_kir_fitq2_codec.h` — all 15 trellis codes
+- **Codec & format:** `zig/src/quantizer/fitq2_format.zig` (runtime HIP
+  decoder lives in [`BlivionIaG/hix2`](https://github.com/BlivionIaG/hix2) at
+  `kernels/hip/quant/hix2_kir_fitq2.h`) — all 15 trellis codes
   (`fq0p5`..`fq6`), `plain8`, `int8row`, `input_major` tile order, 256 B tensor
   / 16 KiB shard alignment, float-free `weights_sha256`, and `StreamingWriter`
   (single-group temp shards flushed whenever pending bytes exceed `--shard-gb`).
