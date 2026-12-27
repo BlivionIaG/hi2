@@ -5007,6 +5007,9 @@ pub fn quantizeMatrixHi4V1(
     {
         return error.UnsupportedHi4RotationOffset;
     }
+    if (!use_dense_h and options.pre_h_in != null and n_ec > 0) {
+        return error.PreFactoredHessianIncompatibleWithOutlierStrip;
+    }
 
     // Factor block-diagonal input Hessian using hi2_v7.factorInBlocksWithDeadCols
     // (reuses hi2_hessian.blockLdlFactorPsd + dead-neuron nullspace harvesting).
@@ -5591,12 +5594,16 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     defer alloc.free(expected);
     try std.testing.expectEqualSlices(f32, expected, got);
 
-    // 5. pre_h_in also rejects non-default col_off / col_seed.
+    // 5. pre_h_in rejects non-default col_off / col_seed and stripped escape columns (k_out > 0).
     var pre_h = try v7q.factorInBlocksWithDeadCols(alloc, hb, @intCast(k), HI4_ROT, 1.0, null, 0.0);
     defer pre_h.deinit(alloc);
     try std.testing.expectError(error.UnsupportedHi4RotationOffset, quantizeMatrixHi4V1(alloc, wv, .{
         .pre_h_in = &pre_h,
         .col_off = 128,
+    }));
+    try std.testing.expectError(error.PreFactoredHessianIncompatibleWithOutlierStrip, quantizeMatrixHi4V1(alloc, wv, .{
+        .pre_h_in = &pre_h,
+        .k_out = 4,
     }));
 
     // 6. Dense H_rot masks escaped raw columns (matching raw-masked rotation) and ignores stale pre_u_hinv.
