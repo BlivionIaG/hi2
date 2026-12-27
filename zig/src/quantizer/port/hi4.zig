@@ -21,7 +21,7 @@
 //! Module gate (module-root rules prevent plain `zig test <file>` from
 //! importing shared modules):
 //!   zig test --dep kir_compute --dep safetensors_write \
-//!     --dep safetensors_shards \
+//!     --dep safetensors_shards --dep hi2_hessian --dep hi2_v7_quant \
 //!     -Mroot=src/quantizer/port/hi4.zig \
 //!     -Mkir_compute=src/quantizer/kir_compute.zig \
 //!     -Msafetensors_write=src/loader/safetensors_write.zig \
@@ -30,11 +30,14 @@
 
 const std = @import("std");
 const kir = @import("kir_compute");
+const hi2_hess = @import("hi2_hessian");
+const v7q = @import("hi2_v7_quant");
 const sw = @import("safetensors_write");
 const shards = @import("safetensors_shards");
 const hi4_act_qad = @import("hi4_act_qad.zig");
 
 pub const HI4_VERSION: []const u8 = "hi4-v0";
+pub const HI4_V1_VERSION: []const u8 = "hi4-v1";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
 pub const HI4_GROUP: usize = 32;
 pub const HI4_GROUPS = [_]usize{ 16, 32 };
@@ -4632,4 +4635,741 @@ test "hi4 shard round-trip dequantizes finite and matches single file" {
         try std.testing.expect(std.math.isFinite(b));
         try std.testing.expectEqual(a, b);
     }
+}
+
+// ---------------------------------------------------------------------------
+// HI4 v1 — Full KFC port from HI2 v7.0 (zero duplication)
+// ---------------------------------------------------------------------------
+
+pub const TileOrder = enum {
+    row_major,
+    input_major,
+};
+
+pub const Hi4V1Options = struct {
+    group: usize = HI4_GROUP,
+    /// Tier-1 pre-FWHT outlier-channel strip (`0, 4, 8, 16`), mapped onto
+    /// `hi4_esc_cols` / `hi4_esc_col_weight8` / `hi4_esc_col_scale`.
+    k_out: u16 = 0,
+    /// Block-`rot_in` `h_in_blocks` damping (`hi2_v7.DEFAULT_DAMP = 1.00`).
+    damp: f64 = v7q.DEFAULT_DAMP,
+    /// Closed-form Hessian-weighted E4M3 `s2` refinement iterations after grid init.
+    scale_iters: u8 = 1,
+    lwc: bool = true,
+    qad: bool = true,
+    /// Disabled by default (blind `alpha=0.25` SmoothQuant regressed -2.20 dB).
+    auto_smooth: bool = false,
+    dead_neuron_rms_thresh: f64 = 1e-4,
+    col_seed: u32 = kir.SEED_COL,
+    col_off: u32 = 0,
+    tile_order: TileOrder = .input_major,
+    /// Pad each `16 x 16` tile row up to a multiple of 4 u32 words (16 B) for
+    /// coalesced `uint4` loads.
+    align_16b: bool = false,
+    /// Optional unrotated block-diagonal input Hessian `[K/128, 128, 128]`.
+    h_in_blocks: ?[]const f64 = null,
+    /// Optional pre-factored block-`rot_in` input Hessian shared across layers/experts.
+    pre_h_in: ?*const v7q.PreFactoredInHessian = null,
+    /// Optional unrotated activation RMS `[K]` for dead-neuron nullspace harvesting.
+    act_rms: ?[]const f64 = null,
+    /// Optional block-diagonal output Fisher `[R / h_out_block_size, B, B]` for distortion reporting.
+    h_out_block: ?[]const f64 = null,
+    h_out_block_size: usize = 0,
+};
+
+pub const Hi4V1Result = struct {
+    tensor: Hi4Tensor,
+    tile_order: TileOrder,
+    packed_input_major: []u32 = &.{},
+    tile_row_words: usize = 0,
+    n_dead_cols: usize = 0,
+    fisher_distortion: ?f64 = null,
+
+    pub fn deinit(self: *Hi4V1Result, allocator: std.mem.Allocator) void {
+        self.tensor.deinit(allocator);
+        if (self.packed_input_major.len != 0) allocator.free(self.packed_input_major);
+        self.* = undefined;
+    }
+};
+
+fn refineGroupScaleHessianE4M3(
+    blk: []const f64,
+    diag_w: ?[]const f64,
+    init_s: f32,
+    qmin: i32,
+    qmax: i32,
+    iters: u8,
+    out_q: []i8,
+) f32 {
+    const n = blk.len;
+    const qmin_f: f64 = @floatFromInt(qmin);
+    const qmax_f: f64 = @floatFromInt(qmax);
+    var best_s: f32 = e4m3RoundF32(if (init_s < MIN_SCALE_F32) MIN_SCALE_F32 else init_s);
+    var best_q: [MAX_SCALE_GROUP]i8 = undefined;
+    var cand_q: [MAX_SCALE_GROUP]i8 = undefined;
+    @memcpy(best_q[0..n], out_q[0..n]);
+
+    const evalCost = struct {
+        fn run(b: []const f64, dw: ?[]const f64, q: []const i8, s: f32) f64 {
+            const sf: f64 = @floatCast(s);
+            var cost: f64 = 0.0;
+            for (0..b.len) |i| {
+                const d = b[i] - @as(f64, @floatFromInt(q[i])) * sf;
+                const w_i = if (dw) |dv| @max(0.0, dv[i]) else 1.0;
+                cost += w_i * d * d;
+            }
+            return cost;
+        }
+    }.run;
+
+    var best_cost = evalCost(blk, diag_w, best_q[0..n], best_s);
+    var it: u8 = 0;
+    while (it < iters) : (it += 1) {
+        var num: f64 = 0.0;
+        var den: f64 = 0.0;
+        for (0..n) |i| {
+            const qf: f64 = @floatFromInt(best_q[i]);
+            const w_i = if (diag_w) |dv| @max(0.0, dv[i]) else 1.0;
+            num += w_i * blk[i] * qf;
+            den += w_i * qf * qf;
+        }
+        if (!(den > 0.0) or !std.math.isFinite(den) or !std.math.isFinite(num)) break;
+        const s_opt = @max(num / den, MIN_SCALE_CLAMP_F64);
+        const cand_s = e4m3RoundF32(@floatCast(s_opt));
+        if (cand_s == best_s or !(cand_s >= MIN_SCALE_F32)) break;
+        const s_div: f64 = @floatCast(cand_s);
+        for (0..n) |i| {
+            var qf = roundHalfEvenF64(blk[i] / s_div);
+            if (qf < qmin_f) qf = qmin_f;
+            if (qf > qmax_f) qf = qmax_f;
+            cand_q[i] = @intFromFloat(qf);
+        }
+        const cand_cost = evalCost(blk, diag_w, cand_q[0..n], cand_s);
+        if (!(cand_cost < best_cost)) break;
+        best_cost = cand_cost;
+        best_s = cand_s;
+        @memcpy(best_q[0..n], cand_q[0..n]);
+    }
+    @memcpy(out_q[0..n], best_q[0..n]);
+    return best_s;
+}
+
+/// Packs row-major int4 words `[rows, cols/8]` into `input_major` `16x16` tiles
+/// `[n_kt, n_rt, 16, tile_row_words]` where `tid = kt * n_rt + rt`.
+/// When `align_16b` is true, `tile_row_words` is padded from `2` to `4` u32
+/// words (16 B) so each tile row is `uint4`-aligned.
+pub fn packInt4InputMajor(
+    allocator: std.mem.Allocator,
+    weight_rm: []const u32,
+    rows: usize,
+    cols: usize,
+    align_16b: bool,
+) !struct { data: []u32, tile_row_words: usize } {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0) {
+        return error.InvalidHi4Shape;
+    }
+    const wpr = cols / 8;
+    if (weight_rm.len != try mulSize(rows, wpr)) return error.InvalidHi4TensorBytes;
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    const tile_row_words: usize = if (align_16b) 4 else 2;
+    const total = try mulSize(try mulSize(n_kt, n_rt), try mulSize(16, tile_row_words));
+    const out = try allocator.alloc(u32, total);
+    @memset(out, 0);
+    for (0..n_kt) |kt| {
+        for (0..n_rt) |rt| {
+            const tid = kt * n_rt + rt;
+            const tile_base = tid * 16 * tile_row_words;
+            for (0..16) |lr| {
+                const src_off = (rt * 16 + lr) * wpr + kt * 2;
+                out[tile_base + lr * tile_row_words + 0] = weight_rm[src_off + 0];
+                out[tile_base + lr * tile_row_words + 1] = weight_rm[src_off + 1];
+            }
+        }
+    }
+    return .{ .data = out, .tile_row_words = tile_row_words };
+}
+
+/// Inverse of `packInt4InputMajor`: unpacks `[n_kt, n_rt, 16, tile_row_words]`
+/// back to row-major `[rows, cols/8]`.
+pub fn unpackInt4InputMajor(
+    allocator: std.mem.Allocator,
+    packed_im: []const u32,
+    rows: usize,
+    cols: usize,
+    tile_row_words: usize,
+) ![]u32 {
+    if (rows == 0 or cols == 0 or rows % 16 != 0 or cols % 16 != 0 or tile_row_words < 2) {
+        return error.InvalidHi4Shape;
+    }
+    const wpr = cols / 8;
+    const n_rt = rows / 16;
+    const n_kt = cols / 16;
+    const expected = try mulSize(try mulSize(n_kt, n_rt), try mulSize(16, tile_row_words));
+    if (packed_im.len != expected) return error.InvalidHi4TensorBytes;
+    const out = try allocator.alloc(u32, try mulSize(rows, wpr));
+    for (0..n_kt) |kt| {
+        for (0..n_rt) |rt| {
+            const tid = kt * n_rt + rt;
+            const tile_base = tid * 16 * tile_row_words;
+            for (0..16) |lr| {
+                const dst_off = (rt * 16 + lr) * wpr + kt * 2;
+                out[dst_off + 0] = packed_im[tile_base + lr * tile_row_words + 0];
+                out[dst_off + 1] = packed_im[tile_base + lr * tile_row_words + 1];
+            }
+        }
+    }
+    return out;
+}
+
+/// HI4 v1 Full KFC encoder reusing `hi2_hessian` and `hi2_v7_quant` directly:
+/// - Tier-1 pre-FWHT `k_out` strip into `esc_cols` / `esc_col_weight8` / `esc_col_scale`
+/// - Block-`rot_in` `h_in_blocks` `blockLdlFactorPsd` LDLQ (`damp = 1.00`) +
+///   dead-neuron nullspace harvesting
+/// - Grid init + `scale_iters` closed-form Hessian-weighted E4M3 `s2` refinement
+/// - Optional `input_major` tile packing (16 B aligned when `align_16b`)
+/// - `auto_smooth = false` default
+pub fn quantizeMatrixHi4V1(
+    allocator: std.mem.Allocator,
+    w: F32View,
+    options: Hi4V1Options,
+) !Hi4V1Result {
+    if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (options.h_in_blocks != null and options.pre_h_in != null) return error.InvalidHi4Options;
+    const group = options.group;
+    const r = w.rows;
+    const k = w.cols;
+    if (r == 0 or k == 0 or k % HI4_ROT != 0 or k % group != 0) return error.InvalidHi4Shape;
+    const ng = k / group;
+    const n_in_blk = k / HI4_ROT;
+    if (options.h_in_blocks) |hb| {
+        if (hb.len != n_in_blk * HI4_ROT * HI4_ROT) return error.InvalidHessianShape;
+    }
+    if (options.pre_h_in) |ph| {
+        if (ph.cols != k or ph.rot_in != HI4_ROT) return error.InvalidHessianShape;
+    }
+    if (options.act_rms) |ar| {
+        if (ar.len != k) return error.InvalidHi4Shape;
+    }
+
+    // Materialize contiguous f32 copy (so strided F32View works seamlessly).
+    const w_main = try allocator.alloc(f32, try mulSize(r, k));
+    defer allocator.free(w_main);
+    for (0..r) |ri| @memcpy(w_main[ri * k ..][0..k], w.row(ri));
+
+    // Tier-1 pre-FWHT outlier-channel strip via hi2_v7.selectOutlierChannels.
+    var diag_h: []f64 = &.{};
+    defer if (diag_h.len != 0) allocator.free(diag_h);
+    if (options.k_out > 0 and options.h_in_blocks != null) {
+        const hb = options.h_in_blocks.?;
+        diag_h = try allocator.alloc(f64, k);
+        for (0..n_in_blk) |bi| {
+            const off = bi * HI4_ROT * HI4_ROT;
+            for (0..HI4_ROT) |i| {
+                diag_h[bi * HI4_ROT + i] = @max(0.0, hb[off + i * HI4_ROT + i]);
+            }
+        }
+    }
+    const sel_u16 = try v7q.selectOutlierChannels(
+        allocator,
+        w_main,
+        @intCast(r),
+        @intCast(k),
+        options.k_out,
+        if (diag_h.len != 0) diag_h else null,
+    );
+    defer allocator.free(sel_u16);
+    const n_ec = sel_u16.len;
+
+    const esc_cols_out: []i32 = if (n_ec > 0) try allocator.alloc(i32, n_ec) else &.{};
+    errdefer if (esc_cols_out.len != 0) allocator.free(esc_cols_out);
+    const esc_col_weight8_out: []i8 = if (n_ec > 0) try allocator.alloc(i8, try mulSize(r, n_ec)) else &.{};
+    errdefer if (esc_col_weight8_out.len != 0) allocator.free(esc_col_weight8_out);
+    const esc_col_scale_out: []f16 = if (n_ec > 0) try allocator.alloc(f16, n_ec) else &.{};
+    errdefer if (esc_col_scale_out.len != 0) allocator.free(esc_col_scale_out);
+
+    for (sel_u16, 0..) |c_u16, ei| {
+        const c: usize = c_u16;
+        esc_cols_out[ei] = @intCast(c);
+        var amax: f32 = 0.0;
+        for (0..r) |ri| amax = @max(amax, @abs(w_main[ri * k + c]));
+        if (amax < MIN_CSCALE_CLAMP_F32) amax = MIN_CSCALE_CLAMP_F32;
+        const cscale_h: f16 = @floatCast(amax / 127.0);
+        esc_col_scale_out[ei] = cscale_h;
+        const cscale_eff: f32 = @max(@as(f32, @floatCast(cscale_h)), MIN_SCALE_F32);
+        for (0..r) |ri| {
+            const val = w_main[ri * k + c];
+            var qf = roundHalfEvenF32(val / cscale_eff);
+            qf = std.math.clamp(qf, -127.0, 127.0);
+            esc_col_weight8_out[ri * n_ec + ei] = @intFromFloat(qf);
+            // Zero stripped column before s1 normalization & FWHT.
+            w_main[ri * k + c] = 0.0;
+        }
+    }
+
+    // Factor block-diagonal input Hessian using hi2_v7.factorInBlocksWithDeadCols
+    // (reuses hi2_hessian.blockLdlFactorPsd + dead-neuron nullspace harvesting).
+    var owned_pre: ?v7q.PreFactoredInHessian = null;
+    defer if (owned_pre) |*op| op.deinit(allocator);
+    if (options.h_in_blocks) |hb| {
+        const use_dead = (options.act_rms != null and options.dead_neuron_rms_thresh > 0.0) or n_ec > 0;
+        var hb_work: []f64 = &.{};
+        defer if (hb_work.len != 0) allocator.free(hb_work);
+        var arms_work: []f64 = &.{};
+        defer if (arms_work.len != 0) allocator.free(arms_work);
+        var hb_use: []const f64 = hb;
+        var arms_use: ?[]const f64 = options.act_rms;
+        var thresh_use: f64 = options.dead_neuron_rms_thresh;
+        if (n_ec > 0) {
+            hb_work = try allocator.dupe(f64, hb);
+            arms_work = try allocator.alloc(f64, k);
+            if (options.act_rms) |ar| {
+                @memcpy(arms_work, ar);
+            } else {
+                @memset(arms_work, 1.0);
+            }
+            for (sel_u16) |c_u16| {
+                const c: usize = c_u16;
+                const bi = c / HI4_ROT;
+                const lc = c % HI4_ROT;
+                const off = bi * HI4_ROT * HI4_ROT;
+                @memset(hb_work[off + lc * HI4_ROT ..][0..HI4_ROT], 0.0);
+                for (0..HI4_ROT) |row_i| hb_work[off + row_i * HI4_ROT + lc] = 0.0;
+                arms_work[c] = 0.0;
+            }
+            hb_use = hb_work;
+            arms_use = arms_work;
+            if (!(thresh_use > 0.0)) thresh_use = 1e-4;
+        }
+        owned_pre = try v7q.factorInBlocksWithDeadCols(
+            allocator,
+            hb_use,
+            @intCast(k),
+            HI4_ROT,
+            options.damp,
+            if (use_dead) arms_use else null,
+            if (use_dead) thresh_use else 0.0,
+        );
+    }
+    const pre_h: ?*const v7q.PreFactoredInHessian = if (owned_pre) |*op| op else options.pre_h_in;
+
+    // Stage 1 normalization + signed FWHT-128 rotation on w_main.
+    const s1 = try allocator.alloc(f32, r);
+    defer allocator.free(s1);
+    const work = try allocator.alloc(f64, try mulSize(r, k));
+    defer allocator.free(work);
+    const row_f32 = try allocator.alloc(f32, k);
+    defer allocator.free(row_f32);
+
+    for (0..r) |ri| {
+        const src_row = w_main[ri * k ..][0..k];
+        var scale = sampleStdF64(src_row);
+        if (scale < MIN_ROW_SCALE) scale = MIN_ROW_SCALE;
+        s1[ri] = scale;
+        for (src_row, 0..) |v, c| row_f32[c] = v / scale;
+        try kir.rot1dSeed(row_f32, options.col_off, options.col_seed);
+        for (row_f32, 0..) |v, c| work[ri * k + c] = @floatCast(v);
+    }
+
+    const rot_signs = try allocator.alloc(i8, k);
+    errdefer allocator.free(rot_signs);
+    for (0..k) |c| {
+        const idx = options.col_off +% @as(u32, @intCast(c));
+        rot_signs[c] = if (kir.colSign(options.col_seed, idx) < 0.0) -1 else 1;
+    }
+
+    const q = try allocator.alloc(i8, try mulSize(r, k));
+    defer allocator.free(q);
+    @memset(q, 0);
+    const gs = try allocator.alloc(f32, try mulSize(r, ng));
+    defer allocator.free(gs);
+    @memset(gs, 0.0);
+
+    const one_clip = [_]f64{8.0};
+    const clips: []const f64 = if (options.lwc) HI4_CLIPS[0..] else one_clip[0..];
+    const g_per_blk = HI4_ROT / group;
+    var blk_row: [HI4_MAX_GROUP]f64 = undefined;
+    var err_row: [HI4_MAX_GROUP]f64 = undefined;
+    var qrow: [HI4_MAX_GROUP]i8 = undefined;
+    var hgg_diag_buf: [HI4_MAX_GROUP * HI4_MAX_GROUP]f64 = undefined;
+
+    for (0..n_in_blk) |bi| {
+        const b0 = bi * HI4_ROT;
+        const lf_opt: ?*const hi2_hess.LdlFactor = if (pre_h) |ph| &ph.ldls[bi] else null;
+        const diag_blk: ?[]const f64 = if (pre_h) |ph| ph.diag_w[b0..][0..HI4_ROT] else null;
+
+        // Right-to-left Block-LDLQ over groups inside each 128-col FWHT block.
+        var g_rev: usize = g_per_blk;
+        while (g_rev > 0) {
+            g_rev -= 1;
+            const g_local = g_rev * group;
+            const g_abs = b0 + g_local;
+            const og = g_abs / group;
+            const dw_g: ?[]const f64 = if (diag_blk) |db| db[g_local..][0..group] else null;
+            const hgg: ?[]const f64 = if (dw_g) |dv| hgg_blk: {
+                @memset(hgg_diag_buf[0 .. group * group], 0.0);
+                for (0..group) |i| hgg_diag_buf[i * group + i] = @max(0.0, dv[i]);
+                break :hgg_blk hgg_diag_buf[0 .. group * group];
+            } else null;
+
+            for (0..r) |ri| {
+                const wrow = work[ri * k ..][0..k];
+                @memcpy(blk_row[0..group], wrow[g_abs..][0..group]);
+                var s_sel = try searchScaleRow(
+                    blk_row[0..group],
+                    hgg,
+                    -8,
+                    7,
+                    clips,
+                    options.qad,
+                    qrow[0..group],
+                );
+                if (options.scale_iters > 0) {
+                    s_sel = refineGroupScaleHessianE4M3(
+                        blk_row[0..group],
+                        dw_g,
+                        s_sel,
+                        -8,
+                        7,
+                        options.scale_iters,
+                        qrow[0..group],
+                    );
+                }
+                @memcpy(q[ri * k + g_abs ..][0..group], qrow[0..group]);
+                gs[ri * ng + og] = s_sel;
+
+                // Right-to-left Block-LDLQ update: W[:, c] += sum_{j>c} (W[:, j] - W_q[:, j]) * L[j, c].
+                if (lf_opt) |lf| {
+                    if (g_local > 0) {
+                        const s64: f64 = @floatCast(s_sel);
+                        for (0..group) |j| {
+                            err_row[j] = blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
+                        }
+                        for (0..g_local) |c_loc| {
+                            var delta: f64 = 0.0;
+                            for (0..group) |j| {
+                                delta += err_row[j] * lf.l[(g_local + j) * HI4_ROT + c_loc];
+                            }
+                            wrow[b0 + c_loc] += delta;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const weight_out = try allocator.alloc(u32, try mulSize(r, k / 8));
+    errdefer allocator.free(weight_out);
+    try packInt4(try I8View.init(q, r, k), try U32Mut.init(weight_out, r, k / 8));
+
+    const row_scale_out = try allocator.alloc(f16, r);
+    errdefer allocator.free(row_scale_out);
+    for (0..r) |ri| row_scale_out[ri] = @floatCast(s1[ri]);
+
+    const group_scale_out = try allocator.alloc(u8, try mulSize(r, ng));
+    errdefer allocator.free(group_scale_out);
+    for (gs, 0..) |v, i| group_scale_out[i] = e4m3FromF32(v);
+
+    var packed_im: []u32 = &.{};
+    var tile_row_words: usize = 0;
+    if (options.tile_order == .input_major and r % 16 == 0 and k % 16 == 0) {
+        const res = try packInt4InputMajor(allocator, weight_out, r, k, options.align_16b);
+        packed_im = res.data;
+        tile_row_words = res.tile_row_words;
+    }
+    errdefer if (packed_im.len != 0) allocator.free(packed_im);
+
+    // Optional two-sided Kronecker-Fisher distortion report via hi2_hessian.
+    var fisher_dist: ?f64 = null;
+    if (options.h_out_block != null and options.h_in_blocks != null and options.h_out_block_size > 0) {
+        const hb = options.h_in_blocks.?;
+        const ho = options.h_out_block.?;
+        const w_ref_blk = try allocator.alloc(f32, r * HI4_ROT);
+        defer allocator.free(w_ref_blk);
+        const w_q_blk = try allocator.alloc(f64, r * HI4_ROT);
+        defer allocator.free(w_q_blk);
+        const dq_rot = try dequantizeHi4(allocator, &.{
+            .rows = r,
+            .cols = k,
+            .group = group,
+            .weight = weight_out,
+            .row_scale = row_scale_out,
+            .group_scale = group_scale_out,
+            .rot_signs = rot_signs,
+        }, false);
+        defer allocator.free(dq_rot);
+        var sum_d: f64 = 0.0;
+        for (0..n_in_blk) |bi| {
+            const b0 = bi * HI4_ROT;
+            for (0..r) |ri| {
+                const s1_f: f32 = @floatCast(row_scale_out[ri]);
+                for (0..HI4_ROT) |c| {
+                    w_ref_blk[ri * HI4_ROT + c] = w_main[ri * k + b0 + c];
+                    w_q_blk[ri * HI4_ROT + c] = @floatCast(dq_rot[ri * k + b0 + c]);
+                }
+                // Rotate reference slice in place to match rotated Hessian basis.
+                try kir.rot1dSeed(w_ref_blk[ri * HI4_ROT ..][0..HI4_ROT], options.col_off + @as(u32, @intCast(b0)), options.col_seed);
+                for (0..HI4_ROT) |c| {
+                    w_q_blk[ri * HI4_ROT + c] *= @as(f64, @floatCast(s1_f));
+                }
+            }
+            sum_d += try hi2_hess.twoSidedFisherDistortionBlocked(
+                allocator,
+                w_ref_blk,
+                w_q_blk,
+                hb[bi * HI4_ROT * HI4_ROT ..][0 .. HI4_ROT * HI4_ROT],
+                ho,
+                options.h_out_block_size,
+                r,
+                HI4_ROT,
+            );
+        }
+        fisher_dist = sum_d;
+    }
+
+    return .{
+        .tensor = .{
+            .rows = r,
+            .cols = k,
+            .group = group,
+            .weight = weight_out,
+            .row_scale = row_scale_out,
+            .group_scale = group_scale_out,
+            .rot_signs = rot_signs,
+            .esc_cols = esc_cols_out,
+            .esc_col_weight8 = esc_col_weight8_out,
+            .esc_col_scale = esc_col_scale_out,
+        },
+        .tile_order = options.tile_order,
+        .packed_input_major = packed_im,
+        .tile_row_words = tile_row_words,
+        .n_dead_cols = if (pre_h) |ph| ph.n_dead_cols else 0,
+        .fisher_distortion = fisher_dist,
+    };
+}
+
+/// Dequantizes a `hi4-v1` tensor back to the raw input basis: unrotates the
+/// main int4 matrix, then adds the pre-FWHT `esc_cols` A8 residual stream.
+pub fn dequantizeHi4V1(
+    allocator: std.mem.Allocator,
+    t: *const Hi4Tensor,
+    col_off: u32,
+    col_seed: u32,
+) ![]f32 {
+    try t.validate();
+    const out = try dequantizeHi4(allocator, t, false);
+    errdefer allocator.free(out);
+    for (0..t.rows) |ri| {
+        try kir.unrot1dSeed(out[ri * t.cols ..][0..t.cols], col_off, col_seed);
+    }
+    const n_ec = t.esc_cols.len;
+    if (n_ec > 0) {
+        for (0..n_ec) |ei| {
+            const c_raw = t.esc_cols[ei];
+            if (c_raw < 0 or @as(usize, @intCast(c_raw)) >= t.cols) {
+                return error.InvalidHi4EscapeIndex;
+            }
+            const c: usize = @intCast(c_raw);
+            const cscale: f32 = @floatCast(t.esc_col_scale[ei]);
+            for (0..t.rows) |ri| {
+                const q8: f32 = @floatFromInt(t.esc_col_weight8[ri * n_ec + ei]);
+                // Overwrite (not +=) so FWHT quantization leakage from the main
+                // int4 stream cannot multiply onto massive outlier activations.
+                out[ri * t.cols + c] = q8 * cscale;
+            }
+        }
+    }
+    return out;
+}
+
+test "hi4-v1 input_major pack/unpack round-trips with and without 16B alignment" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 32;
+    const cols: usize = 128;
+    const wpr = cols / 8;
+    const rm = try alloc.alloc(u32, rows * wpr);
+    defer alloc.free(rm);
+    for (rm, 0..) |*v, i| v.* = @intCast(i * 2654435761 % 0xFFFFFFFF);
+
+    for ([_]bool{ false, true }) |align16| {
+        const p = try packInt4InputMajor(alloc, rm, rows, cols, align16);
+        defer alloc.free(p.data);
+        try std.testing.expectEqual(@as(usize, if (align16) 4 else 2), p.tile_row_words);
+        const back = try unpackInt4InputMajor(alloc, p.data, rows, cols, p.tile_row_words);
+        defer alloc.free(back);
+        try std.testing.expectEqualSlices(u32, rm, back);
+    }
+}
+
+test "hi4-v1 beats hi4-v0 on heavy-tailed activation outliers and matches split residual" {
+    const alloc = std.testing.allocator;
+    const m: usize = 32;
+    const r: usize = 32;
+    const k: usize = 128;
+
+    var prng = std.Random.DefaultPrng.init(0x4140_0001);
+    const rng = prng.random();
+
+    const w = try alloc.alloc(f32, r * k);
+    defer alloc.free(w);
+    const x = try alloc.alloc(f32, m * k);
+    defer alloc.free(x);
+    const h = try alloc.alloc(f64, k * k);
+    defer alloc.free(h);
+    const h_rot = try alloc.alloc(f64, k * k);
+    defer alloc.free(h_rot);
+    @memset(h, 0.0);
+    @memset(h_rot, 0.0);
+
+    for (0..r) |ri| {
+        for (0..k) |c| {
+            w[ri * k + c] = rng.floatNorm(f32) * 0.25;
+        }
+    }
+    // Heavy-tailed outlier channel at column 7 and column 65.
+    for (0..m) |mi| {
+        for (0..k) |c| {
+            x[mi * k + c] = rng.floatNorm(f32) * 0.5;
+        }
+        x[mi * k + 7] = (if ((mi & 1) == 0) @as(f32, 1.0) else -1.0) * 80.0;
+        x[mi * k + 65] = (if ((mi & 2) == 0) @as(f32, 1.0) else -1.0) * 60.0;
+    }
+    for (0..r) |ri| {
+        w[ri * k + 7] += rng.floatNorm(f32) * 1.2;
+        w[ri * k + 65] += rng.floatNorm(f32) * 0.9;
+    }
+
+    // Build H = X^T X / M and rotated H_rot for hi4-v0.
+    for (0..m) |mi| {
+        const xr = x[mi * k ..][0..k];
+        for (0..k) |i| {
+            for (0..k) |j| h[i * k + j] += @as(f64, xr[i]) * @as(f64, xr[j]) / @as(f64, @floatFromInt(m));
+        }
+    }
+    const x_rot = try alloc.dupe(f32, x);
+    defer alloc.free(x_rot);
+    for (0..m) |mi| try kir.rot1dSeed(x_rot[mi * k ..][0..k], 0, HI4_SEED_COL);
+    for (0..m) |mi| {
+        const xr = x_rot[mi * k ..][0..k];
+        for (0..k) |i| {
+            for (0..k) |j| h_rot[i * k + j] += @as(f64, xr[i]) * @as(f64, xr[j]) / @as(f64, @floatFromInt(m));
+        }
+    }
+
+    const wv = try F32View.init(w, r, k);
+    var v0 = try quantizeMatrixHi4(alloc, wv, .{ .f64 = try F64View.init(h_rot, k, k) }, .{
+        .group = 32,
+        .gptq = true,
+        .lwc = true,
+        .qad = true,
+        .damp = 0.01,
+        .escape_cols = 0,
+    });
+    defer v0.deinit(alloc);
+
+    var v1 = try quantizeMatrixHi4V1(alloc, wv, .{
+        .group = 32,
+        .k_out = 4,
+        .damp = v7q.DEFAULT_DAMP,
+        .scale_iters = 1,
+        .h_in_blocks = h,
+        .tile_order = .input_major,
+        .align_16b = true,
+    });
+    defer v1.deinit(alloc);
+    try std.testing.expect(v1.packed_input_major.len > 0);
+    try std.testing.expectEqual(@as(usize, 4), v1.tile_row_words);
+
+    // Exact FP32 reference output y_ref = X * W^T.
+    const y_ref = try alloc.alloc(f64, m * r);
+    defer alloc.free(y_ref);
+    for (0..m) |mi| {
+        for (0..r) |ri| {
+            var acc: f64 = 0.0;
+            for (0..k) |c| acc += @as(f64, x[mi * k + c]) * @as(f64, w[ri * k + c]);
+            y_ref[mi * r + ri] = acc;
+        }
+    }
+
+    // HI4 v0 W4A4 output (rotated X quantized to int4 * Wq_rot).
+    const dq0_rot = try dequantizeHi4(alloc, &v0, true);
+    defer alloc.free(dq0_rot);
+    var x0_q = try hi4_act_qad.quantizeActivationsHi4(alloc, x_rot, m, k, 32, true);
+    defer x0_q.deinit();
+    const x0_dq = try hi4_act_qad.dequantizeActivationsHi4(alloc, x0_q.q, x0_q.sa, x0_q.zp, m, k, 32);
+    defer alloc.free(x0_dq);
+
+    // HI4 v1 W4A4 output via split activation path (main FWHT int4 + K_out residual).
+    const dq1_main_rot = try dequantizeHi4(alloc, &v1.tensor, false);
+    defer alloc.free(dq1_main_rot);
+    var x1_split = try hi4_act_qad.quantizeActivationsHi4V1Split(
+        alloc,
+        x,
+        m,
+        k,
+        32,
+        v1.tensor.rot_signs,
+        v1.tensor.esc_cols,
+        true,
+    );
+    defer x1_split.deinit();
+    const x1_dq = try hi4_act_qad.dequantizeActivationsHi4(
+        alloc,
+        x1_split.main_q.q,
+        x1_split.main_q.sa,
+        x1_split.main_q.zp,
+        m,
+        k,
+        32,
+    );
+    defer alloc.free(x1_dq);
+
+    // Also verify dequantizeHi4V1 matches (main_unrot + esc_col_weight8 * esc_col_scale).
+    const dq1_raw = try dequantizeHi4V1(alloc, &v1.tensor, 0, HI4_SEED_COL);
+    defer alloc.free(dq1_raw);
+
+    var sig: f64 = 0.0;
+    var err0: f64 = 0.0;
+    var err1: f64 = 0.0;
+    var err1_raw_check: f64 = 0.0;
+    for (0..m) |mi| {
+        for (0..r) |ri| {
+            var y0: f64 = 0.0;
+            var y1: f64 = 0.0;
+            var y1_raw_q: f64 = 0.0;
+            for (0..k) |c| {
+                y0 += @as(f64, x0_dq[mi * k + c]) * @as(f64, dq0_rot[ri * k + c]);
+                y1 += @as(f64, x1_dq[mi * k + c]) * @as(f64, dq1_main_rot[ri * k + c]);
+                y1_raw_q += @as(f64, x[mi * k + c]) * @as(f64, dq1_raw[ri * k + c]);
+            }
+            const k_out = v1.tensor.esc_cols.len;
+            for (0..k_out) |ei| {
+                const cscale: f64 = @floatCast(v1.tensor.esc_col_scale[ei]);
+                const w8: f64 = @floatFromInt(v1.tensor.esc_col_weight8[ri * k_out + ei]);
+                y1 += @as(f64, x1_split.res_x[mi * k_out + ei]) * w8 * cscale;
+            }
+            // Check exact match between unrotated split-residual dot product and dequantizeHi4V1.
+            var y1_unq_split: f64 = 0.0;
+            const x_main_unq = try alloc.dupe(f32, x[mi * k ..][0..k]);
+            defer alloc.free(x_main_unq);
+            for (v1.tensor.esc_cols) |cr| x_main_unq[@intCast(cr)] = 0.0;
+            try kir.rot1dSeed(x_main_unq, 0, HI4_SEED_COL);
+            for (0..k) |c| y1_unq_split += @as(f64, x_main_unq[c]) * @as(f64, dq1_main_rot[ri * k + c]);
+            for (0..k_out) |ei| {
+                const cscale: f64 = @floatCast(v1.tensor.esc_col_scale[ei]);
+                const w8: f64 = @floatFromInt(v1.tensor.esc_col_weight8[ri * k_out + ei]);
+                y1_unq_split += @as(f64, x1_split.res_x[mi * k_out + ei]) * w8 * cscale;
+            }
+            err1_raw_check = @max(err1_raw_check, @abs(y1_unq_split - y1_raw_q));
+
+            const yr = y_ref[mi * r + ri];
+            sig += yr * yr;
+            err0 += (yr - y0) * (yr - y0);
+            err1 += (yr - y1) * (yr - y1);
+        }
+    }
+    const sqnr0 = 10.0 * @log10(sig / @max(err0, 1e-30));
+    const sqnr1 = 10.0 * @log10(sig / @max(err1, 1e-30));
+    try std.testing.expect(err1_raw_check < 1e-2);
+    try std.testing.expect(sqnr1 > sqnr0 + 1.0);
 }

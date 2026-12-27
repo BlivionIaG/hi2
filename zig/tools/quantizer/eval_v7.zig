@@ -278,7 +278,7 @@ pub fn runMetalParityCheck(alloc: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("METAL_V7_PARITY_OK (8/8 codecs + 4/4 blk2)\n", .{});
 }
 
-const Mode = enum { sweep, e2e, all, dsv };
+const Mode = enum { sweep, e2e, all, dsv, hi4 };
 
 const Config = struct {
     model_dir: []const u8 = "/Users/kletorch/models/LFM3-1.7B",
@@ -356,6 +356,8 @@ fn parseArgs(args: []const []const u8) !Config {
                 .e2e
             else if (std.mem.eql(u8, m, "dsv"))
                 .dsv
+            else if (std.mem.eql(u8, m, "hi4"))
+                .hi4
             else if (std.mem.eql(u8, m, "all"))
                 .all
             else
@@ -3555,6 +3557,290 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
     }
 }
 
+fn runHi4V1Ablation(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
+    const hi4 = @import("port_mod").hi4;
+    const hi4_act = @import("port_mod").hi4_act_qad;
+
+    var tok = try tok_mod.BpeTokenizer.loadFromFile(alloc, cfg.tok_path);
+    defer tok.deinit();
+
+    var splits = try loadStratifiedRealSplits(alloc, io, cfg.corpus_path, &tok, cfg.train_windows, cfg.eval_windows, cfg.seq_len);
+    defer splits.deinit(alloc);
+
+    const model_path = try std.fs.path.join(alloc, &.{ cfg.model_dir, "model.safetensors" });
+    defer alloc.free(model_path);
+    var sf = try sfp.SafetensorsFile.open(alloc, io, model_path);
+    defer sf.deinit();
+
+    const embed_raw = sf.data(sf.get("model.embed_tokens.weight").?);
+    const embed_norm = try loadBf16TensorF32(alloc, &sf, "model.embedding_norm.weight");
+    defer alloc.free(embed_norm);
+
+    const fwd_state = Lfm3ForwardState{
+        .alloc = alloc,
+        .sf = &sf,
+        .embed = embed_raw,
+        .embed_norm = embed_norm,
+        .kinds = lfm3LayerKinds(),
+    };
+
+    var train_caps = std.ArrayList(CapturedLayer).empty;
+    defer {
+        for (train_caps.items) |cp| {
+            alloc.free(cp.x);
+            alloc.free(cp.tensor_name);
+        }
+        train_caps.deinit(alloc);
+    }
+    var eval_caps = std.ArrayList(CapturedLayer).empty;
+    defer {
+        for (eval_caps.items) |cp| {
+            alloc.free(cp.x);
+            alloc.free(cp.tensor_name);
+        }
+        eval_caps.deinit(alloc);
+    }
+
+    const train_slices = try alloc.alloc([]const u32, splits.train_windows.len);
+    defer alloc.free(train_slices);
+    for (splits.train_windows, 0..) |w, i| train_slices[i] = w;
+    const eval_slices = try alloc.alloc([]const u32, splits.eval_windows.len);
+    defer alloc.free(eval_slices);
+    for (splits.eval_windows, 0..) |w, i| eval_slices[i] = w;
+
+    std.debug.print(
+        "[HI4 ABLATION] Capturing real LFM3-1.7B train ({d}x{d}) + held-out ({d}x{d}) activations...\n",
+        .{ train_slices.len, cfg.seq_len, eval_slices.len, cfg.seq_len },
+    );
+    try runLfm3ForwardCapture(alloc, &fwd_state, train_slices, true, &train_caps, null, null, null);
+    try runLfm3ForwardCapture(alloc, &fwd_state, eval_slices, true, &eval_caps, null, null, null);
+
+    const rows: usize = cfg.sweep_rows;
+    const n_train: usize = train_slices.len * cfg.seq_len;
+    const n_eval: usize = eval_slices.len * cfg.seq_len;
+
+    const evalSqnr = struct {
+        fn run(
+            a: std.mem.Allocator,
+            x_eval: []const f32,
+            w_ref: []const f32,
+            n_tok: usize,
+            r_dim: usize,
+            k_dim: usize,
+            dq_main_rot: []const f32,
+            x_main_dq_rot: []const f32,
+            res_x: ?[]const f32,
+            esc_col_w8: []const i8,
+            esc_col_scale: []const f16,
+            k_out: usize,
+        ) !f64 {
+            const y_ref = try a.alloc(f64, r_dim);
+            defer a.free(y_ref);
+            const y_q = try a.alloc(f64, r_dim);
+            defer a.free(y_q);
+            var sig: f64 = 0.0;
+            var err: f64 = 0.0;
+            for (0..n_tok) |t| {
+                const xr = x_eval[t * k_dim ..][0..k_dim];
+                const xq = x_main_dq_rot[t * k_dim ..][0..k_dim];
+                for (0..r_dim) |ri| {
+                    var sr: f64 = 0.0;
+                    var sq: f64 = 0.0;
+                    const wr = w_ref[ri * k_dim ..][0..k_dim];
+                    const wq = dq_main_rot[ri * k_dim ..][0..k_dim];
+                    for (0..k_dim) |c| {
+                        sr += @as(f64, xr[c]) * @as(f64, wr[c]);
+                        sq += @as(f64, xq[c]) * @as(f64, wq[c]);
+                    }
+                    if (res_x) |rx| {
+                        for (0..k_out) |e| {
+                            const cs: f64 = @floatCast(esc_col_scale[e]);
+                            const w8: f64 = @floatFromInt(esc_col_w8[ri * k_out + e]);
+                            sq += @as(f64, rx[t * k_out + e]) * w8 * cs;
+                        }
+                    }
+                    sig += sr * sr;
+                    const d = sr - sq;
+                    err += d * d;
+                }
+            }
+            return 10.0 * @log10(sig / @max(err, 1e-30));
+        }
+    }.run;
+
+    var sum_v0: f64 = 0.0;
+    var sum_v0_e8: f64 = 0.0;
+    var sum_v1_k0: f64 = 0.0;
+    var sum_v1_k8: f64 = 0.0;
+    var sum_v1_k8_s0: f64 = 0.0;
+    var sum_v1_k16: f64 = 0.0;
+    var sum_bpw_v0: f64 = 0.0;
+    var sum_bpw_v1_k8: f64 = 0.0;
+    var sum_bpw_v1_k16: f64 = 0.0;
+    var n_layers: f64 = 0.0;
+
+    for (train_caps.items, eval_caps.items) |tcp, ecp| {
+        const k_dim: usize = @min(tcp.cols, 2048);
+        const w_full = try loadBf16SliceF32(alloc, &sf, tcp.tensor_name, @intCast(rows), @intCast(k_dim), 0, 0);
+        defer alloc.free(w_full);
+
+        const x_tr = try alloc.alloc(f32, n_train * k_dim);
+        defer alloc.free(x_tr);
+        const x_ev = try alloc.alloc(f32, n_eval * k_dim);
+        defer alloc.free(x_ev);
+        for (0..n_train) |t| @memcpy(x_tr[t * k_dim ..][0..k_dim], tcp.x[t * tcp.cols ..][0..k_dim]);
+        for (0..n_eval) |t| @memcpy(x_ev[t * k_dim ..][0..k_dim], ecp.x[t * ecp.cols ..][0..k_dim]);
+
+        const ast = channelKurtosisStats(x_ev, n_eval, k_dim);
+        std.debug.print(
+            "\n=== {s} ({s}) [{d}x{d}] x_max_kurt={d:.2} x_top16={d:.2}% ===\n",
+            .{ tcp.name, tcp.tensor_name, rows, k_dim, ast.max_kurt, ast.top16_energy_pct },
+        );
+
+        // Input Hessians (rotated for hi4-v0, block-diagonal unrotated for hi4-v1).
+        const rot_signs = try alloc.alloc(i8, k_dim);
+        defer alloc.free(rot_signs);
+        for (0..k_dim) |c| {
+            rot_signs[c] = if (v6.pwSgnF64(@intCast(c), hi4.HI4_SEED_COL) < 0.0) -1 else 1;
+        }
+        const x_tr_rot = try alloc.dupe(f32, x_tr);
+        defer alloc.free(x_tr_rot);
+        try hi4_act.rotateActivationHad128InPlace(x_tr_rot, n_train, k_dim, rot_signs);
+        const h_rot = try accumHessianMt(alloc, x_tr_rot, n_train, k_dim);
+        defer alloc.free(h_rot);
+        const h_blk = try accumHessianBlocksMt(alloc, x_tr, n_train, k_dim, 128);
+        defer alloc.free(h_blk);
+
+        // Activation RMS on train split for dead-neuron harvesting.
+        const act_rms = try alloc.alloc(f64, k_dim);
+        defer alloc.free(act_rms);
+        @memset(act_rms, 0.0);
+        for (0..n_train) |t| {
+            for (0..k_dim) |c| {
+                const v: f64 = x_tr[t * k_dim + c];
+                act_rms[c] += v * v;
+            }
+        }
+        for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_train)));
+
+        // Precompute rotated held-out int4 activations for hi4-v0 arms.
+        const x_ev_rot = try alloc.dupe(f32, x_ev);
+        defer alloc.free(x_ev_rot);
+        try hi4_act.rotateActivationHad128InPlace(x_ev_rot, n_eval, k_dim, rot_signs);
+        var x0_q = try hi4_act.quantizeActivationsHi4(alloc, x_ev_rot, n_eval, k_dim, 32, true);
+        defer x0_q.deinit();
+        const x0_dq = try hi4_act.dequantizeActivationsHi4(alloc, x0_q.q, x0_q.sa, x0_q.zp, n_eval, k_dim, 32);
+        defer alloc.free(x0_dq);
+
+        const wv = try hi4.F32View.init(w_full, rows, k_dim);
+        const hv_rot: hi4.DenseMatrix = .{ .f64 = try hi4.F64View.init(h_rot, k_dim, k_dim) };
+
+        // Arm 1: HI4 v0 (damp=0.01, escape_cols=0)
+        var t_v0 = try hi4.quantizeMatrixHi4(alloc, wv, hv_rot, .{ .group = 32, .gptq = true, .lwc = true, .qad = true, .damp = 0.01, .escape_cols = 0 });
+        defer t_v0.deinit(alloc);
+        const dq_v0 = try hi4.dequantizeHi4(alloc, &t_v0, true);
+        defer alloc.free(dq_v0);
+        const sqnr_v0 = try evalSqnr(alloc, x_ev, w_full, n_eval, rows, k_dim, dq_v0, x0_dq, null, &.{}, &.{}, 0);
+        const bpw_v0 = hi4.actualBpw(try hi4.tensorSetPayloadBytes(&t_v0), rows * k_dim);
+
+        // Arm 2: HI4 v0 + post-FWHT esc_cols=8
+        var t_v0_e8 = try hi4.quantizeMatrixHi4(alloc, wv, hv_rot, .{ .group = 32, .gptq = true, .lwc = true, .qad = true, .damp = 0.01, .escape_cols = 8 });
+        defer t_v0_e8.deinit(alloc);
+        const dq_v0_e8 = try hi4.dequantizeHi4(alloc, &t_v0_e8, true);
+        defer alloc.free(dq_v0_e8);
+        const sqnr_v0_e8 = try evalSqnr(alloc, x_ev, w_full, n_eval, rows, k_dim, dq_v0_e8, x0_dq, null, &.{}, &.{}, 0);
+        const bpw_v0_e8 = hi4.actualBpw(try hi4.tensorSetPayloadBytes(&t_v0_e8), rows * k_dim);
+
+        // Helper for HI4 v1 arms
+        const runV1 = struct {
+            fn go(
+                a: std.mem.Allocator,
+                wview: hi4.F32View,
+                w_ref: []const f32,
+                xe: []const f32,
+                hb: []const f64,
+                arms: []const f64,
+                nt: usize,
+                rd: usize,
+                kd: usize,
+                k_out: u16,
+                s_iters: u8,
+            ) !struct { sqnr: f64, bpw: f64, dead: usize } {
+                var res = try hi4.quantizeMatrixHi4V1(a, wview, .{
+                    .group = 32,
+                    .k_out = k_out,
+                    .damp = v7q.DEFAULT_DAMP,
+                    .scale_iters = s_iters,
+                    .h_in_blocks = hb,
+                    .act_rms = arms,
+                    .tile_order = .input_major,
+                    .align_16b = false,
+                });
+                defer res.deinit(a);
+                const dq_rot = try hi4.dequantizeHi4(a, &res.tensor, false);
+                defer a.free(dq_rot);
+                var x_split = try hi4_act.quantizeActivationsHi4V1Split(a, xe, nt, kd, 32, res.tensor.rot_signs, res.tensor.esc_cols, true);
+                defer x_split.deinit();
+                const x_dq = try hi4_act.dequantizeActivationsHi4(a, x_split.main_q.q, x_split.main_q.sa, x_split.main_q.zp, nt, kd, 32);
+                defer a.free(x_dq);
+                const s = try evalSqnr(a, xe, w_ref, nt, rd, kd, dq_rot, x_dq, x_split.res_x, res.tensor.esc_col_weight8, res.tensor.esc_col_scale, res.tensor.esc_cols.len);
+                const b = hi4.actualBpw(try hi4.tensorSetPayloadBytes(&res.tensor), rd * kd);
+                return .{ .sqnr = s, .bpw = b, .dead = res.n_dead_cols };
+            }
+        }.go;
+
+        const r_k0 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 0, 1);
+        const r_k8 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 8, 1);
+        const r_k8_s0 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 8, 0);
+        const r_k16 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 16, 1);
+
+        std.debug.print("  hi4-v0 (damp=0.01, esc=0)      : heldout_W4A4={d:6.2} dB | bpw={d:.4}\n", .{ sqnr_v0, bpw_v0 });
+        std.debug.print("  hi4-v0 (damp=0.01, esc=8 post) : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4}\n", .{ sqnr_v0_e8, sqnr_v0_e8 - sqnr_v0, bpw_v0_e8 });
+        std.debug.print("  hi4-v1 (k_out=0,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k0.sqnr, r_k0.sqnr - sqnr_v0, r_k0.bpw, r_k0.dead });
+        std.debug.print("  hi4-v1 (k_out=8,  s_iter=0)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k8_s0.sqnr, r_k8_s0.sqnr - sqnr_v0, r_k8_s0.bpw, r_k8_s0.dead });
+        std.debug.print("  hi4-v1 (k_out=8,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k8.sqnr, r_k8.sqnr - sqnr_v0, r_k8.bpw, r_k8.dead });
+        std.debug.print("  hi4-v1 (k_out=16, s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k16.sqnr, r_k16.sqnr - sqnr_v0, r_k16.bpw, r_k16.dead });
+
+        sum_v0 += sqnr_v0;
+        sum_v0_e8 += sqnr_v0_e8;
+        sum_v1_k0 += r_k0.sqnr;
+        sum_v1_k8 += r_k8.sqnr;
+        sum_v1_k8_s0 += r_k8_s0.sqnr;
+        sum_v1_k16 += r_k16.sqnr;
+        sum_bpw_v0 += bpw_v0;
+        sum_bpw_v1_k8 += r_k8.bpw;
+        sum_bpw_v1_k16 += r_k16.bpw;
+        n_layers += 1.0;
+    }
+
+    std.debug.print(
+        "\n=== HI4 v1 vs v0 MEAN HELD-OUT W4A4 OUTPUT SQNR ({d:.0} real LFM3-1.7B layers) ===\n" ++
+            "  hi4-v0 (esc=0)      : {d:6.2} dB | bpw={d:.4}\n" ++
+            "  hi4-v0 (esc=8 post) : {d:6.2} dB ({d:.2} dB)\n" ++
+            "  hi4-v1 (k_out=0)    : {d:6.2} dB ({d:.2} dB)\n" ++
+            "  hi4-v1 (k_out=8 s0) : {d:6.2} dB ({d:.2} dB)\n" ++
+            "  hi4-v1 (k_out=8 s1) : {d:6.2} dB ({d:.2} dB) | bpw={d:.4}\n" ++
+            "  hi4-v1 (k_out=16)   : {d:6.2} dB ({d:.2} dB) | bpw={d:.4}\n",
+        .{
+            n_layers,
+            sum_v0 / n_layers,
+            sum_bpw_v0 / n_layers,
+            sum_v0_e8 / n_layers,
+            (sum_v0_e8 - sum_v0) / n_layers,
+            sum_v1_k0 / n_layers,
+            (sum_v1_k0 - sum_v0) / n_layers,
+            sum_v1_k8_s0 / n_layers,
+            (sum_v1_k8_s0 - sum_v0) / n_layers,
+            sum_v1_k8 / n_layers,
+            (sum_v1_k8 - sum_v0) / n_layers,
+            sum_bpw_v1_k8 / n_layers,
+            sum_v1_k16 / n_layers,
+            (sum_v1_k16 - sum_v0) / n_layers,
+            sum_bpw_v1_k16 / n_layers,
+        },
+    );
+}
+
 pub fn runCli(alloc_in: std.mem.Allocator, io: std.Io, raw_args: []const []const u8) !void {
     const alloc = std.heap.c_allocator;
     _ = alloc_in;
@@ -3566,6 +3852,7 @@ pub fn runCli(alloc_in: std.mem.Allocator, io: std.Io, raw_args: []const []const
         .dsv => try runDsvRealWeightAudit(alloc, io, cfg.dsv_qad_dir),
         .sweep => try runSweep(alloc, io, cfg),
         .e2e => try runE2eCompare(alloc, io, cfg),
+        .hi4 => try runHi4V1Ablation(alloc, io, cfg),
         .all => {
             try runSweep(alloc, io, cfg);
             try runE2eCompare(alloc, io, cfg);

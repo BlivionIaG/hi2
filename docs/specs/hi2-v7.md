@@ -1,6 +1,7 @@
 # HI2 v7 (`hi2v7`) — Normative Specification
 
-Status: **normative draft** (implemented in `zig/src/loader/hi2_v7.zig` and `zig/src/quantizer/hi2_v7.zig`).
+Status: **frozen (v7.0)** — released in `BlivionIaG/hi2 v0.7.0` (`#167`, `79e5edd`; implemented in `zig/src/loader/hi2_v7.zig` and `zig/src/quantizer/hi2_v7.zig`).
+Live M5U Full KFC receipt (`Qwen4-35B-A3B`, `qwen4_350_kfc`): `3.3293` eff bpw (`3.2695` codec), `PPL=13.45` vs BF16 `12.91`, `Top5=98.34%`, `RouterTopK=90.61%`, `HMFlip=0.80%`, `HPFlip=0.11%`.
 Format: **HI2 v7.0** (`format_version: "7.0"`, `HI2_V7_BLOB_MAGIC = "HI2BLOB7"`).
 Predecessor: [HI2 v6.2](../rdna2-v62-production.md) (kept intact for existing checkpoints).
 

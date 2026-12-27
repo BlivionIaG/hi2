@@ -1,6 +1,6 @@
 # HI4 v0 — normative specification
 
-Status: draft, 2026-12-14. Companion to the v6.2 trellis line
+Status: draft, 2026-12-14 (superseded for Full KFC features by [`hi4-v1.md`](./hi4-v1.md)). Companion to the v6.2 trellis line
 ([`format-spec-v6.md` §9](../../../v62-quality/docs/format-spec-v6.md)); this
 is the W4A4 `v_dot8_i32_i4` format, not a trellis and not a replacement for
 v6.2.
