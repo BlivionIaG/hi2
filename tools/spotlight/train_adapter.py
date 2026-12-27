@@ -71,6 +71,7 @@ class PooledExample:
     item_tokens: list[int]  # [N] approximate token lengths
     source_id: str = ""
     domain: str = ""
+    split: str = ""
 
 
 def resolve_spotlight_url(url: str) -> str:
@@ -284,24 +285,22 @@ def save_pooled_cache(path: str | Path, pooled: Sequence[PooledExample], *, n_gl
     out_p.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for pe in pooled:
-        lines.append(
-            json.dumps(
-                {
-                    "source_id": pe.source_id,
-                    "domain": pe.domain,
-                    "n_global_layers": int(n_global_layers),
-                    "n_q_heads": int(n_q_heads),
-                    "f_mean": pe.f_mean,
-                    "f_max": pe.f_max,
-                    "f_sum": pe.f_sum,
-                    "f_log": pe.f_log,
-                    "hard_labels": pe.hard_labels,
-                    "soft_scores": pe.soft_scores,
-                    "item_tokens": pe.item_tokens,
-                },
-                separators=(",", ":"),
-            )
-        )
+        rec: dict[str, Any] = {
+            "source_id": pe.source_id,
+            "domain": pe.domain,
+            "n_global_layers": int(n_global_layers),
+            "n_q_heads": int(n_q_heads),
+            "f_mean": pe.f_mean,
+            "f_max": pe.f_max,
+            "f_sum": pe.f_sum,
+            "f_log": pe.f_log,
+            "hard_labels": pe.hard_labels,
+            "soft_scores": pe.soft_scores,
+            "item_tokens": pe.item_tokens,
+        }
+        if pe.split in ("train", "eval"):
+            rec["split"] = pe.split
+        lines.append(json.dumps(rec, separators=(",", ":")))
     out_p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return out_p
 
@@ -322,6 +321,8 @@ def load_pooled_cache(path: str | Path) -> tuple[list[PooledExample], int, int]:
         soft_raw = r.get("soft_scores")
         hard = [float(x) for x in r["hard_labels"]]
         toks = [int(t) for t in (r.get("item_tokens") or [1] * len(hard))]
+        split_raw = str(r.get("split", "")).strip().lower()
+        split_val = split_raw if split_raw in ("train", "eval") else ""
         out.append(
             PooledExample(
                 f_mean=r["f_mean"],
@@ -333,6 +334,7 @@ def load_pooled_cache(path: str | Path) -> tuple[list[PooledExample], int, int]:
                 item_tokens=toks,
                 source_id=str(r.get("source_id", "")),
                 domain=str(r.get("domain", "")),
+                split=split_val,
             )
         )
     return out, det_g, det_q
@@ -711,6 +713,14 @@ class PurePythonSpotlightHead:
         self.mlp_b1 = list(state["mlp_b1"])
         self.mlp_w2 = list(state["mlp_w2"])
         self.mlp_b2 = float(state["mlp_b2"])
+
+    def apply_affine_calibration(self, scale: float, bias: float) -> None:
+        """Applies `logit' = scale * logit + bias` across both linear and MLP branches."""
+        self.logit_scale *= scale
+        self.logit_bias = self.logit_bias * scale + bias
+        if self.mlp_hidden > 0:
+            self.mlp_w2 = [w * scale for w in self.mlp_w2]
+            self.mlp_b2 *= scale
 
     def forward_item(self, f_mean: list[float], f_max: list[float], f_sum: list[float], f_log: list[float]) -> float:
         lin = sum(map(_MUL, self.head_weights, f_sum))
@@ -1647,12 +1657,34 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _fit_and_apply_calibration(
+    head: PurePythonSpotlightHead,
+    eval_pooled: Sequence[PooledExample],
+) -> tuple[bool, dict[str, float]]:
+    """Fits Platt `(logit_scale, logit_bias)` on `eval_pooled` and scales all output branches."""
+    if not eval_pooled:
+        return False, {}
+    raw_pairs = [
+        (
+            [head.forward_item(r.f_mean[i], r.f_max[i], r.f_sum[i], r.f_log[i]) for i in range(len(r.hard_labels))],
+            r.hard_labels,
+        )
+        for r in eval_pooled
+    ]
+    fit = calibrate_heads.fit_temperature_and_bias(raw_pairs, init_scale=1.0, init_bias=0.0)
+    head.apply_affine_calibration(fit["logit_scale"], fit["logit_bias"])
+    return True, head.evaluate(eval_pooled)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     family, n_global, n_q, global_layers, arch_source = _resolve_arch(args)
     slug = args.adapter_name or model_card.slugify_adapter_name(args.base_model, version=args.version)
     feature_mode = "mean_max_sum_log" if args.mlp_hidden > 0 else "linear_sum"
     corpus_summary: dict[str, Any] | None = None
+    calibrated = False
+    n_train_examples = 0
+    n_eval_examples = 0
 
     if args.dry_run:
         train_source = "synthetic-dry-run"
@@ -1678,18 +1710,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             loss_mode=args.loss_mode,
             seed=args.seed,
         )
-        if args.fit_calibration and eval_pooled:
-            raw_pairs = [
-                (
-                    [head.forward_item(r.f_mean[i], r.f_max[i], r.f_sum[i], r.f_log[i]) for i in range(len(r.hard_labels))],
-                    r.hard_labels,
-                )
-                for r in eval_pooled
-            ]
-            fit = calibrate_heads.fit_temperature_and_bias(raw_pairs, init_scale=1.0, init_bias=0.0)
-            head.logit_scale *= fit["logit_scale"]
-            head.logit_bias = head.logit_bias * fit["logit_scale"] + fit["logit_bias"]
-            eval_after = head.evaluate(eval_pooled)
+        if args.fit_calibration:
+            cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
+            if cal_ok:
+                calibrated = True
+                eval_after = cal_eval
+        n_train_examples = len(train_pooled)
+        n_eval_examples = len(eval_pooled)
         tensors = head.export_tensors()
     elif args.cache_features is not None and args.cache_features.is_file() and args.backend == "hix2-serve":
         cached_pooled, det_g, det_q = load_pooled_cache(args.cache_features)
@@ -1699,14 +1726,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             tot = len(cached_pooled[0].f_sum[0])
             if n_global * n_q != tot:
                 raise ValueError(f"Cached head count {tot} does not match [{n_global}, {n_q}]")
-        rng = random.Random(args.seed)
-        order = list(range(len(cached_pooled)))
-        rng.shuffle(order)
-        n_eval = max(1, min(len(order) - 1, round(len(order) * args.eval_frac))) if len(order) >= 2 else 0
-        eval_pooled = [cached_pooled[i] for i in order[:n_eval]]
-        train_pooled = [cached_pooled[i] for i in order[n_eval:]] if n_eval else cached_pooled
-        train_ex = []
-        eval_ex = []
+        has_all_splits = bool(cached_pooled) and all(pe.split in ("train", "eval") for pe in cached_pooled)
+        if has_all_splits:
+            train_pooled = [pe for pe in cached_pooled if pe.split == "train"]
+            eval_pooled = [pe for pe in cached_pooled if pe.split == "eval"]
+            if not train_pooled:
+                raise ValueError(f"Feature cache {args.cache_features} contains no 'train' examples.")
+        else:
+            # Legacy caches store chronological train examples followed by newest held-out examples;
+            # preserve order instead of shuffling across the chronological boundary.
+            n_eval = max(1, min(len(cached_pooled) - 1, round(len(cached_pooled) * args.eval_frac))) if len(cached_pooled) >= 2 else 0
+            split_idx = len(cached_pooled) - n_eval
+            train_pooled = cached_pooled[:split_idx] if n_eval else cached_pooled
+            eval_pooled = cached_pooled[split_idx:] if n_eval else []
+        n_train_examples = len(train_pooled)
+        n_eval_examples = len(eval_pooled)
         train_source = f"cache:{args.cache_features.name}"
         head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
         eval_before, eval_after = train_pure_python(
@@ -1723,6 +1757,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             loss_mode=args.loss_mode,
             seed=args.seed,
         )
+        if args.fit_calibration:
+            cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
+            if cal_ok:
+                calibrated = True
+                eval_after = cal_eval
         tensors = head.export_tensors()
     else:
         swe_sources: list[SpotlightExample] = []
@@ -1784,6 +1823,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tensors, eval_before, eval_after = _train_with_hf_torch(
                 args, train_ex, eval_ex, n_global, n_q, global_layers, family
             )
+            n_train_examples = len(train_ex)
+            n_eval_examples = len(eval_ex)
         else:
             exp_shape = (args.n_global_layers, args.n_q_heads) if (args.n_global_layers and args.n_q_heads) else None
             eff_bypass = (
@@ -1809,6 +1850,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             n_global, n_q = det_g, det_q
             if args.cache_features is not None:
+                for pe in train_pooled:
+                    pe.split = "train"
+                for pe in eval_pooled:
+                    pe.split = "eval"
                 save_pooled_cache(args.cache_features, [*train_pooled, *eval_pooled], n_global_layers=n_global, n_q_heads=n_q)
 
             head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
@@ -1826,18 +1871,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 loss_mode=args.loss_mode,
                 seed=args.seed,
             )
-            if args.fit_calibration and eval_pooled:
-                raw_pairs = [
-                    (
-                        [head.forward_item(r.f_mean[i], r.f_max[i], r.f_sum[i], r.f_log[i]) for i in range(len(r.hard_labels))],
-                        r.hard_labels,
-                    )
-                    for r in eval_pooled
-                ]
-                fit = calibrate_heads.fit_temperature_and_bias(raw_pairs, init_scale=1.0, init_bias=0.0)
-                head.logit_scale *= fit["logit_scale"]
-                head.logit_bias = head.logit_bias * fit["logit_scale"] + fit["logit_bias"]
-                eval_after = head.evaluate(eval_pooled)
+            if args.fit_calibration:
+                cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
+                if cal_ok:
+                    calibrated = True
+                    eval_after = cal_eval
+            n_train_examples = len(train_pooled)
+            n_eval_examples = len(eval_pooled)
             tensors = head.export_tensors()
 
     mlp_in_dim = (4 * n_global * n_q) if args.mlp_hidden > 0 else 0
@@ -1846,8 +1886,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "arch_source": arch_source,
         "loss_mode": args.loss_mode,
         "alpha": args.alpha,
-        "train_examples": len(train_ex),
-        "eval_examples": len(eval_ex),
+        "train_examples": n_train_examples,
+        "eval_examples": n_eval_examples,
+        "per_head_calibrated": calibrated,
         "train_source": train_source,
         "eval_before": eval_before,
         "eval_after": eval_after,
@@ -1875,7 +1916,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "arch_source": arch_source,
             "epochs": args.epochs,
             "loss_mode": args.loss_mode,
-            "per_head_calibrated": bool(args.fit_calibration),
+            "per_head_calibrated": calibrated,
         },
         version=args.version,
     )

@@ -868,6 +868,125 @@ class SpotlightToolkitTests(unittest.TestCase):
         self.assertEqual(len(tr), 2)
         self.assertEqual(len(ev), 3)
 
+    def test_cache_preserves_split_calibration_and_counts(self) -> None:
+        # 1. Affine calibration must scale both linear and MLP branches identically.
+        head = train_adapter.PurePythonSpotlightHead(2, 2, mlp_hidden=6, seed=13)
+        head.mlp_b2 = 0.25
+        _tr, _ev, tr_p, ev_p = train_adapter.generate_synthetic_examples(
+            num_examples=8, items_per_example=6, n_global_layers=2, n_q_heads=2, seed=13
+        )
+        sample = ev_p[0]
+        before = [
+            head.forward_item(sample.f_mean[i], sample.f_max[i], sample.f_sum[i], sample.f_log[i])
+            for i in range(len(sample.hard_labels))
+        ]
+        scale, bias = 1.75, -0.35
+        head.apply_affine_calibration(scale, bias)
+        after = [
+            head.forward_item(sample.f_mean[i], sample.f_max[i], sample.f_sum[i], sample.f_log[i])
+            for i in range(len(sample.hard_labels))
+        ]
+        for b_val, a_val in zip(before, after):
+            self.assertAlmostEqual(a_val, scale * b_val + bias, places=10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_root = tmp_p / "adapters"
+
+            # 2. Split metadata roundtrip overrides --eval-frac without shuffling.
+            tagged_cache = tmp_p / "tagged.jsonl"
+            for pe in tr_p:
+                pe.split = "train"
+            for pe in ev_p:
+                pe.split = "eval"
+            train_adapter.save_pooled_cache(tagged_cache, [*tr_p, *ev_p], n_global_layers=2, n_q_heads=2)
+            loaded, _, _ = train_adapter.load_pooled_cache(tagged_cache)
+            self.assertEqual([p.split for p in loaded], ["train"] * len(tr_p) + ["eval"] * len(ev_p))
+
+            with mock.patch.object(train_adapter, "train_pure_python", wraps=train_adapter.train_pure_python) as spy:
+                rc = train_adapter.main(
+                    [
+                        "--cache-features",
+                        str(tagged_cache),
+                        "--base-model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--eval-frac",
+                        "0.5",
+                        "--mlp-hidden",
+                        "6",
+                        "--epochs",
+                        "3",
+                        "--fit-calibration",
+                        "--out-root",
+                        str(out_root),
+                        "--adapter-name",
+                        "cached-cal-on",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            passed_tr, passed_ev = spy.call_args.args[1], spy.call_args.args[2]
+            self.assertEqual([p.source_id for p in passed_tr], [p.source_id for p in tr_p])
+            self.assertEqual([p.source_id for p in passed_ev], [p.source_id for p in ev_p])
+            bundle_on = out_root / "cached-cal-on"
+            cfg_on = json.loads((bundle_on / "adapter_config.json").read_text(encoding="utf-8"))
+            ev_on = json.loads((bundle_on / "eval_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(cfg_on["per_head_calibrated"])
+            self.assertTrue(ev_on["per_head_calibrated"])
+            self.assertEqual(ev_on["train_examples"], len(tr_p))
+            self.assertEqual(ev_on["eval_examples"], len(ev_p))
+
+            # 3. Cached run without --fit-calibration records per_head_calibrated=False.
+            rc_off = train_adapter.main(
+                [
+                    "--cache-features",
+                    str(tagged_cache),
+                    "--base-model",
+                    "Qwen/Qwen4-35B-A3B",
+                    "--mlp-hidden",
+                    "6",
+                    "--epochs",
+                    "2",
+                    "--out-root",
+                    str(out_root),
+                    "--adapter-name",
+                    "cached-cal-off",
+                ]
+            )
+            self.assertEqual(rc_off, 0)
+            cfg_off = json.loads((out_root / "cached-cal-off" / "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertFalse(cfg_off["per_head_calibrated"])
+
+            # 4. Legacy cache without split metadata keeps chronological tail boundary (no shuffle).
+            legacy_cache = tmp_p / "legacy.jsonl"
+            for pe in tr_p + ev_p:
+                pe.split = ""
+            train_adapter.save_pooled_cache(legacy_cache, [*tr_p, *ev_p], n_global_layers=2, n_q_heads=2)
+            with mock.patch.object(train_adapter, "train_pure_python", wraps=train_adapter.train_pure_python) as spy_leg:
+                rc_leg = train_adapter.main(
+                    [
+                        "--cache-features",
+                        str(legacy_cache),
+                        "--base-model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--eval-frac",
+                        "0.25",
+                        "--mlp-hidden",
+                        "0",
+                        "--epochs",
+                        "2",
+                        "--out-root",
+                        str(out_root),
+                        "--adapter-name",
+                        "cached-legacy",
+                    ]
+                )
+            self.assertEqual(rc_leg, 0)
+            leg_tr, leg_ev = spy_leg.call_args.args[1], spy_leg.call_args.args[2]
+            combined = tr_p + ev_p
+            exp_eval = max(1, min(len(combined) - 1, round(len(combined) * 0.25)))
+            self.assertEqual([p.source_id for p in leg_tr], [p.source_id for p in combined[: len(combined) - exp_eval]])
+            self.assertEqual([p.source_id for p in leg_ev], [p.source_id for p in combined[len(combined) - exp_eval :]])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
