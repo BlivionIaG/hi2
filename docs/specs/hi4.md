@@ -342,8 +342,8 @@ synthesized.
 | **Marlin** | MARLIN: Mixed-Precision Auto-Regressive Parallel Inference | arXiv Aug 2024 | [arXiv:2408.11743](https://arxiv.org/abs/2408.11743) |
 | **HadaCore** | HadaCore: Tensor Core Accelerated Hadamard Transform Kernel | arXiv Dec 2024 | [arXiv:2412.08832](https://arxiv.org/abs/2412.08832) |
 | **Ladder / BitBLAS** | Ladder: Enabling Efficient Low-Precision DL via Tensor Transformation | USENIX OSDI 2024 | [USENIX](https://www.usenix.org/conference/osdi24/presentation/wang-lei) |
-| **QTIP** | QTIP: Bitshift TCQ trellis + incoherence processing *(non-transfer, HI2 lane)* | NeurIPS 2024 Spotlight | [arXiv:2406.11235](https://arxiv.org/abs/2406.11235) |
-| **QuIP#** | QuIP#: E8 lattice codebook + randomized Hadamard *(non-transfer, HI2 lane)* | ICML 2024 | [arXiv:2402.04396](https://arxiv.org/abs/2402.04396) |
+| **QTIP** | QTIP: Quantization with Trellises and Incoherence Processing *(non-transfer, HI2 lane)* | NeurIPS 2024 Spotlight | [arXiv:2406.11235](https://arxiv.org/abs/2406.11235) |
+| **QuIP#** | QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks *(non-transfer, HI2 lane)* | ICML 2024 | [arXiv:2402.04396](https://arxiv.org/abs/2402.04396) |
 | **NestQuant** | NestQuant: Self-similar Gosset nested-lattice PTQ *(non-transfer)* | arXiv Feb 2025 | [arXiv:2502.09720](https://arxiv.org/abs/2502.09720) |
 | **HIGGS** | HIGGS: Hadamard + grid/sphere quantization *(non-transfer)* | NAACL 2025 | [arXiv:2411.17525](https://arxiv.org/abs/2411.17525) |
 | **VPTQ** | VPTQ: Second-order Vector / Residual VQ *(non-transfer)* | EMNLP 2024 | [arXiv:2409.17066](https://arxiv.org/abs/2409.17066) |

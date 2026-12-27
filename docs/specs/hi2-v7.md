@@ -434,3 +434,12 @@ Zero-byte invariant: HI2 v7-KFC (`H_out` 2-draw MC curvature, dead-neuron
 nullspace harvesting, frozen-code `row_scale` + `RMSNorm` KL calibration) MUST
 produce a standard `HI2BLOB7` stream with `0` extra bytes and zero runtime
 decode changes in `hix2`.
+
+---
+
+## 10. References
+
+For full verified prior-art citations (including `QTIP`, `QuIP#`, `QuaRot`,
+`TCQ`, `Viterbi`, `Lloyd–Max`, `LDLQ`/`GPTQ`/`GPTAQ`, `K-FAC`/`YAQA`/`KronQ`,
+`RFS-Act`, `OCP MX v1.0`, `FITQ 2.0`, and `EXLR8`), dataset licenses, and the
+original-work breakdown, see [`../../REFERENCES.md`](../../REFERENCES.md).

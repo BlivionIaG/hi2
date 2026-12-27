@@ -275,16 +275,17 @@ every run.
 
 - **Included:** repository documentation and C sources/headers with suffixes
   `.md`, `.h`, `.hpp`, `.c`, and `.cpp` across the repository (`README.md`,
-  `AGENTS.md`, `CONTRIBUTING.md`, `docs/`, `abi/`, `kernels/`, `ebpf/`,
+  `AGENTS.md`, `CONTRIBUTING.md`, `docs/`, `abi/`, `kernels/`,
   `specs/`, `tools/` documentation, etc.).
 - **Path ordering:** files are sorted lexicographically by repository-relative
   path (`LC_ALL=C`).
 - **Exclusion rule:** exclude VCS/cache/build artifacts (`.git`,
   `.zig-cache`, `zig-out`, `tools/quantizer/.zig-cache`,
-  `tools/quantizer/zig-out`, `__pycache__`) and the entire `tools/quality/`
-  directory so quality reports, the legacy corpus, and this generated corpus
-  never feed into themselves. No quantizer calibration data, model snapshots,
-  or generated binary artifacts are used.
+  `tools/quantizer/zig-out`, `__pycache__`), `ebpf/` (which holds GPL-2.0-only
+  eBPF source in `hix2`), and the entire `tools/quality/` directory so quality
+  reports, the legacy corpus, and this generated corpus never feed into
+  themselves. No quantizer calibration data, model snapshots, or generated
+  binary artifacts are used.
 - **Per-file cap:** at most `16 KiB` (`16,384` bytes) is taken from each file
   at a line boundary, keeping broad coverage across the repository and a
   `500–700 KiB` total. Each file is wrapped in explicit
