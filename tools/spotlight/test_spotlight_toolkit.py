@@ -1061,6 +1061,14 @@ class SpotlightToolkitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             train_adapter.resolve_hf_hook_targets(d_ink["global_layers"], num_physical_layers=24)
 
+        # Fallback preset (no --config-json) also carries physical layer / call index mappings.
+        ink_args = train_adapter.build_parser().parse_args(
+            ["--backend", "hf-torch", "--base-model", "org/Inkling-2", "--model-family", "inkling2"]
+        )
+        ink_info = train_adapter._resolve_arch_details(ink_args)
+        self.assertEqual(ink_info["physical_global_layers"], [5, 11, 17, 11, 17, 11, 17, 23])
+        self.assertEqual(ink_info["visit_call_indices"], [0, 0, 0, 1, 1, 2, 2, 0])
+
         # MLA models are rejected early before loading torch / model weights.
         args = train_adapter.build_parser().parse_args(["--backend", "hf-torch", "--model-family", "deepseek41"])
         with self.assertRaises(SystemExit) as ctx_mla:

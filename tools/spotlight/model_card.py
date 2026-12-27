@@ -109,6 +109,8 @@ MODEL_ARCH_PRESETS: dict[str, dict[str, Any]] = {
         "n_global_layers": 8,
         "n_q_heads": 24,
         "global_layers": [5, 11, 17, 23, 29, 35, 41, 47],
+        "physical_global_layers": [5, 11, 17, 11, 17, 11, 17, 23],
+        "visit_call_indices": [0, 0, 0, 1, 1, 2, 2, 0],
         "attention_kind": "looped_full_visit",
         "serve_extra_flags": [],
     },

@@ -1678,10 +1678,14 @@ def _resolve_arch_details(args: argparse.Namespace) -> dict[str, Any]:
         global_layers = [int(x.strip()) for x in args.global_layers.split(",") if x.strip()]
         physical_global_layers: list[int] | None = None
         visit_call_indices: list[int] | None = None
-    else:
-        global_layers = list(derived.get("global_layers") or preset.get("global_layers") or [])
+    elif derived.get("global_layers"):
+        global_layers = list(derived["global_layers"])
         physical_global_layers = list(derived["physical_global_layers"]) if "physical_global_layers" in derived else None
         visit_call_indices = list(derived["visit_call_indices"]) if "visit_call_indices" in derived else None
+    else:
+        global_layers = list(preset.get("global_layers") or [])
+        physical_global_layers = list(preset["physical_global_layers"]) if "physical_global_layers" in preset else None
+        visit_call_indices = list(preset["visit_call_indices"]) if "visit_call_indices" in preset else None
     src = str(derived.get("source") or ("preset_fallback" if preset else "cli_default"))
     return {
         "model_family": family,
