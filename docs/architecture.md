@@ -66,7 +66,7 @@ flowchart LR
 
 Hi4 is the W4A4 int4 `v_dot8` format for RDNA2, optimized for prefill speed.
 It shares the tooling and calibration flow but has its own wire and codec
-rules; see [specs/hi4-v0.md](specs/hi4-v0.md) and
+rules; see [specs/hi4.md](specs/hi4.md) and
 [specs/v62-vs-hi4.md](specs/v62-vs-hi4.md).
 
 ## Module map

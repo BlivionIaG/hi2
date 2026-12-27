@@ -45,7 +45,7 @@ tables and model-specific runbooks record stated runs; they do not replace
 | [format-spec-v6.md](format-spec-v6.md) | Normative HI2 v6.2 (`hi2v6_*`) specification: 16×16 `u24_trellis`, `plain6`/`plain7`/`plain8`, row tables, MoE protection, and QAD |
 | [rdna2-v62-production.md](rdna2-v62-production.md) | Normative RDNA2 production policy: exact 0.25 codec grid, per-expert allocation, mandatory QAD |
 | [specs/hi2-v7.md](specs/hi2-v7.md) | Normative HI2 v7.0 (`HI2BLOB7`) specification: `input_major` tiling, 3-tier outlier defense, `v7_w4nl_perm`, `v7_mxfp_e2m1`, `v7_draft_u2`, KFC curvature, and 6-pillar eval |
-| [specs/hi4-v0.md](specs/hi4-v0.md) | Hi4 W4A4 int4/sdot8 companion format |
+| [specs/hi4.md](specs/hi4.md) | Hi4 W4A4 int4/sdot8/WMMA companion format |
 | [specs/v62-vs-hi4.md](specs/v62-vs-hi4.md) | HI2 v6.2 versus Hi4 measurement and trade-offs |
 | [moe.md](moe.md) | Mixture-of-experts (MoE) eligibility, stacked storage, and routed-token weighting |
 | [inkling-source.md](inkling-source.md) | Reader of stock NVFP4/MXFP8 checkpoints |

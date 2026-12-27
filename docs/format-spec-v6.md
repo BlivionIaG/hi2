@@ -2,7 +2,7 @@
 
 > **Status:** HI2 v6.2 (`format_version: "6.2"`, `hi2v6_*`) is the only supported
 > HI2 format in this repository. v5, v6.0, v6.1, v4 and FITQ are not public
-> paths. The companion W4A4 format is [Hi4](specs/hi4-v0.md), kept next to
+> paths. The companion W4A4 format is [Hi4](specs/hi4.md), kept next to
 > HI2 v6.2.
 
 > **RDNA2 production scope:** [`rdna2-v62-production.md`](rdna2-v62-production.md)

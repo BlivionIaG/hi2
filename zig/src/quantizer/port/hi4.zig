@@ -1062,6 +1062,47 @@ fn denseToF64(
     return out;
 }
 
+fn applyDenseGptqUpdate(
+    u_hinv: []const f64,
+    k: usize,
+    group: usize,
+    g0: usize,
+    g1: usize,
+    r: usize,
+    e_mat: []const f64,
+    p_cols: []f64,
+    work: []f64,
+) !void {
+    const width = k - g1;
+    var x: [HI4_MAX_GROUP]f64 = undefined;
+    for (0..width) |ci| {
+        const col = g1 + ci;
+        var ii: usize = group;
+        while (ii > 0) {
+            ii -= 1;
+            var sum = u_hinv[(g0 + ii) * k + col];
+            var jj = ii + 1;
+            while (jj < group) : (jj += 1) {
+                sum -= u_hinv[(g0 + ii) * k + (g0 + jj)] * x[jj];
+            }
+            const diag = u_hinv[(g0 + ii) * k + (g0 + ii)];
+            if (diag == 0.0) return error.CholeskyFailed;
+            x[ii] = sum / diag;
+        }
+        for (0..group) |i| p_cols[ci * group + i] = x[i];
+    }
+    for (0..r) |ri| {
+        const eptr = e_mat[ri * group ..][0..group];
+        const wrow = work[ri * k ..][0..k];
+        for (0..width) |ci| {
+            const pptr = p_cols[ci * group ..][0..group];
+            var delta: f64 = 0.0;
+            for (0..group) |i| delta += eptr[i] * pptr[i];
+            wrow[g1 + ci] -= delta;
+        }
+    }
+}
+
 /// Quantizes a `[R, K]` f32 matrix with HI4 RTN/GPTQ + LWC + E4M3 QAD and
 /// optional A8 row/column escapes. `h_rot` is the rotated input Hessian
 /// `[K, K]` (f32 or f64), or null for RTN-only.
@@ -1287,34 +1328,7 @@ pub fn quantizeMatrixHi4(
         }
 
         if (u_hinv.len != 0 and g1 < k) {
-            const width = k - g1;
-            var x: [HI4_MAX_GROUP]f64 = undefined;
-            for (0..width) |ci| {
-                const col = g1 + ci;
-                var ii: usize = group;
-                while (ii > 0) {
-                    ii -= 1;
-                    var sum = u_hinv[(g0 + ii) * k + col];
-                    var jj = ii + 1;
-                    while (jj < group) : (jj += 1) {
-                        sum -= u_hinv[(g0 + ii) * k + (g0 + jj)] * x[jj];
-                    }
-                    const diag = u_hinv[(g0 + ii) * k + (g0 + ii)];
-                    if (diag == 0.0) return error.CholeskyFailed;
-                    x[ii] = sum / diag;
-                }
-                for (0..group) |i| p_cols[ci * group + i] = x[i];
-            }
-            for (0..r) |ri| {
-                const eptr = e_mat[ri * group ..][0..group];
-                const wrow = work[ri * k ..][0..k];
-                for (0..width) |ci| {
-                    const pptr = p_cols[ci * group ..][0..group];
-                    var delta: f64 = 0.0;
-                    for (0..group) |i| delta += eptr[i] * pptr[i];
-                    wrow[g1 + ci] -= delta;
-                }
-            }
+            try applyDenseGptqUpdate(u_hinv, k, group, g0, g1, r, e_mat, p_cols, work);
         }
     }
 
@@ -3205,9 +3219,56 @@ fn appendLoadedTensor(
     };
 }
 
+fn parseIsHi4V1FromConfig(allocator: std.mem.Allocator, config_json: []const u8) !bool {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_json, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidConfigJson,
+    };
+    const qc_val = root.get("quantization_config") orelse return false;
+    const qc = switch (qc_val) {
+        .object => |o| o,
+        else => return error.InvalidConfigJson,
+    };
+    const ver_val = qc.get("version") orelse return false;
+    const ver = switch (ver_val) {
+        .string => |s| s,
+        else => return error.InvalidConfigJson,
+    };
+    return std.mem.eql(u8, ver, HI4_V1_VERSION);
+}
+
+fn applyPreFwhtEscColsBytes(
+    parts: Hi4ByteParts,
+    rows: usize,
+    cols: usize,
+    out: []f32,
+) !void {
+    if (parts.esc_cols.len == 0) return;
+    const n_ec = parts.esc_cols.len / 4;
+    for (0..n_ec) |ei| {
+        const c_raw = readI32Le(parts.esc_cols, ei);
+        if (c_raw < 0 or @as(usize, @intCast(c_raw)) >= cols) {
+            return error.InvalidHi4EscapeIndex;
+        }
+        const c: usize = @intCast(c_raw);
+        const cscale = readF16Le(parts.esc_col_scale, ei);
+        for (0..rows) |ri| {
+            const q8f: f32 = @floatFromInt(readI8(parts.esc_col_weight8, ri * n_ec + ei));
+            // Overwrite (not +=) so FWHT quantization leakage from the main
+            // int4 stream cannot multiply onto massive outlier activations.
+            out[ri * cols + c] = q8f * cscale;
+        }
+    }
+}
+
 /// Port of `load_dequantized_hi4` over in-memory checkpoint fields: groups
 /// `.hi4_*` fields into layer tensors, dequantizes them, optionally unrotates
 /// (`rotation != "none"`), and passes non-HI4 tensors through unchanged.
+/// When `quantization_config.version == "hi4-v1"`, `esc_cols` are applied
+/// pre-FWHT (after unrotating the main int4 matrix); otherwise `hi4-v0`
+/// post-FWHT semantics are preserved unchanged.
 /// Passed-through `data` borrows from `fields`; dequantized weights own f32
 /// storage in `LoadedCheckpoint`.
 pub fn loadDequantizedHi4(
@@ -3216,6 +3277,7 @@ pub fn loadDequantizedHi4(
     fields: []const TensorField,
 ) !LoadedCheckpoint {
     const rotation = try parseRotationFromConfig(allocator, config_json);
+    const is_v1 = try parseIsHi4V1FromConfig(allocator, config_json);
 
     var list: std.ArrayList(LoadedTensor) = .empty;
     errdefer {
@@ -3345,11 +3407,14 @@ pub fn loadDequantizedHi4(
         const dense = try allocator.alloc(f32, try mulSize(rows, cols));
         errdefer allocator.free(dense);
         const dense_view = try F32Mut.init(dense, rows, cols);
-        try dequantizeHi4BytesInto(byte_parts, rows, cols, group, true, dense_view);
+        try dequantizeHi4BytesInto(byte_parts, rows, cols, group, !is_v1, dense_view);
         if (rotation != .none) {
             for (0..rows) |r| {
                 try kir.unrot1dSeed(dense[r * cols ..][0..cols], 0, kir.SEED_COL);
             }
+        }
+        if (is_v1) {
+            try applyPreFwhtEscColsBytes(byte_parts, rows, cols, dense);
         }
 
         const name = try std.fmt.allocPrint(allocator, "{s}.weight", .{base});
@@ -4646,18 +4711,35 @@ pub const TileOrder = enum {
     input_major,
 };
 
+pub const HI4_V1_DEFAULT_K_OUT: u16 = 8;
+pub const HI4_V1_KURT_GATE: f64 = 100.0;
+pub const HI4_V1_DEFAULT_DENSE_DAMP: f64 = 0.01;
+
 pub const Hi4V1Options = struct {
     group: usize = HI4_GROUP,
-    /// Tier-1 pre-FWHT outlier-channel strip (`0, 4, 8, 16`), mapped onto
-    /// `hi4_esc_cols` / `hi4_esc_col_weight8` / `hi4_esc_col_scale`.
-    k_out: u16 = 0,
-    /// Block-`rot_in` `h_in_blocks` damping (`hi2_v7.DEFAULT_DAMP = 1.00`).
+    /// Tier-1 pre-FWHT outlier-channel strip (`0, 4, 8, 16`; default `8`),
+    /// mapped onto `hi4_esc_cols` / `hi4_esc_col_weight8` / `hi4_esc_col_scale`.
+    k_out: u16 = HI4_V1_DEFAULT_K_OUT,
+    /// Block-`rot_in` `h_in_blocks` damping for heavy-tailed layers
+    /// (`x_max_kurt >= kurt_gate`, `hi2_v7.DEFAULT_DAMP = 1.00`).
     damp: f64 = v7q.DEFAULT_DAMP,
+    /// Dense rotated `h_rot` damping for well-conditioned layers
+    /// (`x_max_kurt < kurt_gate`, default `0.01`).
+    dense_damp: f64 = HI4_V1_DEFAULT_DENSE_DAMP,
+    /// Calibration activation max channel kurtosis threshold separating
+    /// dense `H_rot` LDLQ (`< kurt_gate`) from block-128 `h_in_blocks` (`>= kurt_gate`).
+    kurt_gate: f64 = HI4_V1_KURT_GATE,
+    /// Optional calibration activation max channel kurtosis (train split only).
+    x_max_kurt: ?f64 = null,
     /// Closed-form Hessian-weighted E4M3 `s2` refinement iterations after grid init.
     scale_iters: u8 = 1,
     lwc: bool = true,
+    /// Weight-side E4M3 `s2` neighbor search only (matches `searchScaleRow`).
+    /// Full real-text joint `(s2, sa, zp)` QAD is a separate mandatory stage-2
+    /// pass enforced by the checkpoint exporter (see `docs/specs/hi4.md` §3.12).
     qad: bool = true,
-    /// Disabled by default (blind `alpha=0.25` SmoothQuant regressed -2.20 dB).
+    /// Unsupported in `hi4-v1` (blind `alpha=0.25` SmoothQuant regressed -2.20 dB);
+    /// setting `true` fails closed with `error.AutoSmoothUnsupported`.
     auto_smooth: bool = false,
     dead_neuron_rms_thresh: f64 = 1e-4,
     col_seed: u32 = kir.SEED_COL,
@@ -4666,6 +4748,11 @@ pub const Hi4V1Options = struct {
     /// Pad each `16 x 16` tile row up to a multiple of 4 u32 words (16 B) for
     /// coalesced `uint4` loads.
     align_16b: bool = false,
+    /// Optional rotated dense input Hessian `[K, K]` used when `x_max_kurt < kurt_gate`.
+    h_rot: ?DenseMatrix = null,
+    /// Optional pre-factored upper Cholesky factor `U` of `(H_rot + damp*I)^-1`
+    /// (from `prepareHessianInvV6`), avoiding redundant `O(K^3)` inversions.
+    pre_u_hinv: ?[]const f64 = null,
     /// Optional unrotated block-diagonal input Hessian `[K/128, 128, 128]`.
     h_in_blocks: ?[]const f64 = null,
     /// Optional pre-factored block-`rot_in` input Hessian shared across layers/experts.
@@ -4683,6 +4770,10 @@ pub const Hi4V1Result = struct {
     packed_input_major: []u32 = &.{},
     tile_row_words: usize = 0,
     n_dead_cols: usize = 0,
+    used_dense_h: bool = false,
+    /// True when produced by single-matrix PTQ/weight-QAD without the
+    /// mandatory stage-2 real-text joint `(s2, sa, zp)` QAD pass.
+    requires_joint_qad: bool = true,
     fisher_distortion: ?f64 = null,
 
     pub fn deinit(self: *Hi4V1Result, allocator: std.mem.Allocator) void {
@@ -4835,6 +4926,7 @@ pub fn quantizeMatrixHi4V1(
     options: Hi4V1Options,
 ) !Hi4V1Result {
     if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (options.auto_smooth) return error.AutoSmoothUnsupported;
     if (options.h_in_blocks != null and options.pre_h_in != null) return error.InvalidHi4Options;
     const group = options.group;
     const r = w.rows;
@@ -4907,49 +4999,60 @@ pub fn quantizeMatrixHi4V1(
         }
     }
 
+    const use_dense_h = options.h_rot != null and
+        options.pre_h_in == null and
+        (options.x_max_kurt == null or options.x_max_kurt.? < options.kurt_gate);
+    if (!use_dense_h and options.h_in_blocks != null and
+        (options.col_off != 0 or options.col_seed != kir.SEED_COL))
+    {
+        return error.UnsupportedHi4RotationOffset;
+    }
+
     // Factor block-diagonal input Hessian using hi2_v7.factorInBlocksWithDeadCols
     // (reuses hi2_hessian.blockLdlFactorPsd + dead-neuron nullspace harvesting).
     var owned_pre: ?v7q.PreFactoredInHessian = null;
     defer if (owned_pre) |*op| op.deinit(allocator);
-    if (options.h_in_blocks) |hb| {
-        const use_dead = (options.act_rms != null and options.dead_neuron_rms_thresh > 0.0) or n_ec > 0;
-        var hb_work: []f64 = &.{};
-        defer if (hb_work.len != 0) allocator.free(hb_work);
-        var arms_work: []f64 = &.{};
-        defer if (arms_work.len != 0) allocator.free(arms_work);
-        var hb_use: []const f64 = hb;
-        var arms_use: ?[]const f64 = options.act_rms;
-        var thresh_use: f64 = options.dead_neuron_rms_thresh;
-        if (n_ec > 0) {
-            hb_work = try allocator.dupe(f64, hb);
-            arms_work = try allocator.alloc(f64, k);
-            if (options.act_rms) |ar| {
-                @memcpy(arms_work, ar);
-            } else {
-                @memset(arms_work, 1.0);
+    if (!use_dense_h) {
+        if (options.h_in_blocks) |hb| {
+            const use_dead = (options.act_rms != null and options.dead_neuron_rms_thresh > 0.0) or n_ec > 0;
+            var hb_work: []f64 = &.{};
+            defer if (hb_work.len != 0) allocator.free(hb_work);
+            var arms_work: []f64 = &.{};
+            defer if (arms_work.len != 0) allocator.free(arms_work);
+            var hb_use: []const f64 = hb;
+            var arms_use: ?[]const f64 = options.act_rms;
+            var thresh_use: f64 = options.dead_neuron_rms_thresh;
+            if (n_ec > 0) {
+                hb_work = try allocator.dupe(f64, hb);
+                arms_work = try allocator.alloc(f64, k);
+                if (options.act_rms) |ar| {
+                    @memcpy(arms_work, ar);
+                } else {
+                    @memset(arms_work, 1.0);
+                }
+                for (sel_u16) |c_u16| {
+                    const c: usize = c_u16;
+                    const bi = c / HI4_ROT;
+                    const lc = c % HI4_ROT;
+                    const off = bi * HI4_ROT * HI4_ROT;
+                    @memset(hb_work[off + lc * HI4_ROT ..][0..HI4_ROT], 0.0);
+                    for (0..HI4_ROT) |row_i| hb_work[off + row_i * HI4_ROT + lc] = 0.0;
+                    arms_work[c] = 0.0;
+                }
+                hb_use = hb_work;
+                arms_use = arms_work;
+                if (!(thresh_use > 0.0)) thresh_use = 1e-4;
             }
-            for (sel_u16) |c_u16| {
-                const c: usize = c_u16;
-                const bi = c / HI4_ROT;
-                const lc = c % HI4_ROT;
-                const off = bi * HI4_ROT * HI4_ROT;
-                @memset(hb_work[off + lc * HI4_ROT ..][0..HI4_ROT], 0.0);
-                for (0..HI4_ROT) |row_i| hb_work[off + row_i * HI4_ROT + lc] = 0.0;
-                arms_work[c] = 0.0;
-            }
-            hb_use = hb_work;
-            arms_use = arms_work;
-            if (!(thresh_use > 0.0)) thresh_use = 1e-4;
+            owned_pre = try v7q.factorInBlocksWithDeadCols(
+                allocator,
+                hb_use,
+                @intCast(k),
+                HI4_ROT,
+                options.damp,
+                if (use_dead) arms_use else null,
+                if (use_dead) thresh_use else 0.0,
+            );
         }
-        owned_pre = try v7q.factorInBlocksWithDeadCols(
-            allocator,
-            hb_use,
-            @intCast(k),
-            HI4_ROT,
-            options.damp,
-            if (use_dead) arms_use else null,
-            if (use_dead) thresh_use else 0.0,
-        );
     }
     const pre_h: ?*const v7q.PreFactoredInHessian = if (owned_pre) |*op| op else options.pre_h_in;
 
@@ -4987,70 +5090,118 @@ pub fn quantizeMatrixHi4V1(
 
     const one_clip = [_]f64{8.0};
     const clips: []const f64 = if (options.lwc) HI4_CLIPS[0..] else one_clip[0..];
-    const g_per_blk = HI4_ROT / group;
     var blk_row: [HI4_MAX_GROUP]f64 = undefined;
-    var err_row: [HI4_MAX_GROUP]f64 = undefined;
     var qrow: [HI4_MAX_GROUP]i8 = undefined;
-    var hgg_diag_buf: [HI4_MAX_GROUP * HI4_MAX_GROUP]f64 = undefined;
 
-    for (0..n_in_blk) |bi| {
-        const b0 = bi * HI4_ROT;
-        const lf_opt: ?*const hi2_hess.LdlFactor = if (pre_h) |ph| &ph.ldls[bi] else null;
-        const diag_blk: ?[]const f64 = if (pre_h) |ph| ph.diag_w[b0..][0..HI4_ROT] else null;
+    if (use_dense_h) {
+        // Well-conditioned layers (x_max_kurt < kurt_gate): reuse dense H_rot
+        // LDLQ (`damp = dense_damp`, default 0.01) to preserve cross-block correlations.
+        const h64_dense = try denseToF64(allocator, options.h_rot.?, k);
+        defer allocator.free(h64_dense);
+        const owned_u_hinv: []f64 = if (options.pre_u_hinv == null)
+            try prepareHessianInvV6(allocator, try F64View.init(h64_dense, k, k), options.dense_damp)
+        else
+            &.{};
+        defer if (owned_u_hinv.len != 0) allocator.free(owned_u_hinv);
+        const u_hinv: []const f64 = if (options.pre_u_hinv) |pu| blk: {
+            if (pu.len != try mulSize(k, k)) return error.InvalidHessianShape;
+            break :blk pu;
+        } else owned_u_hinv;
+        const e_mat: []f64 = if (k > group) try allocator.alloc(f64, try mulSize(r, group)) else &.{};
+        defer if (e_mat.len != 0) allocator.free(e_mat);
+        const p_cols: []f64 = if (k > group) try allocator.alloc(f64, try mulSize(group, k)) else &.{};
+        defer if (p_cols.len != 0) allocator.free(p_cols);
+        var hgg_buf: [HI4_MAX_GROUP * HI4_MAX_GROUP]f64 = undefined;
+        var diag_g: [HI4_MAX_GROUP]f64 = undefined;
 
-        // Right-to-left Block-LDLQ over groups inside each 128-col FWHT block.
-        var g_rev: usize = g_per_blk;
-        while (g_rev > 0) {
-            g_rev -= 1;
-            const g_local = g_rev * group;
-            const g_abs = b0 + g_local;
-            const og = g_abs / group;
-            const dw_g: ?[]const f64 = if (diag_blk) |db| db[g_local..][0..group] else null;
-            const hgg: ?[]const f64 = if (dw_g) |dv| hgg_blk: {
-                @memset(hgg_diag_buf[0 .. group * group], 0.0);
-                for (0..group) |i| hgg_diag_buf[i * group + i] = @max(0.0, dv[i]);
-                break :hgg_blk hgg_diag_buf[0 .. group * group];
-            } else null;
-
+        for (0..ng) |g| {
+            const g0 = g * group;
+            const g1 = g0 + group;
+            const hgg = fillHessianBlock(h64_dense, k, g0, group, &hgg_buf);
+            for (0..group) |i| diag_g[i] = @max(0.0, hgg[i * group + i]);
             for (0..r) |ri| {
-                const wrow = work[ri * k ..][0..k];
-                @memcpy(blk_row[0..group], wrow[g_abs..][0..group]);
-                var s_sel = try searchScaleRow(
-                    blk_row[0..group],
-                    hgg,
-                    -8,
-                    7,
-                    clips,
-                    options.qad,
-                    qrow[0..group],
-                );
+                @memcpy(blk_row[0..group], work[ri * k + g0 ..][0..group]);
+                var s_sel = try searchScaleRow(blk_row[0..group], hgg, -8, 7, clips, options.qad, qrow[0..group]);
                 if (options.scale_iters > 0) {
-                    s_sel = refineGroupScaleHessianE4M3(
+                    s_sel = refineGroupScaleHessianE4M3(blk_row[0..group], diag_g[0..group], s_sel, -8, 7, options.scale_iters, qrow[0..group]);
+                }
+                @memcpy(q[ri * k + g0 ..][0..group], qrow[0..group]);
+                gs[ri * ng + g] = s_sel;
+                if (g1 < k) {
+                    const s64: f64 = @floatCast(s_sel);
+                    for (0..group) |j| {
+                        e_mat[ri * group + j] = blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
+                    }
+                }
+            }
+            if (g1 < k) {
+                try applyDenseGptqUpdate(u_hinv, k, group, g0, g1, r, e_mat, p_cols, work);
+            }
+        }
+    } else {
+        const g_per_blk = HI4_ROT / group;
+        var err_row: [HI4_MAX_GROUP]f64 = undefined;
+        var hgg_diag_buf: [HI4_MAX_GROUP * HI4_MAX_GROUP]f64 = undefined;
+
+        for (0..n_in_blk) |bi| {
+            const b0 = bi * HI4_ROT;
+            const lf_opt: ?*const hi2_hess.LdlFactor = if (pre_h) |ph| &ph.ldls[bi] else null;
+            const diag_blk: ?[]const f64 = if (pre_h) |ph| ph.diag_w[b0..][0..HI4_ROT] else null;
+
+            // Right-to-left Block-LDLQ over groups inside each 128-col FWHT block.
+            var g_rev: usize = g_per_blk;
+            while (g_rev > 0) {
+                g_rev -= 1;
+                const g_local = g_rev * group;
+                const g_abs = b0 + g_local;
+                const og = g_abs / group;
+                const dw_g: ?[]const f64 = if (diag_blk) |db| db[g_local..][0..group] else null;
+                const hgg: ?[]const f64 = if (dw_g) |dv| hgg_blk: {
+                    @memset(hgg_diag_buf[0 .. group * group], 0.0);
+                    for (0..group) |i| hgg_diag_buf[i * group + i] = @max(0.0, dv[i]);
+                    break :hgg_blk hgg_diag_buf[0 .. group * group];
+                } else null;
+
+                for (0..r) |ri| {
+                    const wrow = work[ri * k ..][0..k];
+                    @memcpy(blk_row[0..group], wrow[g_abs..][0..group]);
+                    var s_sel = try searchScaleRow(
                         blk_row[0..group],
-                        dw_g,
-                        s_sel,
+                        hgg,
                         -8,
                         7,
-                        options.scale_iters,
+                        clips,
+                        options.qad,
                         qrow[0..group],
                     );
-                }
-                @memcpy(q[ri * k + g_abs ..][0..group], qrow[0..group]);
-                gs[ri * ng + og] = s_sel;
+                    if (options.scale_iters > 0) {
+                        s_sel = refineGroupScaleHessianE4M3(
+                            blk_row[0..group],
+                            dw_g,
+                            s_sel,
+                            -8,
+                            7,
+                            options.scale_iters,
+                            qrow[0..group],
+                        );
+                    }
+                    @memcpy(q[ri * k + g_abs ..][0..group], qrow[0..group]);
+                    gs[ri * ng + og] = s_sel;
 
-                // Right-to-left Block-LDLQ update: W[:, c] += sum_{j>c} (W[:, j] - W_q[:, j]) * L[j, c].
-                if (lf_opt) |lf| {
-                    if (g_local > 0) {
-                        const s64: f64 = @floatCast(s_sel);
-                        for (0..group) |j| {
-                            err_row[j] = blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
-                        }
-                        for (0..g_local) |c_loc| {
-                            var delta: f64 = 0.0;
+                    // Right-to-left Block-LDLQ update: W[:, c] += sum_{j>c} (W[:, j] - W_q[:, j]) * L[j, c].
+                    if (lf_opt) |lf| {
+                        if (g_local > 0) {
+                            const s64: f64 = @floatCast(s_sel);
                             for (0..group) |j| {
-                                delta += err_row[j] * lf.l[(g_local + j) * HI4_ROT + c_loc];
+                                err_row[j] = blk_row[j] - @as(f64, @floatFromInt(qrow[j])) * s64;
                             }
-                            wrow[b0 + c_loc] += delta;
+                            for (0..g_local) |c_loc| {
+                                var delta: f64 = 0.0;
+                                for (0..group) |j| {
+                                    delta += err_row[j] * lf.l[(g_local + j) * HI4_ROT + c_loc];
+                                }
+                                wrow[b0 + c_loc] += delta;
+                            }
                         }
                     }
                 }
@@ -5080,6 +5231,8 @@ pub fn quantizeMatrixHi4V1(
     errdefer if (packed_im.len != 0) allocator.free(packed_im);
 
     // Optional two-sided Kronecker-Fisher distortion report via hi2_hessian.
+    // Computed in the unrotated input basis to match `h_in_blocks` and avoid
+    // double-applying `row_scale_out` (already included in `dequantizeHi4`).
     var fisher_dist: ?f64 = null;
     if (options.h_out_block != null and options.h_in_blocks != null and options.h_out_block_size > 0) {
         const hb = options.h_in_blocks.?;
@@ -5088,7 +5241,7 @@ pub fn quantizeMatrixHi4V1(
         defer allocator.free(w_ref_blk);
         const w_q_blk = try allocator.alloc(f64, r * HI4_ROT);
         defer allocator.free(w_q_blk);
-        const dq_rot = try dequantizeHi4(allocator, &.{
+        const dq_raw = try dequantizeHi4(allocator, &.{
             .rows = r,
             .cols = k,
             .group = group,
@@ -5097,20 +5250,17 @@ pub fn quantizeMatrixHi4V1(
             .group_scale = group_scale_out,
             .rot_signs = rot_signs,
         }, false);
-        defer allocator.free(dq_rot);
+        defer allocator.free(dq_raw);
+        for (0..r) |ri| {
+            try kir.unrot1dSeed(dq_raw[ri * k ..][0..k], options.col_off, options.col_seed);
+        }
         var sum_d: f64 = 0.0;
         for (0..n_in_blk) |bi| {
             const b0 = bi * HI4_ROT;
             for (0..r) |ri| {
-                const s1_f: f32 = @floatCast(row_scale_out[ri]);
                 for (0..HI4_ROT) |c| {
                     w_ref_blk[ri * HI4_ROT + c] = w_main[ri * k + b0 + c];
-                    w_q_blk[ri * HI4_ROT + c] = @floatCast(dq_rot[ri * k + b0 + c]);
-                }
-                // Rotate reference slice in place to match rotated Hessian basis.
-                try kir.rot1dSeed(w_ref_blk[ri * HI4_ROT ..][0..HI4_ROT], options.col_off + @as(u32, @intCast(b0)), options.col_seed);
-                for (0..HI4_ROT) |c| {
-                    w_q_blk[ri * HI4_ROT + c] *= @as(f64, @floatCast(s1_f));
+                    w_q_blk[ri * HI4_ROT + c] = @floatCast(dq_raw[ri * k + b0 + c]);
                 }
             }
             sum_d += try hi2_hess.twoSidedFisherDistortionBlocked(
@@ -5144,6 +5294,7 @@ pub fn quantizeMatrixHi4V1(
         .packed_input_major = packed_im,
         .tile_row_words = tile_row_words,
         .n_dead_cols = if (pre_h) |ph| ph.n_dead_cols else 0,
+        .used_dense_h = use_dense_h,
         .fisher_distortion = fisher_dist,
     };
 }
@@ -5164,20 +5315,15 @@ pub fn dequantizeHi4V1(
     }
     const n_ec = t.esc_cols.len;
     if (n_ec > 0) {
-        for (0..n_ec) |ei| {
-            const c_raw = t.esc_cols[ei];
-            if (c_raw < 0 or @as(usize, @intCast(c_raw)) >= t.cols) {
-                return error.InvalidHi4EscapeIndex;
-            }
-            const c: usize = @intCast(c_raw);
-            const cscale: f32 = @floatCast(t.esc_col_scale[ei]);
-            for (0..t.rows) |ri| {
-                const q8: f32 = @floatFromInt(t.esc_col_weight8[ri * n_ec + ei]);
-                // Overwrite (not +=) so FWHT quantization leakage from the main
-                // int4 stream cannot multiply onto massive outlier activations.
-                out[ri * t.cols + c] = q8 * cscale;
-            }
-        }
+        const parts: Hi4ByteParts = .{
+            .weight = &.{},
+            .row_scale = &.{},
+            .group_scale = &.{},
+            .esc_cols = std.mem.sliceAsBytes(t.esc_cols),
+            .esc_col_weight8 = std.mem.sliceAsBytes(t.esc_col_weight8),
+            .esc_col_scale = std.mem.sliceAsBytes(t.esc_col_scale),
+        };
+        try applyPreFwhtEscColsBytes(parts, t.rows, t.cols, out);
     }
     return out;
 }
@@ -5372,4 +5518,69 @@ test "hi4-v1 beats hi4-v0 on heavy-tailed activation outliers and matches split 
     const sqnr1 = 10.0 * @log10(sig / @max(err1, 1e-30));
     try std.testing.expect(err1_raw_check < 1e-2);
     try std.testing.expect(sqnr1 > sqnr0 + 1.0);
+}
+
+test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequantizedHi4" {
+    const alloc = std.testing.allocator;
+    const r: usize = 16;
+    const k: usize = 128;
+    const w = try alloc.alloc(f32, r * k);
+    defer alloc.free(w);
+    const hb = try alloc.alloc(f64, k * k);
+    defer alloc.free(hb);
+    const ho = try alloc.alloc(f64, r * r);
+    defer alloc.free(ho);
+    @memset(hb, 0.0);
+    @memset(ho, 0.0);
+    for (0..k) |i| hb[i * k + i] = 1.0;
+    for (0..r) |i| ho[i * r + i] = 1.0;
+    for (w, 0..) |*v, i| v.* = 0.05 * @as(f32, @floatFromInt(@as(i32, @intCast((i * 17) % 23)) - 11));
+    // Strong outlier column so pre-FWHT vs post-FWHT mismatch would be huge.
+    for (0..r) |ri| w[ri * k + 5] = if ((ri & 1) == 0) 6.0 else -6.0;
+    const wv = try F32View.init(w, r, k);
+
+    // 1. auto_smooth=true fails closed.
+    try std.testing.expectError(error.AutoSmoothUnsupported, quantizeMatrixHi4V1(alloc, wv, .{ .auto_smooth = true }));
+    // 2. Non-default col_off / col_seed with h_in_blocks fails closed.
+    try std.testing.expectError(error.UnsupportedHi4RotationOffset, quantizeMatrixHi4V1(alloc, wv, .{
+        .h_in_blocks = hb,
+        .col_off = 128,
+    }));
+
+    // 3. Fisher distortion matches raw-basis identity-weighted squared error (no double s1).
+    var res = try quantizeMatrixHi4V1(alloc, wv, .{
+        .k_out = 4,
+        .h_in_blocks = hb,
+        .h_out_block = ho,
+        .h_out_block_size = r,
+    });
+    defer res.deinit(alloc);
+    try std.testing.expect(res.requires_joint_qad);
+    try std.testing.expect(res.fisher_distortion != null);
+    const dq_main_raw = try dequantizeHi4Unrotated(alloc, &res.tensor, false);
+    defer alloc.free(dq_main_raw);
+    var ref_sse: f64 = 0.0;
+    for (0..r) |ri| {
+        for (0..k) |c| {
+            var is_esc = false;
+            for (res.tensor.esc_cols) |ec| {
+                if (@as(usize, @intCast(ec)) == c) is_esc = true;
+            }
+            const w_m: f64 = if (is_esc) 0.0 else @floatCast(w[ri * k + c]);
+            const d = w_m - @as(f64, @floatCast(dq_main_raw[ri * k + c]));
+            ref_sse += d * d;
+        }
+    }
+    try std.testing.expectApproxEqRel(ref_sse, res.fisher_distortion.?, 1e-4);
+
+    // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit.
+    var field_set = try toTensorsHi4(alloc, &res.tensor, "layer");
+    defer field_set.deinit();
+    const cfg_v1 = "{\"quantization_config\":{\"version\":\"hi4-v1\",\"rotation\":\"had\"}}";
+    var loaded = try loadDequantizedHi4(alloc, cfg_v1, field_set.fields);
+    defer loaded.deinit();
+    const got = (try loaded.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
+    const expected = try dequantizeHi4V1(alloc, &res.tensor, 0, kir.SEED_COL);
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(f32, expected, got);
 }

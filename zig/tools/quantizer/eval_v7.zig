@@ -3691,10 +3691,10 @@ fn runHi4V1Ablation(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         for (0..n_train) |t| @memcpy(x_tr[t * k_dim ..][0..k_dim], tcp.x[t * tcp.cols ..][0..k_dim]);
         for (0..n_eval) |t| @memcpy(x_ev[t * k_dim ..][0..k_dim], ecp.x[t * ecp.cols ..][0..k_dim]);
 
-        const ast = channelKurtosisStats(x_ev, n_eval, k_dim);
+        const ast = channelKurtosisStats(x_tr, n_train, k_dim);
         std.debug.print(
-            "\n=== {s} ({s}) [{d}x{d}] x_max_kurt={d:.2} x_top16={d:.2}% ===\n",
-            .{ tcp.name, tcp.tensor_name, rows, k_dim, ast.max_kurt, ast.top16_energy_pct },
+            "\n=== {s} ({s}) [{d}x{d}] train_x_max_kurt={d:.2} gate={s} ===\n",
+            .{ tcp.name, tcp.tensor_name, rows, k_dim, ast.max_kurt, if (ast.max_kurt < hi4.HI4_V1_KURT_GATE) "dense(0.01)" else "blk128(1.00)" },
         );
 
         // Input Hessians (rotated for hi4-v0, block-diagonal unrotated for hi4-v1).
@@ -3751,26 +3751,41 @@ fn runHi4V1Ablation(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         const sqnr_v0_e8 = try evalSqnr(alloc, x_ev, w_full, n_eval, rows, k_dim, dq_v0_e8, x0_dq, null, &.{}, &.{}, 0);
         const bpw_v0_e8 = hi4.actualBpw(try hi4.tensorSetPayloadBytes(&t_v0_e8), rows * k_dim);
 
-        // Helper for HI4 v1 arms
+        // Precompute upper Cholesky factor of H_rot^-1 once for low-kurtosis layers
+        // (avoids 4 redundant O(K^3) inversions across the HI4 v1 arms).
+        const pre_u_hinv: ?[]f64 = if (ast.max_kurt < hi4.HI4_V1_KURT_GATE)
+            try hi4.prepareHessianInvV6(alloc, hv_rot.f64, hi4.HI4_V1_DEFAULT_DENSE_DAMP)
+        else
+            null;
+        defer if (pre_u_hinv) |pu| alloc.free(pu);
+
+        // Helper for HI4 v1 kurtosis-gated arms
         const runV1 = struct {
             fn go(
                 a: std.mem.Allocator,
                 wview: hi4.F32View,
                 w_ref: []const f32,
                 xe: []const f32,
+                hr: hi4.DenseMatrix,
+                pu_hinv: ?[]const f64,
                 hb: []const f64,
+                x_kurt: f64,
                 arms: []const f64,
                 nt: usize,
                 rd: usize,
                 kd: usize,
                 k_out: u16,
                 s_iters: u8,
-            ) !struct { sqnr: f64, bpw: f64, dead: usize } {
+            ) !struct { sqnr: f64, bpw: f64, dead: usize, dense: bool } {
                 var res = try hi4.quantizeMatrixHi4V1(a, wview, .{
                     .group = 32,
                     .k_out = k_out,
                     .damp = v7q.DEFAULT_DAMP,
+                    .dense_damp = hi4.HI4_V1_DEFAULT_DENSE_DAMP,
+                    .x_max_kurt = x_kurt,
                     .scale_iters = s_iters,
+                    .h_rot = hr,
+                    .pre_u_hinv = pu_hinv,
                     .h_in_blocks = hb,
                     .act_rms = arms,
                     .tile_order = .input_major,
@@ -3785,21 +3800,21 @@ fn runHi4V1Ablation(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
                 defer a.free(x_dq);
                 const s = try evalSqnr(a, xe, w_ref, nt, rd, kd, dq_rot, x_dq, x_split.res_x, res.tensor.esc_col_weight8, res.tensor.esc_col_scale, res.tensor.esc_cols.len);
                 const b = hi4.actualBpw(try hi4.tensorSetPayloadBytes(&res.tensor), rd * kd);
-                return .{ .sqnr = s, .bpw = b, .dead = res.n_dead_cols };
+                return .{ .sqnr = s, .bpw = b, .dead = res.n_dead_cols, .dense = res.used_dense_h };
             }
         }.go;
 
-        const r_k0 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 0, 1);
-        const r_k8 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 8, 1);
-        const r_k8_s0 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 8, 0);
-        const r_k16 = try runV1(alloc, wv, w_full, x_ev, h_blk, act_rms, n_eval, rows, k_dim, 16, 1);
+        const r_k0 = try runV1(alloc, wv, w_full, x_ev, hv_rot, pre_u_hinv, h_blk, ast.max_kurt, act_rms, n_eval, rows, k_dim, 0, 1);
+        const r_k8 = try runV1(alloc, wv, w_full, x_ev, hv_rot, pre_u_hinv, h_blk, ast.max_kurt, act_rms, n_eval, rows, k_dim, 8, 1);
+        const r_k8_s0 = try runV1(alloc, wv, w_full, x_ev, hv_rot, pre_u_hinv, h_blk, ast.max_kurt, act_rms, n_eval, rows, k_dim, 8, 0);
+        const r_k16 = try runV1(alloc, wv, w_full, x_ev, hv_rot, pre_u_hinv, h_blk, ast.max_kurt, act_rms, n_eval, rows, k_dim, 16, 1);
 
         std.debug.print("  hi4-v0 (damp=0.01, esc=0)      : heldout_W4A4={d:6.2} dB | bpw={d:.4}\n", .{ sqnr_v0, bpw_v0 });
         std.debug.print("  hi4-v0 (damp=0.01, esc=8 post) : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4}\n", .{ sqnr_v0_e8, sqnr_v0_e8 - sqnr_v0, bpw_v0_e8 });
-        std.debug.print("  hi4-v1 (k_out=0,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k0.sqnr, r_k0.sqnr - sqnr_v0, r_k0.bpw, r_k0.dead });
-        std.debug.print("  hi4-v1 (k_out=8,  s_iter=0)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k8_s0.sqnr, r_k8_s0.sqnr - sqnr_v0, r_k8_s0.bpw, r_k8_s0.dead });
-        std.debug.print("  hi4-v1 (k_out=8,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k8.sqnr, r_k8.sqnr - sqnr_v0, r_k8.bpw, r_k8.dead });
-        std.debug.print("  hi4-v1 (k_out=16, s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d}\n", .{ r_k16.sqnr, r_k16.sqnr - sqnr_v0, r_k16.bpw, r_k16.dead });
+        std.debug.print("  hi4-v1 (k_out=0,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d} dense={}\n", .{ r_k0.sqnr, r_k0.sqnr - sqnr_v0, r_k0.bpw, r_k0.dead, r_k0.dense });
+        std.debug.print("  hi4-v1 (k_out=8,  s_iter=0)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d} dense={}\n", .{ r_k8_s0.sqnr, r_k8_s0.sqnr - sqnr_v0, r_k8_s0.bpw, r_k8_s0.dead, r_k8_s0.dense });
+        std.debug.print("  hi4-v1 (k_out=8,  s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d} dense={}\n", .{ r_k8.sqnr, r_k8.sqnr - sqnr_v0, r_k8.bpw, r_k8.dead, r_k8.dense });
+        std.debug.print("  hi4-v1 (k_out=16, s_iter=1)    : heldout_W4A4={d:6.2} dB ({d:.2}) | bpw={d:.4} dead={d} dense={}\n", .{ r_k16.sqnr, r_k16.sqnr - sqnr_v0, r_k16.bpw, r_k16.dead, r_k16.dense });
 
         sum_v0 += sqnr_v0;
         sum_v0_e8 += sqnr_v0_e8;
