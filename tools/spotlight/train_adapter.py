@@ -842,7 +842,9 @@ def train_pure_python(
 
     best_score = -1e9
     best_state = head.clone_state()
-    if eval_before:
+    saw_eval_metric = False
+    if eval_before and eval_before.get("n_examples", 0.0) > 0.0:
+        saw_eval_metric = True
         best_score = (
             eval_before["mrr@10"]
             + eval_before["macro_auroc"]
@@ -1003,12 +1005,14 @@ def train_pure_python(
 
         if eval_data:
             ev = head.evaluate(eval_data)
-            key = ev["mrr@10"] + ev["macro_auroc"] - 0.5 * ev["bce"] - 0.25 * ev["ece"]
-            if key >= best_score:
-                best_score = key
-                best_state = head.clone_state()
+            if ev.get("n_examples", 0.0) > 0.0:
+                saw_eval_metric = True
+                key = ev["mrr@10"] + ev["macro_auroc"] - 0.5 * ev["bce"] - 0.25 * ev["ece"]
+                if key >= best_score:
+                    best_score = key
+                    best_state = head.clone_state()
 
-    if eval_data:
+    if saw_eval_metric:
         head.load_state(best_state)
     eval_after = head.evaluate(eval_data) if eval_data else {}
     return eval_before, eval_after
@@ -1634,6 +1638,7 @@ def _train_with_hf_torch(
         opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.lr * 0.05)
         best_state = {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}
+        saw_eval_metric = bool(eval_before and eval_before.get("n_examples", 0.0) > 0.0)
         best_score = eval_before.get("mrr@10", 0.0) + eval_before.get("macro_auroc", 0.5) - 0.5 * eval_before.get("bce", 1.0)
         rng_tr = random.Random(args.seed)
         batch_sz = 8
@@ -1658,12 +1663,13 @@ def _train_with_hf_torch(
                     accum = 0
             sched.step()
             ev = _eval_cached()
-            if ev:
+            if ev and ev.get("n_examples", 0.0) > 0.0:
+                saw_eval_metric = True
                 key = ev["mrr@10"] + ev["macro_auroc"] - 0.5 * ev["bce"]
                 if key >= best_score:
                     best_score = key
                     best_state = {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}
-        if eval_cached:
+        if saw_eval_metric:
             head.load_state_dict({k: v.to(device) for k, v in best_state.items()})
         eval_after = _eval_cached()
     else:
@@ -1930,7 +1936,7 @@ def _run_pure_python_training(
 ) -> tuple[dict[str, Any], dict[str, float], dict[str, float], bool, int, int, int]:
     """Trains `PurePythonSpotlightHead`, keeping calibration data disjoint from reported eval."""
     cal_pooled, report_eval = _split_calibration_and_eval(train_pooled, eval_pooled, bool(args.fit_calibration))
-    sel_eval = cal_pooled if (args.fit_calibration and len(eval_pooled) >= 2) else report_eval
+    sel_eval = cal_pooled if args.fit_calibration else report_eval
     head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
     eval_before = head.evaluate(report_eval) if report_eval else {}
     _sel_before, sel_after = train_pure_python(

@@ -1317,6 +1317,38 @@ class SpotlightToolkitTests(unittest.TestCase):
                 )
             self.assertIn("hf-torch", str(ctx.exception))
 
+    def test_soft_only_eval_and_singleton_report_isolation(self) -> None:
+        _tr, _ev, tr_p, ev_p = train_adapter.generate_synthetic_examples(
+            num_examples=6, items_per_example=8, n_global_layers=2, n_q_heads=2, seed=31
+        )
+        # Soft-only eval rows yield n_examples == 0.0; final trained weights must NOT be overwritten.
+        soft_ev = train_adapter.PooledExample(
+            f_mean=ev_p[0].f_mean,
+            f_max=ev_p[0].f_max,
+            f_sum=ev_p[0].f_sum,
+            f_log=ev_p[0].f_log,
+            hard_labels=[0.0] * len(ev_p[0].hard_labels),
+            soft_scores=[0.1 if i else 0.9 for i in range(len(ev_p[0].hard_labels))],
+            item_tokens=ev_p[0].item_tokens,
+            soft_only=True,
+        )
+        head = train_adapter.PurePythonSpotlightHead(2, 2, mlp_hidden=4, seed=31)
+        init_w = list(head.head_weights)
+        init_b = head.logit_bias
+        ev_b, ev_a = train_adapter.train_pure_python(head, tr_p, [soft_ev], epochs=4, lr=0.05, seed=31)
+        self.assertEqual(ev_b.get("n_examples", 0.0), 0.0)
+        self.assertEqual(ev_a.get("n_examples", 0.0), 0.0)
+        self.assertTrue(head.head_weights != init_w or head.logit_bias != init_b)
+
+        # With --fit-calibration and a singleton eval example, sel_eval must NOT contain report_eval.
+        args = train_adapter.build_parser().parse_args(
+            ["--dry-run", "--mlp-hidden", "0", "--epochs", "2", "--fit-calibration"]
+        )
+        singleton_eval = [ev_p[0]]
+        with mock.patch.object(train_adapter, "train_pure_python", wraps=train_adapter.train_pure_python) as spy:
+            train_adapter._run_pure_python_training(args, 2, 2, tr_p, singleton_eval)
+        self.assertEqual([p.source_id for p in spy.call_args.args[2]], [p.source_id for p in tr_p])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
