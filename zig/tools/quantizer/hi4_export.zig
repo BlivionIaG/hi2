@@ -341,11 +341,55 @@ pub const DualSplitCollector = struct {
         }
     }
 
+    pub fn liveAccumCount(self: *const DualSplitCollector) usize {
+        return self.accum.count();
+    }
+
+    pub fn releaseLayer(self: *DualSplitCollector, name_or_key: []const u8) void {
+        const key = lfm3_feed.canonicalLayerKey(name_or_key);
+        if (self.accum.fetchRemove(key)) |kv| {
+            var val = kv.value;
+            val.deinit(self.allocator);
+            self.allocator.free(kv.key);
+        }
+    }
+
     pub fn get(self: *const DualSplitCollector, name_or_key: []const u8) !*const SplitLayerAccum {
         const key = lfm3_feed.canonicalLayerKey(name_or_key);
         return self.accum.getPtr(key) orelse error.Hi4MissingLayerActivation;
     }
 };
+
+/// Upper bound on live `f64` input Hessians held simultaneously during
+/// `quantizeModelHi4V2` (keeps peak Hessian RAM <= ~512 MiB on 24L LFM3-1.7B
+/// instead of ~10.5 GiB across all `7680x7680` `w2` matrices).
+pub const HI4_MAX_LIVE_HESSIAN_BYTES: usize = 512 * 1024 * 1024;
+
+const HessianBatchRange = struct {
+    start: usize,
+    end: usize,
+};
+
+fn planHessianBatches(
+    allocator: std.mem.Allocator,
+    hessian_bytes: []const usize,
+    max_live_bytes: usize,
+) ![]HessianBatchRange {
+    var ranges = std.ArrayList(HessianBatchRange).empty;
+    errdefer ranges.deinit(allocator);
+    var i: usize = 0;
+    while (i < hessian_bytes.len) {
+        const start = i;
+        var sum: usize = 0;
+        while (i < hessian_bytes.len) : (i += 1) {
+            const b = hessian_bytes[i];
+            if (i > start and sum > max_live_bytes -| b) break;
+            sum +|= b;
+        }
+        try ranges.append(allocator, .{ .start = start, .end = i });
+    }
+    return ranges.toOwnedSlice(allocator);
+}
 
 // ---------------------------------------------------------------------------
 // Helpers: reading weights, corpus checks, metadata/index/report JSON
@@ -1088,68 +1132,11 @@ fn quantizeModelHi4V2Internal(
         try hi4_act_qad.verifyJointQadManifest(&prov);
     }
 
-    // 2. Open source safetensors & register eligible linear layers (preserving
-    //    embed_tokens, norms, conv.conv, self_attn.gate_proj/g_proj, vision, MTP).
+    // 2. Open source safetensors, preserve non-eligible tensors, and collect
+    //    eligible linear layer indices for bounded-Hessian batch processing.
     var sf = try sfp.SafetensorsFile.open(allocator, io, src_st);
     defer sf.deinit();
-    var collector = DualSplitCollector.init(allocator, opts.max_qad_train_rows, opts.max_qad_val_rows);
-    defer collector.deinit();
-    for (sf.tensors) |*meta| {
-        const floating = meta.dtype == .f32 or meta.dtype == .f16 or meta.dtype == .bf16;
-        const hi4_meta = hi4.TensorMeta{
-            .name = meta.name,
-            .rank = meta.ndim,
-            .rows = if (meta.ndim >= 1) meta.shape[0] else 0,
-            .cols = if (meta.ndim >= 2) meta.shape[1] else 0,
-            .is_floating = floating,
-        };
-        if (shouldPreserveForHi4V2(meta.name) or !hi4.isEligibleHi4Tensor(hi4_meta, null, null)) continue;
-        if (meta.ndim < 2) return error.InvalidTensorShape;
-        try collector.expectLayer(meta.name, meta.shape[1]);
-    }
-    if (collector.expectedCount() == 0) return error.NoEligibleWeights;
 
-    // 3. Load model checkpoint & tokenize verified on-disk corpus.
-    var model = try lfm3_feed.loadCheckpointFiles(allocator, io, src_st, src_cfg);
-    defer model.deinit();
-    var corpus = try lfm3_feed.tokenizeCorpusFiles(allocator, io, model.tokenizer_path, &.{calib_path}, 0);
-    defer corpus.deinit();
-    if (corpus.tokens.len == 0) return error.EmptyCalibrationCorpus;
-    if (prov.verified) {
-        if (!prov.has_corpus_sha or !std.ascii.eqlIgnoreCase(&corpus.hash, &prov.corpus_sha256)) {
-            return error.CorpusHashMismatch;
-        }
-    }
-
-    const meets_token_floor = corpus.tokens.len >= min_tokens_required;
-    if (!meets_token_floor and (prov.verified or !opts.allow_nonproduction)) {
-        return error.CalibTokensBelowFloor;
-    }
-
-    // 4. Strictly disjoint train/val token split (`EVAL_TAIL_FRAC = 0.10`).
-    const split = try calib_manifest.splitDomainTail(corpus.tokens.len);
-    const train_tokens = corpus.tokens[0..split.train_end];
-    const val_tokens = corpus.tokens[split.eval_start..split.eval_end];
-    const train_win = @min(train_tokens.len, 128);
-    const val_win = @min(val_tokens.len, 128);
-
-    collector.setPhase(.train);
-    var t_off: usize = 0;
-    while (t_off < train_tokens.len) {
-        const end = @min(train_tokens.len, t_off + train_win);
-        try model.runWindow(train_tokens[t_off..end], collector.handler());
-        t_off = end;
-    }
-    collector.setPhase(.val);
-    var v_off: usize = 0;
-    while (v_off < val_tokens.len) {
-        const end = @min(val_tokens.len, v_off + val_win);
-        try model.runWindow(val_tokens[v_off..end], collector.handler());
-        v_off = end;
-    }
-    try collector.validate(opts.qad and opts.qad_steps > 0);
-
-    // 5. Quantize eligible layers with HI4 v2 + trusted exporter-side joint QAD.
     var all_fields = std.ArrayList(hi4.TensorField).empty;
     defer all_fields.deinit(allocator);
     var field_sets = std.ArrayList(hi4.TensorFieldSet).empty;
@@ -1165,13 +1152,12 @@ fn quantizeModelHi4V2Internal(
     var layer_stats = std.ArrayList(LayerReportStat).empty;
     defer layer_stats.deinit(allocator);
 
-    var nq: usize = 0;
+    var eligible_indices = std.ArrayList(usize).empty;
+    defer eligible_indices.deinit(allocator);
+    var eligible_hbytes = std.ArrayList(usize).empty;
+    defer eligible_hbytes.deinit(allocator);
     var preserved = PreservedCounts{};
-    var weights: u64 = 0;
-    var qbytes: u64 = 0;
-    var all_layers_qad_ok = opts.qad and opts.qad_steps > 0;
-
-    for (sf.tensors) |*meta| {
+    for (sf.tensors, 0..) |*meta, ti| {
         const floating = meta.dtype == .f32 or meta.dtype == .f16 or meta.dtype == .bf16;
         const hi4_meta = hi4.TensorMeta{
             .name = meta.name,
@@ -1192,242 +1178,314 @@ fn quantizeModelHi4V2Internal(
             preserved.record(if (pkind != .none) pkind else .other_fp);
             continue;
         }
-
-        const rows = meta.shape[0];
+        if (meta.ndim < 2) return error.InvalidTensorShape;
         const cols = meta.shape[1];
-        const n = std.math.mul(usize, rows, cols) catch return error.InvalidMatrixShape;
-        const w_f32 = try readTensorF32(allocator, &sf, meta, n);
-        defer allocator.free(w_f32);
+        const hb = std.math.mul(usize, std.math.mul(usize, cols, cols) catch return error.InvalidMatrixShape, @sizeOf(f64)) catch
+            std.math.maxInt(usize);
+        try eligible_indices.append(allocator, ti);
+        try eligible_hbytes.append(allocator, hb);
+    }
+    if (eligible_indices.items.len == 0) return error.NoEligibleWeights;
 
-        const acc = try collector.get(meta.name);
-        const mean_h = try acc.hessian.meanHessianAlloc(allocator);
-        defer allocator.free(mean_h);
-        var trace: f64 = 0.0;
-        var frob_sq: f64 = 0.0;
-        const act_rms = try allocator.alloc(f64, cols);
-        defer allocator.free(act_rms);
-        for (0..cols) |r| {
-            const d = mean_h[r * cols + r];
-            trace += d;
-            act_rms[r] = @sqrt(@max(0.0, d));
-            for (0..cols) |c| {
-                const v = mean_h[r * cols + c];
-                frob_sq += v * v;
+    // 3. Load model checkpoint & tokenize verified on-disk corpus.
+    var model = try lfm3_feed.loadCheckpointFiles(allocator, io, src_st, src_cfg);
+    defer model.deinit();
+    var corpus = try lfm3_feed.tokenizeCorpusFiles(allocator, io, model.tokenizer_path, &.{calib_path}, 0);
+    defer corpus.deinit();
+    if (corpus.tokens.len == 0) return error.EmptyCalibrationCorpus;
+    if (prov.verified) {
+        if (!prov.has_corpus_sha or !std.ascii.eqlIgnoreCase(&corpus.hash, &prov.corpus_sha256)) {
+            return error.CorpusHashMismatch;
+        }
+    }
+
+    const meets_token_floor = corpus.tokens.len >= min_tokens_required;
+    if (!meets_token_floor and (prov.verified or !opts.allow_nonproduction)) {
+        return error.CalibTokensBelowFloor;
+    }
+
+    // 4-5. Strictly disjoint train/val token split processed in bounded-Hessian
+    //      batches (<= HI4_MAX_LIVE_HESSIAN_BYTES live at once). Each layer's
+    //      Hessian + cached activations are freed immediately after export.
+    const split = try calib_manifest.splitDomainTail(corpus.tokens.len);
+    const train_tokens = corpus.tokens[0..split.train_end];
+    const val_tokens = corpus.tokens[split.eval_start..split.eval_end];
+    const train_win = @min(train_tokens.len, 128);
+    const val_win = @min(val_tokens.len, 128);
+
+    const batches = try planHessianBatches(allocator, eligible_hbytes.items, HI4_MAX_LIVE_HESSIAN_BYTES);
+    defer allocator.free(batches);
+
+    var nq: usize = 0;
+    var weights: u64 = 0;
+    var qbytes: u64 = 0;
+    var all_layers_qad_ok = opts.qad and opts.qad_steps > 0;
+
+    for (batches) |batch| {
+        var collector = DualSplitCollector.init(allocator, opts.max_qad_train_rows, opts.max_qad_val_rows);
+        defer collector.deinit();
+        for (eligible_indices.items[batch.start..batch.end]) |ti| {
+            const meta = &sf.tensors[ti];
+            try collector.expectLayer(meta.name, meta.shape[1]);
+        }
+
+        collector.setPhase(.train);
+        var t_off: usize = 0;
+        while (t_off < train_tokens.len) {
+            const end = @min(train_tokens.len, t_off + train_win);
+            try model.runWindow(train_tokens[t_off..end], collector.handler());
+            t_off = end;
+        }
+        collector.setPhase(.val);
+        var v_off: usize = 0;
+        while (v_off < val_tokens.len) {
+            const end = @min(val_tokens.len, v_off + val_win);
+            try model.runWindow(val_tokens[v_off..end], collector.handler());
+            v_off = end;
+        }
+        try collector.validate(opts.qad and opts.qad_steps > 0);
+
+        for (eligible_indices.items[batch.start..batch.end]) |ti| {
+            const meta = &sf.tensors[ti];
+            defer collector.releaseLayer(meta.name);
+
+            const rows = meta.shape[0];
+            const cols = meta.shape[1];
+            const n = std.math.mul(usize, rows, cols) catch return error.InvalidMatrixShape;
+            const w_f32 = try readTensorF32(allocator, &sf, meta, n);
+            defer allocator.free(w_f32);
+
+            const acc = try collector.get(meta.name);
+            const hessian_samples = acc.hessian.sampleCount();
+            const mean_h = try acc.hessian.meanHessianAlloc(allocator);
+            defer allocator.free(mean_h);
+            var trace: f64 = 0.0;
+            var frob_sq: f64 = 0.0;
+            const act_rms = try allocator.alloc(f64, cols);
+            defer allocator.free(act_rms);
+            for (0..cols) |r| {
+                const d = mean_h[r * cols + r];
+                trace += d;
+                act_rms[r] = @sqrt(@max(0.0, d));
+                for (0..cols) |c| {
+                    const v = mean_h[r * cols + c];
+                    frob_sq += v * v;
+                }
             }
-        }
-        if (!std.math.isFinite(trace) or !std.math.isFinite(frob_sq)) {
-            return error.InvalidCalibrationHessian;
-        }
-
-        const k_out: u16 = opts.k_out orelse hi4.recommendedKOutForLayer(meta.name);
-        const use_block_path = opts.signrot or opts.had_block != hi4.HI4_ROT;
-        var h_blocks: []f64 = &.{};
-        defer if (h_blocks.len != 0) allocator.free(h_blocks);
-        var h_rot_dense: []f64 = &.{};
-        defer if (h_rot_dense.len != 0) allocator.free(h_rot_dense);
-        if (use_block_path) {
-            h_blocks = try buildHessianBlocks(allocator, mean_h, cols, opts.had_block);
-        } else {
-            h_rot_dense = try hi4_calib.rotateHessianF64(allocator, mean_h, cols, hi4.HI4_SEED_COL, 0);
-        }
-
-        const x_tr_raw = acc.train_rows.items;
-        const n_tr = acc.train_row_count;
-        const x_va_raw = acc.val_rows.items;
-        const n_va = acc.val_row_count;
-
-        const rot_signs_q: []i8 = if (opts.signrot)
-            try hi4_act_qad.computeSignRotSigns(allocator, x_tr_raw, n_tr, cols, opts.had_block, hi4.HI4_SEED_COL)
-        else blk: {
-            const s = try allocator.alloc(i8, cols);
-            try hi4_act_qad.fillRotationSigns(cols, hi4.HI4_SEED_COL, s);
-            break :blk s;
-        };
-        defer allocator.free(rot_signs_q);
-
-        var qronos_fp: []f32 = &.{};
-        defer if (qronos_fp.len != 0) allocator.free(qronos_fp);
-        var qronos_q: []f32 = &.{};
-        defer if (qronos_q.len != 0) allocator.free(qronos_q);
-        if (opts.qronos) {
-            const qr = try prepareRotatedQronosActivations(
-                allocator,
-                x_tr_raw,
-                n_tr,
-                cols,
-                opts.group_size,
-                opts.had_block,
-                rot_signs_q,
-                opts.use_asym_zp,
-            );
-            qronos_fp = qr.x_fp;
-            qronos_q = qr.x_q;
-        }
-
-        const enc_opts: hi4.Hi4V2Options = .{
-            .group = opts.group_size,
-            .had_block = opts.had_block,
-            .k_out = k_out,
-            .midrise16 = opts.midrise16,
-            .use_asym_zp = opts.use_asym_zp,
-            .damp = opts.block_damp,
-            .dense_damp = opts.damp,
-            .cd_passes = opts.cd_passes,
-            .qad = opts.qad,
-            .h_rot = if (!use_block_path) .{ .f64 = try hi4.F64View.init(h_rot_dense, cols, cols) } else null,
-            .h_in_blocks = if (use_block_path) h_blocks else null,
-            .act_rms = if (use_block_path) act_rms else null,
-            .qronos_x_fp = if (opts.qronos) qronos_fp else null,
-            .qronos_x_q = if (opts.qronos) qronos_q else null,
-            .signrot_calib_x = if (opts.signrot) x_tr_raw else null,
-        };
-        const res = try hi4.quantizeMatrixHi4V2(allocator, try hi4.F32View.init(w_f32, rows, cols), enc_opts);
-        // Transfer ownership of res.tensor; free only res.packed_input_major.
-        if (res.packed_input_major.len != 0) allocator.free(res.packed_input_major);
-        var tensor = res.tensor;
-        errdefer tensor.deinit(allocator);
-
-        var qad_steps_run: usize = 0;
-        var qad_steps_accepted: usize = 0;
-        var val_mse_before: ?f64 = null;
-        var val_mse_after: ?f64 = null;
-        var qad_sqnr_before_db: ?f64 = null;
-        var qad_sqnr_after_db: ?f64 = null;
-        var train_payload_sha: ?[64]u8 = null;
-        var val_payload_sha: ?[64]u8 = null;
-
-        if (opts.qad and opts.qad_steps > 0) {
-            const x_tr_rot = try allocator.dupe(f32, x_tr_raw);
-            defer allocator.free(x_tr_rot);
-            try hi4_act_qad.rotateActivationHadInPlace(x_tr_rot, n_tr, cols, opts.had_block, tensor.rot_signs);
-            const x_va_rot = try allocator.dupe(f32, x_va_raw);
-            defer allocator.free(x_va_rot);
-            try hi4_act_qad.rotateActivationHadInPlace(x_va_rot, n_va, cols, opts.had_block, tensor.rot_signs);
-
-            const tr_sha = sha256SliceHex(std.mem.sliceAsBytes(x_tr_rot));
-            const va_sha = sha256SliceHex(std.mem.sliceAsBytes(x_va_rot));
-            if (std.ascii.eqlIgnoreCase(&tr_sha, &va_sha)) {
-                return error.ActivationSplitNotDisjoint;
+            if (!std.math.isFinite(trace) or !std.math.isFinite(frob_sq)) {
+                return error.InvalidCalibrationHessian;
             }
-            train_payload_sha = tr_sha;
-            val_payload_sha = va_sha;
 
-            const s1_f32 = try allocator.alloc(f32, rows);
-            defer allocator.free(s1_f32);
-            for (0..rows) |r| s1_f32[r] = @floatCast(tensor.row_scale[r]);
-
-            const ng = cols / opts.group_size;
-            const s2_in = try allocator.alloc(f32, rows * ng);
-            defer allocator.free(s2_in);
-            for (tensor.group_scale, 0..) |b, i| s2_in[i] = hi4.e4m3ToF32(b);
-
-            const q_w = try allocator.alloc(i8, n);
-            defer allocator.free(q_w);
-            try hi4.unpackInt4(
-                try hi4.U32View.init(tensor.weight, rows, cols / 8),
-                try hi4.I8Mut.init(q_w, rows, cols),
-            );
-
-            const w_rot_fp = try rotateMainWeightForQad(
-                allocator,
-                w_f32,
-                rows,
-                cols,
-                opts.had_block,
-                tensor.rot_signs,
-                tensor.esc_cols,
-            );
-            defer allocator.free(w_rot_fp);
-
-            var qad_res = try hi4_act_qad.optimizeJointQadHi4V2(
-                allocator,
-                w_rot_fp,
-                x_tr_rot,
-                x_va_rot,
-                rows,
-                cols,
-                opts.group_size,
-                .{
-                    .steps = opts.qad_steps,
-                    .use_asym_zp = opts.use_asym_zp,
-                    .midrise16 = opts.midrise16,
-                    .optimize_act_params = false,
-                },
-                s1_f32,
-                s2_in,
-                q_w,
-            );
-            defer qad_res.deinit();
-
-            if (qad_res.steps_run == 0 or
-                !std.math.isFinite(qad_res.val_mse_before) or
-                !std.math.isFinite(qad_res.val_mse_after) or
-                qad_res.val_mse_after > qad_res.val_mse_before)
-            {
-                all_layers_qad_ok = false;
+            const k_out: u16 = opts.k_out orelse hi4.recommendedKOutForLayer(meta.name);
+            const use_block_path = opts.signrot or opts.had_block != hi4.HI4_ROT;
+            var h_blocks: []f64 = &.{};
+            defer if (h_blocks.len != 0) allocator.free(h_blocks);
+            var h_rot_dense: []f64 = &.{};
+            defer if (h_rot_dense.len != 0) allocator.free(h_rot_dense);
+            if (use_block_path) {
+                h_blocks = try buildHessianBlocks(allocator, mean_h, cols, opts.had_block);
             } else {
-                const new_gs = try allocator.alloc(u8, qad_res.s2.len);
-                for (qad_res.s2, 0..) |v, i| new_gs[i] = hi4.e4m3FromF32(v);
-                allocator.free(tensor.group_scale);
-                tensor.group_scale = new_gs;
+                h_rot_dense = try hi4_calib.rotateHessianF64(allocator, mean_h, cols, hi4.HI4_SEED_COL, 0);
             }
-            qad_steps_run = qad_res.steps_run;
-            qad_steps_accepted = qad_res.steps_accepted;
-            val_mse_before = qad_res.val_mse_before;
-            val_mse_after = qad_res.val_mse_after;
-            qad_sqnr_before_db = qad_res.sqnr_before_db;
-            qad_sqnr_after_db = qad_res.sqnr_after_db;
-        } else {
-            all_layers_qad_ok = false;
+
+            const x_tr_raw = acc.train_rows.items;
+            const n_tr = acc.train_row_count;
+            const x_va_raw = acc.val_rows.items;
+            const n_va = acc.val_row_count;
+
+            const rot_signs_q: []i8 = if (opts.signrot)
+                try hi4_act_qad.computeSignRotSigns(allocator, x_tr_raw, n_tr, cols, opts.had_block, hi4.HI4_SEED_COL)
+            else blk: {
+                const s = try allocator.alloc(i8, cols);
+                try hi4_act_qad.fillRotationSigns(cols, hi4.HI4_SEED_COL, s);
+                break :blk s;
+            };
+            defer allocator.free(rot_signs_q);
+
+            var qronos_fp: []f32 = &.{};
+            defer if (qronos_fp.len != 0) allocator.free(qronos_fp);
+            var qronos_q: []f32 = &.{};
+            defer if (qronos_q.len != 0) allocator.free(qronos_q);
+            if (opts.qronos) {
+                const qr = try prepareRotatedQronosActivations(
+                    allocator,
+                    x_tr_raw,
+                    n_tr,
+                    cols,
+                    opts.group_size,
+                    opts.had_block,
+                    rot_signs_q,
+                    opts.use_asym_zp,
+                );
+                qronos_fp = qr.x_fp;
+                qronos_q = qr.x_q;
+            }
+
+            const enc_opts: hi4.Hi4V2Options = .{
+                .group = opts.group_size,
+                .had_block = opts.had_block,
+                .k_out = k_out,
+                .midrise16 = opts.midrise16,
+                .use_asym_zp = opts.use_asym_zp,
+                .damp = opts.block_damp,
+                .dense_damp = opts.damp,
+                .cd_passes = opts.cd_passes,
+                .qad = opts.qad,
+                .h_rot = if (!use_block_path) .{ .f64 = try hi4.F64View.init(h_rot_dense, cols, cols) } else null,
+                .h_in_blocks = if (use_block_path) h_blocks else null,
+                .act_rms = if (use_block_path) act_rms else null,
+                .qronos_x_fp = if (opts.qronos) qronos_fp else null,
+                .qronos_x_q = if (opts.qronos) qronos_q else null,
+                .signrot_calib_x = if (opts.signrot) x_tr_raw else null,
+            };
+            const res = try hi4.quantizeMatrixHi4V2(allocator, try hi4.F32View.init(w_f32, rows, cols), enc_opts);
+            // Transfer ownership of res.tensor; free only res.packed_input_major.
+            if (res.packed_input_major.len != 0) allocator.free(res.packed_input_major);
+            var tensor = res.tensor;
+            errdefer tensor.deinit(allocator);
+
+            var qad_steps_run: usize = 0;
+            var qad_steps_accepted: usize = 0;
+            var val_mse_before: ?f64 = null;
+            var val_mse_after: ?f64 = null;
+            var qad_sqnr_before_db: ?f64 = null;
+            var qad_sqnr_after_db: ?f64 = null;
+            var train_payload_sha: ?[64]u8 = null;
+            var val_payload_sha: ?[64]u8 = null;
+
+            if (opts.qad and opts.qad_steps > 0) {
+                const x_tr_rot = try allocator.dupe(f32, x_tr_raw);
+                defer allocator.free(x_tr_rot);
+                try hi4_act_qad.rotateActivationHadInPlace(x_tr_rot, n_tr, cols, opts.had_block, tensor.rot_signs);
+                const x_va_rot = try allocator.dupe(f32, x_va_raw);
+                defer allocator.free(x_va_rot);
+                try hi4_act_qad.rotateActivationHadInPlace(x_va_rot, n_va, cols, opts.had_block, tensor.rot_signs);
+
+                const tr_sha = sha256SliceHex(std.mem.sliceAsBytes(x_tr_rot));
+                const va_sha = sha256SliceHex(std.mem.sliceAsBytes(x_va_rot));
+                if (std.ascii.eqlIgnoreCase(&tr_sha, &va_sha)) {
+                    return error.ActivationSplitNotDisjoint;
+                }
+                train_payload_sha = tr_sha;
+                val_payload_sha = va_sha;
+
+                const s1_f32 = try allocator.alloc(f32, rows);
+                defer allocator.free(s1_f32);
+                for (0..rows) |r| s1_f32[r] = @floatCast(tensor.row_scale[r]);
+
+                const ng = cols / opts.group_size;
+                const s2_in = try allocator.alloc(f32, rows * ng);
+                defer allocator.free(s2_in);
+                for (tensor.group_scale, 0..) |b, i| s2_in[i] = hi4.e4m3ToF32(b);
+
+                const q_w = try allocator.alloc(i8, n);
+                defer allocator.free(q_w);
+                try hi4.unpackInt4(
+                    try hi4.U32View.init(tensor.weight, rows, cols / 8),
+                    try hi4.I8Mut.init(q_w, rows, cols),
+                );
+
+                const w_rot_fp = try rotateMainWeightForQad(
+                    allocator,
+                    w_f32,
+                    rows,
+                    cols,
+                    opts.had_block,
+                    tensor.rot_signs,
+                    tensor.esc_cols,
+                );
+                defer allocator.free(w_rot_fp);
+
+                var qad_res = try hi4_act_qad.optimizeJointQadHi4V2(
+                    allocator,
+                    w_rot_fp,
+                    x_tr_rot,
+                    x_va_rot,
+                    rows,
+                    cols,
+                    opts.group_size,
+                    .{
+                        .steps = opts.qad_steps,
+                        .use_asym_zp = opts.use_asym_zp,
+                        .midrise16 = opts.midrise16,
+                        .optimize_act_params = false,
+                    },
+                    s1_f32,
+                    s2_in,
+                    q_w,
+                );
+                defer qad_res.deinit();
+
+                if (qad_res.steps_run == 0 or
+                    !std.math.isFinite(qad_res.val_mse_before) or
+                    !std.math.isFinite(qad_res.val_mse_after) or
+                    qad_res.val_mse_after > qad_res.val_mse_before)
+                {
+                    all_layers_qad_ok = false;
+                } else {
+                    const new_gs = try allocator.alloc(u8, qad_res.s2.len);
+                    for (qad_res.s2, 0..) |v, i| new_gs[i] = hi4.e4m3FromF32(v);
+                    allocator.free(tensor.group_scale);
+                    tensor.group_scale = new_gs;
+                }
+                qad_steps_run = qad_res.steps_run;
+                qad_steps_accepted = qad_res.steps_accepted;
+                val_mse_before = qad_res.val_mse_before;
+                val_mse_after = qad_res.val_mse_after;
+                qad_sqnr_before_db = qad_res.sqnr_before_db;
+                qad_sqnr_after_db = qad_res.sqnr_after_db;
+            } else {
+                all_layers_qad_ok = false;
+            }
+
+            const decoded = try hi4.dequantizeHi4V2(allocator, &tensor, opts.had_block, opts.midrise16);
+            defer allocator.free(decoded);
+            const layer_sqnr = try hi4_act_qad.sqnrDb(w_f32, decoded);
+
+            tensors.append(allocator, tensor) catch |err| {
+                tensor.deinit(allocator);
+                return err;
+            };
+            const tptr = &tensors.items[tensors.items.len - 1];
+
+            var base: []const u8 = meta.name;
+            if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
+            var field_set = try hi4.toTensorsHi4(allocator, tptr, base);
+            field_sets.append(allocator, field_set) catch |err| {
+                field_set.deinit();
+                return err;
+            };
+            const stored = &field_sets.items[field_sets.items.len - 1];
+            try all_fields.appendSlice(allocator, stored.fields);
+
+            try layer_stats.append(allocator, .{
+                .name = meta.name,
+                .rows = rows,
+                .cols = cols,
+                .group_size = opts.group_size,
+                .k_out = k_out,
+                .samples = hessian_samples,
+                .trace = trace,
+                .mean_diag = trace / @as(f64, @floatFromInt(cols)),
+                .frobenius = @sqrt(frob_sq),
+                .used_dense_h = res.used_dense_h,
+                .used_qronos_a4 = res.used_qronos_a4,
+                .n_dead_cols = res.n_dead_cols,
+                .sqnr_db = layer_sqnr,
+                .qad_steps_run = qad_steps_run,
+                .qad_steps_accepted = qad_steps_accepted,
+                .val_mse_before = val_mse_before,
+                .val_mse_after = val_mse_after,
+                .qad_sqnr_before_db = qad_sqnr_before_db,
+                .qad_sqnr_after_db = qad_sqnr_after_db,
+                .train_payload_sha256 = train_payload_sha,
+                .val_payload_sha256 = val_payload_sha,
+            });
+
+            qbytes = try std.math.add(u64, qbytes, try hi4.tensorSetPayloadBytes(tptr));
+            weights = try std.math.add(u64, weights, try std.math.mul(u64, @intCast(rows), @intCast(cols)));
+            nq += 1;
         }
-
-        const decoded = try hi4.dequantizeHi4V2(allocator, &tensor, opts.had_block, opts.midrise16);
-        defer allocator.free(decoded);
-        const layer_sqnr = try hi4_act_qad.sqnrDb(w_f32, decoded);
-
-        tensors.append(allocator, tensor) catch |err| {
-            tensor.deinit(allocator);
-            return err;
-        };
-        const tptr = &tensors.items[tensors.items.len - 1];
-
-        var base: []const u8 = meta.name;
-        if (std.mem.endsWith(u8, base, ".weight")) base = base[0 .. base.len - ".weight".len];
-        var field_set = try hi4.toTensorsHi4(allocator, tptr, base);
-        field_sets.append(allocator, field_set) catch |err| {
-            field_set.deinit();
-            return err;
-        };
-        const stored = &field_sets.items[field_sets.items.len - 1];
-        try all_fields.appendSlice(allocator, stored.fields);
-
-        try layer_stats.append(allocator, .{
-            .name = meta.name,
-            .rows = rows,
-            .cols = cols,
-            .group_size = opts.group_size,
-            .k_out = k_out,
-            .samples = acc.hessian.sampleCount(),
-            .trace = trace,
-            .mean_diag = trace / @as(f64, @floatFromInt(cols)),
-            .frobenius = @sqrt(frob_sq),
-            .used_dense_h = res.used_dense_h,
-            .used_qronos_a4 = res.used_qronos_a4,
-            .n_dead_cols = res.n_dead_cols,
-            .sqnr_db = layer_sqnr,
-            .qad_steps_run = qad_steps_run,
-            .qad_steps_accepted = qad_steps_accepted,
-            .val_mse_before = val_mse_before,
-            .val_mse_after = val_mse_after,
-            .qad_sqnr_before_db = qad_sqnr_before_db,
-            .qad_sqnr_after_db = qad_sqnr_after_db,
-            .train_payload_sha256 = train_payload_sha,
-            .val_payload_sha256 = val_payload_sha,
-        });
-
-        qbytes = try std.math.add(u64, qbytes, try hi4.tensorSetPayloadBytes(tptr));
-        weights = try std.math.add(u64, weights, try std.math.mul(u64, @intCast(rows), @intCast(cols)));
-        nq += 1;
     }
 
     // Trusted exporter-side attestation: qad_verified is true IFF every single
@@ -2023,4 +2081,29 @@ test "hi4_export regression: unnormalized QAD weights, MoE floor detection, and 
     try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"num_experts\":32}"));
     try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"n_routed_experts\":64}"));
     try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"text_config\":{\"moe_intermediate_size\":1024}}"));
+
+    // 4. planHessianBatches caps live Hessian bytes and isolates oversized layers.
+    const sizes = [_]usize{ 300, 200, 250, 600, 100 };
+    const batches = try planHessianBatches(alloc, &sizes, 512);
+    defer alloc.free(batches);
+    try std.testing.expectEqual(@as(usize, 4), batches.len);
+    try std.testing.expectEqual(@as(usize, 0), batches[0].start);
+    try std.testing.expectEqual(@as(usize, 2), batches[0].end); // 300 + 200 = 500 <= 512
+    try std.testing.expectEqual(@as(usize, 2), batches[1].start);
+    try std.testing.expectEqual(@as(usize, 3), batches[1].end); // 250
+    try std.testing.expectEqual(@as(usize, 3), batches[2].start);
+    try std.testing.expectEqual(@as(usize, 4), batches[2].end); // 600 alone
+    try std.testing.expectEqual(@as(usize, 4), batches[3].start);
+    try std.testing.expectEqual(@as(usize, 5), batches[3].end); // 100
+
+    // 5. DualSplitCollector.releaseLayer drops live Hessian state immediately.
+    var col = DualSplitCollector.init(alloc, 4, 2);
+    defer col.deinit();
+    try col.expectLayer("model.layers.0.mlp.w2.weight", 4);
+    col.setPhase(.train);
+    const act = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    try col.observe(lfm3_feed.canonicalLayerKey("model.layers.0.mlp.w2.weight"), 4, 1, &act);
+    try std.testing.expectEqual(@as(usize, 1), col.liveAccumCount());
+    col.releaseLayer("model.layers.0.mlp.w2.weight");
+    try std.testing.expectEqual(@as(usize, 0), col.liveAccumCount());
 }
