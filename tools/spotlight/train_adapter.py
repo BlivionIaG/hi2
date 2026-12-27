@@ -1898,15 +1898,24 @@ def _fit_and_apply_calibration(
     report_eval: Sequence[PooledExample],
 ) -> tuple[bool, dict[str, float]]:
     """Fits Platt `(logit_scale, logit_bias)` on `cal_pooled` and evaluates on untouched `report_eval`."""
-    if not cal_pooled:
+    cal_items = [r for r in cal_pooled if not r.soft_only]
+    if not cal_items:
+        return False, {}
+    has_pos = any(y >= 0.5 for r in cal_items for y in r.hard_labels)
+    has_neg = any(y < 0.5 for r in cal_items for y in r.hard_labels)
+    if not has_pos or not has_neg:
         return False, {}
     raw_pairs = [
         (
             [head.forward_item(r.f_mean[i], r.f_max[i], r.f_sum[i], r.f_log[i]) for i in range(len(r.hard_labels))],
             r.hard_labels,
         )
-        for r in cal_pooled
+        for r in cal_items
     ]
+    has_finite_pos = any(math.isfinite(s) and y >= 0.5 for scores, labels in raw_pairs for s, y in zip(scores, labels))
+    has_finite_neg = any(math.isfinite(s) and y < 0.5 for scores, labels in raw_pairs for s, y in zip(scores, labels))
+    if not has_finite_pos or not has_finite_neg:
+        return False, {}
     fit = calibrate_heads.fit_temperature_and_bias(raw_pairs, init_scale=1.0, init_bias=0.0)
     head.apply_affine_calibration(fit["logit_scale"], fit["logit_bias"])
     return True, (head.evaluate(report_eval) if report_eval else {})

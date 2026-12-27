@@ -1254,6 +1254,32 @@ class SpotlightToolkitTests(unittest.TestCase):
             self.assertEqual(len(spy_ext.call_args_list[0].args[1]), 2)
             self.assertEqual(len(spy_ext.call_args_list[1].args[1]), 1)
 
+        # Single-class or soft-only calibration splits must NOT report per_head_calibrated=True.
+        head_nc = train_adapter.PurePythonSpotlightHead(2, 2, mlp_hidden=0, seed=5)
+        all_neg = train_adapter.PooledExample(
+            f_mean=tr_p[0].f_mean,
+            f_max=tr_p[0].f_max,
+            f_sum=tr_p[0].f_sum,
+            f_log=tr_p[0].f_log,
+            hard_labels=[0.0] * len(tr_p[0].hard_labels),
+            soft_scores=None,
+            item_tokens=tr_p[0].item_tokens,
+        )
+        ok_nc, _ = train_adapter._fit_and_apply_calibration(head_nc, [all_neg], ev_p)
+        self.assertFalse(ok_nc)
+        soft_only_pe = train_adapter.PooledExample(
+            f_mean=tr_p[0].f_mean,
+            f_max=tr_p[0].f_max,
+            f_sum=tr_p[0].f_sum,
+            f_log=tr_p[0].f_log,
+            hard_labels=tr_p[0].hard_labels,
+            soft_scores=[0.5] * len(tr_p[0].hard_labels),
+            item_tokens=tr_p[0].item_tokens,
+            soft_only=True,
+        )
+        ok_so, _ = train_adapter._fit_and_apply_calibration(head_nc, [soft_only_pe], ev_p)
+        self.assertFalse(ok_so)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
