@@ -26,6 +26,7 @@ const v7q = @import("hi2_v7_quant");
 const hess = @import("hi2_hessian");
 const sfp = @import("safetensors_portable");
 const tok_mod = @import("tokenizer");
+const eval_common = @import("eval_common");
 const eval_v7 = @import("eval_v7");
 
 // Verified against Muse-Glimmer-1.5-30B config.json and hix2 GlimmerDefaults.
@@ -48,158 +49,13 @@ pub const OUTPUT_MULT: f32 = 0.19611613513818404;
 pub const SOFTCAP: f32 = 20.0;
 pub const EOS_TOKEN_ID: u32 = 200_001;
 
-const CBLAS_ROW_MAJOR: c_int = 101;
-const CBLAS_NO_TRANS: c_int = 111;
-const CBLAS_TRANS: c_int = 112;
-
-extern "c" fn cblas_sgemm(
-    order: c_int,
-    trans_a: c_int,
-    trans_b: c_int,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f32,
-    a: [*]const f32,
-    lda: c_int,
-    b: [*]const f32,
-    ldb: c_int,
-    beta: f32,
-    c: [*]f32,
-    ldc: c_int,
-) void;
-
-extern "c" fn cblas_dgemm(
-    order: c_int,
-    trans_a: c_int,
-    trans_b: c_int,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f64,
-    a: [*]const f64,
-    lda: c_int,
-    b: [*]const f64,
-    ldb: c_int,
-    beta: f64,
-    c: [*]f64,
-    ldc: c_int,
-) void;
-
-/// `d_x[M, K] = beta * d_x[M, K] + d_y[M, N] @ w[N, K]` (Accelerate AMX on macOS).
-fn gemmBackwardX(d_y: []const f32, w: []const f32, m: usize, n: usize, k: usize, d_x: []f32, beta: f32) void {
-    std.debug.assert(d_y.len >= m * n and w.len >= n * k and d_x.len >= m * k);
-    if (builtin.os.tag == .macos) {
-        cblas_sgemm(
-            CBLAS_ROW_MAJOR,
-            CBLAS_NO_TRANS,
-            CBLAS_NO_TRANS,
-            @intCast(m),
-            @intCast(k),
-            @intCast(n),
-            1.0,
-            d_y.ptr,
-            @intCast(n),
-            w.ptr,
-            @intCast(k),
-            beta,
-            d_x.ptr,
-            @intCast(k),
-        );
-        return;
-    }
-    for (0..m) |mi| {
-        const dxr = d_x[mi * k ..][0..k];
-        if (beta == 0.0) {
-            @memset(dxr, 0.0);
-        } else if (beta != 1.0) {
-            for (dxr) |*v| v.* *= beta;
-        }
-        const dyr = d_y[mi * n ..][0..n];
-        for (0..n) |ni| {
-            const gv = dyr[ni];
-            if (gv == 0.0) continue;
-            const wr = w[ni * k ..][0..k];
-            for (0..k) |ci| dxr[ci] += gv * wr[ci];
-        }
-    }
-}
-
-/// Exact block-diagonal FP64 Hessian `H_b = X_b^T X_b` (`[cols/blk_k, blk_k, blk_k]`).
-pub fn accumHessianBlocks(alloc: std.mem.Allocator, x: []const f32, tokens: usize, cols: usize, blk_k: usize) ![]f64 {
-    if (blk_k == 0 or (cols % blk_k) != 0 or x.len != tokens * cols) return error.InvalidHessianShape;
-    if (builtin.os.tag == .macos) {
-        const n_blk = cols / blk_k;
-        const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
-        errdefer alloc.free(out);
-        const xb = try alloc.alloc(f64, tokens * blk_k);
-        defer alloc.free(xb);
-        for (0..n_blk) |bi| {
-            const c0 = bi * blk_k;
-            for (0..tokens) |t| {
-                const src = x[t * cols + c0 ..][0..blk_k];
-                const dst = xb[t * blk_k ..][0..blk_k];
-                for (0..blk_k) |j| dst[j] = src[j];
-            }
-            const hb = out[bi * blk_k * blk_k ..][0 .. blk_k * blk_k];
-            cblas_dgemm(
-                CBLAS_ROW_MAJOR,
-                CBLAS_TRANS,
-                CBLAS_NO_TRANS,
-                @intCast(blk_k),
-                @intCast(blk_k),
-                @intCast(tokens),
-                1.0,
-                xb.ptr,
-                @intCast(blk_k),
-                xb.ptr,
-                @intCast(blk_k),
-                0.0,
-                hb.ptr,
-                @intCast(blk_k),
-            );
-            // Enforce exact bit-symmetry.
-            for (0..blk_k) |i| {
-                for (i + 1..blk_k) |j| hb[j * blk_k + i] = hb[i * blk_k + j];
-            }
-        }
-        return out;
-    }
-    return eval_v7.accumHessianBlocksMt(alloc, x, tokens, cols, blk_k);
-}
-
-/// `out[M, N] = x[M, K] @ w[N, K]^T` (Accelerate AMX on macOS, pure Zig fallback elsewhere).
-pub fn gemmMtF32(x: []const f32, w: []const f32, m: usize, n: usize, k: usize, out: []f32) void {
-    std.debug.assert(x.len >= m * k and w.len >= n * k and out.len >= m * n);
-    if (builtin.os.tag == .macos) {
-        cblas_sgemm(
-            CBLAS_ROW_MAJOR,
-            CBLAS_NO_TRANS,
-            CBLAS_TRANS,
-            @intCast(m),
-            @intCast(n),
-            @intCast(k),
-            1.0,
-            x.ptr,
-            @intCast(k),
-            w.ptr,
-            @intCast(k),
-            0.0,
-            out.ptr,
-            @intCast(n),
-        );
-        return;
-    }
-    for (0..m) |mi| {
-        const xm = x[mi * k ..][0..k];
-        for (0..n) |ni| {
-            const wn = w[ni * k ..][0..k];
-            var acc: f32 = 0.0;
-            for (0..k) |ci| acc += xm[ci] * wn[ci];
-            out[mi * n + ni] = acc;
-        }
-    }
-}
+const CBLAS_ROW_MAJOR = eval_common.CBLAS_ROW_MAJOR;
+const CBLAS_NO_TRANS = eval_common.CBLAS_NO_TRANS;
+const CBLAS_TRANS = eval_common.CBLAS_TRANS;
+const cblas_sgemm = eval_common.cblas_sgemm;
+const gemmBackwardX = eval_common.gemmBackwardX;
+pub const accumHessianBlocks = eval_common.accumHessianBlocks;
+pub const gemmMtF32 = eval_common.gemmMtF32;
 
 /// `out[K] += g[V] @ w[V, K]` (transposed backward projection for local Fisher).
 fn gemvTransAccumF32(g: []const f32, w: []const f32, v: usize, k: usize, out: []f32) void {
@@ -230,85 +86,11 @@ fn gemvTransAccumF32(g: []const f32, w: []const f32, v: usize, k: usize, out: []
     }
 }
 
-pub inline fn bf16ToF32(raw: []const u8, idx: usize) f32 {
-    const bits: u16 = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
-    return @bitCast(@as(u32, bits) << 16);
-}
-
-pub fn decodeBf16ToF32Slice(raw: []const u8, dst: []f32) void {
-    const n = dst.len;
-    std.debug.assert(raw.len == n * 2);
-    const workers: usize = if (n < 131072) 1 else @min(@as(usize, 16), std.Thread.getCpuCount() catch 1);
-    if (workers <= 1) {
-        for (0..n) |i| dst[i] = bf16ToF32(raw, i);
-        return;
-    }
-    const Ctx = struct { raw: []const u8, dst: []f32 };
-    const work = struct {
-        fn run(c: Ctx, idx0: usize, idx1: usize) void {
-            for (idx0..idx1) |i| c.dst[i] = bf16ToF32(c.raw, i);
-        }
-    }.run;
-    const chunk = (n + workers - 1) / workers;
-    var threads: [15]std.Thread = undefined;
-    var spawned: usize = 0;
-    while (spawned < workers - 1) : (spawned += 1) {
-        const s = (spawned + 1) * chunk;
-        if (s >= n) break;
-        const e = @min(n, s + chunk);
-        threads[spawned] = std.Thread.spawn(.{}, work, .{ Ctx{ .raw = raw, .dst = dst }, s, e }) catch break;
-    }
-    work(.{ .raw = raw, .dst = dst }, 0, @min(n, chunk));
-    for (0..spawned) |i| threads[i].join();
-}
-
-pub fn decodeF16ToF32Slice(src: []const f16, dst: []f32) void {
-    const n = dst.len;
-    std.debug.assert(src.len == n);
-    const workers: usize = if (n < 131072) 1 else @min(@as(usize, 16), std.Thread.getCpuCount() catch 1);
-    if (workers <= 1) {
-        for (0..n) |i| dst[i] = @floatCast(src[i]);
-        return;
-    }
-    const Ctx = struct { src: []const f16, dst: []f32 };
-    const work = struct {
-        fn run(c: Ctx, idx0: usize, idx1: usize) void {
-            for (idx0..idx1) |i| c.dst[i] = @floatCast(c.src[i]);
-        }
-    }.run;
-    const chunk = (n + workers - 1) / workers;
-    var threads: [15]std.Thread = undefined;
-    var spawned: usize = 0;
-    while (spawned < workers - 1) : (spawned += 1) {
-        const s = (spawned + 1) * chunk;
-        if (s >= n) break;
-        const e = @min(n, s + chunk);
-        threads[spawned] = std.Thread.spawn(.{}, work, .{ Ctx{ .src = src, .dst = dst }, s, e }) catch break;
-    }
-    work(.{ .src = src, .dst = dst }, 0, @min(n, chunk));
-    for (0..spawned) |i| threads[i].join();
-}
-
-pub fn encodeF32ToF16Slice(src: []const f32, dst: []f16) void {
-    for (src, dst) |v, *o| {
-        o.* = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
-    }
-}
-
-pub fn rmsNormRows(x: []const f32, w: ?[]const f32, tokens: usize, hidden: usize, eps: f32, out: []f32) void {
-    for (0..tokens) |t| {
-        const xr = x[t * hidden ..][0..hidden];
-        const orow = out[t * hidden ..][0..hidden];
-        var ss: f64 = 0.0;
-        for (xr) |v| ss += @as(f64, v) * @as(f64, v);
-        const inv: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, @floatFromInt(hidden)) + @as(f64, eps)));
-        if (w) |wv| {
-            for (0..hidden) |i| orow[i] = xr[i] * inv * wv[i];
-        } else {
-            for (0..hidden) |i| orow[i] = xr[i] * inv;
-        }
-    }
-}
+pub const bf16ToF32 = eval_common.bf16ToF32;
+pub const decodeBf16ToF32Slice = eval_common.decodeBf16ToF32Slice;
+pub const decodeF16ToF32Slice = eval_common.decodeF16ToF32Slice;
+pub const encodeF32ToF16Slice = eval_common.encodeF32ToF16Slice;
+pub const rmsNormRows = eval_common.rmsNormRows;
 
 fn rmsNormAddRows(x: []const f32, w: []const f32, tokens: usize, hidden: usize, eps: f32, resid_io: []f32) void {
     for (0..tokens) |t| {
@@ -428,11 +210,7 @@ fn causalGqaGatedAttn(
     }
 }
 
-pub fn swigluInplace(gate: []const f32, up: []const f32, out: []f32) void {
-    for (gate, up, out) |g, u, *o| {
-        o.* = (g / (1.0 + @exp(-g))) * u;
-    }
-}
+pub const swigluInplace = eval_common.swigluInplace;
 
 fn applyOutputSoftcap(logits: []f32) void {
     for (logits) |*v| {
@@ -732,71 +510,8 @@ const StoredProj = struct {
     }
 };
 
-pub fn decodeV62MatrixF32(
-    alloc: std.mem.Allocator,
-    cid: u8,
-    rows: usize,
-    cols: usize,
-    enc: v62.MatrixEncoded,
-    out: []f32,
-) !void {
-    const spec = try v6.codeSpec(cid);
-    const n_rt = rows / v6.TILE_H_V6;
-    const n_kt = cols / v6.TILE_W_V6;
-    const n_words: usize = spec.n_words;
-    var tile_i8: [v6.TILE_ELEMS_V6]i8 = undefined;
-    const row_f64 = try alloc.alloc(f64, cols);
-    defer alloc.free(row_f64);
-    for (0..n_rt) |rt| {
-        for (0..n_kt) |kt| {
-            const tid = rt * n_kt + kt;
-            try v6.decodeTileV6(cid, enc.codes[tid * n_words ..][0..n_words], null, null, false, &tile_i8);
-            for (0..v6.TILE_H_V6) |tr| {
-                const r = rt * v6.TILE_H_V6 + tr;
-                const sc = enc.row_scale[r];
-                const dst = out[r * cols + kt * v6.TILE_W_V6 ..][0..v6.TILE_W_V6];
-                for (0..v6.TILE_W_V6) |tc| dst[tc] = @as(f32, @floatFromInt(tile_i8[tr * v6.TILE_W_V6 + tc])) * sc;
-            }
-        }
-        for (0..v6.TILE_H_V6) |tr| {
-            const r = rt * v6.TILE_H_V6 + tr;
-            const dst = out[r * cols ..][0..cols];
-            for (0..cols) |c| row_f64[c] = dst[c];
-            v6.fwhtTileInplaceF64(row_f64, 128);
-            for (0..cols) |c| dst[c] = @floatCast(row_f64[c] * v6.pwSgnF64(@intCast(c), v6.SEED_COL));
-        }
-    }
-}
-
-fn stripCorpusHeaders(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(alloc);
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    var first = true;
-    while (it.next()) |line| {
-        if (first) {
-            first = false;
-            continue;
-        }
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "####") or std.mem.startsWith(u8, trimmed, "====")) continue;
-        try out.appendSlice(alloc, line);
-        try out.append(alloc, '\n');
-    }
-    return out.toOwnedSlice(alloc);
-}
-
-pub const RealSplits = struct {
-    train_windows: [][]u32,
-    eval_windows: [][]u32,
-
-    pub fn deinit(self: *RealSplits, alloc: std.mem.Allocator) void {
-        for (self.train_windows) |w| alloc.free(w);
-        for (self.eval_windows) |w| alloc.free(w);
-        alloc.free(self.train_windows);
-        alloc.free(self.eval_windows);
-    }
-};
+pub const decodeV62MatrixF32 = eval_common.decodeV62MatrixF32Into;
+pub const RealSplits = eval_common.RealSplits;
 
 pub fn loadStratifiedRealSplits(
     alloc: std.mem.Allocator,
@@ -807,51 +522,7 @@ pub fn loadStratifiedRealSplits(
     n_eval: usize,
     seq_len: usize,
 ) !RealSplits {
-    const file = try std.Io.Dir.openFileAbsolute(io, corpus_path, .{});
-    defer file.close(io);
-    const st = try file.stat(io);
-    const file_size: u64 = st.size;
-    const total = n_train + n_eval;
-    const stride = file_size / total;
-    const buf = try alloc.alloc(u8, 8192);
-    defer alloc.free(buf);
-    var train_list = std.ArrayList([]u32).empty;
-    errdefer {
-        for (train_list.items) |w| alloc.free(w);
-        train_list.deinit(alloc);
-    }
-    var eval_list = std.ArrayList([]u32).empty;
-    errdefer {
-        for (eval_list.items) |w| alloc.free(w);
-        eval_list.deinit(alloc);
-    }
-    for (0..total) |i| {
-        const is_eval = (eval_list.items.len < n_eval) and
-            ((i * n_eval) / total >= eval_list.items.len and (i % 3 == 2 or train_list.items.len >= n_train));
-        const n_read = try file.readPositionalAll(io, buf, @as(u64, i) * stride);
-        const clean = try stripCorpusHeaders(alloc, buf[0..n_read]);
-        defer alloc.free(clean);
-        const ids = try tok.encode(alloc, clean, true);
-        defer alloc.free(ids);
-        if (ids.len < seq_len) return error.RealChunkTooShort;
-        const win = try alloc.alloc(u32, seq_len);
-        @memcpy(win, ids[0..seq_len]);
-        if (is_eval) {
-            try eval_list.append(alloc, win);
-        } else if (train_list.items.len < n_train) {
-            try train_list.append(alloc, win);
-        } else {
-            try eval_list.append(alloc, win);
-        }
-    }
-    std.debug.print(
-        "[CORPUS] source={s} bytes={d} train={d}x{d} ({d} tok) heldout={d}x{d} ({d} tok) disjoint=true\n",
-        .{ corpus_path, file_size, train_list.items.len, seq_len, train_list.items.len * seq_len, eval_list.items.len, seq_len, eval_list.items.len * seq_len },
-    );
-    return .{
-        .train_windows = try train_list.toOwnedSlice(alloc),
-        .eval_windows = try eval_list.toOwnedSlice(alloc),
-    };
+    return eval_common.loadStratifiedRealSplits(alloc, io, corpus_path, tok, n_train, n_eval, seq_len, .{});
 }
 
 const ArmKind = enum { bf16, v62_ptq, v7_base_ptq, v7_kfc_fish };
@@ -973,15 +644,7 @@ const GlimmerAllLayerFisher = struct {
     }
 };
 
-fn accumDiagSq(dst: []f64, g: []const f32, tokens: usize, dim: usize) void {
-    for (0..tokens) |t| {
-        const gr = g[t * dim ..][0..dim];
-        for (0..dim) |d| {
-            const v: f64 = gr[d];
-            dst[d] += v * v;
-        }
-    }
-}
+const accumDiagSq = eval_common.accumDiagSq;
 
 /// Exact all-layer reverse-mode centered softmax KL Fisher across all 52 Muse-Glimmer-1.5-30B layers.
 /// Independent centered Rademacher draws `v_t = sqrt(p_t) z_t - p_t (sqrt(p_t).z_t)` propagate
@@ -1365,90 +1028,31 @@ fn quantizeOneProj(
     elems_tot: *f64,
     q_sec_tot: *f64,
 ) !void {
-    const elems_f: f64 = @floatFromInt(rows * cols);
-    if (arm == .bf16) {
-        @memcpy(w_out_f32, w_f32);
-        bits_tot.* += 16.0 * elems_f;
-        elems_tot.* += elems_f;
-        return;
-    }
-
-    const t0 = std.Io.Clock.Timestamp.now(io, .awake);
-    if (arm == .v62_ptq) {
-        const v62_batch: ?v62.BatchEncoder = if (metal_ctx_p != null and v62.batchSupportsCodec(v62_cid))
-            .{ .ctx = @ptrCast(metal_ctx_p.?), .encode_fn = eval_v7.metalUnweightedBatchEncode }
-        else
-            null;
-        var enc = try v62.encodeMatrixBlkWith(alloc, v62_cid, rows, cols, w_f32, 0, v62_batch);
-        defer enc.deinit(alloc);
-        const t1 = std.Io.Clock.Timestamp.now(io, .awake);
-        q_sec_tot.* += @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) * 1e-9;
-        bits_tot.* += @floatFromInt(enc.codes.len * 32 + enc.row_scale.len * 32 + enc.tile_code_id.len * 8);
-        elems_tot.* += elems_f;
-        try decodeV62MatrixF32(alloc, v62_cid, rows, cols, enc, w_out_f32);
-        return;
-    }
-
-    // Real per-column activation RMS + exact block-128 H_in = X_b^T X_b (`h_in_blocks`,
-    // capturing full intra-FWHT correlations with zero OOM on wide 6656/19968 shapes).
-    const act_rms = try alloc.alloc(f64, cols);
-    defer alloc.free(act_rms);
-    const h_in_blocks: ?[]f64 = if (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID)
-        try accumHessianBlocks(alloc, x_tr_bf16, n_tr_tok, cols, 128)
-    else
-        null;
-    defer if (h_in_blocks) |hb| alloc.free(hb);
-    @memset(act_rms, 0.0);
-    for (0..n_tr_tok) |t| {
-        const xr = x_tr_bf16[t * cols ..][0..cols];
-        for (xr, 0..) |xv, c| {
-            act_rms[c] += @as(f64, xv) * @as(f64, xv);
-        }
-    }
-    for (act_rms) |*v| v.* = @sqrt(v.* / @as(f64, @floatFromInt(n_tr_tok)));
-    if (arm == .v7_kfc_fish) {
-        const dm = try alloc.alloc(bool, cols);
-        defer alloc.free(dm);
-        dead_c_tot.* += hess.detectDeadNeurons(act_rms, cfg.dead_thresh, dm);
-        for (0..rows) |r| {
-            var ss: f64 = 0.0;
-            const wr = w_f32[r * cols ..][0..cols];
-            for (wr) |xv| ss += @as(f64, xv) * @as(f64, xv);
-            if (@sqrt(ss / @as(f64, @floatFromInt(cols))) < cfg.dead_thresh) dead_r_tot.* += 1;
-        }
-    }
-
-    const opts = v7q.QuantizeOptionsV7{
-        .cid = cfg.v7_cid,
-        .rot_in = 128,
-        .h_in_blocks = h_in_blocks,
-        .h_out_diag = if (arm == .v7_kfc_fish) h_out_diag else null,
-        .act_rms = if (arm == .v7_kfc_fish) act_rms else null,
-        .dead_neuron_rms_thresh = if (arm == .v7_kfc_fish) cfg.dead_thresh else 0.0,
+    return eval_common.quantizeOneProj(alloc, io, .{
+        .arm = switch (arm) {
+            .bf16 => .bf16,
+            .v62_ptq => .v62_ptq,
+            .v7_base_ptq => .v7_base_ptq,
+            .v7_kfc_fish => .v7_kfc_fish,
+        },
+        .v62_cid = v62_cid,
+        .v7_cid = cfg.v7_cid,
         .damp = cfg.damp,
         .beam_width = cfg.beam_width,
-        .use_ldlq = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
-        .hessian_weighted = (cfg.v7_cid != v7.V7_DRAFT_U2_CODE_ID),
-        .scale_grid_init = (cfg.v7_cid == v7.V7_W4NL_PERM_CODE_ID or cfg.v7_cid == v6.PLAIN8_CODE_ID),
-        .scale_iters = if (cfg.v7_cid == v7.V7_DRAFT_U2_CODE_ID) 0 else cfg.scale_iters,
-        .trellis_batch_fn = if (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid))
-            eval_v7.metalWeightedBatchEncode
-        else
-            null,
-        .trellis_batch_ctx = if (metal_ctx_p != null and cfg.beam_width == 128 and eval_v7.metalSupportsV7Codec(cfg.v7_cid))
-            @ptrCast(metal_ctx_p.?)
-        else
-            null,
-    };
-    var enc = try v7q.quantizeMatrixV7(alloc, opts, @intCast(rows), @intCast(cols), w_f32);
-    const t1 = std.Io.Clock.Timestamp.now(io, .awake);
-    defer enc.deinit(alloc);
-    q_sec_tot.* += @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) * 1e-9;
-    bits_tot.* += (try enc.effectiveBpw()) * elems_f;
-    elems_tot.* += elems_f;
-    const dq = try v7q.dequantizeMatrixV7(alloc, enc);
-    defer alloc.free(dq);
-    for (dq, 0..) |v, i| w_out_f32[i] = @floatCast(v);
+        .scale_iters = cfg.scale_iters,
+        .dead_thresh = cfg.dead_thresh,
+        .compute_act_rms = true,
+        .guard_draft_u2 = true,
+        .h_out_diag = h_out_diag,
+        .dead_c_tot = dead_c_tot,
+        .dead_r_tot = dead_r_tot,
+        .metal = if (metal_ctx_p) |m| .{
+            .ctx = @ptrCast(m),
+            .unweighted_fn = eval_v7.metalUnweightedBatchEncode,
+            .weighted_fn = eval_v7.metalWeightedBatchEncode,
+            .supports_v7_fn = eval_v7.metalSupportsV7Codec,
+        } else null,
+    }, w_f32, w_out_f32, rows, cols, x_tr_bf16, n_tr_tok, bits_tot, elems_tot, q_sec_tot);
 }
 
 fn runGreedyGen(

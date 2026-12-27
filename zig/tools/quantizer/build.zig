@@ -491,12 +491,28 @@ pub fn build(b: *std.Build) void {
     if (is_macos) {
         port_mod.linkFramework("Accelerate", .{ .needed = true });
     }
+    const eval_common_mod = b.createModule(.{
+        .root_source_file = b.path("eval_common.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos or is_linux,
+    });
+    eval_common_mod.addImport("hi2_v6", v6);
+    eval_common_mod.addImport("hi2_v62", quant);
+    eval_common_mod.addImport("hi2_v7", v7_loader_exe);
+    eval_common_mod.addImport("hi2_v7_quant", v7_quant_exe);
+    eval_common_mod.addImport("hi2_hessian", hess);
+    eval_common_mod.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) {
+        eval_common_mod.linkFramework("Accelerate", .{ .needed = true });
+    }
     const eval_v7_mod = b.createModule(.{
         .root_source_file = b.path("eval_v7.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = is_macos or is_linux,
     });
+    eval_v7_mod.addImport("eval_common", eval_common_mod);
     eval_v7_mod.addImport("hi2_v6", v6);
     eval_v7_mod.addImport("hi2_v62", quant);
     eval_v7_mod.addImport("hi2_v7", v7_loader_exe);
@@ -555,6 +571,7 @@ pub fn build(b: *std.Build) void {
     glimmer_eval_mod.addImport("hi2_hessian", hess);
     glimmer_eval_mod.addImport("safetensors_portable", sfp);
     glimmer_eval_mod.addImport("tokenizer", tokenizer_mod);
+    glimmer_eval_mod.addImport("eval_common", eval_common_mod);
     glimmer_eval_mod.addImport("eval_v7", eval_v7_mod);
     if (is_macos) {
         glimmer_eval_mod.linkFramework("Accelerate", .{ .needed = true });
@@ -571,6 +588,7 @@ pub fn build(b: *std.Build) void {
     qwen35_eval_mod.addImport("hi2_v7", v7_loader_exe);
     qwen35_eval_mod.addImport("hi2_v7_quant", v7_quant_exe);
     qwen35_eval_mod.addImport("tokenizer", tokenizer_mod);
+    qwen35_eval_mod.addImport("eval_common", eval_common_mod);
     qwen35_eval_mod.addImport("eval_v7", eval_v7_mod);
     qwen35_eval_mod.addImport("glimmer_eval", glimmer_eval_mod);
     if (is_macos) {
@@ -586,6 +604,7 @@ pub fn build(b: *std.Build) void {
     qwen4_eval_mod.addImport("hi2_v6", v6);
     qwen4_eval_mod.addImport("hi2_v7", v7_loader_exe);
     qwen4_eval_mod.addImport("safetensors_shards", sf_shards);
+    qwen4_eval_mod.addImport("eval_common", eval_common_mod);
     qwen4_eval_mod.addImport("eval_v7", eval_v7_mod);
     qwen4_eval_mod.addImport("port_mod", port_mod);
     if (is_macos) {

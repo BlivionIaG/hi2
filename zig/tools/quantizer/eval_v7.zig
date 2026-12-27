@@ -17,6 +17,7 @@ const v7q = @import("hi2_v7_quant");
 const hess = @import("hi2_hessian");
 const sfp = @import("safetensors_portable");
 const tok_mod = @import("tokenizer");
+const eval_common = @import("eval_common");
 const ops = @import("port_mod").qad_lfm3_ops;
 
 extern fn kir_metal_encode_batch_codec(
@@ -415,10 +416,7 @@ fn parseArgs(args: []const []const u8) !Config {
     return cfg;
 }
 
-inline fn bf16ToF32(raw: []const u8, idx: usize) f32 {
-    const bits: u16 = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
-    return @bitCast(@as(u32, bits) << 16);
-}
+const bf16ToF32 = eval_common.bf16ToF32;
 
 fn loadBf16TensorF32(alloc: std.mem.Allocator, sf: *const sfp.SafetensorsFile, name: []const u8) ![]f32 {
     const meta = sf.get(name) orelse return error.MissingTensor;
@@ -451,96 +449,20 @@ fn loadBf16SliceF32(
     return out;
 }
 
-fn runParallelRows(
-    rows: usize,
-    comptime Ctx: type,
-    ctx: Ctx,
-    comptime workFn: fn (Ctx, usize, usize) void,
-) void {
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @max(@as(usize, 1), @min(@as(usize, 16), @min(cpus, rows / 16)));
-    if (n_workers <= 1) {
-        workFn(ctx, 0, rows);
-        return;
-    }
-    const chunk = (rows + n_workers - 1) / n_workers;
-    const Entry = struct {
-        fn run(c: Ctx, r0: usize, r1: usize) void {
-            workFn(c, r0, r1);
-        }
-    };
-    var threads: [15]std.Thread = undefined;
-    var spawned: usize = 0;
-    while (spawned < n_workers - 1) : (spawned += 1) {
-        const r0 = spawned * chunk;
-        const r1 = @min(rows, r0 + chunk);
-        if (r0 >= r1) break;
-        threads[spawned] = std.Thread.spawn(.{}, Entry.run, .{ ctx, r0, r1 }) catch break;
-    }
-    const main_r0 = spawned * chunk;
-    if (main_r0 < rows) workFn(ctx, main_r0, rows);
-    for (0..spawned) |i| threads[i].join();
-}
-
-const CBLAS_ROW_MAJOR: c_int = 101;
-const CBLAS_NO_TRANS: c_int = 111;
-const CBLAS_TRANS: c_int = 112;
-
-extern "c" fn cblas_sgemm(
-    order: c_int,
-    trans_a: c_int,
-    trans_b: c_int,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f32,
-    a: [*]const f32,
-    lda: c_int,
-    b: [*]const f32,
-    ldb: c_int,
-    beta: f32,
-    c: [*]f32,
-    ldc: c_int,
-) void;
+const runParallelRows = eval_common.runParallelRows;
+const CBLAS_ROW_MAJOR = eval_common.CBLAS_ROW_MAJOR;
+const CBLAS_NO_TRANS = eval_common.CBLAS_NO_TRANS;
+const CBLAS_TRANS = eval_common.CBLAS_TRANS;
+const cblas_sgemm = eval_common.cblas_sgemm;
 
 /// `out[M, N] = x[M, K] @ w[N, K]^T` via Accelerate AMX on macOS.
-fn f32GemmMtAccel(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
-    cblas_sgemm(
-        CBLAS_ROW_MAJOR,
-        CBLAS_NO_TRANS,
-        CBLAS_TRANS,
-        @intCast(tokens),
-        @intCast(rows),
-        @intCast(cols),
-        1.0,
-        x.ptr,
-        @intCast(cols),
-        w.ptr,
-        @intCast(cols),
-        0.0,
-        out.ptr,
-        @intCast(rows),
-    );
+inline fn f32GemmMtAccel(w: []const f32, x: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32) void {
+    eval_common.gemmMtF32(x, w, tokens, rows, cols, out);
 }
 
 /// `out[M, K] = beta * out[M, K] + d_y[M, N] @ w[N, K]` via Accelerate AMX on macOS.
-fn f32GemmBackwardXAccel(w: []const f32, d_y: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool) void {
-    cblas_sgemm(
-        CBLAS_ROW_MAJOR,
-        CBLAS_NO_TRANS,
-        CBLAS_NO_TRANS,
-        @intCast(tokens),
-        @intCast(cols),
-        @intCast(rows),
-        1.0,
-        d_y.ptr,
-        @intCast(rows),
-        w.ptr,
-        @intCast(cols),
-        if (add) 1.0 else 0.0,
-        out.ptr,
-        @intCast(cols),
-    );
+inline fn f32GemmBackwardXAccel(w: []const f32, d_y: []const f32, tokens: usize, rows: usize, cols: usize, out: []f32, add: bool) void {
+    eval_common.gemmBackwardX(d_y, w, tokens, rows, cols, out, if (add) 1.0 else 0.0);
 }
 
 inline fn decodeBf16RawToF32(raw_w: []const u8, dst: []f32) void {
@@ -646,55 +568,7 @@ fn accumHessianMt(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize) 
     return h;
 }
 
-/// Multi-threaded block-diagonal Hessian accumulator `H_b = X_b^T X_b`
-/// returning `[k / blk_k, blk_k, blk_k]` f64 (`rot_in x rot_in` blocks).
-pub fn accumHessianBlocksMt(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize, blk_k: usize) ![]f64 {
-    if (blk_k == 0 or (k % blk_k) != 0 or x.len != m * k) return error.InvalidHessianShape;
-    const n_blk = k / blk_k;
-    const out = try alloc.alloc(f64, n_blk * blk_k * blk_k);
-    @memset(out, 0.0);
-    const Ctx = struct { x: []const f32, out: []f64, m: usize, k: usize, blk_k: usize };
-    const work = struct {
-        fn f(c: Ctx, b0: usize, b1: usize) void {
-            const bk = c.blk_k;
-            for (b0..b1) |bi| {
-                const col0 = bi * bk;
-                const hb = c.out[bi * bk * bk ..][0 .. bk * bk];
-                for (0..c.m) |s| {
-                    const xb = c.x[s * c.k + col0 ..][0..bk];
-                    for (0..bk) |i| {
-                        const xi: f64 = xb[i];
-                        if (xi == 0.0) continue;
-                        const row = hb[i * bk ..][0..bk];
-                        for (i..bk) |j| row[j] += xi * @as(f64, xb[j]);
-                    }
-                }
-                for (0..bk) |i| {
-                    for (i + 1..bk) |j| hb[j * bk + i] = hb[i * bk + j];
-                }
-            }
-        }
-    }.f;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @max(@as(usize, 1), @min(@as(usize, 16), @min(cpus, n_blk)));
-    if (n_workers <= 1) {
-        work(.{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, 0, n_blk);
-    } else {
-        const chunk = (n_blk + n_workers - 1) / n_workers;
-        var threads: [15]std.Thread = undefined;
-        var spawned: usize = 0;
-        while (spawned < n_workers - 1) : (spawned += 1) {
-            const s0 = spawned * chunk;
-            const s1 = @min(n_blk, s0 + chunk);
-            if (s0 >= s1) break;
-            threads[spawned] = std.Thread.spawn(.{}, work, .{ Ctx{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, s0, s1 }) catch break;
-        }
-        const m0 = spawned * chunk;
-        if (m0 < n_blk) work(.{ .x = x, .out = out, .m = m, .k = k, .blk_k = blk_k }, m0, n_blk);
-        for (0..spawned) |i| threads[i].join();
-    }
-    return out;
-}
+pub const accumHessianBlocksMt = eval_common.accumHessianBlocksMt;
 
 /// Multi-threaded BF16 backward projection `out[t, c] = (add ? out[t,c] : 0) + sum_r d_y[t, r] * W_bf16[r, c]`.
 pub fn bf16MatmulNoTransAccum(
@@ -745,36 +619,7 @@ fn computeActAmax(alloc: std.mem.Allocator, x: []const f32, m: usize, k: usize) 
     return aa;
 }
 
-const RealSplits = struct {
-    train_windows: [][]u32,
-    eval_windows: [][]u32,
-
-    fn deinit(self: *RealSplits, alloc: std.mem.Allocator) void {
-        for (self.train_windows) |w| alloc.free(w);
-        for (self.eval_windows) |w| alloc.free(w);
-        alloc.free(self.train_windows);
-        alloc.free(self.eval_windows);
-    }
-};
-
-fn stripCorpusHeaders(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(alloc);
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    var first = true;
-    while (it.next()) |line| {
-        if (first) {
-            first = false;
-            continue; // skip potentially truncated first line
-        }
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        if (std.mem.startsWith(u8, trimmed, "####") or std.mem.startsWith(u8, trimmed, "====")) continue;
-        try out.appendSlice(alloc, line);
-        try out.append(alloc, '\n');
-    }
-    return out.toOwnedSlice(alloc);
-}
+const RealSplits = eval_common.RealSplits;
 
 fn loadStratifiedRealSplits(
     alloc: std.mem.Allocator,
@@ -785,68 +630,10 @@ fn loadStratifiedRealSplits(
     n_eval: usize,
     seq_len: usize,
 ) !RealSplits {
-    const file = try std.Io.Dir.openFileAbsolute(io, corpus_path, .{});
-    defer file.close(io);
-    const st = try file.stat(io);
-    const file_size: u64 = st.size;
-    const total = n_train + n_eval;
-    if (file_size < total * 8192) return error.CorpusTooSmall;
-    const stride = file_size / total;
-    const chunk_len: usize = 8192;
-
-    var train_list = std.ArrayList([]u32).empty;
-    errdefer {
-        for (train_list.items) |w| alloc.free(w);
-        train_list.deinit(alloc);
-    }
-    var eval_list = std.ArrayList([]u32).empty;
-    errdefer {
-        for (eval_list.items) |w| alloc.free(w);
-        eval_list.deinit(alloc);
-    }
-
-    const buf = try alloc.alloc(u8, chunk_len);
-    defer alloc.free(buf);
-
-    for (0..total) |i| {
-        const is_eval = (eval_list.items.len < n_eval) and
-            ((i * n_eval) / total >= eval_list.items.len and (i % 3 == 2 or train_list.items.len >= n_train));
-        const off: u64 = @as(u64, i) * stride;
-        const n_read = try file.readPositionalAll(io, buf, off);
-        const clean = try stripCorpusHeaders(alloc, buf[0..n_read]);
-        defer alloc.free(clean);
-        const ids = try tok.encode(alloc, clean, true);
-        defer alloc.free(ids);
-        if (ids.len < seq_len) return error.RealChunkTooShort;
-        const win = try alloc.alloc(u32, seq_len);
-        @memcpy(win, ids[0..seq_len]);
-        if (is_eval) {
-            try eval_list.append(alloc, win);
-        } else if (train_list.items.len < n_train) {
-            try train_list.append(alloc, win);
-        } else {
-            try eval_list.append(alloc, win);
-        }
-    }
-
-    std.debug.print(
-        "[CORPUS] source={s} bytes={d} stratified_chunks={d} train={d}x{d} ({d} real tok) heldout={d}x{d} ({d} real tok) disjoint=true\n",
-        .{
-            corpus_path,
-            file_size,
-            total,
-            train_list.items.len,
-            seq_len,
-            train_list.items.len * seq_len,
-            eval_list.items.len,
-            seq_len,
-            eval_list.items.len * seq_len,
-        },
-    );
-    return .{
-        .train_windows = try train_list.toOwnedSlice(alloc),
-        .eval_windows = try eval_list.toOwnedSlice(alloc),
-    };
+    return eval_common.loadStratifiedRealSplits(alloc, io, corpus_path, tok, n_train, n_eval, seq_len, .{
+        .check_min_size = true,
+        .verbose_log = true,
+    });
 }
 
 const LayerKind = enum { conv, full_attention, sliding_attention };
@@ -1724,45 +1511,7 @@ pub fn v62BaselineCidFor(cid: u8) !u8 {
     return v62_cid;
 }
 
-fn decodeV62MatrixF32(
-    alloc: std.mem.Allocator,
-    cid: u8,
-    rows: usize,
-    cols: usize,
-    enc: v62.MatrixEncoded,
-) ![]f32 {
-    const spec = try v6.codeSpec(cid);
-    const n_rt = rows / v6.TILE_H_V6;
-    const n_kt = cols / v6.TILE_W_V6;
-    const n_words: usize = spec.n_words;
-    const out = try alloc.alloc(f32, rows * cols);
-    errdefer alloc.free(out);
-    var tile_i8: [v6.TILE_ELEMS_V6]i8 = undefined;
-    const row_f64 = try alloc.alloc(f64, cols);
-    defer alloc.free(row_f64);
-    for (0..n_rt) |rt| {
-        for (0..n_kt) |kt| {
-            const tid = rt * n_kt + kt;
-            try v6.decodeTileV6(cid, enc.codes[tid * n_words ..][0..n_words], null, null, false, &tile_i8);
-            for (0..v6.TILE_H_V6) |tr| {
-                const r = rt * v6.TILE_H_V6 + tr;
-                const sc = enc.row_scale[r];
-                const dst = out[r * cols + kt * v6.TILE_W_V6 ..][0..v6.TILE_W_V6];
-                for (0..v6.TILE_W_V6) |tc| {
-                    dst[tc] = @as(f32, @floatFromInt(tile_i8[tr * v6.TILE_W_V6 + tc])) * sc;
-                }
-            }
-        }
-        for (0..v6.TILE_H_V6) |tr| {
-            const r = rt * v6.TILE_H_V6 + tr;
-            const dst = out[r * cols ..][0..cols];
-            for (0..cols) |c| row_f64[c] = dst[c];
-            v6.fwhtTileInplaceF64(row_f64, 128);
-            for (0..cols) |c| dst[c] = @floatCast(row_f64[c] * v6.pwSgnF64(@intCast(c), v6.SEED_COL));
-        }
-    }
-    return out;
-}
+const decodeV62MatrixF32 = eval_common.decodeV62MatrixF32Alloc;
 
 /// Pillar 1 & 2 per-token logit/tail comparison against BF16 teacher logits.
 pub const TokenLogitStats = struct {
@@ -2152,15 +1901,7 @@ const Lfm3AllLayerFisher = struct {
     }
 };
 
-fn accumDiagSq(dst: []f64, g: []const f32, tokens: usize, dim: usize) void {
-    for (0..tokens) |t| {
-        const gr = g[t * dim ..][0..dim];
-        for (0..dim) |d| {
-            const v: f64 = gr[d];
-            dst[d] += v * v;
-        }
-    }
-}
+const accumDiagSq = eval_common.accumDiagSq;
 
 /// Exact all-layer reverse-mode centered softmax KL Fisher across all 24 LFM3-1.7B layers.
 /// Draws independent zero-mean centered Rademacher vectors `v_t = sqrt(p_t) z_t - p_t (sqrt(p_t).z_t)`
