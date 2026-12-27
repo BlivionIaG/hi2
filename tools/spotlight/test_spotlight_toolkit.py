@@ -1209,6 +1209,51 @@ class SpotlightToolkitTests(unittest.TestCase):
             # Teacher-positive item (index 1) must be pushed upward (negative logit gradient).
             self.assertLess(g_a1[1], 0.0)
 
+        # Singleton SWE JSONL alongside --calib-dir stays in train_ex while corpus supplies eval.
+        with tempfile.TemporaryDirectory() as tmp:
+            swe_p = Path(tmp) / "one.jsonl"
+            swe_p.write_text(
+                json.dumps({"id": "c1", "query": "fix", "items": ["a", "b"], "labels": [1, 0], "timestamp": 100}) + "\n",
+                encoding="utf-8",
+            )
+            c_tr = train_adapter.SpotlightExample(query="cq", items=["x", "y"], hard_labels=[1.0, 0.0], source_id="ct")
+            c_ev = train_adapter.SpotlightExample(query="cq", items=["x", "y"], hard_labels=[0.0, 1.0], source_id="ce")
+            _, _, tr_p, ev_p = train_adapter.generate_synthetic_examples(
+                num_examples=4, items_per_example=6, n_global_layers=2, n_q_heads=2, seed=5
+            )
+            with (
+                mock.patch.object(train_adapter.datasets, "load_corpus_v7_examples", return_value=([c_tr], [c_ev], {"bundle_id": "v7"})),
+                mock.patch.object(train_adapter.calibrate_heads, "discover_attention_layer", return_value=2),
+                mock.patch.object(
+                    train_adapter,
+                    "extract_pooled_from_hix2_serve",
+                    side_effect=[(tr_p, 2, 2), (ev_p, 2, 2)],
+                ) as spy_ext,
+            ):
+                rc = train_adapter.main(
+                    [
+                        "--backend",
+                        "hix2-serve",
+                        "--url",
+                        "http://127.0.0.1:9999",
+                        "--base-model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--swe-jsonl",
+                        str(swe_p),
+                        "--calib-dir",
+                        str(tmp),
+                        "--mlp-hidden",
+                        "0",
+                        "--epochs",
+                        "1",
+                        "--out-root",
+                        str(Path(tmp) / "adapters"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(spy_ext.call_args_list[0].args[1]), 2)
+            self.assertEqual(len(spy_ext.call_args_list[1].args[1]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

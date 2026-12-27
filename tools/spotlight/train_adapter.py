@@ -2049,9 +2049,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_ex: list[SpotlightExample] = []
         eval_ex: list[SpotlightExample] = []
         if swe_sources:
-            tr_swe, ev_swe = chronological_split(swe_sources, eval_frac=args.eval_frac)
-            train_ex.extend(tr_swe)
-            eval_ex.extend(ev_swe)
+            try:
+                tr_swe, ev_swe = chronological_split(swe_sources, eval_frac=args.eval_frac)
+                train_ex.extend(tr_swe)
+                eval_ex.extend(ev_swe)
+            except ValueError:
+                if args.calib_dir is None:
+                    raise
+                # Keep singleton SWE input in training so corpus_v7 supplies the held-out split.
+                train_ex.extend(swe_sources)
 
         if args.calib_dir is not None:
             cats = [c.strip() for c in args.corpus_categories.split(",") if c.strip()] or None
