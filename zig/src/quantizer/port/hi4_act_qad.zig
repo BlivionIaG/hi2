@@ -3741,6 +3741,9 @@ pub const JointQadConfig = struct {
     max_sa_mult: f32 = 1.5,
     use_asym_zp: bool = false,
     midrise16: bool = true,
+    /// When false, keeps `sa_mult = 1.0` and `zp_bias = 0.0` so validation scores
+    /// match runtime dynamic activation quantization without sidecar parameters.
+    optimize_act_params: bool = true,
 };
 
 pub const JointQadResult = struct {
@@ -4189,14 +4192,19 @@ fn runJointQadHi4V2Core(
             s2_cur[i] = e4m3RoundF32Local(next_c);
         }
         for (0..ng) |g| {
-            const gsa = std.math.clamp(@as(f32, @floatCast(grad_sa[g])), -config.grad_clip, config.grad_clip);
-            const sign_sa: f32 = if (gsa > 0.0) 1.0 else if (gsa < 0.0) -1.0 else 0.0;
-            sa_mult_cur[g] = std.math.clamp(sa_mult_cur[g] * (1.0 - lr_sa * sign_sa), config.min_sa_mult, config.max_sa_mult);
-            if (config.use_asym_zp) {
-                const gzp = std.math.clamp(@as(f32, @floatCast(grad_zp[g])), -config.grad_clip, config.grad_clip);
-                const sign_zp: f32 = if (gzp > 0.0) 1.0 else if (gzp < 0.0) -1.0 else 0.0;
-                zp_bias_cur[g] -= lr_zp * sign_zp;
+            if (config.optimize_act_params) {
+                const gsa = std.math.clamp(@as(f32, @floatCast(grad_sa[g])), -config.grad_clip, config.grad_clip);
+                const sign_sa: f32 = if (gsa > 0.0) 1.0 else if (gsa < 0.0) -1.0 else 0.0;
+                sa_mult_cur[g] = std.math.clamp(sa_mult_cur[g] * (1.0 - lr_sa * sign_sa), config.min_sa_mult, config.max_sa_mult);
+                if (config.use_asym_zp) {
+                    const gzp = std.math.clamp(@as(f32, @floatCast(grad_zp[g])), -config.grad_clip, config.grad_clip);
+                    const sign_zp: f32 = if (gzp > 0.0) 1.0 else if (gzp < 0.0) -1.0 else 0.0;
+                    zp_bias_cur[g] -= lr_zp * sign_zp;
+                } else {
+                    zp_bias_cur[g] = 0.0;
+                }
             } else {
+                sa_mult_cur[g] = 1.0;
                 zp_bias_cur[g] = 0.0;
             }
         }
@@ -4627,4 +4635,49 @@ test "hi4-v2 asym zp activationScaleDeriv matches finite differences" {
         const sym_analytic: f64 = activationScaleDeriv(aqf, sa0, false, center_mul);
         try std.testing.expectApproxEqAbs(@as(f64, aqf * sa0), sym_analytic, 1e-6);
     }
+}
+
+test "optimizeJointQadHi4V2 with optimize_act_params=false keeps sa_mult=1 and zp_bias=0" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 2;
+    const cols: usize = 32;
+    const group: usize = 32;
+    const n_tr: usize = 4;
+    const n_va: usize = 2;
+    var w: [rows * cols]f32 = undefined;
+    var q: [rows * cols]i8 = undefined;
+    for (0..w.len) |i| {
+        const raw: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 3) % 15)) - 7));
+        w[i] = raw * 0.25;
+        q[i] = @intCast(std.math.clamp(@as(i32, @intFromFloat(@round(raw))), -8, 7));
+    }
+    var x_tr: [n_tr * cols]f32 = undefined;
+    var x_va: [n_va * cols]f32 = undefined;
+    for (&x_tr, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 1) % 17)) - 8)) * 0.3;
+    for (&x_va, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 4) % 17)) - 8)) * 0.3;
+    const s1 = [_]f32{ 1.0, 1.0 };
+    const s2 = [_]f32{ 0.5, 0.5 };
+    var res = try optimizeJointQadHi4V2(
+        alloc,
+        &w,
+        &x_tr,
+        &x_va,
+        rows,
+        cols,
+        group,
+        .{
+            .steps = 4,
+            .use_asym_zp = true,
+            .midrise16 = true,
+            .optimize_act_params = false,
+        },
+        &s1,
+        &s2,
+        &q,
+    );
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 4), res.steps_run);
+    for (res.sa_mult) |m| try std.testing.expectEqual(@as(f32, 1.0), m);
+    for (res.zp_bias) |b| try std.testing.expectEqual(@as(f32, 0.0), b);
+    try std.testing.expect(res.val_mse_after <= res.val_mse_before);
 }

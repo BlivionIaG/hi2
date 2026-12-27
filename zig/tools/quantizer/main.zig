@@ -2455,8 +2455,12 @@ fn quantizeHi4CalibratedLayerRaw(
     rows: usize,
     cols: usize,
     activation_bytes: RawF32BytesConst,
+    group_size: usize,
+    had_block: usize,
+    k_out: u16,
+    use_asym_zp: bool,
+    cd_passes: u8,
     do_qad: bool,
-    act_order: bool,
     damp: f64,
 ) !Hi4CalibratedLayer {
     const act = try hi4ActivationRows(activation_bytes, cols);
@@ -2486,38 +2490,24 @@ fn quantizeHi4CalibratedLayerRaw(
     );
     defer allocator.free(h_rot);
 
-    // Real calibration activations drive the HI4 activation QAD search.
-    var act_q = try hi4_act_qad.quantizeActivationsHi4(
-        allocator,
-        act.data,
-        act.rows,
-        cols,
-        hi4.HI4_GROUP,
-        true,
-    );
-    defer act_q.deinit();
-
-    const qopts = hi4_calib.QuantizeOptions{
-        .group = hi4.HI4_GROUP,
-        .gptq = true,
-        .lwc = true,
-        .qad = do_qad,
-        .qad_refine_scales = do_qad,
-        .damp = damp,
-        .col_seed = hi4.HI4_SEED_COL,
-        .col_off = 0,
-        .act_order = act_order,
-        .escape_cols = 0,
-    };
-    var tensor = try hi4_calib.quantizeMatrixWithHessian(
+    // Canonical single-version HI4 encoder (`midrise16 = true`, pre-FWHT `esc_cols`).
+    const res = try hi4.quantizeMatrixHi4V2(
         tensor_allocator,
-        data,
-        rows,
-        cols,
-        h_rot,
-        qopts,
+        try hi4.F32View.init(data, rows, cols),
+        .{
+            .group = group_size,
+            .had_block = had_block,
+            .k_out = k_out,
+            .midrise16 = true,
+            .use_asym_zp = use_asym_zp,
+            .dense_damp = damp,
+            .cd_passes = cd_passes,
+            .qad = do_qad,
+            .h_rot = .{ .f64 = try hi4.F64View.init(h_rot, cols, cols) },
+        },
     );
-    errdefer tensor.deinit(tensor_allocator);
+    if (res.packed_input_major.len != 0) tensor_allocator.free(res.packed_input_major);
+    const tensor = res.tensor;
     return .{
         .tensor = tensor,
         .stat = .{
@@ -2812,9 +2802,13 @@ fn quantizeTensorHi4(
         rows,
         cols,
         calib.activation_bytes,
+        opts.hi4_group_size,
+        opts.hi4_had_block,
+        opts.hi4_k_out orelse hi4.recommendedKOutForLayer(tensor_name),
+        opts.hi4_use_asym_zp,
+        opts.hi4_cd_passes,
         opts.qad,
-        true,
-        0.01,
+        opts.hi4_damp,
     );
     var tensor = layer.tensor;
     defer tensor.deinit(allocator);
@@ -2825,7 +2819,7 @@ fn quantizeTensorHi4(
     const act_fields = try hi4ActQadFields(allocator, field_set.fields);
     defer allocator.free(act_fields);
     var group_buf: [32]u8 = undefined;
-    const group_str = try std.fmt.bufPrint(&group_buf, "{d}", .{hi4.HI4_GROUP});
+    const group_str = try std.fmt.bufPrint(&group_buf, "{d}", .{opts.hi4_group_size});
     const metadata = hi4SafetensorsMetadata(
         calib.corpus_hash[0..],
         group_str,
@@ -2842,8 +2836,8 @@ fn quantizeTensorHi4(
         act_fields,
         &metadata,
     );
-    std.debug.print("{s}: {d}x{d} -> {s} (hi4 calibrated, {d} fields, group {d})\n", .{
-        tensor_name, rows, cols, out_path, field_set.fields.len, hi4.HI4_GROUP,
+    std.debug.print("{s}: {d}x{d} -> {s} (hi4 calibrated midrise16, {d} fields, group {d})\n", .{
+        tensor_name, rows, cols, out_path, field_set.fields.len, opts.hi4_group_size,
     });
 }
 
@@ -7589,6 +7583,48 @@ test "quantize-tensor hi4 output loads finite through loadDequantizedHi4" {
     const weight = (try state.getF32("layer.weight")) orelse return error.MissingLoadedWeight;
     try std.testing.expectEqual(rows * cols, weight.len);
     for (weight) |v| try std.testing.expect(std.math.isFinite(v));
+
+    // Verify canonical midrise16 encoding matches data closely and differs from twos16 decoding.
+    const wf = loaded.field("layer.hi4_weight").?;
+    const rsf = loaded.field("layer.hi4_row_scale").?;
+    const gsf = loaded.field("layer.hi4_group_scale").?;
+    const sgnf = loaded.field("layer.hi4_rot_signs").?;
+    const ecf = loaded.field("layer.hi4_esc_cols").?;
+    const ecwf = loaded.field("layer.hi4_esc_col_weight8").?;
+    const ecsf = loaded.field("layer.hi4_esc_col_scale").?;
+    const parts: hi4.Hi4ByteParts = .{
+        .weight = wf.data,
+        .row_scale = rsf.data,
+        .group_scale = gsf.data,
+        .esc_cols = ecf.data,
+        .esc_col_weight8 = ecwf.data,
+        .esc_col_scale = ecsf.data,
+    };
+    const twos_rot = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(twos_rot);
+    try hi4.dequantizeHi4BytesIntoMode(parts, rows, cols, hi4.HI4_GROUP, false, false, try hi4.F32Mut.init(twos_rot, rows, cols));
+    try hi4_act_qad.unrotateActivationHadInPlace(twos_rot, rows, cols, hi4.HI4_ROT, std.mem.bytesAsSlice(i8, sgnf.data));
+    var mid_err: f64 = 0.0;
+    var twos_err: f64 = 0.0;
+    const esc_slice = std.mem.bytesAsSlice(i32, ecf.data);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            var is_esc = false;
+            for (esc_slice) |ec| {
+                if (@as(usize, @intCast(ec)) == c) {
+                    is_esc = true;
+                    break;
+                }
+            }
+            if (is_esc) continue;
+            const idx = r * cols + c;
+            const dm: f64 = @as(f64, data[idx]) - @as(f64, weight[idx]);
+            const dt: f64 = @as(f64, data[idx]) - @as(f64, twos_rot[idx]);
+            mid_err += dm * dm;
+            twos_err += dt * dt;
+        }
+    }
+    try std.testing.expect(mid_err < twos_err);
 }
 
 test "quantize-model hi4 writes tensor layout, config, and report manifest" {

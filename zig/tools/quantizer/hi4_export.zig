@@ -13,8 +13,10 @@
 //! - `hi4.quantizeMatrixHi4V2` (Tier-A encoder: `midrise16`, `APEX4` `g in {32,128}`,
 //!   `had_block in {32,64,128}`, `K_out`, `SignRot`, `Qronos/GPTAQ`, `CDQuant`,
 //!   `use_asym_zp`, damping).
-//! - Joint `(s2, sa, zp)` QAD optimization via `hi4_act_qad.optimizeJointQadHi4V2`,
-//!   updating exported E4M3 `group_scale` bytes and attesting `qad_verified = true`
+//! - Joint weight-scale QAD optimization via `hi4_act_qad.optimizeJointQadHi4V2`
+//!   (with `optimize_act_params = false` so validation scores and `qad_verified`
+//!   strictly evaluate the persisted `s2` E4M3 scales with runtime dynamic
+//!   `sa_mult=1, zp_bias=0` activation quantization), attesting `qad_verified = true`
 //!   **only** when verified on-disk corpus provenance, token floor, disjoint
 //!   extraction, distinct finite payload SHA-256s, and `steps_run > 0` all hold.
 //! - Complete emission of `config.json` (`quantization_config`),
@@ -570,6 +572,7 @@ fn prepareRotatedQronosActivations(
     x_raw: []const f32,
     n_rows: usize,
     cols: usize,
+    group_size: usize,
     had_block: usize,
     rot_signs: []const i8,
     use_asym_zp: bool,
@@ -581,18 +584,18 @@ fn prepareRotatedQronosActivations(
     const x_q = try allocator.alloc(f32, x_fp.len);
     errdefer allocator.free(x_q);
     if (use_asym_zp) {
-        var aq = try hi4_act_qad.quantizeActivationsHi4(allocator, x_fp, n_rows, cols, hi4.HI4_GROUP, true);
+        var aq = try hi4_act_qad.quantizeActivationsHi4(allocator, x_fp, n_rows, cols, group_size, true);
         defer aq.deinit();
-        try hi4_act_qad.dequantizeActivationsHi4Into(aq.q, aq.sa, aq.zp, n_rows, cols, hi4.HI4_GROUP, x_q);
+        try hi4_act_qad.dequantizeActivationsHi4Into(aq.q, aq.sa, aq.zp, n_rows, cols, group_size, x_q);
     } else {
-        var sq = try hi4_act_qad.quantizeActivationsSym15(allocator, x_fp, n_rows, cols, hi4.HI4_GROUP, true);
+        var sq = try hi4_act_qad.quantizeActivationsSym15(allocator, x_fp, n_rows, cols, group_size, true);
         defer sq.deinit();
+        const ng = cols / group_size;
         for (0..n_rows) |r| {
-            const ng = cols / hi4.HI4_GROUP;
             for (0..ng) |g| {
                 const sa = sq.sa[r * ng + g];
-                const base = r * cols + g * hi4.HI4_GROUP;
-                for (0..hi4.HI4_GROUP) |j| {
+                const base = r * cols + g * group_size;
+                for (0..group_size) |j| {
                     x_q[base + j] = @as(f32, @floatFromInt(sq.q[base + j])) * sa;
                 }
             }
@@ -609,7 +612,6 @@ fn rotateMainWeightForQad(
     had_block: usize,
     rot_signs: []const i8,
     esc_cols: []const i32,
-    s1: []const f32,
 ) ![]f32 {
     const w_rot = try allocator.dupe(f32, w_raw);
     errdefer allocator.free(w_rot);
@@ -617,13 +619,47 @@ fn rotateMainWeightForQad(
         const c: usize = @intCast(c_raw);
         for (0..rows) |r| w_rot[r * cols + c] = 0.0;
     }
-    for (0..rows) |r| {
-        const sc = s1[r];
-        const row = w_rot[r * cols ..][0..cols];
-        for (row) |*v| v.* /= sc;
-    }
     try hi4_act_qad.rotateActivationHadInPlace(w_rot, rows, cols, had_block, rot_signs);
     return w_rot;
+}
+
+fn isMoeConfigObject(obj: std.json.ObjectMap) bool {
+    const count_fields = [_][]const u8{
+        "num_local_experts",
+        "num_experts",
+        "n_routed_experts",
+    };
+    for (count_fields) |field| {
+        if (obj.get(field)) |v| {
+            if (v == .integer and v.integer > 1) return true;
+        }
+    }
+    if (obj.get("moe_intermediate_size")) |v| {
+        if (v == .integer and v.integer > 0) return true;
+    }
+    return false;
+}
+
+pub fn detectIsMoeFromConfigJson(allocator: std.mem.Allocator, config_json: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    if (isMoeConfigObject(parsed.value.object)) return true;
+    if (parsed.value.object.get("text_config")) |tc| {
+        if (tc == .object and isMoeConfigObject(tc.object)) return true;
+    }
+    return false;
+}
+
+fn detectIsMoeFromTensors(sf: *const sfp.SafetensorsFile) bool {
+    for (sf.tensors) |*meta| {
+        if (std.mem.indexOf(u8, meta.name, ".experts.") != null or
+            std.mem.indexOf(u8, meta.name, ".block_sparse_moe.") != null)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn writeQuantConfigJson(
@@ -1008,7 +1044,21 @@ pub fn quantizeModelHi4V2(
     out_cfg: []const u8,
     opts: *const Hi4V2ExportOptions,
 ) !ExportSummary {
-    const floor: usize = if (opts.is_moe) calib_manifest.MIN_MOE_TOKENS else calib_manifest.MIN_DENSE_TOKENS;
+    var is_moe = opts.is_moe;
+    if (!is_moe) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, src_cfg, allocator, .limited(8 * 1024 * 1024))) |cfg_bytes| {
+            defer allocator.free(cfg_bytes);
+            is_moe = detectIsMoeFromConfigJson(allocator, cfg_bytes);
+        } else |_| {}
+    }
+    if (!is_moe) {
+        if (sfp.SafetensorsFile.open(allocator, io, src_st)) |sf_val| {
+            var sf = sf_val;
+            defer sf.deinit();
+            is_moe = detectIsMoeFromTensors(&sf);
+        } else |_| {}
+    }
+    const floor: usize = if (is_moe) calib_manifest.MIN_MOE_TOKENS else calib_manifest.MIN_DENSE_TOKENS;
     return quantizeModelHi4V2Internal(allocator, io, src_st, src_cfg, out_st, out_cfg, opts, floor);
 }
 
@@ -1205,6 +1255,7 @@ fn quantizeModelHi4V2Internal(
                 x_tr_raw,
                 n_tr,
                 cols,
+                opts.group_size,
                 opts.had_block,
                 rot_signs_q,
                 opts.use_asym_zp,
@@ -1285,7 +1336,6 @@ fn quantizeModelHi4V2Internal(
                 opts.had_block,
                 tensor.rot_signs,
                 tensor.esc_cols,
-                s1_f32,
             );
             defer allocator.free(w_rot_fp);
 
@@ -1301,6 +1351,7 @@ fn quantizeModelHi4V2Internal(
                     .steps = opts.qad_steps,
                     .use_asym_zp = opts.use_asym_zp,
                     .midrise16 = opts.midrise16,
+                    .optimize_act_params = false,
                 },
                 s1_f32,
                 s2_in,
@@ -1910,4 +1961,66 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
         error.ManifestPolicyViolation,
         quantizeModelHi4V2Internal(alloc, io, src_st, src_cfg, out_st_u, out_cfg_u, &opts_s, 16),
     );
+}
+
+test "hi4_export regression: unnormalized QAD weights, MoE floor detection, and group_size in Qronos" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 2;
+    const cols: usize = 128;
+
+    // 1. rotateMainWeightForQad preserves original weight magnitude (does NOT divide by s1).
+    var w_raw: [rows * cols]f32 = undefined;
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + c * 5) % 19)) - 9));
+            w_raw[r * cols + c] = if (r == 0) v * 0.5 else v * 3.0;
+        }
+    }
+    var signs: [cols]i8 = undefined;
+    try hi4_act_qad.fillRotationSigns(cols, hi4.HI4_SEED_COL, &signs);
+    const w_rot = try rotateMainWeightForQad(alloc, &w_raw, rows, cols, 128, &signs, &.{});
+    defer alloc.free(w_rot);
+    // Orthogonality of signed FWHT preserves per-row L2 energy exactly.
+    for (0..rows) |r| {
+        var e_raw: f64 = 0.0;
+        var e_rot: f64 = 0.0;
+        for (0..cols) |c| {
+            const a: f64 = w_raw[r * cols + c];
+            const b: f64 = w_rot[r * cols + c];
+            e_raw += a * a;
+            e_rot += b * b;
+        }
+        try std.testing.expectApproxEqRel(e_raw, e_rot, 1e-4);
+    }
+
+    // 2. prepareRotatedQronosActivations respects group_size=128 vs 32.
+    var x_raw: [2 * cols]f32 = undefined;
+    for (0..x_raw.len) |i| {
+        const base: f32 = if ((i % cols) < 32) 0.1 else 4.0;
+        x_raw[i] = base * @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 11)) - 5));
+    }
+    const q32 = try prepareRotatedQronosActivations(alloc, &x_raw, 2, cols, 32, 128, &signs, false);
+    defer alloc.free(q32.x_fp);
+    defer alloc.free(q32.x_q);
+    const q128 = try prepareRotatedQronosActivations(alloc, &x_raw, 2, cols, 128, 128, &signs, false);
+    defer alloc.free(q128.x_fp);
+    defer alloc.free(q128.x_q);
+    var ref128 = try hi4_act_qad.quantizeActivationsSym15(alloc, q128.x_fp, 2, cols, 128, true);
+    defer ref128.deinit();
+    for (0..2) |r| {
+        const sa = ref128.sa[r];
+        for (0..cols) |c| {
+            const expected = @as(f32, @floatFromInt(ref128.q[r * cols + c])) * sa;
+            try std.testing.expectEqual(expected, q128.x_q[r * cols + c]);
+        }
+    }
+    try std.testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(q32.x_q), std.mem.sliceAsBytes(q128.x_q)));
+
+    // 3. detectIsMoeFromConfigJson detects dense vs MoE configs (including nested text_config).
+    try std.testing.expect(!detectIsMoeFromConfigJson(alloc, "{\"model_type\":\"lfm3\",\"hidden_size\":128}"));
+    try std.testing.expect(!detectIsMoeFromConfigJson(alloc, "{\"num_local_experts\":1}"));
+    try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"num_local_experts\":8}"));
+    try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"num_experts\":32}"));
+    try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"n_routed_experts\":64}"));
+    try std.testing.expect(detectIsMoeFromConfigJson(alloc, "{\"text_config\":{\"moe_intermediate_size\":1024}}"));
 }

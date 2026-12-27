@@ -612,7 +612,7 @@ fn dequantizeHi4BytesInto(
     return dequantizeHi4BytesIntoMode(parts, rows, cols, group, include_col_escapes, false, out);
 }
 
-fn dequantizeHi4BytesIntoMode(
+pub fn dequantizeHi4BytesIntoMode(
     parts: Hi4ByteParts,
     rows: usize,
     cols: usize,
