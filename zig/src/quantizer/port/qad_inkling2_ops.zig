@@ -41,10 +41,15 @@ pub fn l2ClipInplace(x: []f32, clip: f32) void {
     }
 }
 
-/// Attention-Residual weighted mix over `n_blocks` block states (`blocks: [n_blocks, m, dim]`).
+/// Attention-Residual weighted mix matching `hix2/src/model/inkling2/layer0.zig:evalAttnResF64`.
+/// Evaluates over `n_states = blocks.len + 1` states (`blocks[0..n_blocks]` followed by `partial`):
+/// - `inv_rms[s] = 1 / sqrt(mean(st[s]^2) + eps)`
+/// - `score[s] = dot(query, st[s]) * inv_rms[s] * (1 / sqrt(dim))`
+/// - `out[d] = sum_s softmax(score)[s] * inv_rms[s] * st[s, d]`
 pub fn attnResMix(
     allocator: Allocator,
     blocks: []const []const f32,
+    partial: []const f32,
     query: []const f32,
     out: []f32,
     m: usize,
@@ -52,38 +57,75 @@ pub fn attnResMix(
     eps: f32,
 ) !void {
     const nb = blocks.len;
-    std.debug.assert(nb > 0 and query.len == dim and out.len == m * dim);
-    if (nb == 1) {
-        @memcpy(out, blocks[0]);
-        return;
-    }
-    const logits = try allocator.alloc(f64, nb);
-    defer allocator.free(logits);
-    const n_buf = try allocator.alloc(f32, dim);
-    defer allocator.free(n_buf);
+    const ns = nb + 1;
+    std.debug.assert(query.len == dim and partial.len == m * dim and out.len == m * dim);
+    const inv_rmses = try allocator.alloc(f64, ns);
+    defer allocator.free(inv_rmses);
+    const scores = try allocator.alloc(f64, ns);
+    defer allocator.free(scores);
+    const scaling = 1.0 / @sqrt(@as(f64, @floatFromInt(dim)));
+    const eps_f64: f64 = eps;
     for (0..m) |t| {
+        const off = t * dim;
+        for (0..ns) |s| {
+            const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
+            var sq: f64 = 0.0;
+            for (st) |xv| {
+                const v: f64 = xv;
+                sq += v * v;
+            }
+            inv_rmses[s] = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(dim)) + eps_f64);
+        }
         var max_l: f64 = -std.math.inf(f64);
-        for (0..nb) |b| {
-            unitRmsNorm(blocks[b][t * dim ..][0..dim], n_buf, eps);
+        for (0..ns) |s| {
+            const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
             var dot: f64 = 0.0;
-            for (0..dim) |d| dot += @as(f64, n_buf[d]) * @as(f64, query[d]);
-            logits[b] = dot;
-            if (dot > max_l) max_l = dot;
+            for (0..dim) |d| dot += @as(f64, query[d]) * @as(f64, st[d]);
+            const sc = dot * inv_rmses[s] * scaling;
+            scores[s] = sc;
+            if (sc > max_l) max_l = sc;
         }
         var sum_e: f64 = 0.0;
-        for (0..nb) |b| {
-            logits[b] = @exp(logits[b] - max_l);
-            sum_e += logits[b];
+        for (0..ns) |s| {
+            scores[s] = @exp(scores[s] - max_l);
+            sum_e += scores[s];
         }
         const inv_e = 1.0 / sum_e;
-        const dst = out[t * dim ..][0..dim];
-        @memset(dst, 0.0);
-        for (0..nb) |b| {
-            const wt = logits[b] * inv_e;
-            const src = blocks[b][t * dim ..][0..dim];
-            for (0..dim) |d| dst[d] = @floatCast(@as(f64, dst[d]) + wt * @as(f64, src[d]));
+        const dst = out[off..][0..dim];
+        for (0..dim) |d| {
+            var acc: f64 = 0.0;
+            for (0..ns) |s| {
+                const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
+                acc += (scores[s] * inv_e) * inv_rmses[s] * @as(f64, st[d]);
+            }
+            dst[d] = @floatCast(acc);
         }
     }
+}
+
+/// Computes the 4 cross-pass loop messages (`[0]=q/attn, [1]=k, [2]=v, [3]=mlp`)
+/// for loop layer `loop_offset = l - loop_start` using `middle_cycle_cross_pass_queries`
+/// (rows `2*j` = q, `2*j+1` = mlp) and `middle_cycle_cross_pass_kv_queries` (rows `2*j` = k, `2*j+1` = v).
+pub fn assembleCrossPassMessages(
+    allocator: Allocator,
+    prev_blocks: []const []const f32,
+    prev_hidden: []const f32,
+    cross_pass_q: []const f32,
+    cross_pass_kv_q: []const f32,
+    loop_offset: usize,
+    out_msgs: [4][]f32,
+    m: usize,
+    dim: usize,
+    eps: f32,
+) !void {
+    const q_row = cross_pass_q[(2 * loop_offset) * dim ..][0..dim];
+    const m_row = cross_pass_q[(2 * loop_offset + 1) * dim ..][0..dim];
+    const k_row = cross_pass_kv_q[(2 * loop_offset) * dim ..][0..dim];
+    const v_row = cross_pass_kv_q[(2 * loop_offset + 1) * dim ..][0..dim];
+    try attnResMix(allocator, prev_blocks, prev_hidden, q_row, out_msgs[0], m, dim, eps);
+    try attnResMix(allocator, prev_blocks, prev_hidden, k_row, out_msgs[1], m, dim, eps);
+    try attnResMix(allocator, prev_blocks, prev_hidden, v_row, out_msgs[2], m, dim, eps);
+    try attnResMix(allocator, prev_blocks, prev_hidden, m_row, out_msgs[3], m, dim, eps);
 }
 
 /// Cross-pass loop message gate matching `hix2/src/model/inkling2/layer0.zig:evalMsgGateF64`:

@@ -818,9 +818,190 @@ pub fn quantizeAndTrainLayerFromVisits(
     };
 }
 
+/// Loaded cross-pass message-gate controller weights for one loop stream (`attn`/`k`/`v`/`mlp`).
+pub const MsgControllerWeights = struct {
+    down: []f32, // [rank, 2 * hidden]
+    forget: []f32, // [hidden, rank]
+    gain: []f32, // [hidden, rank]
+
+    pub fn load(allocator: Allocator, sr: *shards.SourceReader, layer_idx: usize, stream: []const u8) !MsgControllerWeights {
+        var kbuf: [256]u8 = undefined;
+        const down = try readF32FieldReq(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.controllers.{s}.down_weight", .{ layer_idx, stream }));
+        errdefer allocator.free(down);
+        const forget = try readF32FieldReq(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.controllers.{s}.forget_weight", .{ layer_idx, stream }));
+        errdefer allocator.free(forget);
+        const gain = try readF32FieldReq(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.controllers.{s}.gain_weight", .{ layer_idx, stream }));
+        return .{ .down = down, .forget = forget, .gain = gain };
+    }
+
+    pub fn deinit(self: *MsgControllerWeights, allocator: Allocator) void {
+        allocator.free(self.down);
+        allocator.free(self.forget);
+        allocator.free(self.gain);
+    }
+};
+
+/// Computes Stage A (`attn_res` + optional cross-pass `msg_gate` + input RMSNorm) for one
+/// sequence across the 3 attention input streams (`hq`, `hk`, `hv`), matching
+/// `hix2/src/model/inkling2/visit_ops.zig:submitVisitStageAandB` and `layer0.zig`.
+pub fn evalStageAAttnInput(
+    allocator: Allocator,
+    layer_idx: usize,
+    is_sliding: bool,
+    has_msgs: bool,
+    hidden: []const f32,
+    block_slices: []const []const f32,
+    attn_ar_q: ?[]const f32,
+    msgs: ?[4][]const f32,
+    ctrls_qkv: ?[3]MsgControllerWeights,
+    attn_norm_w: ?[]const f32,
+    q_norm_w: ?[]const f32,
+    k_norm_w: ?[]const f32,
+    v_norm_w: ?[]const f32,
+    hq_out: []f32,
+    hk_out: []f32,
+    hv_out: []f32,
+    seq_len: usize,
+    h: usize,
+    gate_rank: usize,
+    eps: f32,
+) !void {
+    if (layer_idx == 0) {
+        const nw = attn_norm_w orelse return error.MissingAttnNorm;
+        for (0..seq_len) |t| i2_ops.plainRmsNorm(hidden[t * h ..][0..h], nw, hq_out[t * h ..][0..h], eps);
+        @memcpy(hk_out, hq_out);
+        @memcpy(hv_out, hq_out);
+        return;
+    }
+
+    const arq = attn_ar_q orelse return error.MissingAttnResQuery;
+    const ar_q = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(ar_q);
+    try i2_ops.attnResMix(allocator, block_slices, hidden, arq[0..h], ar_q, seq_len, h, eps);
+
+    if (is_sliding) {
+        const nw = attn_norm_w orelse return error.MissingAttnNorm;
+        if (has_msgs) {
+            const ms = msgs orelse return error.MissingCrossPassMessages;
+            const cs = ctrls_qkv orelse return error.MissingLoopControllers;
+            const tmp = try allocator.alloc(f32, seq_len * h);
+            defer allocator.free(tmp);
+            try i2_ops.msgGateMix(allocator, ar_q, ms[0], cs[0].down, cs[0].forget, cs[0].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], nw, hq_out[t * h ..][0..h], eps);
+            try i2_ops.msgGateMix(allocator, ar_q, ms[1], cs[1].down, cs[1].forget, cs[1].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], nw, hk_out[t * h ..][0..h], eps);
+            try i2_ops.msgGateMix(allocator, ar_q, ms[2], cs[2].down, cs[2].forget, cs[2].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], nw, hv_out[t * h ..][0..h], eps);
+        } else {
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(ar_q[t * h ..][0..h], nw, hq_out[t * h ..][0..h], eps);
+            @memcpy(hk_out, hq_out);
+            @memcpy(hv_out, hq_out);
+        }
+    } else {
+        const ar_k = try allocator.alloc(f32, seq_len * h);
+        defer allocator.free(ar_k);
+        const ar_v = try allocator.alloc(f32, seq_len * h);
+        defer allocator.free(ar_v);
+        try i2_ops.attnResMix(allocator, block_slices, hidden, arq[h .. 2 * h], ar_k, seq_len, h, eps);
+        try i2_ops.attnResMix(allocator, block_slices, hidden, arq[2 * h .. 3 * h], ar_v, seq_len, h, eps);
+        const qnw = q_norm_w orelse return error.MissingQInputNorm;
+        const knw = k_norm_w orelse return error.MissingKInputNorm;
+        const vnw = v_norm_w orelse return error.MissingVInputNorm;
+        if (has_msgs) {
+            const ms = msgs orelse return error.MissingCrossPassMessages;
+            const cs = ctrls_qkv orelse return error.MissingLoopControllers;
+            const tmp = try allocator.alloc(f32, seq_len * h);
+            defer allocator.free(tmp);
+            try i2_ops.msgGateMix(allocator, ar_q, ms[0], cs[0].down, cs[0].forget, cs[0].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], qnw, hq_out[t * h ..][0..h], eps);
+            try i2_ops.msgGateMix(allocator, ar_k, ms[1], cs[1].down, cs[1].forget, cs[1].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], knw, hk_out[t * h ..][0..h], eps);
+            try i2_ops.msgGateMix(allocator, ar_v, ms[2], cs[2].down, cs[2].forget, cs[2].gain, tmp, seq_len, h, gate_rank, eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], vnw, hv_out[t * h ..][0..h], eps);
+        } else {
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(ar_q[t * h ..][0..h], qnw, hq_out[t * h ..][0..h], eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(ar_k[t * h ..][0..h], knw, hk_out[t * h ..][0..h], eps);
+            for (0..seq_len) |t| i2_ops.plainRmsNorm(ar_v[t * h ..][0..h], vnw, hv_out[t * h ..][0..h], eps);
+        }
+    }
+}
+
+/// Computes Stage D3 (MLP `attn_res` + optional cross-pass `msg_gate` + `mlp_norm`) for one
+/// sequence, matching `hix2/src/model/inkling2/visit_ops.zig:submitVisitD3AndRouter` and `layer0.zig`.
+pub fn evalStageD3MlpInput(
+    allocator: Allocator,
+    has_msgs: bool,
+    residual: []const f32,
+    block_slices_mlp: []const []const f32,
+    mlp_ar_q: []const f32,
+    msg_mlp: ?[]const f32,
+    ctrl_mlp: ?MsgControllerWeights,
+    mlp_norm_w: []const f32,
+    x_mlp_out: []f32,
+    seq_len: usize,
+    h: usize,
+    gate_rank: usize,
+    eps: f32,
+) !void {
+    const ar_m = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(ar_m);
+    try i2_ops.attnResMix(allocator, block_slices_mlp, residual, mlp_ar_q, ar_m, seq_len, h, eps);
+    if (has_msgs) {
+        const mm = msg_mlp orelse return error.MissingCrossPassMessages;
+        const cm = ctrl_mlp orelse return error.MissingLoopControllers;
+        const tmp = try allocator.alloc(f32, seq_len * h);
+        defer allocator.free(tmp);
+        try i2_ops.msgGateMix(allocator, ar_m, mm, cm.down, cm.forget, cm.gain, tmp, seq_len, h, gate_rank, eps);
+        for (0..seq_len) |t| i2_ops.plainRmsNorm(tmp[t * h ..][0..h], mlp_norm_w, x_mlp_out[t * h ..][0..h], eps);
+    } else {
+        for (0..seq_len) |t| i2_ops.plainRmsNorm(ar_m[t * h ..][0..h], mlp_norm_w, x_mlp_out[t * h ..][0..h], eps);
+    }
+}
+
+fn copyCalibStore(src: *q4_engine.Bf16CalibStore, dst: *q4_engine.Bf16CalibStore, buf: []f32, total_seqs: usize) !void {
+    for (0..total_seqs) |si| {
+        try src.readSeqInto(si, buf);
+        try dst.writeSeq(si, buf);
+    }
+}
+
+fn ensureBlockStore(
+    allocator: Allocator,
+    io: std.Io,
+    list: *std.ArrayList(q4_engine.Bf16CalibStore),
+    idx: usize,
+    scratch_dir: []const u8,
+    prefix: []const u8,
+    total_seqs: usize,
+    seq_len: usize,
+    h: usize,
+) !*q4_engine.Bf16CalibStore {
+    while (list.items.len <= idx) {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}_{d}.bf16", .{ scratch_dir, prefix, list.items.len });
+        defer allocator.free(p);
+        const st = try q4_engine.Bf16CalibStore.initFile(allocator, io, p, total_seqs, seq_len, h);
+        try list.append(allocator, st);
+    }
+    return &list.items[idx];
+}
+
+fn deinitBlockStores(allocator: Allocator, io: std.Io, list: *std.ArrayList(q4_engine.Bf16CalibStore)) void {
+    for (list.items) |*s| {
+        const p_dup = allocator.dupe(u8, s.path) catch null;
+        s.deinit();
+        if (p_dup) |p| {
+            defer allocator.free(p);
+            std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        }
+    }
+    list.deinit(allocator);
+}
+
 /// Runs the production streaming Inkling-2-Mini 48-visit looped calibration +
 /// pooled Hessian + frozen-code `row_scale` QAD pipeline over real 15-domain
-/// corpus windows and emits `qad.json` (`qad_inkling2_run_v1`).
+/// corpus windows and emits `qad.json` (`qad_inkling2_run_v1`). Matches
+/// `hix2/src/model/inkling2/visit_ops.zig` for `attn_res` block-state
+/// accumulation and cross-pass `msg_queries`/`msg_gate` mixing.
 pub fn runInkling2Pipeline(
     allocator: Allocator,
     io: std.Io,
@@ -930,6 +1111,8 @@ pub fn runInkling2Pipeline(
     // Initial hidden stream from `model.llm.embed.weight` + `model.llm.embed_norm.weight`.
     const cur_path = try std.fs.path.join(allocator, &.{ scratch_dir, "inkling2-cur.bf16" });
     defer allocator.free(cur_path);
+    const pre_path = try std.fs.path.join(allocator, &.{ scratch_dir, "inkling2-pre.bf16" });
+    defer allocator.free(pre_path);
     const prev_path = try std.fs.path.join(allocator, &.{ scratch_dir, "inkling2-prev.bf16" });
     defer allocator.free(prev_path);
     var cur_store = try q4_engine.Bf16CalibStore.initFile(allocator, io, cur_path, total_seqs, seq_len, h);
@@ -937,11 +1120,23 @@ pub fn runInkling2Pipeline(
         cur_store.deinit();
         std.Io.Dir.cwd().deleteFile(io, cur_path) catch {};
     }
+    var pre_store = try q4_engine.Bf16CalibStore.initFile(allocator, io, pre_path, total_seqs, seq_len, h);
+    defer {
+        pre_store.deinit();
+        std.Io.Dir.cwd().deleteFile(io, pre_path) catch {};
+    }
     var prev_store = try q4_engine.Bf16CalibStore.initFile(allocator, io, prev_path, total_seqs, seq_len, h);
     defer {
         prev_store.deinit();
         std.Io.Dir.cwd().deleteFile(io, prev_path) catch {};
     }
+    var block_stores = std.ArrayList(q4_engine.Bf16CalibStore).empty;
+    defer deinitBlockStores(allocator, io, &block_stores);
+    var prev_block_stores = std.ArrayList(q4_engine.Bf16CalibStore).empty;
+    defer deinitBlockStores(allocator, io, &prev_block_stores);
+    var n_blocks: usize = 0;
+    var n_pre: usize = 0;
+    var n_prev: usize = 0;
 
     const embed_w = try readF32FieldReq(allocator, &sr, "model.llm.embed.weight");
     defer allocator.free(embed_w);
@@ -962,7 +1157,7 @@ pub fn runInkling2Pipeline(
         try cur_store.writeSeq(si, seq_buf);
     }
 
-    // Track pre-loop state + block states across the 48-visit looped schedule.
+    // Track pre-loop state + block states + cross-pass queries across the 48-visit looped schedule.
     const msg_queries = try readF32FieldOpt(allocator, &sr, "model.llm.middle_cycle_cross_pass_queries");
     defer if (msg_queries) |p| allocator.free(p);
     const msg_kv_queries = try readF32FieldOpt(allocator, &sr, "model.llm.middle_cycle_cross_pass_kv_queries");
@@ -1014,8 +1209,19 @@ pub fn runInkling2Pipeline(
     defer allocator.free(mid_tmp);
     const ye_tmp = try allocator.alloc(f32, h);
     defer allocator.free(ye_tmp);
-    const norm_buf = try allocator.alloc(f32, seq_len * h);
-    defer allocator.free(norm_buf);
+    const hq_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hq_buf);
+    const hk_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hk_buf);
+    const hv_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hv_buf);
+    const residual_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(residual_buf);
+    const prev_hid_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(prev_hid_buf);
+    var msg_bufs: [4][]f32 = undefined;
+    for (0..4) |mi| msg_bufs[mi] = try allocator.alloc(f32, seq_len * h);
+    defer for (0..4) |mi| allocator.free(msg_bufs[mi]);
 
     for (sched, 0..) |visit, v_idx| {
         const l = visit.layer_idx;
@@ -1046,10 +1252,60 @@ pub fn runInkling2Pipeline(
         for (0..cfg.d_rel) |ri| {
             for (0..cfg.rel_extent) |ci| rel_proj_t[ci * cfg.d_rel + ri] = rel_proj[ri * cfg.rel_extent + ci];
         }
-        const attn_norm_w = try readF32FieldOpt(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.attn_norm.weight", .{l}));
+        const attn_norm_w = if (visit.is_sliding)
+            try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.attn_norm.weight", .{l}))
+        else
+            null;
         defer if (attn_norm_w) |p| allocator.free(p);
+        const q_norm_w = if (!visit.is_sliding)
+            try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.q_input_norm.weight", .{l}))
+        else
+            null;
+        defer if (q_norm_w) |p| allocator.free(p);
+        const k_norm_w = if (!visit.is_sliding)
+            try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.k_input_norm.weight", .{l}))
+        else
+            null;
+        defer if (k_norm_w) |p| allocator.free(p);
+        const v_norm_w = if (!visit.is_sliding)
+            try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.v_input_norm.weight", .{l}))
+        else
+            null;
+        defer if (v_norm_w) |p| allocator.free(p);
+        const attn_ar_q = if (l > 0)
+            try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.attn_res.attn_queries.{d}", .{l - 1}))
+        else
+            null;
+        defer if (attn_ar_q) |p| allocator.free(p);
+        const mlp_ar_q = try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.attn_res.mlp_queries.{d}", .{l}));
+        defer allocator.free(mlp_ar_q);
         const mlp_norm_w = try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.mlp_norm.weight", .{l}));
         defer allocator.free(mlp_norm_w);
+        var ctrls_qkv: ?[3]MsgControllerWeights = null;
+        var ctrl_mlp: ?MsgControllerWeights = null;
+        if (visit.has_msgs) {
+            const c_attn = try MsgControllerWeights.load(allocator, &sr, l, "attn");
+            errdefer {
+                var tmp = c_attn;
+                tmp.deinit(allocator);
+            }
+            const c_k = try MsgControllerWeights.load(allocator, &sr, l, "k");
+            errdefer {
+                var tmp = c_k;
+                tmp.deinit(allocator);
+            }
+            const c_v = try MsgControllerWeights.load(allocator, &sr, l, "v");
+            errdefer {
+                var tmp = c_v;
+                tmp.deinit(allocator);
+            }
+            ctrls_qkv = .{ c_attn, c_k, c_v };
+            ctrl_mlp = try MsgControllerWeights.load(allocator, &sr, l, "mlp");
+        }
+        defer {
+            if (ctrls_qkv) |*cs| for (cs) |*c| c.deinit(allocator);
+            if (ctrl_mlp) |*cm| cm.deinit(allocator);
+        }
         const pa_conv_w = try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.attn_sconv.weight", .{l}));
         defer allocator.free(pa_conv_w);
         const pm_conv_w = try readF32FieldReq(allocator, &sr, try std.fmt.bufPrint(&kbuf, "model.llm.layers.{d}.mlp_sconv.weight", .{l}));
@@ -1114,12 +1370,56 @@ pub fn runInkling2Pipeline(
         const rwts_f = try createFileFlex(io, rwts_p, .{ .truncate = true });
         defer rwts_f.close(io);
 
-        // Save previous pass hidden state if entering loop pass 0.
+        // Pre-loop snapshot and cross-pass reset matching `hix2/src/model/inkling2/visit_ops.zig:submitPreLoopMessages`.
         if (visit.pass_idx == 0 and l == cfg.loop_start) {
-            for (0..total_seqs) |si| {
-                try cur_store.readSeqInto(si, seq_buf);
-                try prev_store.writeSeq(si, seq_buf);
+            n_pre = n_blocks;
+            try copyCalibStore(&cur_store, &pre_store, seq_buf, total_seqs);
+        }
+        if (visit.has_msgs and l == cfg.loop_start) {
+            n_prev = if (n_blocks > n_pre + 1) (n_blocks - n_pre - 1) else 0;
+            try copyCalibStore(&cur_store, &prev_store, seq_buf, total_seqs);
+            for (0..n_prev) |bi| {
+                const dst_pb = try ensureBlockStore(allocator, io, &prev_block_stores, bi, scratch_dir, "inkling2-prevblk", total_seqs, seq_len, h);
+                try copyCalibStore(&block_stores.items[n_pre + 1 + bi], dst_pb, seq_buf, total_seqs);
             }
+            try copyCalibStore(&pre_store, &cur_store, seq_buf, total_seqs);
+            n_blocks = n_pre;
+        }
+        if (visit.is_boundary) {
+            _ = try ensureBlockStore(allocator, io, &block_stores, n_blocks, scratch_dir, "inkling2-blk", total_seqs, seq_len, h);
+        }
+
+        // Allocate per-sequence block-state read buffers for Stage A / Stage D3 attn_res + cross-pass messages.
+        const blk_bufs = try allocator.alloc([]f32, n_blocks);
+        var blk_alloc: usize = 0;
+        defer {
+            for (blk_bufs[0..blk_alloc]) |p| allocator.free(p);
+            allocator.free(blk_bufs);
+        }
+        for (0..n_blocks) |bi| {
+            blk_bufs[bi] = try allocator.alloc(f32, seq_len * h);
+            blk_alloc += 1;
+        }
+        const blk_const = try allocator.alloc([]const f32, n_blocks);
+        defer allocator.free(blk_const);
+        for (0..n_blocks) |bi| blk_const[bi] = blk_bufs[bi];
+        const blk_mlp_const = try allocator.alloc([]const f32, n_blocks + @as(usize, if (visit.is_boundary) 1 else 0));
+        defer allocator.free(blk_mlp_const);
+        for (0..n_blocks) |bi| blk_mlp_const[bi] = blk_bufs[bi];
+        if (visit.is_boundary) blk_mlp_const[n_blocks] = seq_buf;
+
+        const prev_blk_bufs = try allocator.alloc([]f32, if (visit.has_msgs) n_prev else 0);
+        var pblk_alloc: usize = 0;
+        defer {
+            for (prev_blk_bufs[0..pblk_alloc]) |p| allocator.free(p);
+            allocator.free(prev_blk_bufs);
+        }
+        const prev_blk_const = try allocator.alloc([]const f32, prev_blk_bufs.len);
+        defer allocator.free(prev_blk_const);
+        for (0..prev_blk_bufs.len) |bi| {
+            prev_blk_bufs[bi] = try allocator.alloc(f32, seq_len * h);
+            pblk_alloc += 1;
+            prev_blk_const[bi] = prev_blk_bufs[bi];
         }
 
         var empty_dyn: [0]f32 = .{};
@@ -1127,24 +1427,62 @@ pub fn runInkling2Pipeline(
         defer if (!visit.is_sliding) allocator.free(dyn_buf);
         for (0..total_seqs) |si| {
             try cur_store.readSeqInto(si, seq_buf);
-            if (attn_norm_w) |nw| {
-                for (0..seq_len) |t| i2_ops.plainRmsNorm(seq_buf[t * h ..][0..h], nw, norm_buf[t * h ..][0..h], cfg.rms_norm_eps);
-            } else {
-                @memcpy(norm_buf, seq_buf);
+            for (0..n_blocks) |bi| try block_stores.items[bi].readSeqInto(si, blk_bufs[bi]);
+            var msgs_const: ?[4][]const f32 = null;
+            if (visit.has_msgs) {
+                const cpq = msg_queries orelse return error.MissingCrossPassQueries;
+                const cpkvq = msg_kv_queries orelse return error.MissingCrossPassKvQueries;
+                try prev_store.readSeqInto(si, prev_hid_buf);
+                for (0..n_prev) |bi| try prev_block_stores.items[bi].readSeqInto(si, prev_blk_bufs[bi]);
+                try i2_ops.assembleCrossPassMessages(
+                    allocator,
+                    prev_blk_const,
+                    prev_hid_buf,
+                    cpq,
+                    cpkvq,
+                    l - cfg.loop_start,
+                    msg_bufs,
+                    seq_len,
+                    h,
+                    cfg.rms_norm_eps,
+                );
+                msgs_const = .{ msg_bufs[0], msg_bufs[1], msg_bufs[2], msg_bufs[3] };
             }
-            i2_ops.matmulNt(norm_buf, w_q, q_raw, seq_len, q_dim, h);
-            i2_ops.matmulNt(norm_buf, w_k, k_raw, seq_len, kv_dim, h);
-            i2_ops.matmulNt(norm_buf, w_v, v_raw, seq_len, kv_dim, h);
-            i2_ops.matmulNt(norm_buf, w_gate, gate_raw, seq_len, q_dim, h);
-            i2_ops.matmulNt(norm_buf, w_rel, rel_raw, seq_len, cfg.num_attention_heads * cfg.d_rel, h);
-            i2_ops.matmulNt(norm_buf, w_sink, sinks, seq_len, cfg.num_attention_heads, h);
+            try evalStageAAttnInput(
+                allocator,
+                l,
+                visit.is_sliding,
+                visit.has_msgs,
+                seq_buf,
+                blk_const,
+                attn_ar_q,
+                msgs_const,
+                ctrls_qkv,
+                attn_norm_w,
+                q_norm_w,
+                k_norm_w,
+                v_norm_w,
+                hq_buf,
+                hk_buf,
+                hv_buf,
+                seq_len,
+                h,
+                cfg.loop_gate_rank,
+                cfg.rms_norm_eps,
+            );
+            i2_ops.matmulNt(hq_buf, w_q, q_raw, seq_len, q_dim, h);
+            i2_ops.matmulNt(hk_buf, w_k, k_raw, seq_len, kv_dim, h);
+            i2_ops.matmulNt(hv_buf, w_v, v_raw, seq_len, kv_dim, h);
+            i2_ops.matmulNt(hq_buf, w_gate, gate_raw, seq_len, q_dim, h);
+            i2_ops.matmulNt(hq_buf, w_rel, rel_raw, seq_len, cfg.num_attention_heads * cfg.d_rel, h);
+            i2_ops.matmulNt(hq_buf, w_sink, sinks, seq_len, cfg.num_attention_heads, h);
             if (visit.is_sliding) {
                 i2_ops.staticCausalSconv(k_raw, k_sw, k_conv, seq_len, kv_dim);
                 i2_ops.staticCausalSconv(v_raw, v_sw, v_conv, seq_len, kv_dim);
             } else {
-                i2_ops.matmulNt(norm_buf, k_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
+                i2_ops.matmulNt(hk_buf, k_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
                 i2_ops.dynamicCausalSconv(k_raw, k_sw, dyn_buf, k_conv, seq_len, kv_dim, cfg.num_key_value_heads);
-                i2_ops.matmulNt(norm_buf, v_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
+                i2_ops.matmulNt(hv_buf, v_dw_proj.?, dyn_buf, seq_len, cfg.num_key_value_heads * 4, h);
                 i2_ops.dynamicCausalSconv(v_raw, v_sw, dyn_buf, v_conv, seq_len, kv_dim, cfg.num_key_value_heads);
             }
             try i2_ops.relAttnForward(
@@ -1174,9 +1512,28 @@ pub fn runInkling2Pipeline(
             );
             i2_ops.matmulNt(ao_buf, w_o, o_buf, seq_len, h, q_dim);
             i2_ops.staticCausalSconv(o_buf, pa_conv_w, o_conv, seq_len, h);
-            for (0..seq_len * h) |i| seq_buf[i] += o_conv[i];
+            if (visit.is_boundary) {
+                try block_stores.items[n_blocks].writeSeq(si, seq_buf);
+                @memcpy(residual_buf, o_conv);
+            } else {
+                for (0..seq_len * h) |i| residual_buf[i] = seq_buf[i] + o_conv[i];
+            }
 
-            for (0..seq_len) |t| i2_ops.plainRmsNorm(seq_buf[t * h ..][0..h], mlp_norm_w, x_mlp_buf[t * h ..][0..h], cfg.rms_norm_eps);
+            try evalStageD3MlpInput(
+                allocator,
+                visit.has_msgs,
+                residual_buf,
+                blk_mlp_const,
+                mlp_ar_q,
+                if (msgs_const) |ms| ms[3] else null,
+                ctrl_mlp,
+                mlp_norm_w,
+                x_mlp_buf,
+                seq_len,
+                h,
+                cfg.loop_gate_rank,
+                cfg.rms_norm_eps,
+            );
             try i2_ops.sigmoidRouterTopk(allocator, x_mlp_buf, w_router, router_bias, rids_buf, rwts_buf, seq_len, h, n_exp, top_k, cfg.route_scale);
 
             @memset(y_moe_buf, 0.0);
@@ -1198,9 +1555,10 @@ pub fn runInkling2Pipeline(
             try rwts_f.writePositionalAll(io, std.mem.sliceAsBytes(rwts_buf), @as(u64, si) * rwts_buf.len * 4);
 
             i2_ops.staticCausalSconv(y_moe_buf, pm_conv_w, m_conv, seq_len, h);
-            for (0..seq_len * h) |i| seq_buf[i] += m_conv[i];
+            for (0..seq_len * h) |i| seq_buf[i] = residual_buf[i] + m_conv[i];
             try cur_store.writeSeq(si, seq_buf);
         }
+        if (visit.is_boundary) n_blocks += 1;
 
         try pools[l].x_stores.append(allocator, x_store);
         try pools[l].y_stores.append(allocator, y_store);
@@ -1570,4 +1928,191 @@ test "qad_inkling2_engine pooled looped QAD + softcapped SwiGLU grad parity + co
     defer empty_sr.deinit();
     try std.testing.expect(!(try q4_engine.exportVisionShard(alloc, io, &empty_sr, empty_out_dir)));
     try std.testing.expect(!(try preserveMtpCompanion(alloc, io, &empty_sr, empty_src_dir, empty_out_dir)));
+}
+
+test "qad_inkling2_engine attn_res + cross-pass msg_queries/msg_gate match hix2 layer0 reference" {
+    const alloc = std.testing.allocator;
+    const h: usize = 16;
+    const rank: usize = 4;
+    const seq_len: usize = 3;
+    const eps: f32 = 1.0e-6;
+    var prng = std.Random.DefaultPrng.init(0xA77E_2E51);
+    const rng = prng.random();
+
+    const fill = struct {
+        fn run(r: std.Random, buf: []f32, std_v: f32) void {
+            for (buf) |*v| v.* = r.floatNorm(f32) * std_v;
+        }
+    }.run;
+
+    // Independent f64 reference transcription of hix2/src/model/inkling2/layer0.zig:{evalAttnResF64,evalMsgGateF64}.
+    const refAttnRes = struct {
+        fn run(a: Allocator, blocks: []const []const f32, partial: []const f32, q: []const f32, out: []f32, m: usize, dim: usize, e: f32) !void {
+            const nb = blocks.len;
+            const ns = nb + 1;
+            const inv = try a.alloc(f64, ns);
+            defer a.free(inv);
+            const sc = try a.alloc(f64, ns);
+            defer a.free(sc);
+            const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(dim)));
+            for (0..m) |t| {
+                const off = t * dim;
+                for (0..ns) |s| {
+                    const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
+                    var sq: f64 = 0.0;
+                    for (st) |xv| sq += @as(f64, xv) * @as(f64, xv);
+                    inv[s] = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(dim)) + @as(f64, e));
+                }
+                var mx: f64 = -std.math.inf(f64);
+                for (0..ns) |s| {
+                    const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
+                    var dot: f64 = 0.0;
+                    for (0..dim) |d| dot += @as(f64, q[d]) * @as(f64, st[d]);
+                    sc[s] = dot * inv[s] * scale;
+                    if (sc[s] > mx) mx = sc[s];
+                }
+                var den: f64 = 0.0;
+                for (0..ns) |s| {
+                    sc[s] = @exp(sc[s] - mx);
+                    den += sc[s];
+                }
+                for (0..dim) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..ns) |s| {
+                        const st = if (s < nb) blocks[s][off..][0..dim] else partial[off..][0..dim];
+                        acc += (sc[s] / den) * inv[s] * @as(f64, st[d]);
+                    }
+                    out[off + d] = @floatCast(acc);
+                }
+            }
+        }
+    }.run;
+
+    const refMsgGate = struct {
+        fn run(hid: []const f32, msg: []const f32, wd: []const f32, wf: []const f32, wg: []const f32, out: []f32, m: usize, dim: usize, rk: usize, e: f32) void {
+            var nh: [h]f64 = undefined;
+            var nm: [h]f64 = undefined;
+            var gl: [rank]f64 = undefined;
+            for (0..m) |t| {
+                const off = t * dim;
+                var sqh: f64 = 0.0;
+                var sqm: f64 = 0.0;
+                for (0..dim) |d| {
+                    sqh += @as(f64, hid[off + d]) * @as(f64, hid[off + d]);
+                    sqm += @as(f64, msg[off + d]) * @as(f64, msg[off + d]);
+                }
+                const ih = 1.0 / @sqrt(sqh / @as(f64, @floatFromInt(dim)) + @as(f64, e));
+                const im = 1.0 / @sqrt(sqm / @as(f64, @floatFromInt(dim)) + @as(f64, e));
+                for (0..dim) |d| {
+                    nh[d] = @as(f64, hid[off + d]) * ih;
+                    nm[d] = @as(f64, msg[off + d]) * im;
+                }
+                for (0..rk) |r| {
+                    var acc: f64 = 0.0;
+                    for (0..dim) |d| acc += nh[d] * @as(f64, wd[r * 2 * dim + d]);
+                    for (0..dim) |d| acc += nm[d] * @as(f64, wd[r * 2 * dim + dim + d]);
+                    gl[r] = acc;
+                }
+                for (0..dim) |d| {
+                    var df: f64 = 0.0;
+                    var dm: f64 = 0.0;
+                    for (0..rk) |r| {
+                        df += @as(f64, wf[d * rk + r]) * gl[r];
+                        dm += @as(f64, wg[d * rk + r]) * gl[r];
+                    }
+                    out[off + d] = @floatCast((1.0 - std.math.tanh(df)) * @as(f64, hid[off + d]) + std.math.tanh(dm) * @as(f64, msg[off + d]));
+                }
+            }
+        }
+    }.run;
+
+    var blk0: [seq_len * h]f32 = undefined;
+    var blk1: [seq_len * h]f32 = undefined;
+    var hid: [seq_len * h]f32 = undefined;
+    var prev_blk: [seq_len * h]f32 = undefined;
+    var prev_hid: [seq_len * h]f32 = undefined;
+    var residual: [seq_len * h]f32 = undefined;
+    var attn_q_full: [3 * h]f32 = undefined;
+    var mlp_q: [h]f32 = undefined;
+    var cp_q: [4 * h]f32 = undefined;
+    var cp_kv_q: [4 * h]f32 = undefined;
+    var norm_a: [h]f32 = undefined;
+    var norm_q: [h]f32 = undefined;
+    var norm_k: [h]f32 = undefined;
+    var norm_v: [h]f32 = undefined;
+    var norm_m: [h]f32 = undefined;
+    fill(rng, &blk0, 1.0);
+    fill(rng, &blk1, 1.0);
+    fill(rng, &hid, 1.0);
+    fill(rng, &prev_blk, 1.0);
+    fill(rng, &prev_hid, 1.0);
+    fill(rng, &residual, 1.0);
+    fill(rng, &attn_q_full, 0.5);
+    fill(rng, &mlp_q, 0.5);
+    fill(rng, &cp_q, 0.5);
+    fill(rng, &cp_kv_q, 0.5);
+    for (0..h) |i| {
+        norm_a[i] = 1.0 + rng.floatNorm(f32) * 0.1;
+        norm_q[i] = 1.0 + rng.floatNorm(f32) * 0.1;
+        norm_k[i] = 1.0 + rng.floatNorm(f32) * 0.1;
+        norm_v[i] = 1.0 + rng.floatNorm(f32) * 0.1;
+        norm_m[i] = 1.0 + rng.floatNorm(f32) * 0.1;
+    }
+
+    var wd_bufs: [4][rank * 2 * h]f32 = undefined;
+    var wf_bufs: [4][h * rank]f32 = undefined;
+    var wg_bufs: [4][h * rank]f32 = undefined;
+    var ctrls: [4]MsgControllerWeights = undefined;
+    for (0..4) |ci| {
+        fill(rng, &wd_bufs[ci], 0.2);
+        fill(rng, &wf_bufs[ci], 0.2);
+        fill(rng, &wg_bufs[ci], 0.2);
+        ctrls[ci] = .{ .down = &wd_bufs[ci], .forget = &wf_bufs[ci], .gain = &wg_bufs[ci] };
+    }
+
+    // Assemble 4 cross-pass messages for loop_offset=1 (`q=cp_q[2]`, `mlp=cp_q[3]`, `k=cp_kv_q[2]`, `v=cp_kv_q[3]`).
+    var msgs: [4][seq_len * h]f32 = undefined;
+    const prev_blks = [_][]const f32{&prev_blk};
+    try i2_ops.assembleCrossPassMessages(alloc, &prev_blks, &prev_hid, &cp_q, &cp_kv_q, 1, .{ &msgs[0], &msgs[1], &msgs[2], &msgs[3] }, seq_len, h, eps);
+    const msgs_const: [4][]const f32 = .{ &msgs[0], &msgs[1], &msgs[2], &msgs[3] };
+    const blks = [_][]const f32{ &blk0, &blk1 };
+
+    // 1. Sliding loop visit with `has_msgs=true` (broadcast 1 attn_res stream to 3 controllers + attn_norm).
+    var hq: [seq_len * h]f32 = undefined;
+    var hk: [seq_len * h]f32 = undefined;
+    var hv: [seq_len * h]f32 = undefined;
+    try evalStageAAttnInput(alloc, 7, true, true, &hid, &blks, attn_q_full[0..h], msgs_const, .{ ctrls[0], ctrls[1], ctrls[2] }, &norm_a, null, null, null, &hq, &hk, &hv, seq_len, h, rank, eps);
+    var ref_ar: [seq_len * h]f32 = undefined;
+    var ref_m: [seq_len * h]f32 = undefined;
+    var ref_mg: [seq_len * h]f32 = undefined;
+    var ref_out: [seq_len * h]f32 = undefined;
+    try refAttnRes(alloc, &blks, &hid, attn_q_full[0..h], &ref_ar, seq_len, h, eps);
+    try refAttnRes(alloc, &prev_blks, &prev_hid, cp_q[2 * h ..][0..h], &ref_m, seq_len, h, eps);
+    refMsgGate(&ref_ar, &ref_m, &wd_bufs[0], &wf_bufs[0], &wg_bufs[0], &ref_mg, seq_len, h, rank, eps);
+    for (0..seq_len) |t| i2_ops.plainRmsNorm(ref_mg[t * h ..][0..h], &norm_a, ref_out[t * h ..][0..h], eps);
+    for (0..seq_len * h) |i| try std.testing.expectApproxEqAbs(ref_out[i], hq[i], 1e-5);
+
+    // 2. Full-attn loop visit (`g_ar=3`, `q/k/v_input_norm`, `has_msgs=true`) + Stage D3 MLP input.
+    try evalStageAAttnInput(alloc, 11, false, true, &hid, &blks, &attn_q_full, msgs_const, .{ ctrls[0], ctrls[1], ctrls[2] }, null, &norm_q, &norm_k, &norm_v, &hq, &hk, &hv, seq_len, h, rank, eps);
+    try refAttnRes(alloc, &blks, &hid, attn_q_full[h .. 2 * h], &ref_ar, seq_len, h, eps);
+    try refAttnRes(alloc, &prev_blks, &prev_hid, cp_kv_q[2 * h ..][0..h], &ref_m, seq_len, h, eps);
+    refMsgGate(&ref_ar, &ref_m, &wd_bufs[1], &wf_bufs[1], &wg_bufs[1], &ref_mg, seq_len, h, rank, eps);
+    for (0..seq_len) |t| i2_ops.plainRmsNorm(ref_mg[t * h ..][0..h], &norm_k, ref_out[t * h ..][0..h], eps);
+    for (0..seq_len * h) |i| try std.testing.expectApproxEqAbs(ref_out[i], hk[i], 1e-5);
+
+    try refAttnRes(alloc, &blks, &hid, attn_q_full[2 * h .. 3 * h], &ref_ar, seq_len, h, eps);
+    try refAttnRes(alloc, &prev_blks, &prev_hid, cp_kv_q[3 * h ..][0..h], &ref_m, seq_len, h, eps);
+    refMsgGate(&ref_ar, &ref_m, &wd_bufs[2], &wf_bufs[2], &wg_bufs[2], &ref_mg, seq_len, h, rank, eps);
+    for (0..seq_len) |t| i2_ops.plainRmsNorm(ref_mg[t * h ..][0..h], &norm_v, ref_out[t * h ..][0..h], eps);
+    for (0..seq_len * h) |i| try std.testing.expectApproxEqAbs(ref_out[i], hv[i], 1e-5);
+
+    // Stage D3 boundary push: `mlp` sees `blk0, blk1, hid` as blocks and `residual` as partial.
+    const blks_mlp = [_][]const f32{ &blk0, &blk1, &hid };
+    var x_mlp: [seq_len * h]f32 = undefined;
+    try evalStageD3MlpInput(alloc, true, &residual, &blks_mlp, &mlp_q, msgs_const[3], ctrls[3], &norm_m, &x_mlp, seq_len, h, rank, eps);
+    try refAttnRes(alloc, &blks_mlp, &residual, &mlp_q, &ref_ar, seq_len, h, eps);
+    try refAttnRes(alloc, &prev_blks, &prev_hid, cp_q[3 * h ..][0..h], &ref_m, seq_len, h, eps);
+    refMsgGate(&ref_ar, &ref_m, &wd_bufs[3], &wf_bufs[3], &wg_bufs[3], &ref_mg, seq_len, h, rank, eps);
+    for (0..seq_len) |t| i2_ops.plainRmsNorm(ref_mg[t * h ..][0..h], &norm_m, ref_out[t * h ..][0..h], eps);
+    for (0..seq_len * h) |i| try std.testing.expectApproxEqAbs(ref_out[i], x_mlp[i], 1e-5);
 }
