@@ -974,6 +974,13 @@ fn groupSupported(group: usize) bool {
     return false;
 }
 
+/// Legacy `HI4_MAX_GROUP`-sized encoders (`quantizeMatrixHi4`, `quantizeMatrixHi4V1`)
+/// only have scratch buffers up to `HI4_MAX_GROUP` (32); 128-wide groups must use
+/// `quantizeMatrixHi4V2`.
+fn legacyGroupSupported(group: usize) bool {
+    return groupSupported(group) and group <= HI4_MAX_GROUP;
+}
+
 pub fn groupSupportedV2(group: usize) bool {
     for (HI4_V2_GROUPS) |g| {
         if (g == group) return true;
@@ -1125,7 +1132,7 @@ pub fn quantizeMatrixHi4(
     h_rot: ?DenseMatrix,
     options: QuantizeMatrixOptions,
 ) !Hi4Tensor {
-    if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (!legacyGroupSupported(options.group)) return error.InvalidHi4Group;
     const group = options.group;
     const r = w.rows;
     const k = w.cols;
@@ -3789,6 +3796,10 @@ test "hi4 quantize known vectors g32 and g16 match Python" {
         error.InvalidHi4Group,
         quantizeMatrixHi4(allocator, wv, null, .{ .group = 16, .lwc = true, .qad = true }),
     );
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        quantizeMatrixHi4(allocator, wv, null, .{ .group = 128, .lwc = true, .qad = true }),
+    );
 }
 
 test "prepareHessianInvV6 yields upper factor of the damped inverse" {
@@ -4801,7 +4812,7 @@ pub fn quantizeMatrixHi4V1(
     w: F32View,
     options: Hi4V1Options,
 ) !Hi4V1Result {
-    if (!groupSupported(options.group)) return error.InvalidHi4Group;
+    if (!legacyGroupSupported(options.group)) return error.InvalidHi4Group;
     if (options.auto_smooth) return error.AutoSmoothUnsupported;
     if (options.h_in_blocks != null and options.pre_h_in != null) return error.InvalidHi4Options;
     const group = options.group;
@@ -5452,7 +5463,13 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     }
     try std.testing.expectApproxEqRel(ref_sse, res.fisher_distortion.?, 1e-4);
 
-    // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit,
+    // 3b. Retained V1 encoder rejects group=128 (fixed HI4_MAX_GROUP=32 scratch buffers).
+    try std.testing.expectError(
+        error.InvalidHi4Group,
+        quantizeMatrixHi4V1(alloc, wv, .{ .group = 128, .h_in_blocks = hb }),
+    );
+
+    // 4. loadDequantizedHi4 accepts omitted/"hi4"/"hi4-v2" alias, rejects v0/v1/unknown.
     //    legacy "quantization_config": null / "hi4-v0" map to v0, "hi4-v2" is accepted,
     //    and unknown versions fail closed.
     try std.testing.expect((try parseHi4ConfigParams(alloc, "{\"quantization_config\":null}")).midrise16);

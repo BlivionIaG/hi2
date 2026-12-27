@@ -768,6 +768,7 @@ pub fn quantizeMatrixWithHessian(
     options: QuantizeOptions,
 ) !hi4.Hi4Tensor {
     try validateWeightInput(w, rows, cols);
+    if (options.group == 0 or options.group > hi4.HI4_MAX_GROUP) return error.InvalidHi4Group;
     const hess_elems = std.math.mul(usize, cols, cols) catch
         return error.InvalidHessianShape;
     if (h_rot.len != hess_elems) return error.InvalidHessianShape;

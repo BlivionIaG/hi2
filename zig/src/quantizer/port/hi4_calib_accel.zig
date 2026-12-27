@@ -1833,6 +1833,7 @@ pub fn quantizeMatrixWithHessian(
     const total_start = monoNs();
     const backend = (try getGpuBackendForCols(cols)) orelse return error.GpuUnavailable;
     const group = options.group;
+    if (group == 0 or group > hi4.HI4_MAX_GROUP) return error.InvalidHi4Group;
     const ng = cols / group;
     if (cols % hi4.HI4_ROT != 0 or cols % group != 0) return error.InvalidHi4Shape;
 
