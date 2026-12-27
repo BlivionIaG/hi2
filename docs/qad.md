@@ -794,6 +794,14 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   **6-pillar verification suite** (short-context logit & tail flips,
   long-context compounding / `262K` RULER, MoE router fidelity, reasoning &
   tooling, free-generation degeneration / EOS gate, and `175 W` runtime Pareto).
+- **Qwen4 PLE / `attn_hc` ordering (`qad-qwen4`):** in
+  `zig/src/quantizer/port/qad_qwen4_engine.zig` (`computeQwen4AllLayerFisher`,
+  `processLayerStreaming`, and `captureTeacherFinalHidden`), per-layer
+  embeddings (`pleForwardInplace`) execute **before** `attn_hc`
+  (`hcSublayerIn`) in forward, and in exact reverse order in backward
+  (`hcSublayerInBackward` using `s_post_ple` before `pleBackwardInplace` on
+  `sl.s_in`). This matches the canonical runtime execution order in
+  `hix2/src/model/qwen4/forward.zig:10729-10742`.
 
 ---
 
