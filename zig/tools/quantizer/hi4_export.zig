@@ -776,9 +776,9 @@ fn writeQuantConfigJson(
     try w.objectField("gptq");
     try w.write(true);
     try w.objectField("act_order");
-    try w.write(true);
+    try w.write(false);
     try w.objectField("act_order_gptq");
-    try w.write(true);
+    try w.write(false);
     try w.objectField("escapes");
     try w.beginObject();
     try w.objectField("row_frac");
