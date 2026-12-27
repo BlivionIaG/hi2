@@ -255,11 +255,13 @@ pub fn verifyCorpusBundle(
         }
     }
     if (root.get("real_text_only")) |rv| {
-        if (rv == .bool) prov.real_text_only = rv.bool;
-    }
+        if (rv != .bool or !rv.bool) return error.ManifestPolicyViolation;
+        prov.real_text_only = true;
+    } else return error.ManifestPolicyViolation;
     if (root.get("synthetic_tokens")) |sv| {
-        if (sv == .integer and sv.integer >= 0) prov.synthetic_tokens = @intCast(sv.integer);
-    }
+        if (sv != .integer or sv.integer != 0) return error.ManifestPolicyViolation;
+        prov.synthetic_tokens = 0;
+    } else return error.ManifestPolicyViolation;
     prov.verified = true;
     return prov;
 }
@@ -525,4 +527,38 @@ test "dynamic manifest verification reports unverified-local, passes matching bu
     const resolved_eng = try prov2.categoryFilePath(alloc, paths, 0);
     defer alloc.free(resolved_eng);
     try std.testing.expectEqualStrings(custom_eng, resolved_eng);
+
+    // 6. Real-text policy violations (missing/false real_text_only, missing/nonzero synthetic_tokens) fail closed.
+    const bad_policies = [_][]const u8{
+        "\"real_text_only\":false,\"synthetic_tokens\":0",
+        "\"synthetic_tokens\":0",
+        "\"real_text_only\":true,\"synthetic_tokens\":42",
+        "\"real_text_only\":true",
+    };
+    for (bad_policies) |pol| {
+        var mp = std.Io.Writer.Allocating.init(alloc);
+        defer mp.deinit();
+        try mp.writer.print("{{\"bundle_id\":\"bad-policy\",\"corpus\":{{\"sha256\":\"{s}\"}},{s},\"categories\":[", .{ &corp_hex, pol });
+        for (DOMAIN_WEIGHTS, 0..) |dw, idx| {
+            if (idx > 0) try mp.writer.writeAll(",");
+            const fn_cat = try std.fmt.allocPrint(alloc, "{s}.txt", .{dw.name});
+            defer alloc.free(fn_cat);
+            const p_cat = if (idx == 0) custom_eng else try std.fs.path.join(alloc, &.{ cat_dir, fn_cat });
+            defer if (idx != 0) alloc.free(p_cat);
+            var ch: [64]u8 = undefined;
+            try sha256FileHex(io, p_cat, &ch);
+            const rel = if (idx == 0) "custom/eng_override.txt" else try std.fmt.allocPrint(alloc, "categories/{s}.txt", .{dw.name});
+            defer if (idx != 0) alloc.free(rel);
+            try mp.writer.print("{{\"name\":\"{s}\",\"file\":\"{s}\",\"sha256\":\"{s}\"}}", .{ dw.name, rel, &ch });
+        }
+        try mp.writer.writeAll("]}");
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, man_p, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, mp.written());
+        }
+        var mp_hex: [64]u8 = undefined;
+        try sha256FileHex(io, man_p, &mp_hex);
+        try std.testing.expectError(error.ManifestPolicyViolation, verifyCorpusBundle(alloc, io, corp_p, paths, &mp_hex));
+    }
 }

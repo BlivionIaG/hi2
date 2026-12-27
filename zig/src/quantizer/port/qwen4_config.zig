@@ -225,6 +225,12 @@ pub const Config = struct {
         return self.ple_layer_id_1idx != 0 and (layer_idx + 1) == self.ple_layer_id_1idx;
     }
 
+    /// Fails closed when `seq_len` exceeds `indexer_budget` because the CPU
+    /// reference QSA helper attends densely without sparse indexer selection.
+    pub fn enforceQsaIndexerBudget(self: Config, seq_len: usize) !void {
+        if (seq_len > self.indexer_budget) return error.SeqLenExceedsIndexerBudget;
+    }
+
     pub fn populateDefaultFullMask(self: *Config) void {
         var mask: u64 = 0;
         for (0..@min(self.num_hidden_layers, 64)) |l| {

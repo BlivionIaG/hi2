@@ -670,6 +670,7 @@ pub fn computeQwen4AllLayerFisher(
     const top_k = cfg.num_experts_per_tok;
     const n_tok = n_seqs * t_len;
     const vocab = cfg.vocab_size;
+    try cfg.enforceQsaIndexerBudget(t_len);
 
     var res = Qwen4AllLayerFisher{
         .allocator = allocator,
@@ -3118,6 +3119,7 @@ pub fn runFullQwen4Pipeline(
     const cfg_bytes = try cfr.interface.allocRemaining(allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(cfg_bytes);
     const cfg = try q4_cfg.parseConfigJson(allocator, cfg_bytes);
+    try cfg.enforceQsaIndexerBudget(seq_len);
 
     var tok = try tok_mod.BpeTokenizer.loadAutoFromDirIo(allocator, io, model_dir);
     defer tok.deinit();
@@ -3355,4 +3357,9 @@ test "qad_qwen4_engine Bf16CalibStore round-trip and PLE hash parity (unit math 
     for (st_res.indices, 0..) |a, i| {
         for (st_res.indices[i + 1 ..]) |b| try std.testing.expect(a != b);
     }
+
+    // Verify QSA indexer budget guard accepts <= budget and fails closed above budget.
+    const cfg_d = q4_cfg.Config{};
+    try cfg_d.enforceQsaIndexerBudget(cfg_d.indexer_budget);
+    try std.testing.expectError(error.SeqLenExceedsIndexerBudget, cfg_d.enforceQsaIndexerBudget(cfg_d.indexer_budget + 1));
 }

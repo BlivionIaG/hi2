@@ -183,6 +183,7 @@ pub fn runCliWithEncoder(
     const cfg_bytes = try readConfigJson(allocator, io, opts.model_dir);
     defer allocator.free(cfg_bytes);
     const cfg = try q4_cfg.parseConfigJson(allocator, cfg_bytes);
+    try cfg.enforceQsaIndexerBudget(opts.seq_len);
 
     var sr = try shards.SourceReader.open(allocator, io, opts.model_dir, .{});
     defer sr.deinit();

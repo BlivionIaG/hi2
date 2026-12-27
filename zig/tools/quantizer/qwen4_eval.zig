@@ -835,6 +835,7 @@ pub fn runCli(alloc: Allocator, io: std.Io, raw_args: []const []const u8) !void 
     const cfg_bytes = try cfr.interface.allocRemaining(alloc, .limited(16 * 1024 * 1024));
     defer alloc.free(cfg_bytes);
     const mcfg = try q4_cfg.parseConfigJson(alloc, cfg_bytes);
+    try mcfg.enforceQsaIndexerBudget(cfg_arg.seq_len);
 
     const tokens = try loadTokensBinFlat(alloc, io, cfg_arg.eval_tokens_bin, cfg_arg.eval_windows * cfg_arg.seq_len);
     defer alloc.free(tokens);
