@@ -817,5 +817,6 @@ For the canonical **HI4** W4A4 specification, see
   same real-text provenance and token-floor requirements as HI2 v7.0).
 - **Escape stream (`K_out > 0`):** keep pre-FWHT outlier columns separated
   from the main rotated W4A4 path during calibration and evaluation; loaders
-  must use `version: "hi4-v1"` with default rotation settings (`col_off = 0`,
-  `col_seed = kir.SEED_COL`).
+  use canonical `version: "hi4"` (accepting `"hi4-v2"` as a read-only alias;
+  `"hi4-v0"` and `"hi4-v1"` are rejected fail-closed) with default rotation
+  settings (`col_off = 0`, `col_seed = kir.SEED_COL`).

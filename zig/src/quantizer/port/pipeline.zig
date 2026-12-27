@@ -7369,7 +7369,6 @@ fn quantizeHi4CalibratedLayer(
         .col_seed = hi4.HI4_SEED_COL,
         .col_off = 0,
         .act_order = act_order,
-        .escape_rows = 0,
         .escape_cols = 0,
     };
     var tensor = try hi4_calib.quantizeMatrixWithHessian(
@@ -7403,7 +7402,6 @@ fn hi4ExportOptionsForConfig(
         .gptq = true,
         .qad = cfg.qad,
         .act_order = cfg.act_order,
-        .escape_rows_frac = 0.0,
         .escape_cols_frac = 0.0,
         .activation_qad = true,
         .activation_bits = .int4,
@@ -13251,7 +13249,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     var single_report = try executeRun(alloc, io, &single_rc, quantizeRunBackend(), null, .{});
     defer single_report.deinit(alloc);
     try std.testing.expectEqualStrings("hi4", single_report.getString("quant_method").?);
-    try std.testing.expectEqualStrings("hi4-v0", single_report.getString("version").?);
+    try std.testing.expectEqualStrings("hi4", single_report.getString("version").?);
     try std.testing.expectEqualStrings("hi4", single_report.getString("format_version").?);
     try std.testing.expectEqual(@as(i64, 7), single_report.getInteger("quantized_layers").?);
     try std.testing.expectEqual(@as(i64, 10), single_report.getInteger("non_quant_tensors").?);
@@ -13321,7 +13319,7 @@ test "quantizeRunBackend hi4 executes recipe, decodes finite, and matches sharde
     try std.testing.expectEqualStrings("lfm3", out_cfg.getString("model_type").?);
     const qcfg = out_cfg.get("quantization_config").?;
     try std.testing.expectEqualStrings("hi4", qcfg.getString("quant_method").?);
-    try std.testing.expectEqualStrings("hi4-v0", qcfg.getString("version").?);
+    try std.testing.expectEqualStrings("hi4", qcfg.getString("version").?);
     try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("group_size").?);
     try std.testing.expectEqual(@as(i64, 32), qcfg.getInteger("activation_group_size").?);
     try std.testing.expectEqualStrings("per_token_asym_int4", qcfg.getString("activation_quant").?);
