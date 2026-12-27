@@ -116,4 +116,31 @@ test "hi4-v2 midrise16, had_block in {32,64,128}, and pre-FWHT esc_cols overwrit
         .version = .v2,
         .had_block = 48,
     }, parts));
+
+    // Omitted midrise16 defaults to true on v2, while explicit midrise16 = false
+    // honors twos16 decoding (q = 0 -> 0.0, preserving pre-FWHT esc_cols overwrite).
+    const out_v2_default = try hi4.dequantize(alloc, .{
+        .rows = rows,
+        .cols = cols,
+        .group = group,
+        .rotation = true,
+        .version = .v2,
+        .had_block = 64,
+    }, parts);
+    defer alloc.free(out_v2_default);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 * @sqrt(@as(f32, 64.0))), f16At(out_v2_default, 0), 1e-2);
+
+    const out_v2_twos = try hi4.dequantize(alloc, .{
+        .rows = rows,
+        .cols = cols,
+        .group = group,
+        .rotation = true,
+        .version = .v2,
+        .had_block = 64,
+        .midrise16 = false,
+    }, parts);
+    defer alloc.free(out_v2_twos);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), f16At(out_v2_twos, 0), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), f16At(out_v2_twos, 0 * cols + 5), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -40.0), f16At(out_v2_twos, 1 * cols + 5), 1e-3);
 }

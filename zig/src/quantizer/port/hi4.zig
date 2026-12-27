@@ -6619,6 +6619,9 @@ pub fn quantizeMatrixHi4V2(
     if (!use_dense_h and options.pre_h_in != null and options.signrot_calib_x != null) {
         return error.PreFactoredHessianIncompatibleWithSignRot;
     }
+    if (options.qronos_x_fp != null and !use_dense_h and options.h_in_blocks == null) {
+        return error.QronosRequiresHessian;
+    }
 
     const rot_signs: []i8 = if (options.signrot_calib_x) |cx| blk: {
         if (cx.len == 0 or cx.len % k != 0) return error.InvalidActivationShape;
@@ -7528,6 +7531,30 @@ test "hi4-v2 rotated Hessian basis parity (R H R^T), SignRot LDL factorization, 
             .k_out = 0,
             .pre_h_in = &pre128,
             .signrot_calib_x = x_fp_raw,
+        }),
+    );
+
+    // Fail closed when Qronos is requested without a usable Hessian
+    // (neither dense h_rot nor raw h_in_blocks).
+    try std.testing.expectError(
+        error.QronosRequiresHessian,
+        quantizeMatrixHi4V2(alloc, wv, .{
+            .group = 32,
+            .had_block = 64,
+            .k_out = 0,
+            .qronos_x_fp = x_fp_rot,
+            .qronos_x_q = x_q_rot,
+        }),
+    );
+    try std.testing.expectError(
+        error.QronosRequiresHessian,
+        quantizeMatrixHi4V2(alloc, wv, .{
+            .group = 32,
+            .had_block = 64,
+            .k_out = 0,
+            .pre_h_in = &pre128,
+            .qronos_x_fp = x_fp_rot,
+            .qronos_x_q = x_q_rot,
         }),
     );
 

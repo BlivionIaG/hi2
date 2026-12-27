@@ -24,7 +24,9 @@ pub const Params = struct {
     rotation: bool,
     version: Version = .v0,
     had_block: usize = 128,
-    midrise16: bool = false,
+    /// When null, defaults to `true` for `.v2` and `false` for `.v0`/`.v1`.
+    /// When set explicitly, overrides the version default (matching `loadDequantizedHi4`).
+    midrise16: ?bool = null,
 };
 
 pub const Parts = struct {
@@ -128,7 +130,7 @@ pub fn dequantize(allocator: std.mem.Allocator, p: Params, parts: Parts) ![]u8 {
     if (!isSupportedHadBlock(p.had_block)) return error.InvalidHi4HadBlock;
     if (p.cols % p.had_block != 0) return error.InvalidHi4Tensor;
     if (p.group == 0 or p.cols % p.group != 0) return error.InvalidHi4Tensor;
-    const use_midrise = p.midrise16 or p.version == .v2;
+    const use_midrise = p.midrise16 orelse (p.version == .v2);
     const pre_fwht_esc = p.version == .v1 or p.version == .v2;
     const words_per_row = p.cols / 8;
     const groups_per_row = p.cols / p.group;
