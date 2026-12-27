@@ -1280,6 +1280,43 @@ class SpotlightToolkitTests(unittest.TestCase):
         ok_so, _ = train_adapter._fit_and_apply_calibration(head_nc, [soft_only_pe], ev_p)
         self.assertFalse(ok_so)
 
+    def test_mistral5_hybrid_layer_pattern_and_hf_torch_fit_cal_reject(self) -> None:
+        m5_cfg = {
+            "model_type": "mistral5",
+            "num_hidden_layers": 72,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "dsa": {"n_heads": 4},
+        }
+        d_m5 = model_card.derive_arch_from_hf_config(m5_cfg)
+        self.assertEqual(d_m5["source"], "hf_config:layer_pattern")
+        self.assertEqual(d_m5["global_layers"], [5, 12, 21, 30, 39, 48, 57, 64])
+        self.assertEqual(model_card.MODEL_ARCH_PRESETS["mistral5"]["global_layers"], [5, 12, 21, 30, 39, 48, 57, 64])
+
+        # --backend hf-torch --fit-calibration must fail fast rather than silently ignoring the flag.
+        with tempfile.TemporaryDirectory() as tmp:
+            swe_p = Path(tmp) / "swe.jsonl"
+            swe_p.write_text(
+                "\n".join(
+                    json.dumps({"id": f"e{i}", "query": "q", "items": ["a", "b"], "labels": [1, 0], "timestamp": 100 + i})
+                    for i in range(2)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                train_adapter.main(
+                    [
+                        "--backend",
+                        "hf-torch",
+                        "--base-model",
+                        "LiquidAI/LFM3-1.7B",
+                        "--swe-jsonl",
+                        str(swe_p),
+                        "--fit-calibration",
+                    ]
+                )
+            self.assertIn("hf-torch", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

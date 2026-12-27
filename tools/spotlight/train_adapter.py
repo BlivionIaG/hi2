@@ -2094,6 +2094,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ex.soft_scores = fetch_option_a_soft_scores(args.option_a_url, ex.query, ex.items, timeout=args.timeout)
 
         if args.backend == "hf-torch":
+            if args.fit_calibration:
+                raise SystemExit(
+                    "--fit-calibration is not supported with --backend hf-torch; "
+                    "omit it or use --backend hix2-serve."
+                )
             if not global_layers:
                 raise SystemExit("Specify --global-layers or --config-json for --backend hf-torch on this model family.")
             tensors, eval_before, eval_after = _train_with_hf_torch(

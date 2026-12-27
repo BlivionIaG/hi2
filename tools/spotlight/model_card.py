@@ -60,9 +60,10 @@ _MISTRAL5_DEFAULT_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EM
 
 
 def parse_mistral_layer_pattern(pattern: str) -> tuple[int, list[int]]:
-    """Parses Mistral-5 hybrid `layer_pattern` (`M`, `-`, `*`, `*E`, `ME`).
+    """Parses Mistral-5 hybrid `hybrid_layer_pattern` (`M`, `-`, `*`, `*E`, `ME`).
 
-    Returns `(num_populated_blocks, dsa_block_indices)` where `*` marks DSA global layers.
+    Returns `(num_populated_blocks, dsa_source_layer_indices)` where `*` marks DSA global layers
+    using source/physical layer positions (matching `zig/src/quantizer/port/mistral5_config.zig`).
     """
     if not pattern:
         raise ValueError("Mistral layer pattern must be non-empty")
@@ -73,7 +74,7 @@ def parse_mistral_layer_pattern(pattern: str) -> tuple[int, list[int]]:
         ch = pattern[i]
         if ch in ("M", "*"):
             if ch == "*":
-                dsa_indices.append(blocks)
+                dsa_indices.append(i)
             blocks += 1
             if i + 1 < len(pattern) and pattern[i + 1] == "E":
                 i += 2
@@ -211,7 +212,13 @@ def derive_arch_from_hf_config(
     visit_call_indices: list[int] | None = None
     source = "hf_config"
 
-    pattern = cfg.get("layer_pattern") or cfg.get("hybrid_pattern") or raw.get("layer_pattern")
+    pattern = (
+        cfg.get("hybrid_layer_pattern")
+        or cfg.get("layer_pattern")
+        or cfg.get("hybrid_pattern")
+        or raw.get("hybrid_layer_pattern")
+        or raw.get("layer_pattern")
+    )
     if isinstance(pattern, str) and pattern.strip():
         _blocks, global_layers = parse_mistral_layer_pattern(pattern.strip())
         source = "hf_config:layer_pattern"
