@@ -1081,13 +1081,13 @@ def build_prompt_and_item_weights(
     return ids, ctx_t0, ctx_t1, q_t0, q_t1, item_weights
 
 
-def prepare_example_for_max_seq(
+def _prepare_example_for_max_seq_with_items(
     tokenizer: Any,
     ex: SpotlightExample,
     max_seq_len: int,
     *,
     chat_template: str = "lfm3",
-) -> tuple[list[int], int, int, int, int, list[list[tuple[int, float]]], list[float], list[float] | None] | None:
+) -> tuple[list[int], int, int, int, int, list[list[tuple[int, float]]], list[float], list[float] | None, list[str]] | None:
     """Truncates negative tail items in O(1) tokenizer passes if prompt exceeds `max_seq_len`."""
     cur_items = list(ex.items)
     cur_hard = list(ex.hard_labels)
@@ -1095,17 +1095,26 @@ def prepare_example_for_max_seq(
     if len(cur_items) < 4:
         return None
 
+    def _is_pos_flags(hard: Sequence[float], soft: Sequence[float] | None) -> list[bool]:
+        has_hp = any(h >= 0.5 for h in hard)
+        has_hn = any(h < 0.5 for h in hard)
+        if (not has_hp or not has_hn) and soft is not None and len(soft) >= 2 and (max(soft) - min(soft)) > 1e-4:
+            thr = (max(soft) + min(soft)) * 0.5
+            return [s >= thr for s in soft]
+        return [h >= 0.5 for h in hard]
+
     ids, c0, c1, q0, q1, iw = build_prompt_and_item_weights(tokenizer, cur_items, ex.query, chat_template=chat_template)
     if len(ids) > max_seq_len:
         non_ctx_toks = len(ids) - max(0, c1 - c0)
         budget = max(32, max_seq_len - non_ctx_toks - 16)
         item_toks = [max(4, len(w)) for w in iw]
-        pos_toks = sum(t for t, h in zip(item_toks, cur_hard) if h >= 0.5)
+        pos_flags = _is_pos_flags(cur_hard, cur_soft)
+        pos_toks = sum(t for t, p in zip(item_toks, pos_flags) if p)
         neg_budget = max(16, budget - pos_toks)
         kept_idx: list[int] = []
         used_neg = 0
-        for i, (t, h) in enumerate(zip(item_toks, cur_hard)):
-            if h >= 0.5:
+        for i, (t, p) in enumerate(zip(item_toks, pos_flags)):
+            if p:
                 kept_idx.append(i)
             elif used_neg + t <= neg_budget:
                 kept_idx.append(i)
@@ -1118,7 +1127,8 @@ def prepare_example_for_max_seq(
         ids, c0, c1, q0, q1, iw = build_prompt_and_item_weights(tokenizer, cur_items, ex.query, chat_template=chat_template)
 
     while len(ids) > max_seq_len and len(cur_items) >= 4:
-        neg_indices = [i for i, h in enumerate(cur_hard) if h < 0.5]
+        pos_flags = _is_pos_flags(cur_hard, cur_soft)
+        neg_indices = [i for i, p in enumerate(pos_flags) if not p]
         if not neg_indices:
             return None
         drop_n = max(1, len(neg_indices) // 4)
@@ -1130,9 +1140,25 @@ def prepare_example_for_max_seq(
             return None
         ids, c0, c1, q0, q1, iw = build_prompt_and_item_weights(tokenizer, cur_items, ex.query, chat_template=chat_template)
 
-    if len(ids) > max_seq_len or not any(x >= 0.5 for x in cur_hard) or not any(x < 0.5 for x in cur_hard):
+    has_hard_both = any(x >= 0.5 for x in cur_hard) and any(x < 0.5 for x in cur_hard)
+    has_soft_signal = cur_soft is not None and len(cur_soft) >= 2 and (max(cur_soft) - min(cur_soft)) > 1e-4
+    if len(ids) > max_seq_len or (not has_hard_both and not has_soft_signal):
         return None
-    return ids, c0, c1, q0, q1, iw, cur_hard, cur_soft
+    return ids, c0, c1, q0, q1, iw, cur_hard, cur_soft, cur_items
+
+
+def prepare_example_for_max_seq(
+    tokenizer: Any,
+    ex: SpotlightExample,
+    max_seq_len: int,
+    *,
+    chat_template: str = "lfm3",
+) -> tuple[list[int], int, int, int, int, list[list[tuple[int, float]]], list[float], list[float] | None] | None:
+    """Truncates negative tail items in O(1) tokenizer passes if prompt exceeds `max_seq_len`."""
+    prep = _prepare_example_for_max_seq_with_items(tokenizer, ex, max_seq_len, chat_template=chat_template)
+    if prep is None:
+        return None
+    return prep[:8]
 
 
 def _train_with_hf_torch(
@@ -1404,10 +1430,10 @@ def _train_with_hf_torch(
         out = []
         t0 = time.time()
         for idx, ex in enumerate(ex_list):
-            prep = prepare_example_for_max_seq(tok_local, ex, args.max_seq_len, chat_template=chat_tpl)
+            prep = _prepare_example_for_max_seq_with_items(tok_local, ex, args.max_seq_len, chat_template=chat_tpl)
             if prep is None:
                 continue
-            ids, c0, c1, q0, q1, iw, hard_l, soft_l = prep
+            ids, c0, c1, q0, q1, iw, hard_l, soft_l, kept_items = prep
             inp = torch.tensor([ids], device=device, dtype=torch.long)
             qa, ka = _extract_qk(mdl, lyr_list, inp, q0, q1)
             out.append(
@@ -1420,7 +1446,7 @@ def _train_with_hf_torch(
                     "iw": iw,
                     "labels": torch.tensor(hard_l, dtype=torch.float32),
                     "soft": torch.tensor(soft_l, dtype=torch.float32) if soft_l is not None else None,
-                    "tokens": [estimate_tokens(it) for it in ex.items[: len(hard_l)]],
+                    "tokens": [estimate_tokens(it) for it in kept_items],
                 }
             )
             if (idx + 1) % 50 == 0:

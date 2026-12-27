@@ -987,6 +987,56 @@ class SpotlightToolkitTests(unittest.TestCase):
             self.assertEqual([p.source_id for p in leg_tr], [p.source_id for p in combined[: len(combined) - exp_eval]])
             self.assertEqual([p.source_id for p in leg_ev], [p.source_id for p in combined[len(combined) - exp_eval :]])
 
+    def test_hf_torch_prepare_keeps_soft_only_and_aligns_retained_items(self) -> None:
+        class CharTok:
+            def __call__(self, text: str, return_offsets_mapping: bool = True, add_special_tokens: bool = False):
+                return {
+                    "input_ids": [ord(c) for c in text],
+                    "offset_mapping": [(i, i + 1) for i in range(len(text))],
+                }
+
+        tok = CharTok()
+        # 1. Soft-score-only row (all hard_labels == 0.0) is retained with soft targets aligned.
+        soft_ex = train_adapter.SpotlightExample(
+            query="find high soft",
+            items=["a" * 30, "b" * 30, "c" * 30, "d" * 30, "e" * 30, "HIGH_SOFT_" + "z" * 20],
+            hard_labels=[0.0] * 6,
+            soft_scores=[0.05, 0.05, 0.05, 0.05, 0.05, 0.95],
+            source_id="soft-only",
+        )
+        prep_soft = train_adapter._prepare_example_for_max_seq_with_items(tok, soft_ex, 260, chat_template="generic")
+        self.assertIsNotNone(prep_soft)
+        assert prep_soft is not None
+        _, _, _, _, _, _, hard_s, soft_s, kept_s = prep_soft
+        self.assertEqual(len(kept_s), len(hard_s))
+        self.assertEqual(len(kept_s), len(soft_s or []))
+        self.assertTrue(any("HIGH_SOFT_" in it for it in kept_s))
+        self.assertEqual(max(soft_s or []), 0.95)
+
+        # 2. Truncated hard-labeled row returns retained items matching hard_l (not original prefix).
+        items = ["n0 " + ("x" * 20), "n1 " + ("x" * 20), "n2 " + ("x" * 20), "n3 " + ("x" * 20), "n4 " + ("x" * 20), "POS_TAIL_" + ("p" * 80)]
+        hard_ex = train_adapter.SpotlightExample(
+            query="find pos",
+            items=items,
+            hard_labels=[0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            source_id="trunc-pos-tail",
+        )
+        full_ids, *_ = train_adapter.build_prompt_and_item_weights(tok, items, hard_ex.query, chat_template="generic")
+        prep_h = train_adapter._prepare_example_for_max_seq_with_items(
+            tok, hard_ex, len(full_ids) - 35, chat_template="generic"
+        )
+        self.assertIsNotNone(prep_h)
+        assert prep_h is not None
+        _, _, _, _, _, _, hard_h, _, kept_h = prep_h
+        self.assertLess(len(kept_h), len(items))
+        self.assertEqual(len(kept_h), len(hard_h))
+        self.assertEqual(hard_h[-1], 1.0)
+        self.assertTrue(kept_h[-1].startswith("POS_TAIL_"))
+        self.assertGreater(
+            train_adapter.estimate_tokens(kept_h[-1]),
+            train_adapter.estimate_tokens(items[len(hard_h) - 1]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
