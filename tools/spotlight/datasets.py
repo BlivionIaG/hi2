@@ -439,15 +439,21 @@ def load_jsonl_examples(path: str | Path) -> list[SpotlightExample]:
                 continue
             items = [str(x) for x in (row.get("items") or row.get("lines") or [])]
             query = str(row.get("query") or row.get("question") or "")
-            hard = [float(x) for x in (row.get("hard_labels") or row.get("labels") or [0.0] * len(items))]
-            soft_raw = row.get("soft_scores") or row.get("scores")
+            raw_hard = row.get("hard_labels") if row.get("hard_labels") is not None else row.get("labels")
+            has_hard = raw_hard is not None
+            hard = [float(x) for x in raw_hard] if has_hard else [0.0] * len(items)
+            soft_raw = row.get("soft_scores") if row.get("soft_scores") is not None else row.get("scores")
             soft = [float(x) for x in soft_raw] if soft_raw is not None else None
             if items and query and len(hard) == len(items):
                 if soft is not None and len(soft) != len(items):
                     soft = None
+                if not has_hard and soft is None:
+                    continue
                 meta: dict[str, Any] = {}
                 if domain:
                     meta["domain"] = str(domain)
+                if not has_hard and soft is not None:
+                    meta["soft_only"] = True
                 examples.append(
                     SpotlightExample(
                         query=query,

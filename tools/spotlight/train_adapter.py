@@ -72,6 +72,7 @@ class PooledExample:
     source_id: str = ""
     domain: str = ""
     split: str = ""
+    soft_only: bool = False
 
 
 def resolve_spotlight_url(url: str) -> str:
@@ -308,6 +309,8 @@ def save_pooled_cache(
         }
         if pe.split in ("train", "eval"):
             rec["split"] = pe.split
+        if pe.soft_only:
+            rec["soft_only"] = True
         if bm:
             rec["base_model"] = bm
         lines.append(json.dumps(rec, separators=(",", ":")))
@@ -356,6 +359,7 @@ def load_pooled_cache(
                 source_id=str(r.get("source_id", "")),
                 domain=str(r.get("domain", "")),
                 split=split_val,
+                soft_only=bool(r.get("soft_only", False)),
             )
         )
     return out, det_g, det_q
@@ -488,6 +492,7 @@ def extract_pooled_from_hix2_serve(
                 item_tokens=[estimate_tokens(it) for it in ex.items],
                 source_id=ex.source_id,
                 domain=str(ex.meta.get("domain", "")),
+                soft_only=bool(ex.meta.get("soft_only", False)),
             )
         )
 
@@ -515,6 +520,7 @@ def compute_bce_and_listnet_grads(
     labels: Sequence[float],
     *,
     soft_scores: Sequence[float] | None = None,
+    soft_only: bool = False,
     alpha: float = 0.5,
     beta_rank: float = 0.35,
     rank_temp: float = 0.5,
@@ -523,19 +529,22 @@ def compute_bce_and_listnet_grads(
     """Composite hard BCE + weighted soft-distillation BCE + sharpened ListNet KL.
 
     Exact analytical match with `hix2`'s legacy Qwen4/LFM3 trainers (`alpha` weights
-    hard BCE, `1 - alpha` weights soft distillation BCE).
+    hard BCE, `1 - alpha` weights soft distillation BCE). For distillation-only rows
+    (`soft_only=True`), fabricated zero hard labels are excluded (`eff_alpha = 0.0`).
     """
     n = len(logits)
     if soft_scores is not None and len(soft_scores) != n:
         raise ValueError(f"soft_scores length {len(soft_scores)} != logits length {n}")
-    n_pos = max(1.0, sum(1.0 if y >= 0.5 else float(y) for y in labels))
-    n_neg = max(1.0, float(n) - sum(1.0 if y >= 0.5 else float(y) for y in labels))
+    use_soft_only = bool(soft_only and soft_scores is not None)
+    pw_src = soft_scores if (use_soft_only and soft_scores is not None) else labels
+    n_pos = max(1.0, sum(1.0 if y >= 0.5 else float(y) for y in pw_src))
+    n_neg = max(1.0, float(n) - sum(1.0 if y >= 0.5 else float(y) for y in pw_src))
     pw = min(max(n_neg / n_pos, 1.0), pos_weight_cap)
 
     dlogits = [0.0] * n
     bce_hard_sum = 0.0
     bce_soft_sum = 0.0
-    eff_alpha = alpha if soft_scores is not None else 1.0
+    eff_alpha = 0.0 if use_soft_only else (alpha if soft_scores is not None else 1.0)
     for i in range(n):
         z = float(logits[i])
         y = float(labels[i])
@@ -898,6 +907,7 @@ def train_pure_python(
                     logits,
                     labels,
                     soft_scores=soft,
+                    soft_only=rec.soft_only,
                     alpha=alpha,
                     beta_rank=beta_rank,
                     rank_temp=rank_temp,
@@ -905,6 +915,8 @@ def train_pure_python(
                 )
                 d_logits = [g / n_ex for g in d_raw]
             else:
+                use_soft_only = bool(rec.soft_only and soft is not None)
+                eff_alpha = 0.0 if use_soft_only else (alpha if soft is not None else 1.0)
                 pos_idx = [i for i, y in enumerate(labels) if y >= 0.5]
                 neg_idx = [i for i, y in enumerate(labels) if y < 0.5]
                 pos_w = min(pos_weight_cap, max(1.0, len(neg_idx) / max(1.0, len(pos_idx))))
@@ -916,7 +928,7 @@ def train_pure_python(
                     g_hard = (pos_w if y >= 0.5 else 1.0) * (p - y)
                     if soft is not None:
                         g_soft = p - min(1.0, max(0.0, soft[i]))
-                        d_logits[i] = (alpha * g_hard + (1.0 - alpha) * g_soft) * inv_n
+                        d_logits[i] = (eff_alpha * g_hard + (1.0 - eff_alpha) * g_soft) * inv_n
                     else:
                         d_logits[i] = g_hard * inv_n
                 if beta_rank > 0.0 and pos_idx and neg_idx:
@@ -1470,16 +1482,21 @@ def _train_with_hf_torch(
         sc = sc.masked_fill((k_pos > q_pos).unsqueeze(0).unsqueeze(0), -1e9)
         return F.softmax(sc, dim=-1)[:, :, :, c0:c1].mean(dim=2).reshape(ng * nq, c1 - c0)
 
-    def _compute_loss_torch(logits: Any, hard: Any, soft: Any | None) -> Any:
-        n_pos = hard.sum().clamp_min(1.0)
-        n_neg = (hard.numel() - hard.sum()).clamp_min(1.0)
+    def _compute_loss_torch(logits: Any, hard: Any, soft: Any | None, *, soft_only: bool = False) -> Any:
+        use_soft_only = bool(soft_only and soft is not None)
+        pw_src = soft if (use_soft_only and soft is not None) else hard
+        n_pos = pw_src.sum().clamp_min(1.0)
+        n_neg = (pw_src.numel() - pw_src.sum()).clamp_min(1.0)
         pw = (n_neg / n_pos).clamp(1.0, args.pos_weight_cap)
-        bce_h = F.binary_cross_entropy_with_logits(logits, hard, pos_weight=pw)
+        if use_soft_only:
+            bce_h = torch.zeros((), device=logits.device, dtype=logits.dtype)
+        else:
+            bce_h = F.binary_cross_entropy_with_logits(logits, hard, pos_weight=pw)
         if soft is not None:
             sc = soft.clamp(1e-5, 1.0 - 1e-5)
             sw = 1.0 + (pw - 1.0) * sc
             bce_s = (F.binary_cross_entropy_with_logits(logits, sc, reduction="none") * sw).mean()
-            eff_a = args.alpha
+            eff_a = 0.0 if use_soft_only else args.alpha
             tgt_rank = eff_a * hard + (1.0 - eff_a) * soft
         else:
             bce_s = torch.zeros((), device=logits.device, dtype=logits.dtype)
@@ -1557,6 +1574,7 @@ def _train_with_hf_torch(
                     "iw": iw,
                     "labels": torch.tensor(hard_l, dtype=torch.float32),
                     "soft": torch.tensor(soft_l, dtype=torch.float32) if soft_l is not None else None,
+                    "soft_only": bool(ex.meta.get("soft_only", False)),
                     "tokens": [estimate_tokens(it) for it in kept_items],
                 }
             )
@@ -1629,7 +1647,7 @@ def _train_with_hf_torch(
                 mass = _attn_mass(r["q"].to(device), r["k"].to(device), r["c0"], r["c1"], r["q0"], 1.0 / head.temps())
                 lg = head.forward_mass(mass, r["iw"])
                 soft_t = r["soft"].to(device) if r["soft"] is not None else None
-                loss = _compute_loss_torch(lg, r["labels"].to(device), soft_t)
+                loss = _compute_loss_torch(lg, r["labels"].to(device), soft_t, soft_only=bool(r.get("soft_only", False)))
                 denom = float(min(batch_sz, len(order) - (si // batch_sz) * batch_sz))
                 (loss / denom).backward()
                 accum += 1
@@ -1697,7 +1715,12 @@ def _train_with_hf_torch(
                 lg = head.forward_mass(mass, iw)
                 soft_t = torch.tensor(soft_l, device=device, dtype=torch.float32) if soft_l is not None else None
                 opt.zero_grad()
-                _compute_loss_torch(lg, torch.tensor(hard_l, device=device, dtype=torch.float32), soft_t).backward()
+                _compute_loss_torch(
+                    lg,
+                    torch.tensor(hard_l, device=device, dtype=torch.float32),
+                    soft_t,
+                    soft_only=bool(ex.meta.get("soft_only", False)),
+                ).backward()
                 torch.nn.utils.clip_grad_norm_(params, 2.0)
                 opt.step()
         eval_after = _eval_from(_cache_qk(mdl, lyr_list, tok_local, eval_examples) if eval_examples else [])

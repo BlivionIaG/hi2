@@ -1177,6 +1177,38 @@ class SpotlightToolkitTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(spy_ext.call_count, 1)
 
+    def test_soft_only_jsonl_skips_hard_negative_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "soft_only.jsonl"
+            p.write_text(
+                json.dumps(
+                    {
+                        "id": "distill-1",
+                        "query": "find target",
+                        "items": ["a", "b", "c"],
+                        "soft_scores": [0.05, 0.95, 0.05],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            exs = datasets.load_jsonl_examples(p)
+            self.assertEqual(len(exs), 1)
+            self.assertTrue(exs[0].meta.get("soft_only"))
+            # With soft_only=True, loss/grad must be invariant to alpha (no fabricated hard negatives).
+            logits = [0.0, 0.0, 0.0]
+            l_a0, g_a0 = train_adapter.compute_bce_and_listnet_grads(
+                logits, exs[0].hard_labels, soft_scores=exs[0].soft_scores, soft_only=True, alpha=0.0
+            )
+            l_a1, g_a1 = train_adapter.compute_bce_and_listnet_grads(
+                logits, exs[0].hard_labels, soft_scores=exs[0].soft_scores, soft_only=True, alpha=0.9
+            )
+            self.assertAlmostEqual(l_a0, l_a1, places=10)
+            for a, b in zip(g_a0, g_a1):
+                self.assertAlmostEqual(a, b, places=10)
+            # Teacher-positive item (index 1) must be pushed upward (negative logit gradient).
+            self.assertLess(g_a1[1], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
