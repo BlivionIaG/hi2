@@ -6,6 +6,7 @@
 //! sharded safetensors + canonical `fitq_manifest.json` writer.
 
 const std = @import("std");
+const linalg_fwht = @import("linalg_fwht");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -503,20 +504,7 @@ pub fn plain8WeightF32(u: u8, s_row: f32) f32 {
 
 /// Orthonormal Sylvester FWHT on one block of length `b` at element `stride` in IEEE FP64.
 pub fn hadamardF64(x: []f64, b: usize, stride: usize) void {
-    var h: usize = 1;
-    while (h < b) : (h *= 2) {
-        var i: usize = 0;
-        while (i < b) : (i += 2 * h) {
-            for (i..i + h) |j| {
-                const a = x[j * stride];
-                const d = x[(j + h) * stride];
-                x[j * stride] = a + d;
-                x[(j + h) * stride] = a - d;
-            }
-        }
-    }
-    const root = @sqrt(@as(f64, @floatFromInt(b)));
-    for (0..b) |j| x[j * stride] /= root;
+    linalg_fwht.hadamardStridedF64(x, b, stride);
 }
 
 /// Deterministic SHA-256 + SplitMix64 sign vector generator (`bit 1 = multiply by -1`).

@@ -5,6 +5,7 @@
 //! `hi2/hessian.py` numerically and is independent of the tile encoder.
 
 const std = @import("std");
+const linalg_fwht = @import("linalg_fwht");
 
 pub const Hessian = struct {
     k: usize,
@@ -106,34 +107,12 @@ pub fn inverseFactor(
 
 /// In-place lower Cholesky. Returns false if the matrix is not SPD.
 fn choleskyLower(a: []f64, k: usize) bool {
-    for (0..k) |i| {
-        for (0..i + 1) |j| {
-            var s = a[i * k + j];
-            for (0..j) |p| s -= a[i * k + p] * a[j * k + p];
-            if (i == j) {
-                if (s <= 0) return false;
-                a[i * k + j] = @sqrt(s);
-            } else {
-                a[i * k + j] = s / a[j * k + j];
-            }
-        }
-    }
-    return true;
+    return linalg_fwht.choleskyLowerInPlace(a, k, false, false);
 }
 
-/// In-place inverse of a lower-triangular matrix L.
+/// Out-of-place inverse of a lower-triangular matrix L.
 fn invertLower(allocator: std.mem.Allocator, l: []const f64, k: usize) ![]f64 {
-    const inv = try allocator.alloc(f64, k * k);
-    @memset(inv, 0);
-    for (0..k) |i| {
-        inv[i * k + i] = 1.0 / l[i * k + i];
-        for (0..i) |j| {
-            var s: f64 = 0;
-            for (j..i) |t| s += l[i * k + t] * inv[t * k + j];
-            inv[i * k + j] = -s / l[i * k + i];
-        }
-    }
-    return inv;
+    return linalg_fwht.invertLowerOut(allocator, l, k);
 }
 
 /// GPTQ error feedback for one already-quantized column `i`.

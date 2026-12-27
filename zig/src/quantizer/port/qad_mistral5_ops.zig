@@ -25,38 +25,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qad_pool = @import("qad_pool.zig");
+const common = @import("qad_ops_common.zig");
 
-inline fn toF64(x: f32) f64 {
-    return @floatCast(x);
-}
-
-inline fn toF32(x: f64) f32 {
-    return @floatCast(x);
-}
-
-fn sigmoidF64(x: f64) f64 {
-    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
-    const e = @exp(x);
-    return e / (1.0 + e);
-}
-
-fn siluF64(x: f64) f64 {
-    return x * sigmoidF64(x);
-}
-
-fn siluGradF64(x: f64) f64 {
-    const s = sigmoidF64(x);
-    return s * (1.0 + x * (1.0 - s));
-}
-
-fn softplusF64(x: f64) f64 {
-    if (x > 20.0) return x;
-    return std.math.log1p(@exp(x));
-}
-
-fn freeOptF32(allocator: Allocator, opt: ?[]f32) void {
-    if (opt) |s| allocator.free(s);
-}
+const toF64 = common.toF64;
+const toF32 = common.toF32;
+const sigmoidF64 = common.sigmoidF64;
+const siluF64 = common.siluF64;
+const siluGradF64 = common.siluGradF64;
+const softplusF64 = common.softplusF64;
+const freeOptF32 = common.freeOptF32;
+const sumSqF64 = common.sumSqF64;
 
 // ---------------------------------------------------------------------------
 // Dense Linear (y = x @ w^T + b)
@@ -126,17 +104,7 @@ pub fn linearForward(
     const w_copy = try allocator.dupe(f32, w);
     errdefer allocator.free(w_copy);
 
-    for (0..rows) |r| {
-        const xr = x[r * in_dim ..][0..in_dim];
-        for (0..out_dim) |o| {
-            const wr = w[o * in_dim ..][0..in_dim];
-            var acc: f64 = if (bias) |b| toF64(b[o]) else 0.0;
-            for (0..in_dim) |k| {
-                acc += toF64(xr[k]) * toF64(wr[k]);
-            }
-            out[r * out_dim + o] = toF32(acc);
-        }
-    }
+    common.linearForwardCore(out, x, w, bias, rows, in_dim, out_dim);
 
     return .{
         .out = out,
@@ -165,33 +133,18 @@ pub fn linearBackward(
     const grad_b: ?[]f32 = if (cache.has_bias) try allocator.alloc(f32, cache.out_dim) else null;
     errdefer freeOptF32(allocator, grad_b);
 
-    for (0..cache.rows) |r| {
-        const gr = grad_out[r * cache.out_dim ..][0..cache.out_dim];
-        for (0..cache.in_dim) |k| {
-            var acc: f64 = 0.0;
-            for (0..cache.out_dim) |o| {
-                acc += toF64(gr[o]) * toF64(cache.w[o * cache.in_dim + k]);
-            }
-            grad_x[r * cache.in_dim + k] = toF32(acc);
-        }
-    }
-
-    for (0..cache.out_dim) |o| {
-        var b_acc: f64 = 0.0;
-        for (0..cache.in_dim) |k| {
-            var acc: f64 = 0.0;
-            for (0..cache.rows) |r| {
-                acc += toF64(grad_out[r * cache.out_dim + o]) * toF64(cache.x[r * cache.in_dim + k]);
-            }
-            grad_w[o * cache.in_dim + k] = toF32(acc);
-        }
-        if (grad_b) |gb| {
-            for (0..cache.rows) |r| {
-                b_acc += toF64(grad_out[r * cache.out_dim + o]);
-            }
-            gb[o] = toF32(b_acc);
-        }
-    }
+    try common.linearBackwardCore(
+        allocator,
+        grad_x,
+        grad_w,
+        grad_b,
+        cache.x,
+        cache.w,
+        grad_out,
+        cache.rows,
+        cache.in_dim,
+        cache.out_dim,
+    );
 
     return .{
         .allocator = allocator,
@@ -205,136 +158,11 @@ pub fn linearBackward(
 // RMSNorm
 // ---------------------------------------------------------------------------
 
-pub const RmsNormCache = struct {
-    allocator: Allocator,
-    rows: usize,
-    cols: usize,
-    eps: f32,
-    x: []f32,
-    w: []f32,
-
-    pub fn deinit(self: *RmsNormCache) void {
-        self.allocator.free(self.x);
-        self.allocator.free(self.w);
-        self.* = undefined;
-    }
-};
-
-pub const RmsNormForward = struct {
-    out: []f32,
-    cache: RmsNormCache,
-
-    pub fn deinit(self: *RmsNormForward) void {
-        self.cache.allocator.free(self.out);
-        self.cache.deinit();
-        self.* = undefined;
-    }
-};
-
-pub const RmsNormGrads = struct {
-    allocator: Allocator,
-    grad_x: []f32,
-    grad_w: []f32,
-
-    pub fn deinit(self: *RmsNormGrads) void {
-        self.allocator.free(self.grad_x);
-        self.allocator.free(self.grad_w);
-        self.* = undefined;
-    }
-};
-
-pub fn rmsNormForward(
-    allocator: Allocator,
-    x: []const f32,
-    w: []const f32,
-    rows: usize,
-    cols: usize,
-    eps: f32,
-) !RmsNormForward {
-    if (cols == 0) return error.InvalidShape;
-    if (x.len != rows * cols or w.len != cols) return error.InvalidShape;
-
-    const out = try allocator.alloc(f32, x.len);
-    errdefer allocator.free(out);
-    const x_copy = try allocator.dupe(f32, x);
-    errdefer allocator.free(x_copy);
-    const w_copy = try allocator.dupe(f32, w);
-    errdefer allocator.free(w_copy);
-
-    const eps_f = toF64(eps);
-    const cols_f: f64 = @floatFromInt(cols);
-    for (0..rows) |r| {
-        const row = x[r * cols ..][0..cols];
-        var sq: f64 = 0.0;
-        for (row) |v| {
-            const vf = toF64(v);
-            sq += vf * vf;
-        }
-        const inv = 1.0 / @sqrt(sq / cols_f + eps_f);
-        for (0..cols) |i| {
-            out[r * cols + i] = toF32(toF64(row[i]) * inv * toF64(w[i]));
-        }
-    }
-
-    return .{
-        .out = out,
-        .cache = .{
-            .allocator = allocator,
-            .rows = rows,
-            .cols = cols,
-            .eps = eps,
-            .x = x_copy,
-            .w = w_copy,
-        },
-    };
-}
-
-pub fn rmsNormBackward(
-    allocator: Allocator,
-    cache: *const RmsNormCache,
-    grad_y: []const f32,
-) !RmsNormGrads {
-    if (grad_y.len != cache.rows * cache.cols) return error.InvalidShape;
-    const grad_x = try allocator.alloc(f32, cache.x.len);
-    errdefer allocator.free(grad_x);
-    const grad_w = try allocator.alloc(f32, cache.cols);
-    errdefer allocator.free(grad_w);
-    const grad_w64 = try allocator.alloc(f64, cache.cols);
-    defer allocator.free(grad_w64);
-    @memset(grad_w64, 0.0);
-
-    const eps_f = toF64(cache.eps);
-    const cols_f: f64 = @floatFromInt(cache.cols);
-    for (0..cache.rows) |r| {
-        const xrow = cache.x[r * cache.cols ..][0..cache.cols];
-        const grow = grad_y[r * cache.cols ..][0..cache.cols];
-        var sq: f64 = 0.0;
-        for (xrow) |v| {
-            const vf = toF64(v);
-            sq += vf * vf;
-        }
-        const inv = 1.0 / @sqrt(sq / cols_f + eps_f);
-        const inv2 = inv * inv;
-        var dot: f64 = 0.0;
-        for (0..cache.cols) |i| {
-            const gwi = toF64(grow[i]) * toF64(cache.w[i]);
-            dot += gwi * toF64(xrow[i]);
-            grad_w64[i] += toF64(grow[i]) * toF64(xrow[i]) * inv;
-        }
-        const scale_term = dot * inv2 / cols_f;
-        for (0..cache.cols) |i| {
-            const gwi = toF64(grow[i]) * toF64(cache.w[i]);
-            grad_x[r * cache.cols + i] = toF32(inv * (gwi - toF64(xrow[i]) * scale_term));
-        }
-    }
-    for (0..cache.cols) |i| grad_w[i] = toF32(grad_w64[i]);
-
-    return .{
-        .allocator = allocator,
-        .grad_x = grad_x,
-        .grad_w = grad_w,
-    };
-}
+pub const RmsNormCache = common.RmsNormCache;
+pub const RmsNormForward = common.RmsNormForward;
+pub const RmsNormGrads = common.RmsNormGrads;
+pub const rmsNormForward = common.rmsNormForward;
+pub const rmsNormBackward = common.rmsNormBackward;
 
 // ---------------------------------------------------------------------------
 // LayerNorm (with weight + optional bias)
@@ -1348,15 +1176,6 @@ pub const GdpGrads = struct {
         self.* = undefined;
     }
 };
-
-fn sumSqF64(xs: []const f32) f64 {
-    var sq: f64 = 0.0;
-    for (xs) |v| {
-        const vf = toF64(v);
-        sq += vf * vf;
-    }
-    return sq;
-}
 
 fn gdpDeltaStepRow(state_row: []f32, kn: []const f64, v_j: f64, decay: f64, beta: f64) void {
     const V4 = @Vector(4, f64);
@@ -2997,44 +2816,11 @@ pub fn sigmoidTopkRouteBackward(
 
 const testing = std.testing;
 
-const FdTarget = struct {
-    name: []const u8,
-    param: []f32,
-    analytic: []const f32,
-};
-
-fn checkFiniteDiff(
-    comptime Ctx: type,
-    ctx: *Ctx,
-    targets: []const FdTarget,
-    eps: f32,
-    tol: f32,
-) !void {
-    for (targets) |tgt| {
-        try testing.expectEqual(tgt.param.len, tgt.analytic.len);
-        for (tgt.param, 0..) |orig, i| {
-            tgt.param[i] = orig + eps;
-            const lp = try ctx.loss();
-            tgt.param[i] = orig - eps;
-            const lm = try ctx.loss();
-            tgt.param[i] = orig;
-            const fd: f32 = @floatCast((lp - lm) / (2.0 * @as(f64, eps)));
-            const diff = @abs(fd - tgt.analytic[i]);
-            if (diff > tol) {
-                std.debug.print("FD mismatch {s}[{d}]: analytic={d} fd={d} diff={d}\n", .{
-                    tgt.name, i, tgt.analytic[i], fd, diff,
-                });
-                return error.FiniteDiffMismatch;
-            }
-        }
-    }
+const FdTarget = common.FdTarget;
+fn checkFiniteDiff(comptime Ctx: type, ctx: *Ctx, targets: []const FdTarget, eps: f32, tol: f32) !void {
+    return common.checkFiniteDiffAbs(Ctx, ctx, Ctx.loss, targets, eps, tol);
 }
-
-fn dotLoss(xs: []const f32, w: []const f32) f64 {
-    var acc: f64 = 0.0;
-    for (xs, w) |x, g| acc += toF64(x) * toF64(g);
-    return acc;
-}
+const dotLoss = common.dotLossUnchecked;
 
 test "wide residual read/write and clamped relu2 backward match finite differences" {
     const alloc = testing.allocator;

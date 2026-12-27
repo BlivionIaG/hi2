@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const common = @import("qad_ops_common.zig");
 
 const use_cblas = (builtin.os.tag == .macos);
 const CblasRowMajor: c_int = 101;
@@ -42,35 +43,12 @@ extern fn cblas_sgemm(
 
 extern fn vvexpf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
 
-pub inline fn sigmoidF64(x: f64) f64 {
-    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
-    const e = @exp(x);
-    return e / (1.0 + e);
-}
-
-pub inline fn siluF64(x: f64) f64 {
-    return x * sigmoidF64(x);
-}
-
-pub inline fn siluGradF64(x: f64) f64 {
-    const s = sigmoidF64(x);
-    return s * (1.0 + x * (1.0 - s));
-}
-
-pub inline fn sigmoidF32(x: f32) f32 {
-    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
-    const e = @exp(x);
-    return e / (1.0 + e);
-}
-
-pub inline fn siluF32(x: f32) f32 {
-    return x * sigmoidF32(x);
-}
-
-pub inline fn siluGradF32(x: f32) f32 {
-    const s = sigmoidF32(x);
-    return s * (1.0 + x * (1.0 - s));
-}
+pub const sigmoidF64 = common.sigmoidF64;
+pub const siluF64 = common.siluF64;
+pub const siluGradF64 = common.siluGradF64;
+pub const sigmoidF32 = common.sigmoidF32;
+pub const siluF32 = common.siluF32;
+pub const siluGradF32 = common.siluGradF32;
 
 /// Computes `y = x @ w^T` (`x: [m, k]`, `w: [n, k]`, `y: [m, n]`).
 pub fn matmulNt(
