@@ -5980,7 +5980,7 @@ pub fn checkColdExpertCoverage(
             .min_tokens_per_expert = min_tokens_per_expert,
             .min_observed_tokens = 0,
             .n_cold_experts = 0,
-            .coverage_ok = true,
+            .coverage_ok = false,
         };
     }
     var min_obs: u64 = std.math.maxInt(u64);
@@ -6003,6 +6003,7 @@ pub fn validateColdExpertCoverage(
     expert_token_counts: []const u64,
     min_tokens_per_expert: u64,
 ) !ColdExpertCoverageReport {
+    if (expert_token_counts.len == 0) return error.MissingExpertCoverageCounts;
     const rep = checkColdExpertCoverage(expert_token_counts, min_tokens_per_expert);
     if (!rep.coverage_ok) return error.ColdExpertUnderCovered;
     return rep;
@@ -7027,4 +7028,9 @@ test "hi4-v2 MoE router/lm_head preservation predicate, FC2 helper, and cold-exp
     try std.testing.expect(!bad_rep.coverage_ok);
     try std.testing.expectEqual(@as(usize, 2), bad_rep.n_cold_experts);
     try std.testing.expectError(error.ColdExpertUnderCovered, validateColdExpertCoverage(&bad_counts, 32));
+
+    const empty_counts = [_]u64{};
+    const empty_rep = checkColdExpertCoverage(&empty_counts, 32);
+    try std.testing.expect(!empty_rep.coverage_ok);
+    try std.testing.expectError(error.MissingExpertCoverageCounts, validateColdExpertCoverage(&empty_counts, 32));
 }
