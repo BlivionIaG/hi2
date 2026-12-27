@@ -5299,7 +5299,7 @@ pub fn quantizeMatrixHi4V1(
             .esc_col_weight8 = esc_col_weight8_out,
             .esc_col_scale = esc_col_scale_out,
         },
-        .tile_order = options.tile_order,
+        .tile_order = if (packed_im.len != 0) .input_major else .row_major,
         .packed_input_major = packed_im,
         .tile_row_words = tile_row_words,
         .n_dead_cols = if (pre_h) |ph| ph.n_dead_cols else 0,
@@ -5664,6 +5664,13 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
         .h_rot = .{ .f64 = try F64View.init(h_rot_unmasked, k, k) },
     });
     defer res_dense_fresh.deinit(alloc);
+    // 7. Non-multiple-of-16 rows falls back to .row_major when tile packing is skipped.
+    var res_rm = try quantizeMatrixHi4V1(alloc, try F32View.init(w[0 .. 10 * k], 10, k), .{
+        .tile_order = .input_major,
+    });
+    defer res_rm.deinit(alloc);
+    try std.testing.expectEqual(@TypeOf(res_rm.tile_order).row_major, res_rm.tile_order);
+    try std.testing.expectEqual(@as(usize, 0), res_rm.packed_input_major.len);
     try std.testing.expect(res_dense_masked.used_dense_h);
     try std.testing.expectEqualSlices(u32, res_dense_fresh.tensor.weight, res_dense_masked.tensor.weight);
     try std.testing.expectEqualSlices(u8, res_dense_fresh.tensor.group_scale, res_dense_masked.tensor.group_scale);
