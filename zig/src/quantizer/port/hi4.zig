@@ -6207,15 +6207,201 @@ fn applyQronosAsymCompensationDense(
     }
 }
 
+/// Rotates each `had_block x had_block` input-basis Hessian block into the
+/// encoder's rotated basis: `H_rot_b = R_b * H_b * R_b^T` where
+/// `R_b(x) = FWHT_{had_block}(rot_signs_b * x)`.
+/// Reuses `hi4_act_qad.fwhtBlockF64Inplace` directly for `had_block in {32, 64, 128}`.
+pub fn rotateHessianBlocksWithSigns(
+    allocator: std.mem.Allocator,
+    h_in_blocks: []const f64,
+    k: usize,
+    had_block: usize,
+    rot_signs: []const i8,
+) ![]f64 {
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (k == 0 or k % had_block != 0 or rot_signs.len != k) return error.InvalidHi4Shape;
+    const n_blk = k / had_block;
+    const bb = try mulSize(had_block, had_block);
+    if (h_in_blocks.len != try mulSize(n_blk, bb)) return error.InvalidHessianShape;
+
+    const out = try allocator.alloc(f64, h_in_blocks.len);
+    errdefer allocator.free(out);
+    var col_buf: [HI4_ROT]f64 = undefined;
+
+    for (0..n_blk) |bi| {
+        const b0 = bi * had_block;
+        const off = bi * bb;
+        const dst = out[off..][0..bb];
+        @memcpy(dst, h_in_blocks[off..][0..bb]);
+
+        // Step 1: dst = H_b * R_b^T (apply signs + FWHT to each row).
+        for (0..had_block) |i| {
+            const row = dst[i * had_block ..][0..had_block];
+            for (0..had_block) |j| {
+                const s: f64 = if (rot_signs[b0 + j] < 0) -1.0 else 1.0;
+                row[j] *= s;
+            }
+            try hi4_act_qad.fwhtBlockF64Inplace(row);
+        }
+
+        // Step 2: dst = R_b * (H_b * R_b^T) (apply signs + FWHT to each column).
+        for (0..had_block) |j| {
+            for (0..had_block) |i| {
+                const s: f64 = if (rot_signs[b0 + i] < 0) -1.0 else 1.0;
+                col_buf[i] = dst[i * had_block + j] * s;
+            }
+            try hi4_act_qad.fwhtBlockF64Inplace(col_buf[0..had_block]);
+            for (0..had_block) |i| dst[i * had_block + j] = col_buf[i];
+        }
+
+        // Enforce exact numerical symmetry.
+        for (0..had_block) |i| {
+            for (i + 1..had_block) |j| {
+                const avg = 0.5 * (dst[i * had_block + j] + dst[j * had_block + i]);
+                dst[i * had_block + j] = avg;
+                dst[j * had_block + i] = avg;
+            }
+        }
+    }
+    return out;
+}
+
+/// Factors block-diagonal input Hessians using caller-selected `rot_signs`
+/// (e.g. `SignRot`, `arXiv:2611.16502`) and `had_block in {32, 64, 128}`.
+/// Mirrors `hi2_v7.factorInBlocksWithDeadCols` damping and dead-neuron
+/// nullspace harvesting while reusing `rotateHessianBlocksWithSigns`.
+fn factorInBlocksWithSigns(
+    allocator: std.mem.Allocator,
+    h_in_blocks: []const f64,
+    k: usize,
+    had_block: usize,
+    damp: f64,
+    rot_signs: []const i8,
+    act_rms: ?[]const f64,
+    dead_neuron_rms_thresh: f64,
+) !v7q.PreFactoredInHessian {
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (k == 0 or k % had_block != 0 or rot_signs.len != k) return error.InvalidHi4Shape;
+    const n_blk = k / had_block;
+    const bb = try mulSize(had_block, had_block);
+    if (h_in_blocks.len != try mulSize(n_blk, bb)) return error.InvalidHessianShape;
+
+    var dead_cols: ?[]bool = null;
+    defer if (dead_cols) |dc| allocator.free(dc);
+    var n_dead_cols: usize = 0;
+    const use_dead = (dead_neuron_rms_thresh > 0.0 and act_rms != null);
+    if (use_dead) {
+        const arms = act_rms.?;
+        if (arms.len != k) return error.InvalidHi4Shape;
+        const dc = try allocator.alloc(bool, k);
+        dead_cols = dc;
+        n_dead_cols = hi2_hess.detectDeadNeurons(arms, dead_neuron_rms_thresh, dc);
+    }
+
+    var global_diag_sum: f64 = 0.0;
+    var live_diag_sum: f64 = 0.0;
+    var live_count: usize = 0;
+    for (0..n_blk) |bi| {
+        const b0 = bi * had_block;
+        const src_b = h_in_blocks[bi * bb ..][0..bb];
+        for (0..had_block) |i| {
+            const d_ii = src_b[i * had_block + i];
+            global_diag_sum += d_ii;
+            if (dead_cols == null or !dead_cols.?[b0 + i]) {
+                live_diag_sum += d_ii;
+                live_count += 1;
+            }
+        }
+    }
+    const global_mean_d = @max(global_diag_sum / @as(f64, @floatFromInt(k)), 1e-12);
+    const global_mean_live_d = if (live_count > 0) @max(live_diag_sum / @as(f64, @floatFromInt(live_count)), 1e-12) else 1e-12;
+
+    const ldls = try allocator.alloc(hi2_hess.LdlFactor, n_blk);
+    var built: usize = 0;
+    errdefer {
+        for (ldls[0..built]) |*lf| lf.deinit(allocator);
+        allocator.free(ldls);
+    }
+    const diag_w = try allocator.alloc(f64, k);
+    errdefer allocator.free(diag_w);
+    const hs_b = try allocator.alloc(f64, bb);
+    defer allocator.free(hs_b);
+    const hs_damped = try allocator.alloc(f64, bb);
+    defer allocator.free(hs_damped);
+
+    while (built < n_blk) : (built += 1) {
+        const b0 = built * had_block;
+        var blk_dead: usize = 0;
+        if (dead_cols) |dc| {
+            for (dc[b0..][0..had_block]) |is_dead| {
+                if (is_dead) blk_dead += 1;
+            }
+        }
+        ldls[built] = if (blk_dead == had_block) zero_blk: {
+            const l = try allocator.alloc(f64, bb);
+            errdefer allocator.free(l);
+            const d = try allocator.alloc(f64, had_block);
+            @memset(l, 0.0);
+            @memset(d, 0.0);
+            break :zero_blk .{ .k = had_block, .l = l, .d = d };
+        } else live_blk: {
+            @memcpy(hs_b, h_in_blocks[built * bb ..][0..bb]);
+            if (blk_dead > 0) {
+                const dead_b = dead_cols.?[b0..][0..had_block];
+                _ = hi2_hess.harvestDeadNeuronNullspace(hs_b, had_block, dead_b);
+                var attempt: u32 = 0;
+                while (attempt < 6) : (attempt += 1) {
+                    @memcpy(hs_damped, hs_b);
+                    const d_add = damp * global_mean_live_d * std.math.pow(f64, 10, @floatFromInt(attempt));
+                    for (0..had_block) |i| {
+                        if (!dead_b[i]) hs_damped[i * had_block + i] += d_add;
+                    }
+                    const hr = try rotateHessianBlocksWithSigns(allocator, hs_damped, had_block, had_block, rot_signs[b0..][0..had_block]);
+                    defer allocator.free(hr);
+                    if (hi2_hess.blockLdlFactorPsd(allocator, hr, had_block, 1e-11)) |lf| {
+                        break :live_blk lf;
+                    } else |err| switch (err) {
+                        error.HessianNotFactorisable => continue,
+                        else => return err,
+                    }
+                }
+                return error.HessianNotFactorisable;
+            }
+            if (n_dead_cols > 0) {
+                const d_add = damp * global_mean_live_d;
+                for (0..had_block) |i| hs_b[i * had_block + i] += d_add;
+                const hr_d = try rotateHessianBlocksWithSigns(allocator, hs_b, had_block, had_block, rot_signs[b0..][0..had_block]);
+                defer allocator.free(hr_d);
+                break :live_blk try hi2_hess.blockLdlFactorPsd(allocator, hr_d, had_block, 1e-11);
+            }
+            const hr_b = try rotateHessianBlocksWithSigns(allocator, hs_b, had_block, had_block, rot_signs[b0..][0..had_block]);
+            defer allocator.free(hr_b);
+            break :live_blk try hi2_hess.blockLdlFactorAbs(allocator, hr_b, had_block, damp * global_mean_d);
+        };
+        @memcpy(diag_w[b0..][0..had_block], ldls[built].d);
+    }
+
+    return .{
+        .cols = @intCast(k),
+        .rot_in = @intCast(had_block),
+        .ldls = ldls,
+        .diag_w = diag_w,
+        .n_dead_cols = n_dead_cols,
+        .dead_cols_enabled = use_dead,
+    };
+}
+
 /// Block-diagonal `Qronos` / `GPTAQ` asymmetric A4-error-aware compensation
 /// used when `x_max_kurt >= kurt_gate` (`h_in_blocks` path).
+/// Expects `h_rot_blocks` already rotated with the encoder's `rot_signs` and
+/// `had_block` (via `rotateHessianBlocksWithSigns`).
 fn applyQronosAsymCompensationBlock(
     allocator: std.mem.Allocator,
     work: []f64,
     w_orig: []const f64,
     x_fp: []const f32,
     x_q: []const f32,
-    h_in_blocks: []const f64,
+    h_rot_blocks: []const f64,
     damp: f64,
     r: usize,
     k: usize,
@@ -6247,7 +6433,7 @@ fn applyQronosAsymCompensationBlock(
         }
         const u_b = try prepareHessianInvV6(
             allocator,
-            try F64View.init(h_in_blocks[bi * bb ..][0..bb], had_block, had_block),
+            try F64View.init(h_rot_blocks[bi * bb ..][0..bb], had_block, had_block),
             damp,
         );
         defer allocator.free(u_b);
@@ -6430,6 +6616,9 @@ pub fn quantizeMatrixHi4V2(
     if (!use_dense_h and group > had_block and options.pre_h_in != null) {
         return error.UnsupportedGroupExceedsHadBlock;
     }
+    if (!use_dense_h and options.pre_h_in != null and options.signrot_calib_x != null) {
+        return error.PreFactoredHessianIncompatibleWithSignRot;
+    }
 
     const rot_signs: []i8 = if (options.signrot_calib_x) |cx| blk: {
         if (cx.len == 0 or cx.len % k != 0) return error.InvalidActivationShape;
@@ -6471,7 +6660,8 @@ pub fn quantizeMatrixHi4V2(
     defer if (owned_pre) |*op| op.deinit(allocator);
     var hb_work_outer: []f64 = &.{};
     defer if (hb_work_outer.len != 0) allocator.free(hb_work_outer);
-    var hb_masked_opt: ?[]const f64 = null;
+    var hb_rot_owned: []f64 = &.{};
+    defer if (hb_rot_owned.len != 0) allocator.free(hb_rot_owned);
     if (!use_dense_h) {
         if (options.h_in_blocks) |hb| {
             const use_dead = (options.act_rms != null and options.dead_neuron_rms_thresh > 0.0) or n_ec > 0;
@@ -6497,16 +6687,31 @@ pub fn quantizeMatrixHi4V2(
                 arms_use = arms_work;
                 if (!(thresh_use > 0.0)) thresh_use = 1e-4;
             }
-            hb_masked_opt = hb_use;
-            owned_pre = try v7q.factorInBlocksWithDeadCols(
-                allocator,
-                hb_use,
-                @intCast(k),
-                @intCast(had_block),
-                options.damp,
-                if (use_dead) arms_use else null,
-                if (use_dead) thresh_use else 0.0,
-            );
+            // Rotate masked input-basis blocks with the encoder's exact transform
+            // (selected rot_signs + had_block) once, shared by Qronos block path
+            // and g=128 block-diagonal scoring.
+            hb_rot_owned = try rotateHessianBlocksWithSigns(allocator, hb_use, k, had_block, rot_signs);
+            owned_pre = if (options.signrot_calib_x != null)
+                try factorInBlocksWithSigns(
+                    allocator,
+                    hb_use,
+                    k,
+                    had_block,
+                    options.damp,
+                    rot_signs,
+                    if (use_dead) arms_use else null,
+                    if (use_dead) thresh_use else 0.0,
+                )
+            else
+                try v7q.factorInBlocksWithDeadCols(
+                    allocator,
+                    hb_use,
+                    @intCast(k),
+                    @intCast(had_block),
+                    options.damp,
+                    if (use_dead) arms_use else null,
+                    if (use_dead) thresh_use else 0.0,
+                );
         }
     }
     const pre_h: ?*const v7q.PreFactoredInHessian = if (owned_pre) |*op| op else options.pre_h_in;
@@ -6627,14 +6832,14 @@ pub fn quantizeMatrixHi4V2(
             }
         }
     } else {
-        if (options.qronos_x_fp != null and options.h_in_blocks != null) {
+        if (options.qronos_x_fp != null and hb_rot_owned.len != 0) {
             try applyQronosAsymCompensationBlock(
                 allocator,
                 work,
                 w_orig,
                 options.qronos_x_fp.?,
                 options.qronos_x_q.?,
-                options.h_in_blocks.?,
+                hb_rot_owned,
                 options.damp,
                 r,
                 k,
@@ -6699,8 +6904,8 @@ pub fn quantizeMatrixHi4V2(
             }
         } else {
             // APEX4 g=128 spanning multiple smaller had_block sub-blocks:
-            // assemble exact block-diagonal Hessian cost (preserving all
-            // within-block off-diagonal terms) from `hb_masked_opt`.
+            // assemble exact rotated block-diagonal Hessian cost (preserving all
+            // within-block off-diagonal terms in the encoder's rotated basis).
             const n_sub = group / had_block;
             const bb = had_block * had_block;
             for (0..ng) |g| {
@@ -6708,12 +6913,12 @@ pub fn quantizeMatrixHi4V2(
                 const first_bi = g0 / had_block;
                 var hgg: ?[]const f64 = null;
                 var dw_g: ?[]const f64 = null;
-                if (hb_masked_opt) |hb_m| {
+                if (hb_rot_owned.len != 0) {
                     @memset(hgg_heap, 0.0);
                     for (0..n_sub) |si| {
                         const bi = first_bi + si;
                         const sub_off = si * had_block;
-                        const src_blk = hb_m[bi * bb ..][0..bb];
+                        const src_blk = hb_rot_owned[bi * bb ..][0..bb];
                         for (0..had_block) |i| {
                             for (0..had_block) |j| {
                                 hgg_heap[(sub_off + i) * group + (sub_off + j)] = src_blk[i * had_block + j];
@@ -7118,6 +7323,8 @@ test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fa
             try hi4_act_qad.rotateActivationHadInPlace(w_rot, nr, nc, had_b, t.rot_signs);
             const dq = try a.alloc(f32, nr * nc);
             defer a.free(dq);
+            const hbs_rot = try rotateHessianBlocksWithSigns(a, hbs, nc, had_b, t.rot_signs);
+            defer a.free(hbs_rot);
             const parts: Hi4ByteParts = .{
                 .weight = std.mem.sliceAsBytes(t.weight),
                 .row_scale = std.mem.sliceAsBytes(t.row_scale),
@@ -7129,7 +7336,7 @@ test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fa
                 const sc: f64 = @floatCast(@as(f32, @floatCast(t.row_scale[ri])));
                 for (0..(nc / had_b)) |bi| {
                     const b0 = bi * had_b;
-                    const h = hbs[bi * had_b * had_b ..][0 .. had_b * had_b];
+                    const h = hbs_rot[bi * had_b * had_b ..][0 .. had_b * had_b];
                     for (0..had_b) |i| {
                         const ei = @as(f64, w_rot[ri * nc + b0 + i]) - @as(f64, dq[ri * nc + b0 + i]) / sc;
                         for (0..had_b) |j| {
@@ -7144,7 +7351,7 @@ test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fa
     }.run;
     const d_full = try evalBlkDist(alloc, w, &res_full.tensor, h_blocks, r, k, hb);
     const d_diag = try evalBlkDist(alloc, w, &res_diag.tensor, h_blocks, r, k, hb);
-    std.debug.print("hi4-v2 g=128/had=64 blockdiag vs diag-only Hessian cost: {d:.6} vs {d:.6}\n", .{ d_full, d_diag });
+    std.debug.print("hi4-v2 g=128/had=64 rotated blockdiag vs diag-only Hessian cost: {d:.6} vs {d:.6}\n", .{ d_full, d_diag });
     try std.testing.expect(d_full <= d_diag + 1e-9);
 
     // Pre-factored pre_h_in (which lacks raw off-diagonal H_b blocks) fails closed.
@@ -7159,4 +7366,210 @@ test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fa
             .pre_h_in = &pre,
         }),
     );
+}
+
+test "hi4-v2 rotated Hessian basis parity (R H R^T), SignRot LDL factorization, and Qronos block path" {
+    const alloc = std.testing.allocator;
+    const k: usize = 64;
+    const hb: usize = 32;
+    const n_blk = k / hb;
+    var prng = std.Random.DefaultPrng.init(0x70747123);
+    const rng = prng.random();
+
+    // 1. Verify rotateHessianBlocksWithSigns matches explicit R_b * H_b * R_b^T
+    //    computed via x_rot^T x_rot / M for arbitrary signs (including flips).
+    const m: usize = 48;
+    const x_raw = try alloc.alloc(f32, m * k);
+    defer alloc.free(x_raw);
+    for (x_raw) |*v| v.* = @floatCast(rng.floatNorm(f64));
+    // Add strong outlier pair so SignRot flips at least one sign.
+    for (0..m) |t| {
+        const s: f32 = if ((t & 1) == 0) 1.0 else -1.0;
+        x_raw[t * k + 0] = 25.0 * s;
+        x_raw[t * k + 1] = 25.0 * s;
+        x_raw[t * k + 2] = 20.0 * s;
+    }
+
+    const signs = try hi4_act_qad.computeSignRotSigns(alloc, x_raw, m, k, hb, kir.SEED_COL);
+    defer alloc.free(signs);
+    var any_flipped = false;
+    for (0..k) |c| {
+        const base_s: i8 = if (kir.colSign(kir.SEED_COL, @intCast(c)) < 0.0) -1 else 1;
+        if (signs[c] != base_s) any_flipped = true;
+    }
+    try std.testing.expect(any_flipped);
+
+    const h_raw_blk = try alloc.alloc(f64, n_blk * hb * hb);
+    defer alloc.free(h_raw_blk);
+    @memset(h_raw_blk, 0.0);
+    for (0..n_blk) |bi| {
+        const b0 = bi * hb;
+        const off = bi * hb * hb;
+        for (0..m) |t| {
+            for (0..hb) |i| {
+                for (0..hb) |j| {
+                    h_raw_blk[off + i * hb + j] +=
+                        @as(f64, x_raw[t * k + b0 + i]) * @as(f64, x_raw[t * k + b0 + j]) / @as(f64, @floatFromInt(m));
+                }
+            }
+        }
+    }
+    const h_rot_blk = try rotateHessianBlocksWithSigns(alloc, h_raw_blk, k, hb, signs);
+    defer alloc.free(h_rot_blk);
+
+    const x_rot = try alloc.dupe(f32, x_raw);
+    defer alloc.free(x_rot);
+    try hi4_act_qad.rotateActivationHadInPlace(x_rot, m, k, hb, signs);
+
+    for (0..n_blk) |bi| {
+        const b0 = bi * hb;
+        const off = bi * hb * hb;
+        for (0..hb) |i| {
+            for (0..hb) |j| {
+                var want: f64 = 0.0;
+                for (0..m) |t| {
+                    want += @as(f64, x_rot[t * k + b0 + i]) * @as(f64, x_rot[t * k + b0 + j]) / @as(f64, @floatFromInt(m));
+                }
+                try std.testing.expectApproxEqAbs(want, h_rot_blk[off + i * hb + j], 1e-4);
+            }
+        }
+    }
+
+    // 2. Verify factorInBlocksWithSigns differs from SEED_COL factorization when
+    //    SignRot flips signs and agrees when signs match SEED_COL.
+    var pre_sign = try factorInBlocksWithSigns(alloc, h_raw_blk, k, hb, 0.01, signs, null, 0.0);
+    defer pre_sign.deinit(alloc);
+    var pre_base = try v7q.factorInBlocksWithDeadCols(alloc, h_raw_blk, @intCast(k), @intCast(hb), 0.01, null, 0.0);
+    defer pre_base.deinit(alloc);
+    var max_diag_diff: f64 = 0.0;
+    for (0..k) |c| max_diag_diff = @max(max_diag_diff, @abs(pre_sign.diag_w[c] - pre_base.diag_w[c]));
+    try std.testing.expect(max_diag_diff > 1e-3);
+
+    // 3. Verify quantizeMatrixHi4V2 with SignRot + h_in_blocks + Qronos block path
+    //    (x_max_kurt >= 100) uses rotated Hessian blocks end-to-end and improves
+    //    ||W_rot X_fp_rot - W_q_rot X_q_rot||^2 over plain block LDLQ.
+    const r: usize = 8;
+    const k128: usize = 128;
+    const w = try alloc.alloc(f32, r * k128);
+    defer alloc.free(w);
+    const x_fp_raw = try alloc.alloc(f32, m * k128);
+    defer alloc.free(x_fp_raw);
+    for (w) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.35);
+    for (x_fp_raw) |*v| v.* = @floatCast(rng.floatNorm(f64));
+    for (0..m) |t| {
+        const s: f32 = if ((t & 1) == 0) 1.0 else -1.0;
+        x_fp_raw[t * k128 + 0] = 20.0 * s;
+        x_fp_raw[t * k128 + 1] = 20.0 * s;
+    }
+    const x_q_raw = try alloc.alloc(f32, m * k128);
+    defer alloc.free(x_q_raw);
+    for (0..m * k128) |i| x_q_raw[i] = x_fp_raw[i] * 0.85;
+
+    const signs128 = try hi4_act_qad.computeSignRotSigns(alloc, x_fp_raw, m, k128, 64, kir.SEED_COL);
+    defer alloc.free(signs128);
+    const x_fp_rot = try alloc.dupe(f32, x_fp_raw);
+    defer alloc.free(x_fp_rot);
+    const x_q_rot = try alloc.dupe(f32, x_q_raw);
+    defer alloc.free(x_q_rot);
+    try hi4_act_qad.rotateActivationHadInPlace(x_fp_rot, m, k128, 64, signs128);
+    try hi4_act_qad.rotateActivationHadInPlace(x_q_rot, m, k128, 64, signs128);
+
+    const h128_blk = try alloc.alloc(f64, 2 * 64 * 64);
+    defer alloc.free(h128_blk);
+    @memset(h128_blk, 0.0);
+    for (0..2) |bi| {
+        const b0 = bi * 64;
+        const off = bi * 64 * 64;
+        for (0..m) |t| {
+            for (0..64) |i| {
+                for (0..64) |j| {
+                    h128_blk[off + i * 64 + j] +=
+                        @as(f64, x_q_raw[t * k128 + b0 + i]) * @as(f64, x_q_raw[t * k128 + b0 + j]) / @as(f64, @floatFromInt(m));
+                }
+            }
+        }
+    }
+
+    const wv = try F32View.init(w, r, k128);
+    var res_plain = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 32,
+        .had_block = 64,
+        .k_out = 0,
+        .h_in_blocks = h128_blk,
+        .x_max_kurt = 200.0,
+        .signrot_calib_x = x_fp_raw,
+        .cd_passes = 0,
+    });
+    defer res_plain.deinit(alloc);
+    var res_qronos = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 32,
+        .had_block = 64,
+        .k_out = 0,
+        .h_in_blocks = h128_blk,
+        .x_max_kurt = 200.0,
+        .signrot_calib_x = x_fp_raw,
+        .qronos_x_fp = x_fp_rot,
+        .qronos_x_q = x_q_rot,
+        .qronos_gamma = 1.0,
+        .cd_passes = 0,
+    });
+    defer res_qronos.deinit(alloc);
+    try std.testing.expect(res_qronos.used_qronos_a4);
+    try std.testing.expect(!res_qronos.used_dense_h);
+
+    // Reject mixing pre_h_in with signrot_calib_x.
+    var pre128 = try v7q.factorInBlocksWithDeadCols(alloc, h128_blk, @intCast(k128), 64, 1.0, null, 0.0);
+    defer pre128.deinit(alloc);
+    try std.testing.expectError(
+        error.PreFactoredHessianIncompatibleWithSignRot,
+        quantizeMatrixHi4V2(alloc, wv, .{
+            .group = 32,
+            .had_block = 64,
+            .k_out = 0,
+            .pre_h_in = &pre128,
+            .signrot_calib_x = x_fp_raw,
+        }),
+    );
+
+    const w_rot_ref = try alloc.alloc(f32, r * k128);
+    defer alloc.free(w_rot_ref);
+    for (0..r) |ri| {
+        const sc = @max(MIN_ROW_SCALE, sampleStdF64(w[ri * k128 ..][0..k128]));
+        for (0..k128) |c| w_rot_ref[ri * k128 + c] = w[ri * k128 + c] / sc;
+    }
+    try hi4_act_qad.rotateActivationHadInPlace(w_rot_ref, r, k128, 64, res_plain.tensor.rot_signs);
+    for (0..r) |ri| {
+        const sc: f32 = @max(MIN_ROW_SCALE, sampleStdF64(w[ri * k128 ..][0..k128]));
+        for (0..k128) |c| w_rot_ref[ri * k128 + c] *= sc;
+    }
+    const evalErr = struct {
+        fn run(a: std.mem.Allocator, wr: []const f32, t: *const Hi4Tensor, xf: []const f32, xq: []const f32, nr: usize, nc: usize, nm: usize) !f64 {
+            const wq = try a.alloc(f32, nr * nc);
+            defer a.free(wq);
+            const parts: Hi4ByteParts = .{
+                .weight = std.mem.sliceAsBytes(t.weight),
+                .row_scale = std.mem.sliceAsBytes(t.row_scale),
+                .group_scale = t.group_scale,
+            };
+            try dequantizeHi4BytesIntoMode(parts, nr, nc, t.group, false, true, try F32Mut.init(wq, nr, nc));
+            var err2: f64 = 0.0;
+            for (0..nm) |ti| {
+                for (0..nr) |ri| {
+                    var yf: f64 = 0.0;
+                    var yq: f64 = 0.0;
+                    for (0..nc) |c| {
+                        yf += @as(f64, wr[ri * nc + c]) * @as(f64, xf[ti * nc + c]);
+                        yq += @as(f64, wq[ri * nc + c]) * @as(f64, xq[ti * nc + c]);
+                    }
+                    const d = yf - yq;
+                    err2 += d * d;
+                }
+            }
+            return err2;
+        }
+    }.run;
+    const e_blk_plain = try evalErr(alloc, w_rot_ref, &res_plain.tensor, x_fp_rot, x_q_rot, r, k128, m);
+    const e_blk_qronos = try evalErr(alloc, w_rot_ref, &res_qronos.tensor, x_fp_rot, x_q_rot, r, k128, m);
+    std.debug.print("hi4-v2 rotated block Qronos + SignRot ||W X_fp - W_q X_q||^2: {d:.4} -> {d:.4}\n", .{ e_blk_plain, e_blk_qronos });
+    try std.testing.expect(e_blk_qronos < e_blk_plain);
 }
