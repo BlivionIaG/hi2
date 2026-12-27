@@ -280,9 +280,17 @@ def compute_ranking_metrics(
 # ---------------------------------------------------------------------------
 
 
-def save_pooled_cache(path: str | Path, pooled: Sequence[PooledExample], *, n_global_layers: int = 0, n_q_heads: int = 0) -> Path:
+def save_pooled_cache(
+    path: str | Path,
+    pooled: Sequence[PooledExample],
+    *,
+    n_global_layers: int = 0,
+    n_q_heads: int = 0,
+    base_model: str = "",
+) -> Path:
     out_p = Path(path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    bm = base_model.strip()
     lines: list[str] = []
     for pe in pooled:
         rec: dict[str, Any] = {
@@ -300,20 +308,33 @@ def save_pooled_cache(path: str | Path, pooled: Sequence[PooledExample], *, n_gl
         }
         if pe.split in ("train", "eval"):
             rec["split"] = pe.split
+        if bm:
+            rec["base_model"] = bm
         lines.append(json.dumps(rec, separators=(",", ":")))
     out_p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return out_p
 
 
-def load_pooled_cache(path: str | Path) -> tuple[list[PooledExample], int, int]:
+def load_pooled_cache(
+    path: str | Path,
+    *,
+    expected_base_model: str | None = None,
+) -> tuple[list[PooledExample], int, int]:
     out: list[PooledExample] = []
     det_g = 0
     det_q = 0
+    exp_bm = expected_base_model.strip() if expected_base_model else ""
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         r = json.loads(line)
+        cached_bm = str(r.get("base_model", "")).strip()
+        if exp_bm and cached_bm and cached_bm != exp_bm:
+            raise ValueError(
+                f"Feature cache {path} was extracted for base_model={cached_bm!r}, "
+                f"does not match --base-model {exp_bm!r}."
+            )
         if not det_g and int(r.get("n_global_layers", 0)) > 0:
             det_g = int(r["n_global_layers"])
         if not det_q and int(r.get("n_q_heads", 0)) > 0:
@@ -1900,7 +1921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_eval_examples,
         ) = _run_pure_python_training(args, n_global, n_q, train_pooled, eval_pooled)
     elif args.cache_features is not None and args.cache_features.is_file() and args.backend == "hix2-serve":
-        cached_pooled, det_g, det_q = load_pooled_cache(args.cache_features)
+        cached_pooled, det_g, det_q = load_pooled_cache(args.cache_features, expected_base_model=args.base_model)
         if det_g > 0 and det_q > 0:
             n_global, n_q = det_g, det_q
         elif cached_pooled and cached_pooled[0].f_sum:
@@ -2030,7 +2051,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pe.split = "train"
                 for pe in eval_pooled:
                     pe.split = "eval"
-                save_pooled_cache(args.cache_features, [*train_pooled, *eval_pooled], n_global_layers=n_global, n_q_heads=n_q)
+                save_pooled_cache(
+                    args.cache_features,
+                    [*train_pooled, *eval_pooled],
+                    n_global_layers=n_global,
+                    n_q_heads=n_q,
+                    base_model=args.base_model,
+                )
 
             (
                 tensors,

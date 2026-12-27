@@ -899,9 +899,17 @@ class SpotlightToolkitTests(unittest.TestCase):
                 pe.split = "train"
             for pe in ev_p:
                 pe.split = "eval"
-            train_adapter.save_pooled_cache(tagged_cache, [*tr_p, *ev_p], n_global_layers=2, n_q_heads=2)
-            loaded, _, _ = train_adapter.load_pooled_cache(tagged_cache)
+            train_adapter.save_pooled_cache(
+                tagged_cache,
+                [*tr_p, *ev_p],
+                n_global_layers=2,
+                n_q_heads=2,
+                base_model="Qwen/Qwen4-35B-A3B",
+            )
+            loaded, _, _ = train_adapter.load_pooled_cache(tagged_cache, expected_base_model="Qwen/Qwen4-35B-A3B")
             self.assertEqual([p.split for p in loaded], ["train"] * len(tr_p) + ["eval"] * len(ev_p))
+            with self.assertRaises(ValueError):
+                train_adapter.load_pooled_cache(tagged_cache, expected_base_model="LiquidAI/LFM3-Omni-2B")
 
             with mock.patch.object(train_adapter, "train_pure_python", wraps=train_adapter.train_pure_python) as spy:
                 rc = train_adapter.main(
