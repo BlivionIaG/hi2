@@ -115,8 +115,8 @@ KV disk spill requires both `--ram-budget-mb > 0` and `--spill-dir`. On Inkling-
 
 - **Header and alignment:** 104-byte header (`HIX2PACK` magic, version `1`, model metadata, TOC offset, payload offset, SHA-256 digest over TOC + payload), `4096 B`-aligned payload start, and `128 B`-aligned tensor entries.
 - **Single-copy MoE layout (`PACK_FLAG_SINGLE_COPY_MOE`):** Stores one quantized weight representation shared by both prefill and decode rather than duplicate prefill/decode copies:
-  - **Inkling-2-Mini (`HI2 v4.1`):** Compact `HI2BLOB1` containers ([`src/loader/hi2_blob.zig`](../src/loader/hi2_blob.zig), [`src/loader/hi2_repack.zig`](../src/loader/hi2_repack.zig)) with width-bucketed `INT3` (`2+1` sign-magnitude), `INT4`, and `INT2` planes, `FWHT-128` scales, and `TP=1, 2, 4` `col_off` / `act_offset` alignment.
   - **Qwen4 (`HI2 v5.0`):** Compact `HI2BLOB2` containers ([`src/loader/hi2_v5.zig`](../src/loader/hi2_v5.zig)) with `R_GROUP=64` K-first repacking, signed `int8` Lloyd-Max codebooks (`GAUSS_LM_I8_2/3/4`), and per-shard TP slicing.
+  - **Note:** Legacy `HI2 v4.1` (`4.0`/`4.1`/`hi2v4*`) is rejected by `hi2-zig` (`error.UnsupportedFormatVersion`). `Inkling-2-Mini` runtime support lives in `hix2` and remains on `HI2BLOB1` until migrated to `HI2 v7`.
 
 ---
 
@@ -159,7 +159,7 @@ flowchart LR
 ├── abi/                           # C ABI headers shared between Zig host and HIP kernels
 │   ├── hix2_abi.h                 # Umbrella ABI header
 │   ├── hix2_common_abi.h          # Common ops, dense GEMM, blit, and P2P structs
-│   ├── hix2_quant_abi.h           # HI2 v4/v5 FWHT, MoE, and codebook structs
+│   ├── hix2_quant_abi.h           # HI2 v5/v6/v7 FWHT, MoE, and codebook structs
 │   ├── hix2_inkling2_abi.h        # Inkling-2 megakernel, DSpark, and ViT args
 │   ├── hix2_qwen4_abi.h           # Qwen4 GDN, QSA, HC, PLE, ViT, and megakernel args
 │   └── hix2_lfm3_abi.h            # LFM3 backbone, vision, and audio args
@@ -175,7 +175,7 @@ flowchart LR
     ├── cli/                       # Arg parsing, HF/local model resolution, serve sizing, test suites
     ├── cpu/                       # x86_64 CPUID detection, AVX2/AVX-512 entries, lock-free ThreadPool
     ├── hal/                       # DeviceHAL, KfdAql, HipThin, CpuHal, AqlGraphCache, ELF loader, VCN
-    ├── loader/                    # .hix2pack, HI2 v4/v5 packers, safetensors, tokenizer, HF Hub
+    ├── loader/                    # .hix2pack, HI2 v5/v6/v7 packers, safetensors, tokenizer, HF Hub
     ├── media/                     # MP4/MOV, H.264, and AAC-LC container/stream decoders
     ├── mem/                       # VramArena, HazardTracker, RadixTree, KvPager, KV/MoE offload, QSA WS
     ├── model/
