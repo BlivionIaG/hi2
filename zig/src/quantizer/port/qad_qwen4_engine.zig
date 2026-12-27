@@ -2641,7 +2641,10 @@ pub fn exportStaticPleAndHead(
 
     var fields = std.ArrayList(sw.Field).empty;
     var owned = std.ArrayList([]u8).empty;
+    var owned_shapes = std.ArrayList([]usize).empty;
     defer {
+        for (owned_shapes.items) |s| allocator.free(s);
+        owned_shapes.deinit(allocator);
         for (owned.items) |b| allocator.free(b);
         owned.deinit(allocator);
         fields.deinit(allocator);
@@ -2652,6 +2655,7 @@ pub fn exportStaticPleAndHead(
             alloc: Allocator,
             fs: *std.ArrayList(sw.Field),
             obs: *std.ArrayList([]u8),
+            osh: *std.ArrayList([]usize),
             reader: *shards.SourceReader,
             src_name: []const u8,
             dst_prefix: []const u8,
@@ -2671,7 +2675,7 @@ pub fn exportStaticPleAndHead(
             const d_i8 = try alloc.dupe(u8, std.mem.sliceAsBytes(qres.row_i8));
             try obs.append(alloc, d_i8);
             const s_i8 = try alloc.dupe(usize, &.{ f.shape[0], f.shape[1] });
-            try obs.append(alloc, std.mem.sliceAsBytes(s_i8));
+            try osh.append(alloc, s_i8);
             try fs.append(alloc, .{ .name = n_i8, .dtype = "I8", .shape = s_i8, .data = d_i8 });
 
             const n_sc = try std.fmt.allocPrint(alloc, "{s}.row_scale", .{dst_prefix});
@@ -2679,12 +2683,12 @@ pub fn exportStaticPleAndHead(
             const d_sc = try alloc.dupe(u8, std.mem.sliceAsBytes(qres.row_scale_f16));
             try obs.append(alloc, d_sc);
             const s_sc = try alloc.dupe(usize, &.{f.shape[0]});
-            try obs.append(alloc, std.mem.sliceAsBytes(s_sc));
+            try osh.append(alloc, s_sc);
             try fs.append(alloc, .{ .name = n_sc, .dtype = "F16", .shape = s_sc, .data = d_sc });
         }
     }.go;
 
-    try pushRowI8(allocator, &fields, &owned, sr, "model.language_model.embed_tokens.weight", "embed");
+    try pushRowI8(allocator, &fields, &owned, &owned_shapes, sr, "model.language_model.embed_tokens.weight", "embed");
 
     var kbuf: [256]u8 = undefined;
     for (0..cfg.num_hidden_layers) |l| {
@@ -2693,7 +2697,7 @@ pub fn exportStaticPleAndHead(
             const sn = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ l, s });
             const dp = try std.fmt.allocPrint(allocator, "L{d}.ple.ngram.s{d}", .{ l, s });
             defer allocator.free(dp);
-            try pushRowI8(allocator, &fields, &owned, sr, sn, dp);
+            try pushRowI8(allocator, &fields, &owned, &owned_shapes, sr, sn, dp);
         }
     }
     if (fields.items.len > 0) try sw.write(allocator, io, ple_path, fields.items);
@@ -2716,7 +2720,10 @@ pub fn exportHeadShard(
     defer allocator.free(out_path);
     var fields = std.ArrayList(sw.Field).empty;
     var owned = std.ArrayList([]u8).empty;
+    var owned_shapes = std.ArrayList([]usize).empty;
     defer {
+        for (owned_shapes.items) |s| allocator.free(s);
+        owned_shapes.deinit(allocator);
         for (owned.items) |b| allocator.free(b);
         owned.deinit(allocator);
         fields.deinit(allocator);
@@ -2746,7 +2753,7 @@ pub fn exportHeadShard(
         } else try allocator.dupe(u8, raw);
         try owned.append(allocator, dd);
         const ds = try allocator.dupe(usize, f.shape);
-        try owned.append(allocator, std.mem.sliceAsBytes(ds));
+        try owned_shapes.append(allocator, ds);
         try fields.append(allocator, .{ .name = dn, .dtype = dtype_out, .shape = ds, .data = dd });
     }
     if (sr.getField("lm_head.weight")) |lmf| {
@@ -2774,14 +2781,224 @@ pub fn exportHeadShard(
         } else try allocator.dupe(u8, raw);
         try owned.append(allocator, dd);
         const ds = try allocator.dupe(usize, lmf.shape);
-        try owned.append(allocator, std.mem.sliceAsBytes(ds));
+        try owned_shapes.append(allocator, ds);
         try fields.append(allocator, .{ .name = dn, .dtype = dtype_out, .shape = ds, .data = dd });
     }
     if (fields.items.len > 0) try sw.write(allocator, io, out_path, fields.items);
 }
 
+fn exportMatchingShard(
+    allocator: Allocator,
+    io: std.Io,
+    sr: *shards.SourceReader,
+    out_dir: []const u8,
+    shard_name: []const u8,
+    comptime matchAndMapName: fn (Allocator, []const u8) anyerror!?[]u8,
+) !bool {
+    var fields = std.ArrayList(sw.Field).empty;
+    var owned = std.ArrayList([]u8).empty;
+    var owned_shapes = std.ArrayList([]usize).empty;
+    defer {
+        for (owned_shapes.items) |s| allocator.free(s);
+        owned_shapes.deinit(allocator);
+        for (owned.items) |b| allocator.free(b);
+        owned.deinit(allocator);
+        fields.deinit(allocator);
+    }
+
+    for (sr.names()) |src_name| {
+        const dst_name = (try matchAndMapName(allocator, src_name)) orelse continue;
+        var dst_owned = true;
+        errdefer if (dst_owned) allocator.free(dst_name);
+        try owned.append(allocator, dst_name);
+        dst_owned = false;
+
+        const f = sr.getField(src_name) orelse continue;
+        const raw = try sr.readField(allocator, f);
+        var raw_owned = true;
+        errdefer if (raw_owned) allocator.free(raw);
+        try owned.append(allocator, raw);
+        raw_owned = false;
+
+        const ds = try allocator.dupe(usize, f.shape);
+        var ds_owned = true;
+        errdefer if (ds_owned) allocator.free(ds);
+        try owned_shapes.append(allocator, ds);
+        ds_owned = false;
+
+        try fields.append(allocator, .{ .name = dst_name, .dtype = f.dtype, .shape = ds, .data = raw });
+    }
+    if (fields.items.len == 0) return false;
+
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const out_path = try std.fs.path.join(allocator, &.{ out_dir, shard_name });
+    defer allocator.free(out_path);
+    try sw.write(allocator, io, out_path, fields.items);
+    return true;
+}
+
+fn mapVisionTensorName(allocator: Allocator, src_name: []const u8) anyerror!?[]u8 {
+    if (std.mem.startsWith(u8, src_name, "model.visual.")) {
+        return try allocator.dupe(u8, src_name);
+    }
+    if (std.mem.startsWith(u8, src_name, "visual.")) {
+        return try std.fmt.allocPrint(allocator, "model.{s}", .{src_name});
+    }
+    return null;
+}
+
+fn mapMtpTensorName(allocator: Allocator, src_name: []const u8) anyerror!?[]u8 {
+    if (std.mem.startsWith(u8, src_name, "mtp.")) {
+        return try allocator.dupe(u8, src_name);
+    }
+    return null;
+}
+
+/// Preserves BF16/F16/F32 vision tower tensors (`model.visual.*` / `visual.*`)
+/// verbatim into `out_dir/vision.safetensors`, normalizing `visual.*` to `model.visual.*`.
+pub fn exportVisionShard(
+    allocator: Allocator,
+    io: std.Io,
+    sr: *shards.SourceReader,
+    out_dir: []const u8,
+) !bool {
+    return try exportMatchingShard(allocator, io, sr, out_dir, "vision.safetensors", mapVisionTensorName);
+}
+
+/// Preserves BF16/F16/F32 MTP/speculator tensors (`mtp.*`) verbatim into
+/// `out_dir/mtp.safetensors`.
+pub fn exportMtpShard(
+    allocator: Allocator,
+    io: std.Io,
+    sr: *shards.SourceReader,
+    out_dir: []const u8,
+) !bool {
+    return try exportMatchingShard(allocator, io, sr, out_dir, "mtp.safetensors", mapMtpTensorName);
+}
+
+/// Writes `out_dir/config.json` derived from `src_cfg_bytes`, injecting HI2 v7.0
+/// `quantization_config` metadata (`quant_method`, `format_version`, `recipe`,
+/// `avg_layer_bpw`, `has_vision`, `has_mtp`).
+pub fn writeQuantizedConfigJson(
+    allocator: Allocator,
+    io: std.Io,
+    src_cfg_bytes: []const u8,
+    out_dir: []const u8,
+    recipe: q4_cfg.Recipe,
+    avg_layer_bpw: f64,
+    has_vision: bool,
+    has_mtp: bool,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena, src_cfg_bytes, .{});
+    if (parsed.value != .object) return error.InvalidQwen4Config;
+    const root = &parsed.value.object;
+
+    var qc_obj: std.json.ObjectMap = .empty;
+    try qc_obj.put(arena, "quant_method", .{ .string = "hi2" });
+    try qc_obj.put(arena, "format_version", .{ .string = "7.0" });
+    try qc_obj.put(arena, "recipe", .{ .string = recipe.name() });
+    try qc_obj.put(arena, "avg_layer_bpw", .{ .float = avg_layer_bpw });
+    try qc_obj.put(arena, "has_vision", .{ .bool = has_vision });
+    try qc_obj.put(arena, "has_mtp", .{ .bool = has_mtp });
+    try root.put(arena, "quantization_config", .{ .object = qc_obj });
+
+    var out = std.Io.Writer.Allocating.init(arena);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.write(parsed.value);
+    try out.writer.writeAll("\n");
+
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const out_path = try std.fs.path.join(allocator, &.{ out_dir, "config.json" });
+    defer allocator.free(out_path);
+    const f = try createFileFlex(io, out_path, .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, out.written());
+}
+
+/// Scans all `*.safetensors` shards in `out_dir` (header-only) and writes a
+/// HuggingFace-compatible `model.safetensors.index.json` across every shard.
+pub fn writeSafetensorsIndex(
+    allocator: Allocator,
+    io: std.Io,
+    out_dir: []const u8,
+) !usize {
+    var dir = if (std.fs.path.isAbsolute(out_dir))
+        try std.Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var shard_names = std.ArrayList([]u8).empty;
+    defer {
+        for (shard_names.items) |nm| allocator.free(nm);
+        shard_names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        try shard_names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]u8, shard_names.items, {}, struct {
+        fn lt(_: void, lhs: []u8, rhs: []u8) bool {
+            return std.mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.lt);
+
+    var total_size: u64 = 0;
+    var wm_entries = std.ArrayList(struct { key: []u8, shard: []const u8 }).empty;
+    defer {
+        for (wm_entries.items) |e| allocator.free(e.key);
+        wm_entries.deinit(allocator);
+    }
+
+    for (shard_names.items) |sname| {
+        const spath = try std.fs.path.join(allocator, &.{ out_dir, sname });
+        defer allocator.free(spath);
+        var s_reader = try shards.SourceReader.open(allocator, io, spath, .{});
+        defer s_reader.deinit();
+        for (s_reader.names()) |tname| {
+            const f = s_reader.getField(tname) orelse continue;
+            total_size += f.data_len;
+            try wm_entries.append(allocator, .{ .key = try allocator.dupe(u8, tname), .shard = sname });
+        }
+    }
+
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+    try jw.objectField("metadata");
+    try jw.beginObject();
+    try jw.objectField("total_size");
+    try jw.write(total_size);
+    try jw.endObject();
+    try jw.objectField("weight_map");
+    try jw.beginObject();
+    for (wm_entries.items) |e| {
+        try jw.objectField(e.key);
+        try jw.write(e.shard);
+    }
+    try jw.endObject();
+    try jw.endObject();
+    try out.writer.writeAll("\n");
+
+    const idx_path = try std.fs.path.join(allocator, &.{ out_dir, shards.INDEX_FILE_NAME });
+    defer allocator.free(idx_path);
+    const f = try createFileFlex(io, idx_path, .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, out.written());
+    return wm_entries.items.len;
+}
+
 fn copyOptionalMetadataFiles(allocator: Allocator, io: std.Io, src_dir: []const u8, dst_dir: []const u8) !void {
-    const names = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer-compat/tokenizer.json", "tokenizer_config.json", "generation_config.json" };
+    const names = [_][]const u8{ "tokenizer.json", "tokenizer-compat/tokenizer.json", "tokenizer_config.json", "generation_config.json" };
     for (names) |nm| {
         const sp = try std.fs.path.join(allocator, &.{ src_dir, nm });
         defer allocator.free(sp);
@@ -3143,6 +3360,11 @@ pub fn runFullQwen4Pipeline(
     } else {
         try exportStaticPleAndHead(allocator, io, &sr, cfg, out_dir);
     }
+    const has_vision = try exportVisionShard(allocator, io, &sr, out_dir);
+    const has_mtp = try exportMtpShard(allocator, io, &sr, out_dir);
+    if (has_vision or has_mtp) {
+        std.debug.print("qad-qwen4: preserved companion shards vision={} mtp={}\n", .{ has_vision, has_mtp });
+    }
     try copyOptionalMetadataFiles(allocator, io, model_dir, out_dir);
 
     // Optional Full-KFC all-layer reverse-mode centered softmax KL Fisher (`L-1 -> 0`)
@@ -3288,14 +3510,28 @@ pub fn runFullQwen4Pipeline(
         }
     }
 
+    var bpw_sum: f64 = 0.0;
+    for (summaries) |sm| bpw_sum += sm.mean_routed_bpw;
+    const avg_layer_bpw: f64 = if (summaries.len > 0) bpw_sum / @as(f64, @floatFromInt(summaries.len)) else 0.0;
+
+    try writeQuantizedConfigJson(allocator, io, cfg_bytes, out_dir, rcfg.recipe, avg_layer_bpw, has_vision, has_mtp);
+    const indexed_tensors = try writeSafetensorsIndex(allocator, io, out_dir);
+    std.debug.print("qad-qwen4: wrote config.json (hi2 v7.0, avg_layer_bpw={d:.4}, has_vision={}, has_mtp={}) and {s} ({d} tensors)\n", .{
+        avg_layer_bpw,
+        has_vision,
+        has_mtp,
+        shards.INDEX_FILE_NAME,
+        indexed_tensors,
+    });
+
     const rpath = report_path_opt orelse try std.fs.path.join(allocator, &.{ out_dir, "qad.json" });
     defer if (report_path_opt == null) allocator.free(rpath);
     var jbuf = std.Io.Writer.Allocating.init(allocator);
     defer jbuf.deinit();
     const w = &jbuf.writer;
     try w.print(
-        "{{\"schema\":\"qad_qwen4_run_v1\",\"recipe\":\"{s}\",\"layers\":{d},\"steps\":{d},\"batch\":{d},\"seq_len\":{d},\"rfs_a\":{d:.3},\"l2_reg\":{e:.3},\"eval_every\":{d},\"final_kl_enabled\":{},\"provenance\":",
-        .{ rcfg.recipe.name(), cfg.num_hidden_layers, rcfg.steps, rcfg.batch, seq_len, rcfg.rfs_a, rcfg.l2_reg, rcfg.eval_every, rcfg.final_kl },
+        "{{\"schema\":\"qad_qwen4_run_v1\",\"recipe\":\"{s}\",\"layers\":{d},\"avg_layer_bpw\":{d:.4},\"has_vision\":{},\"has_mtp\":{},\"steps\":{d},\"batch\":{d},\"seq_len\":{d},\"rfs_a\":{d:.3},\"l2_reg\":{e:.3},\"eval_every\":{d},\"final_kl_enabled\":{},\"provenance\":",
+        .{ rcfg.recipe.name(), cfg.num_hidden_layers, avg_layer_bpw, has_vision, has_mtp, rcfg.steps, rcfg.batch, seq_len, rcfg.rfs_a, rcfg.l2_reg, rcfg.eval_every, rcfg.final_kl },
     );
     try calib_m.writeProvenanceJson(w, &splits.provenance, &splits.per_cat_train_tokens, &splits.per_cat_eval_tokens);
     if (final_kl_res) |fkl| {
@@ -3365,4 +3601,128 @@ test "qad_qwen4_engine Bf16CalibStore round-trip and PLE hash parity (unit math 
     const cfg_d = q4_cfg.Config{};
     try cfg_d.enforceQsaIndexerBudget(cfg_d.indexer_budget);
     try std.testing.expectError(error.SeqLenExceedsIndexerBudget, cfg_d.enforceQsaIndexerBudget(cfg_d.indexer_budget + 1));
+}
+
+test "qad_qwen4_engine preserves vision and MTP shards, emits HI2 v7.0 quantization_config, and writes shard index" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const src_dir = try std.fs.path.join(alloc, &.{ root, "src" });
+    defer alloc.free(src_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out" });
+    defer alloc.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const bf16_vis_a = [_]u16{ 0x3F80, 0x4000, 0xC000, 0x3E80 };
+    const bf16_vis_b = [_]u16{ 0x3F00, 0x4040 };
+    const bf16_mtp = [_]u16{ 0x3D80, 0x3E00, 0x3F80, 0xBF80 };
+    const bf16_lm = [_]u16{ 0x3F80, 0x3F80 };
+    const src_fields = [_]sw.Field{
+        .{ .name = "model.visual.patch_embed.proj.weight", .dtype = "BF16", .shape = &.{ 2, 2 }, .data = std.mem.sliceAsBytes(&bf16_vis_a) },
+        .{ .name = "visual.patch_embed.proj.bias", .dtype = "BF16", .shape = &.{2}, .data = std.mem.sliceAsBytes(&bf16_vis_b) },
+        .{ .name = "mtp.fc_embedding.weight", .dtype = "BF16", .shape = &.{ 2, 2 }, .data = std.mem.sliceAsBytes(&bf16_mtp) },
+        .{ .name = "lm_head.weight", .dtype = "BF16", .shape = &.{ 1, 2 }, .data = std.mem.sliceAsBytes(&bf16_lm) },
+    };
+    const src_model_path = try std.fs.path.join(alloc, &.{ src_dir, "model.safetensors" });
+    defer alloc.free(src_model_path);
+    try sw.write(alloc, io, src_model_path, &src_fields);
+
+    var sr = try shards.SourceReader.open(alloc, io, src_dir, .{});
+    defer sr.deinit();
+
+    const has_vision = try exportVisionShard(alloc, io, &sr, out_dir);
+    const has_mtp = try exportMtpShard(alloc, io, &sr, out_dir);
+    try std.testing.expect(has_vision);
+    try std.testing.expect(has_mtp);
+    try exportHeadShard(alloc, io, &sr, out_dir, null, null);
+
+    // Emit a synthetic layer shard alongside companion shards to verify full indexing.
+    const layer_bytes = [_]u8{ 1, 2, 3, 4 };
+    const layer_fields = [_]sw.Field{
+        .{ .name = "L0.moe.e0.w13.hi2v7_codes", .dtype = "U32", .shape = &.{1}, .data = &layer_bytes },
+    };
+    const layer_path = try std.fs.path.join(alloc, &.{ out_dir, "layer_00.safetensors" });
+    defer alloc.free(layer_path);
+    try sw.write(alloc, io, layer_path, &layer_fields);
+
+    // Verify BF16 payload preservation and visual.* -> model.visual.* normalization.
+    const vis_path = try std.fs.path.join(alloc, &.{ out_dir, "vision.safetensors" });
+    defer alloc.free(vis_path);
+    var vis_sr = try shards.SourceReader.open(alloc, io, vis_path, .{});
+    defer vis_sr.deinit();
+    try std.testing.expectEqual(@as(usize, 2), vis_sr.count());
+    const got_vis_a = try vis_sr.readByName(alloc, "model.visual.patch_embed.proj.weight");
+    defer alloc.free(got_vis_a);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&bf16_vis_a), got_vis_a);
+    try std.testing.expectEqualStrings("BF16", vis_sr.getField("model.visual.patch_embed.proj.weight").?.dtype);
+    const got_vis_b = try vis_sr.readByName(alloc, "model.visual.patch_embed.proj.bias");
+    defer alloc.free(got_vis_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&bf16_vis_b), got_vis_b);
+
+    const mtp_path = try std.fs.path.join(alloc, &.{ out_dir, "mtp.safetensors" });
+    defer alloc.free(mtp_path);
+    var mtp_sr = try shards.SourceReader.open(alloc, io, mtp_path, .{});
+    defer mtp_sr.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mtp_sr.count());
+    const got_mtp = try mtp_sr.readByName(alloc, "mtp.fc_embedding.weight");
+    defer alloc.free(got_mtp);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&bf16_mtp), got_mtp);
+
+    // Verify config.json emits HI2 v7.0 quantization_config fields.
+    const base_cfg = "{\"architectures\":[\"Qwen4ExpForConditionalGeneration\"],\"model_type\":\"qwen4_exp\",\"hidden_size\":128}";
+    try writeQuantizedConfigJson(alloc, io, base_cfg, out_dir, .bpw_390, 3.6875, has_vision, has_mtp);
+    const out_cfg_path = try std.fs.path.join(alloc, &.{ out_dir, "config.json" });
+    defer alloc.free(out_cfg_path);
+    const cfg_file = try openFileFlex(io, out_cfg_path, .{});
+    defer cfg_file.close(io);
+    var cfg_fr = cfg_file.reader(io, &.{});
+    const out_cfg_bytes = try cfg_fr.interface.allocRemaining(alloc, .limited(1024 * 1024));
+    defer alloc.free(out_cfg_bytes);
+    var parsed_cfg = try std.json.parseFromSlice(std.json.Value, alloc, out_cfg_bytes, .{});
+    defer parsed_cfg.deinit();
+    const qc = parsed_cfg.value.object.get("quantization_config").?.object;
+    try std.testing.expectEqualStrings("hi2", qc.get("quant_method").?.string);
+    try std.testing.expectEqualStrings("7.0", qc.get("format_version").?.string);
+    try std.testing.expectEqualStrings("3.9bpw", qc.get("recipe").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.6875), qc.get("avg_layer_bpw").?.float, 1e-6);
+    try std.testing.expect(qc.get("has_vision").?.bool);
+    try std.testing.expect(qc.get("has_mtp").?.bool);
+
+    // Verify model.safetensors.index.json indexes all written shards.
+    const n_idx = try writeSafetensorsIndex(alloc, io, out_dir);
+    try std.testing.expectEqual(@as(usize, 5), n_idx);
+    const idx_path = try std.fs.path.join(alloc, &.{ out_dir, shards.INDEX_FILE_NAME });
+    defer alloc.free(idx_path);
+    const idx_file = try openFileFlex(io, idx_path, .{});
+    defer idx_file.close(io);
+    var idx_fr = idx_file.reader(io, &.{});
+    const idx_bytes = try idx_fr.interface.allocRemaining(alloc, .limited(1024 * 1024));
+    defer alloc.free(idx_bytes);
+    var parsed_idx = try std.json.parseFromSlice(std.json.Value, alloc, idx_bytes, .{});
+    defer parsed_idx.deinit();
+    const wm = parsed_idx.value.object.get("weight_map").?.object;
+    try std.testing.expectEqualStrings("vision.safetensors", wm.get("model.visual.patch_embed.proj.weight").?.string);
+    try std.testing.expectEqualStrings("vision.safetensors", wm.get("model.visual.patch_embed.proj.bias").?.string);
+    try std.testing.expectEqualStrings("mtp.safetensors", wm.get("mtp.fc_embedding.weight").?.string);
+    try std.testing.expectEqualStrings("head.safetensors", wm.get("lm_head.weight").?.string);
+    try std.testing.expectEqualStrings("layer_00.safetensors", wm.get("L0.moe.e0.w13.hi2v7_codes").?.string);
+    try std.testing.expectEqual(@as(i64, 28), parsed_idx.value.object.get("metadata").?.object.get("total_size").?.integer);
+
+    // Verify absence of vision/MTP does not create empty shards.
+    const empty_src_dir = try std.fs.path.join(alloc, &.{ root, "empty_src" });
+    defer alloc.free(empty_src_dir);
+    const empty_out_dir = try std.fs.path.join(alloc, &.{ root, "empty_out" });
+    defer alloc.free(empty_out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, empty_src_dir);
+    const lm_only_path = try std.fs.path.join(alloc, &.{ empty_src_dir, "model.safetensors" });
+    defer alloc.free(lm_only_path);
+    try sw.write(alloc, io, lm_only_path, src_fields[3..4]);
+    var empty_sr = try shards.SourceReader.open(alloc, io, empty_src_dir, .{});
+    defer empty_sr.deinit();
+    try std.testing.expect(!(try exportVisionShard(alloc, io, &empty_sr, empty_out_dir)));
+    try std.testing.expect(!(try exportMtpShard(alloc, io, &empty_sr, empty_out_dir)));
 }
