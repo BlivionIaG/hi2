@@ -375,6 +375,31 @@ const EvalRunResult = struct {
     }
 };
 
+fn evalPleThenAttnHc(
+    alloc: Allocator,
+    s_seq: []f32,
+    ple_e: ?[]const f32,
+    ple_kp: ?[]const f32,
+    ple_vp: ?[]const f32,
+    ple_nk: ?[]const f32,
+    ple_nq: ?[]const f32,
+    ple_nc: ?[]const f32,
+    ple_cw: ?[]const f32,
+    attn_hc_norm: []const f32,
+    attn_hc_down: []const f32,
+    attn_hc_up: []const f32,
+    attn_hc_inj: []const f32,
+    seq_len: usize,
+    cfg: q4_cfg.Config,
+) !q4_ops.HcSublayerOut {
+    // Matches Qwen4 architecture and hix2/src/model/qwen4/forward.zig:
+    // PLE injects into the residual stream BEFORE attn_hc reads it.
+    if (ple_e) |pe| {
+        try q4_ops.pleForwardInplace(alloc, s_seq, pe, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, seq_len, cfg.hidden_size, cfg.hc_count, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
+    }
+    return q4_ops.hcSublayerIn(alloc, s_seq, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank, cfg.rms_norm_eps);
+}
+
 fn runEvalPass(
     alloc: Allocator,
     io: std.Io,
@@ -535,13 +560,13 @@ fn runEvalPass(
 
         for (0..n_ev) |si| {
             const s_seq = streams[si * seq_len * hch ..][0 .. seq_len * hch];
-            var ahc = try q4_ops.hcSublayerIn(alloc, s_seq, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
+            const ple_e: ?[]f32 = if (is_ple)
+                try gatherPleEval(alloc, sr_p, if (is_quant) &sr_ple else &sr_bf16, l, cfg, tokens[si * seq_len ..][0..seq_len], is_quant)
+            else
+                null;
+            defer if (ple_e) |pe| alloc.free(pe);
+            var ahc = try evalPleThenAttnHc(alloc, s_seq, ple_e, ple_kp, ple_vp, ple_nk, ple_nq, ple_nc, ple_cw, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, cfg);
             defer ahc.deinit();
-            if (is_ple) {
-                const ple_e = try gatherPleEval(alloc, sr_p, if (is_quant) &sr_ple else &sr_bf16, l, cfg, tokens[si * seq_len ..][0..seq_len], is_quant);
-                defer alloc.free(ple_e);
-                try q4_ops.pleForwardInplace(alloc, s_seq, ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, seq_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
-            }
             if (!is_qsa) {
                 const c_gdn = cfg.gdnConvDim();
                 const vdim = cfg.gdnVDim();
@@ -846,4 +871,63 @@ test "qwen4_eval parses CLI args cleanly" {
     const c = try parseArgs(&.{ "--bf16", "/models/Qwen4-35B-A3B", "--quant", "/out/q4", "--eval-tokens-bin", "/tmp/ev.bin", "--eval-windows", "8", "--seq-len", "256" });
     try std.testing.expectEqual(@as(usize, 8), c.eval_windows);
     try std.testing.expectEqual(@as(usize, 256), c.seq_len);
+}
+
+test "qwen4_eval applies PLE before attn_hc (matches hix2 forward.zig)" {
+    const alloc = std.testing.allocator;
+    const cfg = q4_cfg.Config{
+        .hidden_size = 4,
+        .hc_count = 2,
+        .hc_lowrank = 2,
+        .ple_embed_dim = 4,
+        .ple_conv_kernel_size = 2,
+        .ngram_size = 2,
+        .rms_norm_eps = 1e-6,
+    };
+    const m: usize = 2;
+    const h = cfg.hidden_size;
+    const hc = cfg.hc_count;
+    const hch = cfg.hcHidden();
+    const r_hc = cfg.hc_lowrank;
+
+    var s_fn = [_]f32{ 0.1, -0.2, 0.3, 0.4, -0.1, 0.5, -0.3, 0.2, 0.2, 0.1, -0.4, 0.3, 0.5, -0.2, 0.1, -0.1 };
+    var s_ref = s_fn;
+    var s_bug = s_fn;
+    const ple_e = [_]f32{ 0.8, -0.5, 0.2, 0.9, -0.3, 0.7, 0.6, -0.4 };
+    const ple_kp = [_]f32{
+        0.5, 0.1, -0.2, 0.3, -0.1, 0.4, 0.2, -0.3,
+        0.2, -0.3, 0.5, 0.1, 0.3, 0.2, -0.4, 0.6,
+        -0.2, 0.5, 0.1, 0.4, 0.6, -0.1, 0.3, 0.2,
+        0.1, 0.3, -0.5, 0.2, -0.4, 0.2, 0.5, -0.1,
+    };
+    const ple_vp = [_]f32{
+        0.7, -0.2, 0.4, 0.1, -0.3, 0.8, 0.2, -0.5,
+        0.5, 0.3, -0.6, 0.4, 0.2, -0.1, 0.9, 0.3,
+    };
+    const zero_hch: [8]f32 = @splat(0.0);
+    const conv_w = [_]f32{ 0.2, 0.3, -0.1, 0.4, 0.3, -0.2, 0.5, 0.1, 0.1, 0.2, -0.3, 0.4, 0.2, 0.1, 0.4, -0.2 };
+    const down_w = [_]f32{ 0.2, -0.1, 0.3, 0.1, -0.2, 0.4, 0.1, -0.3, -0.1, 0.3, 0.2, -0.2, 0.4, -0.1, -0.3, 0.2 };
+    const up_w = [_]f32{ 0.3, -0.2, 0.1, 0.4, -0.2, 0.3, 0.4, -0.1, 0.2, 0.1, -0.3, 0.5, 0.1, -0.4, 0.5, 0.2 };
+    const inj_w = [_]f32{ 0.3, -0.1, 0.2, 0.4, -0.3, 0.2, 0.1, -0.2, -0.2, 0.4, 0.1, -0.3, 0.5, -0.1, 0.2, 0.3 };
+
+    var got = try evalPleThenAttnHc(alloc, &s_fn, &ple_e, &ple_kp, &ple_vp, &zero_hch, &zero_hch, &zero_hch, &conv_w, &zero_hch, &down_w, &up_w, &inj_w, m, cfg);
+    defer got.deinit();
+
+    // Expected order: PLE first, then attn_hc.
+    try q4_ops.pleForwardInplace(alloc, &s_ref, &ple_e, &ple_kp, &ple_vp, &zero_hch, &zero_hch, &zero_hch, &conv_w, m, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
+    var ref = try q4_ops.hcSublayerIn(alloc, &s_ref, &zero_hch, &down_w, &up_w, &inj_w, m, h, hc, r_hc, cfg.rms_norm_eps);
+    defer ref.deinit();
+
+    // Buggy order: attn_hc before PLE produces materially different blk_in and inj_alpha.
+    var bug = try q4_ops.hcSublayerIn(alloc, &s_bug, &zero_hch, &down_w, &up_w, &inj_w, m, h, hc, r_hc, cfg.rms_norm_eps);
+    defer bug.deinit();
+    try q4_ops.pleForwardInplace(alloc, &s_bug, &ple_e, &ple_kp, &ple_vp, &zero_hch, &zero_hch, &zero_hch, &conv_w, m, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
+
+    try std.testing.expectEqualSlices(f32, &s_ref, &s_fn);
+    try std.testing.expectEqualSlices(f32, ref.blk_in, got.blk_in);
+    try std.testing.expectEqualSlices(f32, ref.inj_alpha, got.inj_alpha);
+    _ = hch;
+    var max_diff: f32 = 0.0;
+    for (ref.blk_in, bug.blk_in) |a, b| max_diff = @max(max_diff, @abs(a - b));
+    try std.testing.expect(max_diff > 1e-2);
 }

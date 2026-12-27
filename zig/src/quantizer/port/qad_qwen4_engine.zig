@@ -822,16 +822,16 @@ pub fn computeQwen4AllLayerFisher(
 
         for (0..n_seqs) |si| {
             const s_seq = s_curr[si * t_len * hch ..][0 .. t_len * hch];
-            var ahc = try q4_ops.hcSublayerIn(allocator, s_seq, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, t_len, h, hc, r_hc, cfg.rms_norm_eps);
-            defer ahc.deinit();
-            @memcpy(attn_blk_in[si * t_len * h ..][0 .. t_len * h], ahc.blk_in);
-            @memcpy(attn_inj[si * t_len * hc ..][0 .. t_len * hc], ahc.inj_alpha);
             if (is_ple) {
                 const ple_e = try gatherPleEmbeddingF32(allocator, sr, l, cfg, tokens[si * t_len ..][0..t_len]);
                 defer allocator.free(ple_e);
                 try q4_ops.pleForwardInplace(allocator, s_seq, ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, t_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
                 @memcpy(s_post_ple[si * t_len * hch ..][0 .. t_len * hch], s_seq);
             }
+            var ahc = try q4_ops.hcSublayerIn(allocator, s_seq, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, t_len, h, hc, r_hc, cfg.rms_norm_eps);
+            defer ahc.deinit();
+            @memcpy(attn_blk_in[si * t_len * h ..][0 .. t_len * h], ahc.blk_in);
+            @memcpy(attn_inj[si * t_len * hc ..][0 .. t_len * hc], ahc.inj_alpha);
             const ao = attn_out[si * t_len * h ..][0 .. t_len * h];
             if (!is_qsa) {
                 const c_gdn = cfg.gdnConvDim();
@@ -1417,6 +1417,7 @@ pub fn computeQwen4AllLayerFisher(
                     for (0..t_len * h) |i| dbi[i] += dtmp[i];
                 }
             }
+            try q4_ops.hcSublayerInBackward(allocator, if (is_ple) sl.s_post_ple else sl.s_in, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, d_attn_blk_in, d_attn_inj, d_s_draws[di], null, n_tok, h, hc, r_hc, cfg.rms_norm_eps);
             if (is_ple) {
                 for (0..n_seqs) |si| {
                     const ple_e = try gatherPleEmbeddingF32(allocator, sr, l, cfg, tokens[si * t_len ..][0..t_len]);
@@ -1424,7 +1425,6 @@ pub fn computeQwen4AllLayerFisher(
                     try q4_ops.pleBackwardInplace(allocator, sl.s_in[si * t_len * hch ..][0 .. t_len * hch], ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, d_s_draws[di][si * t_len * hch ..][0 .. t_len * hch], t_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
                 }
             }
-            try q4_ops.hcSublayerInBackward(allocator, sl.s_in, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, d_attn_blk_in, d_attn_inj, d_s_draws[di], null, n_tok, h, hc, r_hc, cfg.rms_norm_eps);
         }
         if ((l % 10) == 0 or l + 1 == n_layers) {
             const dt_s = @as(f64, @floatFromInt(t_f0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9;
@@ -1698,9 +1698,6 @@ pub fn processLayerStreaming(
                 defer self.io_mutex.unlock(self.io);
                 try self.curr_store.readSeqInto(si, s_loc);
             }
-            var ahc = try q4_ops.hcSublayerIn(a, s_loc, self.attn_hc_norm, self.attn_hc_down, self.attn_hc_up, self.attn_hc_inj, tl, hh, hcc, r_hc_l, self.cfg.rms_norm_eps);
-            defer ahc.deinit();
-
             if (self.is_ple) {
                 const ple_e = blk: {
                     self.io_mutex.lockUncancelable(self.io);
@@ -1710,6 +1707,8 @@ pub fn processLayerStreaming(
                 defer a.free(ple_e);
                 try q4_ops.pleForwardInplace(a, s_loc, ple_e, self.ple_kp.?, self.ple_vp.?, self.ple_nk.?, self.ple_nq.?, self.ple_nc.?, self.ple_cw.?, tl, hh, hcc, self.cfg.ple_embed_dim, self.cfg.ple_conv_kernel_size, self.cfg.ngram_size, self.cfg.rms_norm_eps);
             }
+            var ahc = try q4_ops.hcSublayerIn(a, s_loc, self.attn_hc_norm, self.attn_hc_down, self.attn_hc_up, self.attn_hc_inj, tl, hh, hcc, r_hc_l, self.cfg.rms_norm_eps);
+            defer ahc.deinit();
 
             if (!self.is_qsa) {
                 const c_gdn = self.cfg.gdnConvDim();
@@ -3149,13 +3148,13 @@ fn captureTeacherFinalHidden(
 
         for (0..n_kl_seqs) |si| {
             try curr.readSeqInto(si, s_buf);
-            var ahc = try q4_ops.hcSublayerIn(allocator, s_buf, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
-            defer ahc.deinit();
             if (is_ple) {
                 const ple_e = try gatherPleEmbeddingF32(allocator, sr, l, cfg, tokens[si * seq_len ..][0..seq_len]);
                 defer allocator.free(ple_e);
                 try q4_ops.pleForwardInplace(allocator, s_buf, ple_e, ple_kp.?, ple_vp.?, ple_nk.?, ple_nq.?, ple_nc.?, ple_cw.?, seq_len, h, hc, cfg.ple_embed_dim, cfg.ple_conv_kernel_size, cfg.ngram_size, cfg.rms_norm_eps);
             }
+            var ahc = try q4_ops.hcSublayerIn(allocator, s_buf, attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inj, seq_len, h, hc, r_hc, cfg.rms_norm_eps);
+            defer ahc.deinit();
             if (!is_qsa) {
                 const c_gdn = cfg.gdnConvDim();
                 const vdim = cfg.gdnVDim();
