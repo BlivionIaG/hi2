@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the hi2 project
+//! Inkling-2-Mini reference CPU operators for HI2 v7 PTQ/QAD.
+//!
+//! Reuses `qad_ops_common.zig` and `qad_qwen4_ops.zig` for BLAS/fallback matmuls,
+//! plain RMSNorm, sigmoid, and test utilities. Adds only Inkling-2-specific ops
+//! matching `hix2/src/model/inkling2/layer0.zig`:
+//! - Attention-Residual (`attnResMix`)
+//! - Cross-pass message gate (`msgGateMix`, `tanh` forget/message gates)
+//! - Static/dynamic depthwise causal short conv1d (`causalSconv`)
+//! - L2-clipping normalization (`l2ClipInplace`)
+//! - Softcapped SwiGLU forward + exact analytic backward (`mlp_gate_softcap=4, mlp_up_softcap=25`)
+//! - Sigmoid + bias top-k router scaled by `route_scale=8.0` (`sigmoidRouterTopk`)
+//! - Final logit softcapping (`cap * tanh(x / cap)`, `cap=30.0`)
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const common = @import("qad_ops_common.zig");
+const q4_ops = @import("qad_qwen4_ops.zig");
+
+pub const matmulNt = q4_ops.matmulNt;
+pub const matmulNn = q4_ops.matmulNn;
+pub const matmulTnAccum = q4_ops.matmulTnAccum;
+pub const plainRmsNorm = q4_ops.plainRmsNorm;
+pub const sigmoidF64 = common.sigmoidF64;
+pub const sigmoidF32 = common.sigmoidF32;
+
+/// Unit RMSNorm with no learnable gamma (`x / sqrt(mean(x^2) + eps)`).
+pub fn unitRmsNorm(x: []const f32, out: []f32, eps: f32) void {
+    std.debug.assert(x.len == out.len and x.len > 0);
+    const inv = 1.0 / @sqrt(common.sumSqF64(x) / @as(f64, @floatFromInt(x.len)) + @as(f64, eps));
+    for (0..x.len) |i| out[i] = @floatCast(@as(f64, x[i]) * inv);
+}
+
+/// Scales vector in-place by `min(1, clip / (||x||_2 + 1e-6))`.
+pub fn l2ClipInplace(x: []f32, clip: f32) void {
+    const norm = @sqrt(common.sumSqF64(x));
+    const scale = @min(1.0, @as(f64, clip) / (norm + 1.0e-6));
+    if (scale < 1.0) {
+        for (x) |*v| v.* = @floatCast(@as(f64, v.*) * scale);
+    }
+}
+
+/// Attention-Residual weighted mix over `n_blocks` block states (`blocks: [n_blocks, m, dim]`).
+pub fn attnResMix(
+    allocator: Allocator,
+    blocks: []const []const f32,
+    query: []const f32,
+    out: []f32,
+    m: usize,
+    dim: usize,
+    eps: f32,
+) !void {
+    const nb = blocks.len;
+    std.debug.assert(nb > 0 and query.len == dim and out.len == m * dim);
+    if (nb == 1) {
+        @memcpy(out, blocks[0]);
+        return;
+    }
+    const logits = try allocator.alloc(f64, nb);
+    defer allocator.free(logits);
+    const n_buf = try allocator.alloc(f32, dim);
+    defer allocator.free(n_buf);
+    for (0..m) |t| {
+        var max_l: f64 = -std.math.inf(f64);
+        for (0..nb) |b| {
+            unitRmsNorm(blocks[b][t * dim ..][0..dim], n_buf, eps);
+            var dot: f64 = 0.0;
+            for (0..dim) |d| dot += @as(f64, n_buf[d]) * @as(f64, query[d]);
+            logits[b] = dot;
+            if (dot > max_l) max_l = dot;
+        }
+        var sum_e: f64 = 0.0;
+        for (0..nb) |b| {
+            logits[b] = @exp(logits[b] - max_l);
+            sum_e += logits[b];
+        }
+        const inv_e = 1.0 / sum_e;
+        const dst = out[t * dim ..][0..dim];
+        @memset(dst, 0.0);
+        for (0..nb) |b| {
+            const wt = logits[b] * inv_e;
+            const src = blocks[b][t * dim ..][0..dim];
+            for (0..dim) |d| dst[d] = @floatCast(@as(f64, dst[d]) + wt * @as(f64, src[d]));
+        }
+    }
+}
+
+/// Cross-pass loop message gate matching `hix2/src/model/inkling2/layer0.zig:evalMsgGateF64`:
+/// `out = (1 - tanh(w_forget @ g_low)) * hidden + tanh(w_msg @ g_low) * msg`.
+pub fn msgGateMix(
+    allocator: Allocator,
+    hidden: []const f32,
+    msg: []const f32,
+    w_down: []const f32, // [rank, 2 * dim]
+    w_forget: []const f32, // [dim, rank]
+    w_msg: []const f32, // [dim, rank]
+    out: []f32,
+    m: usize,
+    dim: usize,
+    rank: usize,
+    eps: f32,
+) !void {
+    const cat = try allocator.alloc(f32, m * 2 * dim);
+    defer allocator.free(cat);
+    for (0..m) |t| {
+        unitRmsNorm(hidden[t * dim ..][0..dim], cat[t * 2 * dim ..][0..dim], eps);
+        unitRmsNorm(msg[t * dim ..][0..dim], cat[t * 2 * dim + dim ..][0..dim], eps);
+    }
+    const g_low = try allocator.alloc(f32, m * rank);
+    defer allocator.free(g_low);
+    matmulNt(cat, w_down, g_low, m, rank, 2 * dim);
+    const df = try allocator.alloc(f32, m * dim);
+    defer allocator.free(df);
+    const dm = try allocator.alloc(f32, m * dim);
+    defer allocator.free(dm);
+    matmulNt(g_low, w_forget, df, m, dim, rank);
+    matmulNt(g_low, w_msg, dm, m, dim, rank);
+    for (0..m * dim) |i| {
+        const fg = std.math.tanh(@as(f64, df[i]));
+        const mg = std.math.tanh(@as(f64, dm[i]));
+        out[i] = @floatCast((1.0 - fg) * @as(f64, hidden[i]) + mg * @as(f64, msg[i]));
+    }
+}
+
+/// Static depthwise causal short convolution (`k = 4`, residual `+ x`, scaled by `1/sqrt(5)`),
+/// matching `hix2/src/model/inkling2/layer0.zig:evalSconvF64`.
+pub fn staticCausalSconv(
+    x: []const f32,
+    w: []const f32, // [channels, 4] (oldest..newest)
+    out: []f32,
+    m: usize,
+    channels: usize,
+) void {
+    const inv_denom: f64 = 1.0 / @sqrt(5.0);
+    for (0..m) |t| {
+        for (0..channels) |c| {
+            const x0: f64 = x[t * channels + c];
+            const h1: f64 = if (t >= 1) x[(t - 1) * channels + c] else 0.0;
+            const h2: f64 = if (t >= 2) x[(t - 2) * channels + c] else 0.0;
+            const h3: f64 = if (t >= 3) x[(t - 3) * channels + c] else 0.0;
+            const conv = (x0 * w[c * 4 + 3] + h1 * w[c * 4 + 2] + h2 * w[c * 4 + 1] + h3 * w[c * 4 + 0] + x0) * inv_denom;
+            out[t * channels + c] = @floatCast(conv);
+        }
+    }
+}
+
+/// Softcapped SwiGLU activation: `(g_cap * tanh(g/g_cap)) * sigmoid(g) * (u_cap * tanh(u/u_cap))`.
+pub fn softcappedSwiGlu(gate: f64, up: f64, gate_cap: f64, up_cap: f64) f64 {
+    const tg = std.math.tanh(gate / gate_cap);
+    const tu = std.math.tanh(up / up_cap);
+    const sg = sigmoidF64(gate);
+    return (gate_cap * tg) * sg * (up_cap * tu);
+}
+
+/// Forward + exact analytic backward for Inkling-2 softcapped SwiGLU.
+pub fn softcappedSwiGluBackward(
+    gate: []const f32,
+    up: []const f32,
+    grad_out: []const f32,
+    grad_gate: []f32,
+    grad_up: []f32,
+    gate_cap: f32,
+    up_cap: f32,
+) void {
+    const gc: f64 = gate_cap;
+    const uc: f64 = up_cap;
+    std.debug.assert(gate.len == up.len and gate.len == grad_out.len and
+        gate.len == grad_gate.len and gate.len == grad_up.len);
+    for (0..gate.len) |i| {
+        const g: f64 = gate[i];
+        const u: f64 = up[i];
+        const go: f64 = grad_out[i];
+        const tg = std.math.tanh(g / gc);
+        const tu = std.math.tanh(u / uc);
+        const sg = sigmoidF64(g);
+        const cg = gc * tg;
+        const cu = uc * tu;
+        const dg_act = (1.0 - tg * tg) * sg + cg * sg * (1.0 - sg);
+        const du_act = 1.0 - tu * tu;
+        grad_gate[i] = @floatCast(go * dg_act * cu);
+        grad_up[i] = @floatCast(go * cg * sg * du_act);
+    }
+}
+
+/// Softcapped SwiGLU forward on interleaved `[m, 2 * inter]` rows (`[gate; up]` layout).
+pub fn softcappedSwiGluForwardSplit(
+    gate_up: []const f32, // [m, 2 * inter], first half gate, second half up
+    out: []f32, // [m, inter]
+    m: usize,
+    inter: usize,
+    gate_cap: f32,
+    up_cap: f32,
+) void {
+    const gc: f64 = gate_cap;
+    const uc: f64 = up_cap;
+    for (0..m) |t| {
+        const g = gate_up[t * 2 * inter ..][0..inter];
+        const u = gate_up[t * 2 * inter + inter ..][0..inter];
+        const dst = out[t * inter ..][0..inter];
+        for (0..inter) |j| {
+            dst[j] = @floatCast(softcappedSwiGlu(g[j], u[j], gc, uc));
+        }
+    }
+}
+
+/// Sigmoid + `e_score_correction_bias` top-k router scaled by `route_scale` (`8.0`),
+/// matching `hix2/src/model/inkling2/layer0.zig:evalRouterTopK8F64`.
+pub fn sigmoidRouterTopk(
+    allocator: Allocator,
+    x: []const f32,
+    w_router: []const f32,
+    bias: []const f32,
+    out_ids: []u16,
+    out_wts: []f32,
+    m: usize,
+    hidden: usize,
+    n_experts: usize,
+    top_k: usize,
+    route_scale: f32,
+) !void {
+    const logits = try allocator.alloc(f32, m * n_experts);
+    defer allocator.free(logits);
+    const scores = try allocator.alloc(f64, n_experts);
+    defer allocator.free(scores);
+    const used = try allocator.alloc(bool, n_experts);
+    defer allocator.free(used);
+
+    matmulNt(x, w_router, logits, m, n_experts, hidden);
+    const rs: f64 = route_scale;
+    for (0..m) |t| {
+        const lr = logits[t * n_experts ..][0..n_experts];
+        for (0..n_experts) |e| {
+            scores[e] = sigmoidF64(lr[e]);
+            used[e] = false;
+        }
+        var sum_w: f64 = 0.0;
+        for (0..top_k) |kk| {
+            var bv: f64 = -std.math.inf(f64);
+            var bi: usize = 0;
+            for (0..n_experts) |e| {
+                if (used[e]) continue;
+                const v = scores[e] + @as(f64, bias[e]);
+                if (v > bv) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            used[bi] = true;
+            out_ids[t * top_k + kk] = @intCast(bi);
+            out_wts[t * top_k + kk] = @floatCast(scores[bi]);
+            sum_w += scores[bi];
+        }
+        const inv = rs / (sum_w + 1.0e-20);
+        for (0..top_k) |kk| {
+            out_wts[t * top_k + kk] = @floatCast(@as(f64, out_wts[t * top_k + kk]) * inv);
+        }
+    }
+}
+
+/// Applies final logit softcapping (`cap * tanh(x / cap)`) in place.
+pub fn applyLogitSoftcapInplace(logits: []f32, cap: f32) void {
+    const c: f64 = cap;
+    const inv_c: f64 = 1.0 / c;
+    for (logits) |*v| v.* = @floatCast(c * std.math.tanh(@as(f64, v.*) * inv_c));
+}
+
+test "softcappedSwiGluBackward matches finite differences and router sums to route_scale" {
+    var rng = common.TestRng{};
+    const n = 16;
+    var gate: [n]f32 = undefined;
+    var up: [n]f32 = undefined;
+    var go: [n]f32 = undefined;
+    var gg: [n]f32 = undefined;
+    var gu: [n]f32 = undefined;
+    rng.fill(&gate, -3.5, 3.5);
+    rng.fill(&up, -8.0, 8.0);
+    rng.fill(&go, -1.0, 1.0);
+
+    softcappedSwiGluBackward(&gate, &up, &go, &gg, &gu, 4.0, 25.0);
+    const eps: f64 = 1e-4;
+    for (0..n) |i| {
+        const lpg = softcappedSwiGlu(@as(f64, gate[i]) + eps, up[i], 4.0, 25.0) * go[i];
+        const lmg = softcappedSwiGlu(@as(f64, gate[i]) - eps, up[i], 4.0, 25.0) * go[i];
+        const fd_g = (lpg - lmg) / (2.0 * eps);
+        try std.testing.expectApproxEqAbs(fd_g, @as(f64, gg[i]), 5e-4);
+
+        const lpu = softcappedSwiGlu(gate[i], @as(f64, up[i]) + eps, 4.0, 25.0) * go[i];
+        const lmu = softcappedSwiGlu(gate[i], @as(f64, up[i]) - eps, 4.0, 25.0) * go[i];
+        const fd_u = (lpu - lmu) / (2.0 * eps);
+        try std.testing.expectApproxEqAbs(fd_u, @as(f64, gu[i]), 5e-4);
+    }
+
+    // Router weights must sum strictly to route_scale (8.0) and respect bias ordering.
+    const x = [_]f32{ 0.2, -0.4, 0.7, 0.1 };
+    const w = [_]f32{
+        0.1, 0.2, 0.3, 0.4,
+        0.0, 0.0, 0.0, 0.0,
+        -0.5, -0.5, -0.5, -0.5,
+        0.3, -0.1, 0.2, 0.0,
+    };
+    const bias = [_]f32{ 0.0, 2.0, 0.0, 0.0 };
+    var ids: [2]u16 = undefined;
+    var wts: [2]f32 = undefined;
+    try sigmoidRouterTopk(std.testing.allocator, &x, &w, &bias, &ids, &wts, 1, 4, 4, 2, 8.0);
+    try std.testing.expectEqual(@as(u16, 1), ids[0]); // boosted by bias=2.0
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), wts[0] + wts[1], 1e-4);
+
+    // Final logit softcap bounds strictly inside (-30, 30).
+    var logits = [_]f32{ -1000.0, 0.0, 1000.0 };
+    applyLogitSoftcapInplace(&logits, 30.0);
+    try std.testing.expectApproxEqAbs(@as(f32, -30.0), logits[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), logits[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), logits[2], 1e-3);
+}
