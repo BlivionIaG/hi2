@@ -5071,6 +5071,18 @@ fn logWrite(allocator: std.mem.Allocator, sink: ?LogSink, comptime fmt: []const 
     s.emit(allocator, msg);
 }
 
+fn logOrWarnFinalKl(allocator: std.mem.Allocator, sink: ?LogSink, flag: []const u8) bool {
+    if (sink) |s| {
+        if (s.func != null) {
+            var wbuf: [512]u8 = undefined;
+            logWrite(allocator, s, "{s}", .{qad_eval.formatFinalKlWarning(&wbuf, flag)});
+            return true;
+        }
+    }
+    qad_eval.warnFinalKlOptIn(flag);
+    return false;
+}
+
 fn optRegexPtr(opt: *?Regex) ?*const Regex {
     if (opt.* == null) return null;
     return &opt.*.?;
@@ -6379,8 +6391,7 @@ pub fn resolveConfig(
     if (cfg.calib_seqs <= 0 or cfg.seq_len <= 0 or cfg.qad_batch <= 0 or cfg.final_batch <= 0 or cfg.eval_seqs <= 0) return error.InvalidConfig;
     if (cfg.refine_passes < 0 or cfg.qad_steps < 0 or cfg.qad_val < 0 or cfg.qad_kl_layers < 0 or cfg.final_kl < 0) return error.InvalidConfig;
     if (cfg.final_kl > 0) {
-        var wbuf: [512]u8 = undefined;
-        logWrite(allocator, options.log, "{s}", .{qad_eval.formatFinalKlWarning(&wbuf, "final_kl")});
+        _ = logOrWarnFinalKl(allocator, options.log, "final_kl");
     }
     const zero_float_fields = [_]f64{
         cfg.smooth,       cfg.damp,       cfg.qad_lr_w,    cfg.qad_lr_p,
@@ -14018,7 +14029,8 @@ test "RunConfig.final_kl defaults to 0 and opt-in emits shared warning via LogSi
     };
     var cap = Capture{};
     const sink = LogSink{ .context = &cap, .func = Capture.onLog };
-    var wbuf: [512]u8 = undefined;
-    logWrite(std.testing.allocator, sink, "{s}", .{qad_eval.formatFinalKlWarning(&wbuf, "final_kl")});
+    try std.testing.expect(logOrWarnFinalKl(std.testing.allocator, sink, "final_kl"));
     try std.testing.expect(cap.saw_warn);
+    try std.testing.expect(!logOrWarnFinalKl(std.testing.allocator, null, "final_kl"));
+    try std.testing.expect(!logOrWarnFinalKl(std.testing.allocator, LogSink{}, "final_kl"));
 }
