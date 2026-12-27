@@ -996,7 +996,8 @@ def train_pure_python(
                 best_score = key
                 best_state = head.clone_state()
 
-    head.load_state(best_state)
+    if eval_data:
+        head.load_state(best_state)
     eval_after = head.evaluate(eval_data) if eval_data else {}
     return eval_before, eval_after
 
@@ -1644,7 +1645,8 @@ def _train_with_hf_torch(
                 if key >= best_score:
                     best_score = key
                     best_state = {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}
-        head.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+        if eval_cached:
+            head.load_state_dict({k: v.to(device) for k, v in best_state.items()})
         eval_after = _eval_cached()
     else:
         tok_local, mdl, lyr_list = _load_backbone()

@@ -1129,6 +1129,21 @@ class SpotlightToolkitTests(unittest.TestCase):
                 global_layers=[1, 5, 9, 13, 17, 21],
             )
 
+    def test_train_pure_python_keeps_final_weights_without_eval_split(self) -> None:
+        _tr, _ev, tr_p, _ev_p = train_adapter.generate_synthetic_examples(
+            num_examples=6, items_per_example=8, n_global_layers=2, n_q_heads=2, seed=21
+        )
+        head = train_adapter.PurePythonSpotlightHead(2, 2, mlp_hidden=4, seed=21)
+        init_weights = list(head.head_weights)
+        init_bias = head.logit_bias
+        ev_before, ev_after = train_adapter.train_pure_python(head, tr_p, [], epochs=5, lr=0.05, seed=21)
+        self.assertEqual(ev_before, {})
+        self.assertEqual(ev_after, {})
+        self.assertTrue(
+            head.head_weights != init_weights or head.logit_bias != init_bias,
+            "Expected optimizer updates to be preserved when eval_data is empty",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
