@@ -43,6 +43,12 @@ The exact port lives in:
 - `zig/src/quantizer/port/mistral5_config.zig` / `qad_mistral5_*.zig` -
   Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`, Tekken v15, GDP + DSA + 3-stream
   wide residual + shortcut latent MoE) `qad-mistral5` orchestration.
+- **HI4 v2 joint `(s2, sa, zp)` QAD gate (separate W4A4 lane, see [`specs/hi4.md`](specs/hi4.md) §3.12 & §6):**
+  `zig/src/quantizer/port/hi4_act_qad.zig` implements the `QuEST` TGE optimizer
+  and fail-closed manifest/SHA-256/token-floor/`steps > 0` checks; `runJointQadHi4V2`
+  keeps `qad_verified = false` and `requires_joint_qad = true` on pre-extracted
+  slices until trusted exporter-side extraction from the verified on-disk corpus lands.
+  (DSv4.1 `hi2v7` docs are unaffected by this HI4 v2 lane.)
 
 ## Quick start
 

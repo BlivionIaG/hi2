@@ -256,17 +256,19 @@ on the two-pass `HI2 v7` bridge; native `HI4` pays `0.000 ms`.)*
 | `auto_smooth = false` default (fail-closed on `true`) | **Implemented in `hi2#172`** | `hi4.zig` (`error.AutoSmoothUnsupported`) |
 | Fail-closed `col_off`/`col_seed` check with `h_in_blocks` | **Implemented in `hi2#172`** | `hi4.zig` (`error.UnsupportedHi4RotationOffset`) |
 | `eval-v7 --mode hi4` real-weights `LFM3-1.7B` ablation | **Implemented in `hi2#172`** | `zig/tools/quantizer/eval_v7.zig` |
-| **A1** `W4(midrise16) × A4(sym15)` + `0.5·sum_a` epilogue | Normative Spec — Encoder/Kernel Phase 2 | §2.1 |
-| **A2** `zp = 0` default + explicit `zp·Σw` on `down_proj` | Normative Spec — Encoder/Kernel Phase 2 | §2.2 |
-| **A3** `Qronos` / `GPTAQ` asymmetric + A4-aware Cholesky LDLQ | Normative Spec — Encoder Phase 2 | §3.5 |
-| **A4** MoE cold-expert & router preservation (`FEED`/`MoEQuant`/`VSRAQ`/`EAQuant`/`ExpertQuant`) | Normative Spec — Encoder Phase 2 | §3.10 |
-| **A5** Offline `R_1`/`R_2` (`DartQuant`/`OSTQuant`/`SingleQuant`) | Normative Spec — Encoder Phase 2 | §3.2 |
-| **A6** `SignRot` + `H_32`/`H_64` block-aligned FWHT | Normative Spec — Encoder/Kernel Phase 2 | §2.4 |
-| **A7–A10** `MagR`, `CDQuant`, `AutoRound`/`SignRoundV2`/`TesseraQ`/`CBQ`/`OmniQuant`, `QuEST`, `FC2`/`APEX4` mixed `g` | Normative Spec — Encoder Phase 2 | §3 |
+| **A1** `W4(midrise16) × A4(sym15)` + `0.5·sum_a` epilogue | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`dequantValueV2`, `groupOutV2`, `searchScaleRowMode`), `hi4_act_qad.zig` (`quantizeActivationSym15Group`, `dotMidrise16Sym15Group`), `hi4_dequant.zig` |
+| **A2** `zp = 0` default + explicit `zp·Σw` on `down_proj` | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`groupOutV2`), `hi4_act_qad.zig` (`dotGroupEpilogue`, `quantizeActivationsHi4V2Split`) |
+| **A3** `Qronos` / `GPTAQ` asymmetric + A4-aware Cholesky LDLQ | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`applyQronosAsymCompensationDense` / `Block`, `quantizeMatrixHi4V2`) |
+| **A4** MoE cold-expert & router preservation (`FEED`/`MoEQuant`/`VSRAQ`/`EAQuant`/`ExpertQuant`) | **Partial — predicate & coverage guard in `hi2` Phase 2** (full EBSS/Jaccard loop pending) | `hi4.zig` (`shouldPreserveFpHi4V2`, `checkColdExpertCoverage`, `validateColdExpertCoverage`) |
+| **A5** Offline `R_1`/`R_2` (`DartQuant`/`OSTQuant`/`SingleQuant`) | Normative Spec — Pending | §3.2 |
+| **A6** `SignRot` + `H_32`/`H_64`/`H_128` block-aligned FWHT | **Implemented in `hi2` Phase 2 (unit-tested; kernel runtime pending)** | `hi4_act_qad.zig` (`fwhtBlockF64Inplace`, `computeSignRotSigns`), `hi4.zig`, `hi4_dequant.zig` |
+| **A7–A8** `CDQuant` bounded Hessian coordinate descent + `E4M3` `s2` / rounding-offset polish | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`cdRefineGroupHessianE4M3`, `refineGroupScaleHessianE4M3Mode`) |
+| **A9–A10** `MagR` pre-shrink, full `AutoRound`/`SignRoundV2`/`TesseraQ`/`CBQ`/`OmniQuant` loop | Normative Spec — Pending | §3 |
+| **A11** `FC2`/`down_proj` protection (`K_out=16`) & `APEX4` mixed `g ∈ {32, 128}` | **Implemented in `hi2` Phase 2 (unit-tested; real-weights pending)** | `hi4.zig` (`isDownProjHi4V2`, `recommendedKOutForLayer`, `HI4_V2_GROUPS`), `hi4_act_qad.zig` |
 | **B1–B6** Tier-B conditional escalations (`FlatQuant`, `ParoQuant`, `IntactKV`/`PrefixQuant`/`MILLION`, `SVDQuant`/`ResQ`/`MiLo`, `BitNet a4.8`, `DuQuant`) | Normative Spec — Conditional Phase 2 | §4 |
 | **S1–S4** 2-kernel fused RDNA2/RDNA3 pipeline (`hi4_fused_act_prep` + `hi4_gemm_fused_epilogue`) | Normative Spec — Kernel Phase 2 | §5 (`hix2`) |
-| Mandatory real-text joint `(s2, sa, zp)` QAD exporter gate | Normative Spec — Exporter Phase 2 | §3.12 (`requires_joint_qad = true`) |
-| Two-pass `HI2 v7 → decode_to_i4 → w4a4_prefill` bridge | In flight (separate repo) | `hix2#393` (`feat/hi2v7-optin-w4a4-prefill`) |
+| Mandatory real-text joint `(s2, sa, zp)` QAD gate (`QuEST` TGE + `calib_manifest.zig` + SHA-256 payload checks + token floor + `steps > 0`) | **Partial — optimizer & fail-closed checks in `hi2` Phase 2** (clearing `requires_joint_qad` awaits trusted exporter-side extraction from verified on-disk corpus) | `hi4_act_qad.zig` (`verifyJointQadManifest`, `verifyJointQadActivationBinding`, `activationScaleDeriv`, `trustGradientEstimate`, `runJointQadHi4V2` keeps `requires_joint_qad = true` on pre-extracted slices) |
+| Two-pass `HI2 v7 → decode_to_i4 → w4a4_prefill` bridge | **Merged** (separate repo) | `hix2#393` (`feat/hi2v7-optin-w4a4-prefill`) |
 
 ---
 

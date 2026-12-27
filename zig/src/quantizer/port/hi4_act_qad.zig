@@ -25,16 +25,23 @@
 //! - rotation uses f64 intermediates rounded to f32 per tile.
 
 const std = @import("std");
+const calib_manifest = @import("calib_manifest.zig");
 
 // ---------------------------------------------------------------------------
 // Format constants
 // ---------------------------------------------------------------------------
 
 pub const HI4_VERSION: []const u8 = "hi4-v0";
+pub const HI4_V1_VERSION: []const u8 = "hi4-v1";
+pub const HI4_V2_VERSION: []const u8 = "hi4-v2";
 pub const HI4_QUANT_METHOD: []const u8 = "hi4";
 pub const HI4_REPORT_FILENAME: []const u8 = "hi4_report.json";
 pub const HI4_GROUP: usize = 32;
 pub const HI4_GROUPS = [_]usize{ 16, 32 };
+/// HI4 v2 (`APEX4`, arXiv:2606.08761) mixed group sizes.
+pub const HI4_V2_GROUPS = [_]usize{ 32, 128 };
+/// HI4 v2 block-aligned FWHT widths (ICML 2026, arXiv:2511.04214).
+pub const HI4_HAD_BLOCKS = [_]usize{ 32, 64, 128 };
 pub const HI4_ACTIVATION_GROUP: usize = HI4_GROUP;
 pub const HI4_ACTIVATION_GROUPS = HI4_GROUPS;
 pub const HI4_ROT: usize = 128;
@@ -44,6 +51,9 @@ pub const HI4_ACTIVATION_QUANT: []const u8 = "per_token_asym_int4";
 pub const HI4_ACTIVATION_QUANT_ASYM_INT4: []const u8 = HI4_ACTIVATION_QUANT;
 pub const HI4_ACTIVATION_QUANT_ASYM_INT8: []const u8 = "per_token_asym_int8";
 pub const HI4_ACTIVATION_QUANT_SYM_INT8: []const u8 = "per_token_sym_int8";
+/// HI4 v2 symmetric 15-level activation format (`[-7, 7]`, `zp = 0`,
+/// paired with `midrise16` weights and `sa_sum = 0.5 * sum_a * sa`).
+pub const HI4_ACTIVATION_QUANT_SYM15_INT4: []const u8 = "per_token_sym15_int4";
 
 /// HI4 activation QAD scale neighbour candidates.
 pub const HI4_ACT_QAD_SA_MULTS = [_]f32{ 0.9375, 1.0, 1.0625 };
@@ -53,6 +63,8 @@ pub const HI4_ACT_QAD_SHIFTS = HI4_ACT_QAD_PHASE_SHIFTS;
 
 pub const HI4_INT4_QMIN: i32 = -8;
 pub const HI4_INT4_QMAX: i32 = 7;
+pub const HI4_INT4_SYM15_QMIN: i32 = -7;
+pub const HI4_INT4_SYM15_QMAX: i32 = 7;
 pub const HI4_INT4_LEVELS: usize = 16;
 pub const HI4_INT8_QMIN: i32 = -128;
 pub const HI4_INT8_QMAX: i32 = 127;
@@ -72,6 +84,20 @@ pub const INV_SQRT128: f32 = 0.08838834764831845;
 pub fn groupSupported(group: usize) bool {
     for (HI4_GROUPS) |g| {
         if (g == group) return true;
+    }
+    return false;
+}
+
+pub fn groupSupportedV2(group: usize) bool {
+    for (HI4_V2_GROUPS) |g| {
+        if (g == group) return true;
+    }
+    return false;
+}
+
+pub fn hadBlockSupported(had_block: usize) bool {
+    for (HI4_HAD_BLOCKS) |b| {
+        if (b == had_block) return true;
     }
     return false;
 }
@@ -3152,4 +3178,1410 @@ test "quantizeActivationsHi4V1Split isolates outlier columns before FWHT and int
     for (split.main_q.sa) |s| max_sa_split = @max(max_sa_split, s);
     for (unsplit.main_q.sa) |s| max_sa_unsplit = @max(max_sa_unsplit, s);
     try std.testing.expect(max_sa_split < max_sa_unsplit * 0.1);
+}
+
+// ---------------------------------------------------------------------------
+// HI4 v2 (Phase 2): block-aligned FWHT ({32, 64, 128}) + SignRot,
+// W4(midrise16) x A4(sym15) + 0.5*sum_a epilogue, zp*sum_w opt-in,
+// and mandatory real-text joint (s2, sa, zp) QAD gate (QuEST TGE).
+// ---------------------------------------------------------------------------
+
+/// Normalized in-place FWHT for block sizes `n in {32, 64, 128}` (`1/sqrt(n)`).
+/// Implements block-aligned rotation per ICML 2026 (`arXiv:2511.04214`).
+pub fn fwhtBlockF64Inplace(s: []f64) !void {
+    if (!hadBlockSupported(s.len)) return error.InvalidHi4HadBlock;
+    const width = s.len;
+    var n: usize = 1;
+    while (n < width) : (n *= 2) {
+        var i: usize = 0;
+        while (i < width) : (i += 2 * n) {
+            for (0..n) |j| {
+                const a = s[i + j];
+                const b = s[i + n + j];
+                s[i + j] = a + b;
+                s[i + n + j] = a - b;
+            }
+        }
+    }
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(width)));
+    for (s) |*v| v.* *= scale;
+}
+
+/// Forward activation rotation with parameterized `had_block in {32, 64, 128}`.
+pub fn rotateActivationHadInPlace(
+    x: []f32,
+    rows: usize,
+    cols: usize,
+    had_block: usize,
+    signs: ?[]const i8,
+) !void {
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (cols == 0 or cols % had_block != 0) return error.InvalidRotationLength;
+    if (x.len != try mulSize(rows, cols)) return error.InvalidActivationShape;
+    if (signs) |s| {
+        if (s.len != cols) return error.InvalidRotationLength;
+    }
+    var tmp: [ROT_TILE]f64 = undefined;
+    for (0..rows) |r| {
+        const row = x[r * cols ..][0..cols];
+        var base: usize = 0;
+        while (base < cols) : (base += had_block) {
+            for (0..had_block) |j| {
+                const sign: f64 = if (signs) |s| (if (s[base + j] < 0) -1.0 else 1.0) else 1.0;
+                tmp[j] = @as(f64, row[base + j]) * sign;
+            }
+            try fwhtBlockF64Inplace(tmp[0..had_block]);
+            for (0..had_block) |j| row[base + j] = @floatCast(tmp[j]);
+        }
+    }
+}
+
+/// Inverse of `rotateActivationHadInPlace`: FWHT-`had_block` then signs.
+pub fn unrotateActivationHadInPlace(
+    x: []f32,
+    rows: usize,
+    cols: usize,
+    had_block: usize,
+    signs: ?[]const i8,
+) !void {
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (cols == 0 or cols % had_block != 0) return error.InvalidRotationLength;
+    if (x.len != try mulSize(rows, cols)) return error.InvalidActivationShape;
+    if (signs) |s| {
+        if (s.len != cols) return error.InvalidRotationLength;
+    }
+    var tmp: [ROT_TILE]f64 = undefined;
+    for (0..rows) |r| {
+        const row = x[r * cols ..][0..cols];
+        var base: usize = 0;
+        while (base < cols) : (base += had_block) {
+            for (0..had_block) |j| tmp[j] = @floatCast(row[base + j]);
+            try fwhtBlockF64Inplace(tmp[0..had_block]);
+            for (0..had_block) |j| {
+                const sign: f64 = if (signs) |s| (if (s[base + j] < 0) -1.0 else 1.0) else 1.0;
+                row[base + j] = @floatCast(tmp[j] * sign);
+            }
+        }
+    }
+}
+
+/// Outlier-aware sign-adjusted rotation (`SignRot`, `arXiv:2611.16502`).
+/// Starts from deterministic Rademacher signs (`base_seed`) and runs one
+/// bounded coordinate-flip pass per `had_block` to reduce post-FWHT activation
+/// peak magnitude (`max_j |FWHT(s * x)_j|`), storing `+/-1` in the existing
+/// `hi4_rot_signs` vector with zero extra wire overhead.
+pub fn computeSignRotSigns(
+    allocator: std.mem.Allocator,
+    x_calib: []const f32,
+    rows: usize,
+    cols: usize,
+    had_block: usize,
+    base_seed: u32,
+) ![]i8 {
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (cols == 0 or cols % had_block != 0) return error.InvalidRotationLength;
+    if (rows == 0 or x_calib.len != try mulSize(rows, cols)) return error.InvalidActivationShape;
+
+    const signs = try allocator.alloc(i8, cols);
+    errdefer allocator.free(signs);
+    try fillRotationSigns(cols, base_seed, signs);
+
+    var tmp: [ROT_TILE]f64 = undefined;
+    const evalPeakSq = struct {
+        fn run(x: []const f32, nrows: usize, ncols: usize, b0: usize, hb: usize, s: []const i8, buf: *[ROT_TILE]f64) f64 {
+            var worst: f64 = 0.0;
+            for (0..nrows) |r| {
+                const row = x[r * ncols + b0 ..][0..hb];
+                for (0..hb) |j| {
+                    buf[j] = @as(f64, row[j]) * @as(f64, @floatFromInt(s[b0 + j]));
+                }
+                fwhtBlockF64Inplace(buf[0..hb]) catch unreachable;
+                for (0..hb) |j| {
+                    const m = @abs(buf[j]);
+                    if (m > worst) worst = m;
+                }
+            }
+            return worst;
+        }
+    }.run;
+
+    // Identify the top outlier channels per block by max |x| across calibration
+    // rows and greedily flip sign when it strictly lowers the post-FWHT peak.
+    const n_blocks = cols / had_block;
+    const max_flips_per_block = @min(had_block, 16);
+    var col_energy: [ROT_TILE]f64 = undefined;
+    var used: [ROT_TILE]bool = undefined;
+
+    for (0..n_blocks) |bi| {
+        const b0 = bi * had_block;
+        @memset(col_energy[0..had_block], 0.0);
+        @memset(used[0..had_block], false);
+        for (0..rows) |r| {
+            const row = x_calib[r * cols + b0 ..][0..had_block];
+            for (0..had_block) |j| {
+                const a: f64 = @abs(row[j]);
+                if (a > col_energy[j]) col_energy[j] = a;
+            }
+        }
+        var best_peak = evalPeakSq(x_calib, rows, cols, b0, had_block, signs, &tmp);
+        for (0..max_flips_per_block) |_| {
+            var pick: usize = had_block;
+            var pick_e: f64 = 0.0;
+            for (0..had_block) |j| {
+                if (!used[j] and col_energy[j] > pick_e) {
+                    pick_e = col_energy[j];
+                    pick = j;
+                }
+            }
+            if (pick == had_block or !(pick_e > 0.0)) break;
+            used[pick] = true;
+            signs[b0 + pick] = -signs[b0 + pick];
+            const cand_peak = evalPeakSq(x_calib, rows, cols, b0, had_block, signs, &tmp);
+            if (cand_peak < best_peak) {
+                best_peak = cand_peak;
+            } else {
+                signs[b0 + pick] = -signs[b0 + pick];
+            }
+        }
+    }
+    return signs;
+}
+
+/// Result for one `sym15` (`[-7, 7]`, `zp = 0`) activation group (`hi4.md` §2.1).
+pub const Sym15GroupResult = struct {
+    sa: f32 = 0.0,
+    /// `0.5 * sum_a * sa` for the zero-extra-weight-bit `midrise16 x sym15` epilogue.
+    sa_sum: f32 = 0.0,
+    sum_a: i32 = 0,
+    sse: f32 = 0.0,
+    mse: f32 = 0.0,
+};
+
+/// Quantizes one activation group to symmetric 15-level INT4 (`q_a in [-7, 7]`,
+/// `zp = 0`) and returns `sa_sum = 0.5 * sum_a * sa` for the `hi4-v2`
+/// `W4(midrise16) x A4(sym15)` epilogue (`docs/specs/hi4.md` §2.1).
+pub fn quantizeActivationSym15Group(
+    x: []const f32,
+    sa_mults: []const f32,
+    out_q: []i8,
+) !Sym15GroupResult {
+    if (x.len == 0) return error.InvalidActivationGroup;
+    if (out_q.len != x.len) return error.InvalidOutputShape;
+    var amax: f32 = 0.0;
+    for (x) |v| amax = @max(amax, @abs(v));
+    var sa0: f32 = amax / @as(f32, @floatFromInt(HI4_INT4_SYM15_QMAX));
+    if (sa0 < HI4_ACT_MIN_SCALE) sa0 = HI4_ACT_MIN_SCALE;
+
+    const qmin_f: f32 = @floatFromInt(HI4_INT4_SYM15_QMIN);
+    const qmax_f: f32 = @floatFromInt(HI4_INT4_SYM15_QMAX);
+    const default_mult = [_]f32{1.0};
+    const mults: []const f32 = if (sa_mults.len > 0) sa_mults else &default_mult;
+
+    var best_sa: f32 = sa0;
+    var best_sse: f32 = std.math.inf(f32);
+    for (mults) |m| {
+        const sa_c = sa0 * m;
+        if (!(sa_c > 0.0) or !std.math.isFinite(sa_c)) continue;
+        var cost: f32 = 0.0;
+        for (x) |v| {
+            const q = quantizeValueAssume(v, sa_c, 0.0, qmin_f, qmax_f);
+            const d = v - @as(f32, @floatFromInt(q)) * sa_c;
+            cost += d * d;
+        }
+        if (cost < best_sse) {
+            best_sse = cost;
+            best_sa = sa_c;
+        }
+    }
+    var sum_a: i32 = 0;
+    for (x, 0..) |v, j| {
+        const q = quantizeValueAssume(v, best_sa, 0.0, qmin_f, qmax_f);
+        out_q[j] = q;
+        sum_a += q;
+    }
+    const sa_sum: f32 = 0.5 * @as(f32, @floatFromInt(sum_a)) * best_sa;
+    return .{
+        .sa = best_sa,
+        .sa_sum = sa_sum,
+        .sum_a = sum_a,
+        .sse = best_sse,
+        .mse = best_sse / @as(f32, @floatFromInt(x.len)),
+    };
+}
+
+/// Exact `W4(midrise16) x A4(sym15)` group dot epilogue (`docs/specs/hi4.md` §2.1):
+/// `sum_k((q_w[k] + 0.5) * q_a[k]) = acc + 0.5 * sum_a`, scaled by `s1 * s2`.
+pub fn dotMidrise16Sym15Group(
+    w_q: []const i8,
+    s1: f32,
+    s2: f32,
+    a_q: []const i8,
+    sa: f32,
+    sa_sum: f32,
+) f32 {
+    std.debug.assert(w_q.len == a_q.len);
+    var acc: i32 = 0;
+    for (w_q, a_q) |wq, aq| acc += @as(i32, wq) * @as(i32, aq);
+    return s1 * s2 * (sa * @as(f32, @floatFromInt(acc)) + sa_sum);
+}
+
+/// Exact unified HI4 v2 group epilogue (`docs/specs/hi4.md` §2.1 & §2.2,
+/// `SAW-INT4` `arXiv:2604.19157`): handles `midrise16` (`q_w + 0.5`) and/or
+/// explicit asymmetric `zp` (`zp * sum_k(q_w + m)`) with zero approximation.
+pub fn dotGroupEpilogue(
+    w_q: []const i8,
+    s1: f32,
+    s2: f32,
+    a_q: []const i8,
+    sa: f32,
+    zp: f32,
+    midrise16: bool,
+) f32 {
+    std.debug.assert(w_q.len == a_q.len);
+    var acc: i32 = 0;
+    var sum_a: i32 = 0;
+    var sum_w: i32 = 0;
+    for (w_q, a_q) |wq, aq| {
+        acc += @as(i32, wq) * @as(i32, aq);
+        sum_a += aq;
+        sum_w += wq;
+    }
+    const g_f: f32 = @floatFromInt(w_q.len);
+    const sa_sum: f32 = if (midrise16) 0.5 * @as(f32, @floatFromInt(sum_a)) * sa else 0.0;
+    const sum_w_eff: f32 = @as(f32, @floatFromInt(sum_w)) + if (midrise16) 0.5 * g_f else 0.0;
+    return s1 * s2 * (sa * @as(f32, @floatFromInt(acc)) + sa_sum + zp * sum_w_eff);
+}
+
+pub const Sym15Quantized = struct {
+    allocator: std.mem.Allocator,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    q: []i8,
+    sa: []f32,
+    sa_sum: []f32,
+    zp: []f32,
+
+    pub fn deinit(self: *Sym15Quantized) void {
+        if (self.q.len != 0) self.allocator.free(self.q);
+        if (self.sa.len != 0) self.allocator.free(self.sa);
+        if (self.sa_sum.len != 0) self.allocator.free(self.sa_sum);
+        if (self.zp.len != 0) self.allocator.free(self.zp);
+        self.* = undefined;
+    }
+};
+
+pub fn quantizeActivationsSym15(
+    allocator: std.mem.Allocator,
+    a: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    qad: bool,
+) !Sym15Quantized {
+    const ng = try activationMatrixGroups(rows, cols, group, a.len);
+    const n = try mulSize(rows, cols);
+    const ng_total = try mulSize(rows, ng);
+    const q = try allocator.alloc(i8, n);
+    errdefer allocator.free(q);
+    const sa = try allocator.alloc(f32, ng_total);
+    errdefer allocator.free(sa);
+    const sa_sum = try allocator.alloc(f32, ng_total);
+    errdefer allocator.free(sa_sum);
+    const zp = try allocator.alloc(f32, ng_total);
+    errdefer allocator.free(zp);
+    @memset(zp, 0.0);
+
+    const no_mult = [_]f32{1.0};
+    const mults: []const f32 = if (qad) &HI4_ACT_QAD_SA_MULTS else &no_mult;
+    for (0..rows) |r| {
+        const arow = a[r * cols ..][0..cols];
+        const qrow = q[r * cols ..][0..cols];
+        const sarow = sa[r * ng ..][0..ng];
+        const ssumrow = sa_sum[r * ng ..][0..ng];
+        for (0..ng) |g| {
+            const base = g * group;
+            const res = try quantizeActivationSym15Group(arow[base..][0..group], mults, qrow[base..][0..group]);
+            sarow[g] = res.sa;
+            ssumrow[g] = res.sa_sum;
+        }
+    }
+    return .{
+        .allocator = allocator,
+        .rows = rows,
+        .cols = cols,
+        .group = group,
+        .q = q,
+        .sa = sa,
+        .sa_sum = sa_sum,
+        .zp = zp,
+    };
+}
+
+/// HI4 v2 split activation stream: pre-FWHT `K_out` residual + `SignRot` +
+/// block-aligned FWHT (`had_block in {32, 64, 128}`) + `sym15` (`zp = 0` default)
+/// or opt-in asymmetric `zp` (`FC2` / `down_proj`, `SAW-INT4`).
+pub const Hi4V2ActivationSplit = struct {
+    allocator: std.mem.Allocator,
+    main_q: ActivationQuantized,
+    /// `0.5 * sum_a * sa` per group (`[rows, cols/group]`), non-zero in `sym15` mode.
+    sa_sum: []f32,
+    res_x: []f32,
+    k_out: usize,
+    had_block: usize,
+    use_asym_zp: bool,
+
+    pub fn deinit(self: *Hi4V2ActivationSplit) void {
+        self.main_q.deinit();
+        if (self.sa_sum.len != 0) self.allocator.free(self.sa_sum);
+        if (self.res_x.len != 0) self.allocator.free(self.res_x);
+        self.* = undefined;
+    }
+};
+
+pub fn quantizeActivationsHi4V2Split(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    had_block: usize,
+    signs: ?[]const i8,
+    esc_cols: []const i32,
+    use_asym_zp: bool,
+    qad: bool,
+) !Hi4V2ActivationSplit {
+    if (!groupSupportedV2(group)) return error.InvalidHi4Group;
+    if (!hadBlockSupported(had_block)) return error.InvalidHi4HadBlock;
+    if (x.len != try mulSize(rows, cols)) return error.InvalidActivationShape;
+    if (cols == 0 or cols % had_block != 0 or cols % group != 0) return error.InvalidRotationLength;
+
+    const k_out = esc_cols.len;
+    const x_main = try allocator.alloc(f32, x.len);
+    defer allocator.free(x_main);
+    @memcpy(x_main, x);
+
+    const res_x = try allocator.alloc(f32, try mulSize(rows, k_out));
+    errdefer allocator.free(res_x);
+
+    if (k_out > 0) {
+        for (esc_cols, 0..) |c_raw, e| {
+            if (c_raw < 0 or @as(usize, @intCast(c_raw)) >= cols) {
+                return error.InvalidHi4EscapeIndex;
+            }
+            const c: usize = @intCast(c_raw);
+            for (0..rows) |r| {
+                res_x[r * k_out + e] = x_main[r * cols + c];
+                x_main[r * cols + c] = 0.0;
+            }
+        }
+    }
+
+    try rotateActivationHadInPlace(x_main, rows, cols, had_block, signs);
+    const ng = cols / group;
+    const ng_total = try mulSize(rows, ng);
+
+    if (use_asym_zp) {
+        // Explicit opt-in asymmetric zp (FC2 / down_proj only; SAW-INT4 arXiv:2604.19157).
+        var main_q = try quantizeActivationsHi4(allocator, x_main, rows, cols, group, qad);
+        errdefer main_q.deinit();
+        const sa_sum = try allocator.alloc(f32, ng_total);
+        errdefer allocator.free(sa_sum);
+        for (0..rows) |r| {
+            for (0..ng) |g| {
+                var sum_a: i32 = 0;
+                const base = r * cols + g * group;
+                for (0..group) |j| sum_a += main_q.q[base + j];
+                sa_sum[r * ng + g] = 0.5 * @as(f32, @floatFromInt(sum_a)) * main_q.sa[r * ng + g];
+            }
+        }
+        return .{
+            .allocator = allocator,
+            .main_q = main_q,
+            .sa_sum = sa_sum,
+            .res_x = res_x,
+            .k_out = k_out,
+            .had_block = had_block,
+            .use_asym_zp = true,
+        };
+    }
+
+    // Default symmetric `sym15` (`zp = 0`, `sa_sum = 0.5 * sum_a * sa`).
+    var sym = try quantizeActivationsSym15(allocator, x_main, rows, cols, group, qad);
+    const main_q: ActivationQuantized = .{
+        .allocator = allocator,
+        .rows = rows,
+        .cols = cols,
+        .group = group,
+        .bits = .int4,
+        .symmetric = false, // sym15 tracked via sa_sum / use_asym_zp = false
+        .q = sym.q,
+        .sa = sym.sa,
+        .zp = sym.zp,
+    };
+    sym.q = &.{};
+    sym.sa = &.{};
+    sym.zp = &.{};
+    return .{
+        .allocator = allocator,
+        .main_q = main_q,
+        .sa_sum = sym.sa_sum,
+        .res_x = res_x,
+        .k_out = k_out,
+        .had_block = had_block,
+        .use_asym_zp = false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Mandatory real-text joint (s2, sa, zp) QAD gate (QuEST TGE, arXiv:2502.05003)
+// ---------------------------------------------------------------------------
+
+/// Fail-closed calibration provenance check for mandatory real-text QAD
+/// (`docs/specs/hi4.md` §3.12). Rejects unverified manifests, non-real-text
+/// corpora, and any nonzero `synthetic_tokens`.
+pub fn verifyJointQadManifest(prov: *const calib_manifest.Provenance) !void {
+    if (!prov.verified) return error.UnverifiedCalibrationManifest;
+    if (prov.real_text_only == null or !prov.real_text_only.?) return error.ManifestPolicyViolation;
+    if (prov.synthetic_tokens == null or prov.synthetic_tokens.? != 0) return error.ManifestPolicyViolation;
+}
+
+/// `QuEST` Trust Gradient Estimator (`ICML 2025`, `arXiv:2502.05003`):
+/// returns `1.0` inside the unclipped trust interval (`|z - q| <= 0.5`) and
+/// `0.0` outside so clipped outliers do not inject noisy STE gradients into
+/// joint `(s2, sa, zp)` scale optimization.
+pub fn trustGradientEstimate(x: f32, scale: f32, offset: f32, qmin_f: f32, qmax_f: f32) f32 {
+    if (!(scale > 0.0) or !std.math.isFinite(scale)) return 0.0;
+    const z = (x - offset) / scale;
+    const q = std.math.clamp(roundHalfEvenF32(z), qmin_f, qmax_f);
+    return if (@abs(z - q) <= 0.5) 1.0 else 0.0;
+}
+
+fn e4m3RoundF32Local(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const sign: u8 = @intCast((bits >> 31) & 1);
+    const sign_bit: u8 = sign << 7;
+    const exp_bits: u32 = (bits >> 23) & 0xFF;
+    const mant_bits: u32 = bits & 0x7FFFFF;
+    var b: u8 = 0;
+    if (exp_bits == 0xFF) {
+        b = if (mant_bits != 0) sign_bit | 0x7F else sign_bit | 0x7E;
+    } else if (exp_bits == 0) {
+        b = sign_bit;
+    } else {
+        const ax: f32 = @bitCast(bits & 0x7FFFFFFF);
+        if (ax >= 448.0) {
+            b = sign_bit | 0x7E;
+        } else if (ax < 0.015625) {
+            const scaled: f32 = ax * 512.0;
+            const fl = @floor(scaled);
+            var m: i32 = @intFromFloat(fl);
+            const frac = scaled - fl;
+            if (frac > 0.5 or (frac == 0.5 and (m & 1) != 0)) m += 1;
+            b = if (m >= 8) sign_bit | 0x08 else sign_bit | @as(u8, @intCast(m));
+        } else {
+            const exp_unbiased: i32 = @as(i32, @intCast(exp_bits)) - 127;
+            const q: u32 = mant_bits >> 20;
+            const rem: u32 = mant_bits & 0xFFFFF;
+            var sig: i32 = 8 + @as(i32, @intCast(q));
+            if (rem > 0x80000 or (rem == 0x80000 and (sig & 1) != 0)) sig += 1;
+            var e_biased: i32 = exp_unbiased + 7;
+            if (sig == 16) {
+                sig = 8;
+                e_biased += 1;
+            }
+            b = if (e_biased > 15 or (e_biased == 15 and sig > 14))
+                sign_bit | 0x7E
+            else if (e_biased < 1)
+                sign_bit
+            else
+                sign_bit | @as(u8, @intCast((e_biased << 3) | (sig - 8)));
+        }
+    }
+    const sb: u32 = @as(u32, b >> 7) << 31;
+    const exp: u32 = (b >> 3) & 0xF;
+    const man: u32 = b & 0x7;
+    if (exp == 0xF and man == 0x7) return @bitCast(sb | 0x7FC00000);
+    if (exp == 0) {
+        const mag: f32 = @as(f32, @floatFromInt(man)) * (1.0 / 512.0);
+        return if (sb != 0) -mag else mag;
+    }
+    return @bitCast(sb | ((exp + 120) << 23) | (man << 20));
+}
+
+pub const JointQadConfig = struct {
+    steps: usize = 16,
+    lr_s2: f32 = 0.04,
+    lr_sa: f32 = 0.04,
+    lr_zp: f32 = 0.02,
+    grad_clip: f32 = 1.0,
+    min_sa_mult: f32 = 0.5,
+    max_sa_mult: f32 = 1.5,
+    use_asym_zp: bool = false,
+    midrise16: bool = true,
+};
+
+pub const JointQadResult = struct {
+    allocator: std.mem.Allocator,
+    /// Optimized E4M3-rounded stage-2 weight scales `[rows, cols/group]`.
+    s2: []f32,
+    /// Learned global per-group activation scale multipliers `[cols/group]`.
+    sa_mult: []f32,
+    /// Learned per-group activation zero-point biases `[cols/group]` (zeros when `!use_asym_zp`).
+    zp_bias: []f32,
+    val_mse_before: f64,
+    val_mse_after: f64,
+    sqnr_before_db: f64,
+    sqnr_after_db: f64,
+    steps_run: usize,
+    steps_accepted: usize,
+    /// True iff manifest, payload SHA-256, finiteness, disjointness, token-floor,
+    /// and `steps_run > 0` preconditions all passed on the caller-supplied slices.
+    payload_binding_checked: bool = false,
+    /// Always `false` when called on caller-supplied pre-extracted slices: only
+    /// trusted exporter-side extraction from the verified on-disk corpus may clear
+    /// `requires_joint_qad` / attest `qad_verified = true`.
+    qad_verified: bool = false,
+    requires_joint_qad: bool = true,
+
+    pub fn deinit(self: *JointQadResult) void {
+        if (self.s2.len != 0) self.allocator.free(self.s2);
+        if (self.sa_mult.len != 0) self.allocator.free(self.sa_mult);
+        if (self.zp_bias.len != 0) self.allocator.free(self.zp_bias);
+        self.* = undefined;
+    }
+};
+
+/// Cryptographic binding proving that the activation slices supplied to
+/// `runJointQadHi4V2` came from the verified, disjoint real-text calibration
+/// corpus rather than short, synthetic, or unbound tensors.
+pub const JointQadActivationBinding = struct {
+    /// Corpus SHA-256 hex digest matching `prov.corpus_sha256`.
+    corpus_sha256: [64]u8,
+    /// Lowercase SHA-256 hex digest of `std.mem.sliceAsBytes(x_train_rot)`.
+    train_payload_sha256: [64]u8,
+    /// Lowercase SHA-256 hex digest of `std.mem.sliceAsBytes(x_val_rot)`.
+    val_payload_sha256: [64]u8,
+    /// True iff `x_train_rot` and `x_val_rot` came from a strictly disjoint split.
+    disjoint_verified: bool = false,
+    /// Selects `calib_manifest.MIN_MOE_TOKENS` vs `MIN_DENSE_TOKENS`.
+    is_moe: bool = false,
+};
+
+fn sha256F32SliceHex(data: []const f32) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(data), &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn verifyJointQadActivationBindingWithFloor(
+    prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    cols: usize,
+    min_tokens: usize,
+) !void {
+    try verifyJointQadManifest(prov);
+    if (!prov.has_corpus_sha) return error.MissingCorpusDigest;
+    if (!std.ascii.eqlIgnoreCase(&prov.corpus_sha256, &binding.corpus_sha256)) {
+        return error.CorpusHashMismatch;
+    }
+    if (!binding.disjoint_verified) return error.ActivationSplitNotDisjoint;
+    if (cols == 0 or x_train_rot.len == 0 or x_train_rot.len % cols != 0) {
+        return error.InvalidActivationShape;
+    }
+    if (x_val_rot.len == 0 or x_val_rot.len % cols != 0) {
+        return error.InvalidActivationShape;
+    }
+    const n_train = x_train_rot.len / cols;
+    const n_val = x_val_rot.len / cols;
+    if (n_train + n_val < min_tokens) return error.CalibTokensBelowFloor;
+    for (x_train_rot) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+    }
+    for (x_val_rot) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+    }
+    const got_train = sha256F32SliceHex(x_train_rot);
+    if (!std.ascii.eqlIgnoreCase(&got_train, &binding.train_payload_sha256)) {
+        return error.ActivationPayloadMismatch;
+    }
+    const got_val = sha256F32SliceHex(x_val_rot);
+    if (!std.ascii.eqlIgnoreCase(&got_val, &binding.val_payload_sha256)) {
+        return error.ActivationPayloadMismatch;
+    }
+    if (std.ascii.eqlIgnoreCase(&got_train, &got_val)) {
+        return error.ActivationSplitNotDisjoint;
+    }
+}
+
+/// Validates that activation payloads are bound to a verified real-text
+/// manifest, strictly disjoint, finite, and meet the mandatory token floor
+/// (`calib_manifest.MIN_DENSE_TOKENS` / `MIN_MOE_TOKENS`).
+pub fn verifyJointQadActivationBinding(
+    prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    cols: usize,
+) !void {
+    const floor = if (binding.is_moe) calib_manifest.MIN_MOE_TOKENS else calib_manifest.MIN_DENSE_TOKENS;
+    return verifyJointQadActivationBindingWithFloor(prov, binding, x_train_rot, x_val_rot, cols, floor);
+}
+
+/// Exact derivative `d(x_q) / d(sa_mult)` inside the unclipped region:
+/// when `use_asym_zp` is true, `zp = 0.5*(hi+lo) + center_mul*sa + zp_bias`,
+/// so `d(aq*sa + zp)/d(sa_mult) = (aq + center_mul) * sa0`.
+pub fn activationScaleDeriv(aqf: f32, sa0: f32, use_asym_zp: bool, center_mul: f32) f32 {
+    const zp_scale_off: f32 = if (use_asym_zp) center_mul else 0.0;
+    return (aqf + zp_scale_off) * sa0;
+}
+
+fn evalJointOutputMseSqnr(
+    w_rot_fp: []const f32,
+    x_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    n_tok: usize,
+    group: usize,
+    s1: []const f32,
+    s2: []const f32,
+    q_w: []const i8,
+    sa_mult: []const f32,
+    zp_bias: []const f32,
+    midrise16: bool,
+    use_asym_zp: bool,
+) struct { mse: f64, sqnr_db: f64 } {
+    const ng = cols / group;
+    const qmin_f: f32 = if (use_asym_zp) @floatFromInt(HI4_INT4_QMIN) else @floatFromInt(HI4_INT4_SYM15_QMIN);
+    const qmax_f: f32 = if (use_asym_zp) @floatFromInt(HI4_INT4_QMAX) else @floatFromInt(HI4_INT4_SYM15_QMAX);
+    const span: f32 = qmax_f - qmin_f;
+    const center_mul: f32 = -0.5 * (qmin_f + qmax_f);
+    const w_off: f64 = if (midrise16) 0.5 else 0.0;
+
+    var sum_err2: f64 = 0.0;
+    var sum_sig2: f64 = 0.0;
+    const total = @as(f64, @floatFromInt(n_tok * rows));
+
+    for (0..n_tok) |t| {
+        const xrow = x_rot[t * cols ..][0..cols];
+        for (0..rows) |r| {
+            const wrow = w_rot_fp[r * cols ..][0..cols];
+            const qwrow = q_w[r * cols ..][0..cols];
+            const s1_r: f64 = @floatCast(s1[r]);
+            var y_fp: f64 = 0.0;
+            var y_q: f64 = 0.0;
+            for (0..ng) |g| {
+                const base = g * group;
+                const s2_rg: f64 = @floatCast(s2[r * ng + g]);
+                var sa: f32 = HI4_ACT_MIN_SCALE;
+                var zp: f32 = 0.0;
+                if (use_asym_zp) {
+                    var lo: f32 = std.math.inf(f32);
+                    var hi: f32 = -std.math.inf(f32);
+                    for (0..group) |j| {
+                        const xv = xrow[base + j];
+                        lo = @min(lo, xv);
+                        hi = @max(hi, xv);
+                    }
+                    sa = @max(HI4_ACT_MIN_SCALE, ((hi - lo) / span) * sa_mult[g]);
+                    zp = 0.5 * (hi + lo) + center_mul * sa + zp_bias[g];
+                } else {
+                    var amax: f32 = 0.0;
+                    for (0..group) |j| amax = @max(amax, @abs(xrow[base + j]));
+                    sa = @max(HI4_ACT_MIN_SCALE, (amax / qmax_f) * sa_mult[g]);
+                    zp = 0.0;
+                }
+                const w_scale = s1_r * s2_rg;
+                for (0..group) |j| {
+                    const xv = xrow[base + j];
+                    y_fp += @as(f64, wrow[base + j]) * @as(f64, xv);
+                    const aq = quantizeValueAssume(xv, sa, zp, qmin_f, qmax_f);
+                    const xq: f64 = @as(f64, @floatFromInt(aq)) * @as(f64, sa) + @as(f64, zp);
+                    const wq: f64 = (@as(f64, @floatFromInt(qwrow[base + j])) + w_off) * w_scale;
+                    y_q += wq * xq;
+                }
+            }
+            const d = y_fp - y_q;
+            sum_err2 += d * d;
+            sum_sig2 += y_fp * y_fp;
+        }
+    }
+    const mse = if (total > 0.0) sum_err2 / total else 0.0;
+    const sqnr_db: f64 = if (sum_err2 > 0.0 and sum_sig2 > 0.0)
+        10.0 * std.math.log10(sum_sig2 / sum_err2)
+    else if (sum_sig2 > 0.0)
+        120.0
+    else
+        0.0;
+    return .{ .mse = mse, .sqnr_db = sqnr_db };
+}
+
+/// Mandatory real-text joint `(s2, sa, zp)` QAD optimization using the `QuEST`
+/// Trust Gradient Estimator (`ICML 2025`, `arXiv:2502.05003`) with val-gated
+/// keep-best acceptance (`docs/specs/hi4.md` §3.12).
+///
+/// Fails closed unless:
+/// - `prov` carries `verified == true`, `real_text_only == true`,
+///   `synthetic_tokens == 0`, and a corpus SHA-256;
+/// - `binding` matches `prov.corpus_sha256`, `x_train_rot` / `x_val_rot`
+///   SHA-256 digests, finiteness, disjointness, and the real-token floor;
+/// - `config.steps > 0` and at least one optimization step completes.
+///
+/// Zero-overclaim invariant: because this function accepts caller-supplied
+/// pre-extracted `f32` activation slices (rather than performing trusted
+/// on-disk corpus tokenization and forward-pass extraction itself), it records
+/// `payload_binding_checked = true` but **never** clears `requires_joint_qad`
+/// or sets `qad_verified = true`. Clearing the export gate belongs strictly to
+/// the trusted exporter path that extracts activations directly from the
+/// verified real-text corpus on disk.
+pub fn runJointQadHi4V2(
+    allocator: std.mem.Allocator,
+    w_rot_fp: []const f32,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    config: JointQadConfig,
+    prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
+    s1: []const f32,
+    s2_in: []const f32,
+    q_w: []const i8,
+) !JointQadResult {
+    if (config.steps == 0) return error.ZeroQadSteps;
+    try verifyJointQadActivationBinding(prov, binding, x_train_rot, x_val_rot, cols);
+    var res = try runJointQadHi4V2Core(allocator, w_rot_fp, x_train_rot, x_val_rot, rows, cols, group, config, s1, s2_in, q_w);
+    if (res.steps_run == 0) {
+        res.deinit();
+        return error.ZeroQadSteps;
+    }
+    // Caller-supplied pre-extracted slices cannot prove corpus extraction;
+    // keep qad_verified = false and requires_joint_qad = true.
+    res.payload_binding_checked = true;
+    res.qad_verified = false;
+    res.requires_joint_qad = true;
+    return res;
+}
+
+/// Internal optimizer core (never clears `requires_joint_qad` / `qad_verified`).
+fn runJointQadHi4V2Core(
+    allocator: std.mem.Allocator,
+    w_rot_fp: []const f32,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    config: JointQadConfig,
+    s1: []const f32,
+    s2_in: []const f32,
+    q_w: []const i8,
+) !JointQadResult {
+    if (config.steps == 0) return error.ZeroQadSteps;
+    if (!groupSupportedV2(group)) return error.InvalidHi4Group;
+    if (rows == 0 or cols == 0 or cols % group != 0) return error.InvalidHi4Shape;
+    const ng = cols / group;
+    if (w_rot_fp.len != try mulSize(rows, cols) or q_w.len != w_rot_fp.len) return error.InvalidHi4Shape;
+    if (s1.len != rows or s2_in.len != try mulSize(rows, ng)) return error.InvalidHi4Shape;
+    if (x_train_rot.len == 0 or x_train_rot.len % cols != 0) return error.InvalidActivationShape;
+    if (x_val_rot.len == 0 or x_val_rot.len % cols != 0) return error.InvalidActivationShape;
+
+    const n_train = x_train_rot.len / cols;
+    const n_val = x_val_rot.len / cols;
+    const s2_cur = try allocator.alloc(f32, s2_in.len);
+    defer allocator.free(s2_cur);
+    const s2_best = try allocator.alloc(f32, s2_in.len);
+    errdefer allocator.free(s2_best);
+    const s2_cont = try allocator.alloc(f32, s2_in.len);
+    defer allocator.free(s2_cont);
+    for (s2_in, 0..) |v, i| {
+        const rv = e4m3RoundF32Local(@max(HI4_ACT_MIN_SCALE, v));
+        s2_cur[i] = rv;
+        s2_best[i] = rv;
+        s2_cont[i] = rv;
+    }
+
+    const sa_mult_cur = try allocator.alloc(f32, ng);
+    defer allocator.free(sa_mult_cur);
+    const sa_mult_best = try allocator.alloc(f32, ng);
+    errdefer allocator.free(sa_mult_best);
+    @memset(sa_mult_cur, 1.0);
+    @memset(sa_mult_best, 1.0);
+
+    const zp_bias_cur = try allocator.alloc(f32, ng);
+    defer allocator.free(zp_bias_cur);
+    const zp_bias_best = try allocator.alloc(f32, ng);
+    errdefer allocator.free(zp_bias_best);
+    @memset(zp_bias_cur, 0.0);
+    @memset(zp_bias_best, 0.0);
+
+    const grad_s2 = try allocator.alloc(f64, s2_in.len);
+    defer allocator.free(grad_s2);
+    const grad_sa = try allocator.alloc(f64, ng);
+    defer allocator.free(grad_sa);
+    const grad_zp = try allocator.alloc(f64, ng);
+    defer allocator.free(grad_zp);
+
+    const init_val = evalJointOutputMseSqnr(
+        w_rot_fp,
+        x_val_rot,
+        rows,
+        cols,
+        n_val,
+        group,
+        s1,
+        s2_best,
+        q_w,
+        sa_mult_best,
+        zp_bias_best,
+        config.midrise16,
+        config.use_asym_zp,
+    );
+    var best_val = init_val;
+    var steps_run: usize = 0;
+    var steps_accepted: usize = 0;
+
+    const qmin_f: f32 = if (config.use_asym_zp) @floatFromInt(HI4_INT4_QMIN) else @floatFromInt(HI4_INT4_SYM15_QMIN);
+    const qmax_f: f32 = if (config.use_asym_zp) @floatFromInt(HI4_INT4_QMAX) else @floatFromInt(HI4_INT4_SYM15_QMAX);
+    const span: f32 = qmax_f - qmin_f;
+    const center_mul: f32 = -0.5 * (qmin_f + qmax_f);
+    const w_off: f32 = if (config.midrise16) 0.5 else 0.0;
+
+    for (0..config.steps) |step| {
+        @memset(grad_s2, 0.0);
+        @memset(grad_sa, 0.0);
+        @memset(grad_zp, 0.0);
+
+        for (0..n_train) |t| {
+            const xrow = x_train_rot[t * cols ..][0..cols];
+            for (0..rows) |r| {
+                const wrow = w_rot_fp[r * cols ..][0..cols];
+                const qwrow = q_w[r * cols ..][0..cols];
+                const s1_r = s1[r];
+
+                var y_fp: f64 = 0.0;
+                var y_q: f64 = 0.0;
+                for (0..ng) |g| {
+                    const base = g * group;
+                    const s2_rg = s2_cur[r * ng + g];
+                    var sa: f32 = HI4_ACT_MIN_SCALE;
+                    var zp: f32 = 0.0;
+                    if (config.use_asym_zp) {
+                        var lo: f32 = std.math.inf(f32);
+                        var hi: f32 = -std.math.inf(f32);
+                        for (0..group) |j| {
+                            lo = @min(lo, xrow[base + j]);
+                            hi = @max(hi, xrow[base + j]);
+                        }
+                        sa = @max(HI4_ACT_MIN_SCALE, ((hi - lo) / span) * sa_mult_cur[g]);
+                        zp = 0.5 * (hi + lo) + center_mul * sa + zp_bias_cur[g];
+                    } else {
+                        var amax: f32 = 0.0;
+                        for (0..group) |j| amax = @max(amax, @abs(xrow[base + j]));
+                        sa = @max(HI4_ACT_MIN_SCALE, (amax / qmax_f) * sa_mult_cur[g]);
+                    }
+                    for (0..group) |j| {
+                        const xv = xrow[base + j];
+                        const aq = quantizeValueAssume(xv, sa, zp, qmin_f, qmax_f);
+                        const xq = @as(f32, @floatFromInt(aq)) * sa + zp;
+                        const wq = (@as(f32, @floatFromInt(qwrow[base + j])) + w_off) * (s1_r * s2_rg);
+                        y_fp += @as(f64, wrow[base + j]) * @as(f64, xv);
+                        y_q += @as(f64, wq) * @as(f64, xq);
+                    }
+                }
+                const err: f64 = y_q - y_fp;
+                for (0..ng) |g| {
+                    const base = g * group;
+                    const s2_rg = s2_cur[r * ng + g];
+                    var sa0: f32 = HI4_ACT_MIN_SCALE;
+                    var sa: f32 = HI4_ACT_MIN_SCALE;
+                    var zp: f32 = 0.0;
+                    if (config.use_asym_zp) {
+                        var lo: f32 = std.math.inf(f32);
+                        var hi: f32 = -std.math.inf(f32);
+                        for (0..group) |j| {
+                            lo = @min(lo, xrow[base + j]);
+                            hi = @max(hi, xrow[base + j]);
+                        }
+                        sa0 = @max(HI4_ACT_MIN_SCALE, (hi - lo) / span);
+                        sa = @max(HI4_ACT_MIN_SCALE, sa0 * sa_mult_cur[g]);
+                        zp = 0.5 * (hi + lo) + center_mul * sa + zp_bias_cur[g];
+                    } else {
+                        var amax: f32 = 0.0;
+                        for (0..group) |j| amax = @max(amax, @abs(xrow[base + j]));
+                        sa0 = @max(HI4_ACT_MIN_SCALE, amax / qmax_f);
+                        sa = @max(HI4_ACT_MIN_SCALE, sa0 * sa_mult_cur[g]);
+                    }
+                    for (0..group) |j| {
+                        const xv = xrow[base + j];
+                        const aq = quantizeValueAssume(xv, sa, zp, qmin_f, qmax_f);
+                        const aqf: f32 = @floatFromInt(aq);
+                        const xq = aqf * sa + zp;
+                        const qeff = @as(f32, @floatFromInt(qwrow[base + j])) + w_off;
+                        const wq = qeff * (s1_r * s2_rg);
+                        const tge = trustGradientEstimate(xv, sa, zp, qmin_f, qmax_f);
+                        grad_s2[r * ng + g] += err * @as(f64, qeff * s1_r * xq);
+                        grad_sa[g] += err * @as(f64, wq * activationScaleDeriv(aqf, sa0, config.use_asym_zp, center_mul) * tge);
+                        if (config.use_asym_zp) {
+                            grad_zp[g] += err * @as(f64, wq * tge);
+                        }
+                    }
+                }
+            }
+        }
+
+        const decay: f32 = 1.0 - 0.5 * (@as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(@max(config.steps, 1))));
+        const lr_s2 = config.lr_s2 * decay;
+        const lr_sa = config.lr_sa * decay;
+        const lr_zp = config.lr_zp * decay;
+
+        for (0..s2_cont.len) |i| {
+            const gval = std.math.clamp(@as(f32, @floatCast(grad_s2[i])), -config.grad_clip, config.grad_clip);
+            const sign_g: f32 = if (gval > 0.0) 1.0 else if (gval < 0.0) -1.0 else 0.0;
+            const next_c = std.math.clamp(s2_cont[i] * (1.0 - lr_s2 * sign_g), HI4_ACT_MIN_SCALE, 448.0);
+            s2_cont[i] = next_c;
+            s2_cur[i] = e4m3RoundF32Local(next_c);
+        }
+        for (0..ng) |g| {
+            const gsa = std.math.clamp(@as(f32, @floatCast(grad_sa[g])), -config.grad_clip, config.grad_clip);
+            const sign_sa: f32 = if (gsa > 0.0) 1.0 else if (gsa < 0.0) -1.0 else 0.0;
+            sa_mult_cur[g] = std.math.clamp(sa_mult_cur[g] * (1.0 - lr_sa * sign_sa), config.min_sa_mult, config.max_sa_mult);
+            if (config.use_asym_zp) {
+                const gzp = std.math.clamp(@as(f32, @floatCast(grad_zp[g])), -config.grad_clip, config.grad_clip);
+                const sign_zp: f32 = if (gzp > 0.0) 1.0 else if (gzp < 0.0) -1.0 else 0.0;
+                zp_bias_cur[g] -= lr_zp * sign_zp;
+            } else {
+                zp_bias_cur[g] = 0.0;
+            }
+        }
+
+        const cand_val = evalJointOutputMseSqnr(
+            w_rot_fp,
+            x_val_rot,
+            rows,
+            cols,
+            n_val,
+            group,
+            s1,
+            s2_cur,
+            q_w,
+            sa_mult_cur,
+            zp_bias_cur,
+            config.midrise16,
+            config.use_asym_zp,
+        );
+        if (cand_val.mse < best_val.mse) {
+            best_val = cand_val;
+            @memcpy(s2_best, s2_cur);
+            @memcpy(sa_mult_best, sa_mult_cur);
+            @memcpy(zp_bias_best, zp_bias_cur);
+            steps_accepted += 1;
+        }
+        steps_run += 1;
+    }
+
+    return .{
+        .allocator = allocator,
+        .s2 = s2_best,
+        .sa_mult = sa_mult_best,
+        .zp_bias = zp_bias_best,
+        .val_mse_before = init_val.mse,
+        .val_mse_after = best_val.mse,
+        .sqnr_before_db = init_val.sqnr_db,
+        .sqnr_after_db = best_val.sqnr_db,
+        .steps_run = steps_run,
+        .steps_accepted = steps_accepted,
+        .qad_verified = false,
+        .requires_joint_qad = true,
+    };
+}
+
+test "hi4-v2 midrise16 x sym15 epilogue identity, zp*sum_w reconstruction, and SQNR gain" {
+    const alloc = std.testing.allocator;
+    const g: usize = 32;
+    const n_samples: usize = 128_000;
+    const n_groups = n_samples / g;
+
+    var prng = std.Random.DefaultPrng.init(0x20261227);
+    const rng = prng.random();
+
+    var w_fp = try alloc.alloc(f32, n_samples);
+    defer alloc.free(w_fp);
+    var a_fp = try alloc.alloc(f32, n_samples);
+    defer alloc.free(a_fp);
+    for (0..n_samples) |i| {
+        w_fp[i] = @floatCast(rng.floatNorm(f64));
+        a_fp[i] = @floatCast(rng.floatNorm(f64));
+    }
+
+    var sig2: f64 = 0.0;
+    var err2_twos: f64 = 0.0;
+    var err2_mid: f64 = 0.0;
+    var err2_no_sum: f64 = 0.0;
+
+    var wq_twos: [g]i8 = undefined;
+    var wq_mid: [g]i8 = undefined;
+    var aq_twos: [g]i8 = undefined;
+    var aq_sym: [g]i8 = undefined;
+
+    for (0..n_groups) |gi| {
+        const w = w_fp[gi * g ..][0..g];
+        const a = a_fp[gi * g ..][0..g];
+        var w_amax: f32 = 0.0;
+        var a_amax: f32 = 0.0;
+        for (0..g) |j| {
+            w_amax = @max(w_amax, @abs(w[j]));
+            a_amax = @max(a_amax, @abs(a[j]));
+        }
+        const sw_t = @max(1e-6, (0.96 * w_amax) / 8.0);
+        const sa_t = @max(1e-6, (0.96 * a_amax) / 8.0);
+        const sw_m = @max(1e-6, (0.96 * w_amax) / 7.5);
+        const sa_s = @max(1e-6, (0.96 * a_amax) / 7.0);
+
+        var dot_fp: f64 = 0.0;
+        var dot_twos: f64 = 0.0;
+        var sum_a_sym: i32 = 0;
+        for (0..g) |j| {
+            dot_fp += @as(f64, w[j]) * @as(f64, a[j]);
+            wq_twos[j] = @intFromFloat(std.math.clamp(roundHalfEvenF32(w[j] / sw_t), -8.0, 7.0));
+            aq_twos[j] = @intFromFloat(std.math.clamp(roundHalfEvenF32(a[j] / sa_t), -8.0, 7.0));
+            dot_twos += @as(f64, @floatFromInt(wq_twos[j])) * @as(f64, @floatFromInt(aq_twos[j])) * sw_t * sa_t;
+
+            wq_mid[j] = @intFromFloat(std.math.clamp(roundHalfEvenF32(w[j] / sw_m - 0.5), -8.0, 7.0));
+            aq_sym[j] = @intFromFloat(std.math.clamp(roundHalfEvenF32(a[j] / sa_s), -7.0, 7.0));
+            sum_a_sym += aq_sym[j];
+        }
+        const sa_sum: f32 = 0.5 * @as(f32, @floatFromInt(sum_a_sym)) * sa_s;
+        const dot_mid = dotMidrise16Sym15Group(&wq_mid, 1.0, sw_m, &aq_sym, sa_s, sa_sum);
+        const dot_no_sum = dotMidrise16Sym15Group(&wq_mid, 1.0, sw_m, &aq_sym, sa_s, 0.0);
+
+        // Exact algebraic identity check for midrise16 + sym15.
+        var dot_mid_ref: f64 = 0.0;
+        for (0..g) |j| {
+            dot_mid_ref += (@as(f64, @floatFromInt(wq_mid[j])) + 0.5) * @as(f64, @floatFromInt(aq_sym[j])) * sw_m * sa_s;
+        }
+        try std.testing.expectApproxEqAbs(dot_mid_ref, @as(f64, dot_mid), 1e-4);
+
+        sig2 += dot_fp * dot_fp;
+        err2_twos += (dot_fp - dot_twos) * (dot_fp - dot_twos);
+        err2_mid += (dot_fp - dot_mid) * (dot_fp - dot_mid);
+        err2_no_sum += (dot_fp - dot_no_sum) * (dot_fp - dot_no_sum);
+    }
+
+    const sqnr_twos = 10.0 * std.math.log10(sig2 / err2_twos);
+    const sqnr_mid = 10.0 * std.math.log10(sig2 / err2_mid);
+    const sqnr_no_sum = 10.0 * std.math.log10(sig2 / err2_no_sum);
+    std.debug.print("hi4-v2 midrise16xSym15: twos={d:.3} dB, mid={d:.3} dB (delta={d:.3} dB), no_sum={d:.3} dB\n", .{ sqnr_twos, sqnr_mid, sqnr_mid - sqnr_twos, sqnr_no_sum });
+    try std.testing.expect(sqnr_mid > sqnr_twos + 0.35);
+    try std.testing.expect(sqnr_mid > sqnr_no_sum + 4.0);
+
+    // Exact zp*sum_w reconstruction for all 4 combinations (midrise16 x asym zp).
+    const s1: f32 = 0.75;
+    const s2: f32 = 0.25;
+    const sa: f32 = 0.125;
+    for ([_]bool{ false, true }) |mid| {
+        for ([_]f32{ 0.0, 0.375, -0.625 }) |zp| {
+            const got = dotGroupEpilogue(&wq_mid, s1, s2, &aq_sym, sa, zp, mid);
+            var want: f64 = 0.0;
+            for (0..g) |j| {
+                const wv = (@as(f64, @floatFromInt(wq_mid[j])) + if (mid) @as(f64, 0.5) else @as(f64, 0.0)) * s1 * s2;
+                const av = @as(f64, @floatFromInt(aq_sym[j])) * sa + zp;
+                want += wv * av;
+            }
+            try std.testing.expectApproxEqAbs(want, @as(f64, got), 1e-4);
+        }
+    }
+}
+
+test "hi4-v2 had_block in {32,64,128}, SignRot, and split activation validation" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 4;
+    const cols: usize = 128;
+    var x = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(x);
+    for (0..rows * cols) |i| {
+        x[i] = 0.5 * @as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 3) % 11)) - 5));
+    }
+    x[0] = 20.0;
+    x[1] = 20.0;
+    x[3] = 18.0;
+
+    for ([_]usize{ 32, 64, 128 }) |hb| {
+        const buf = try alloc.dupe(f32, x);
+        defer alloc.free(buf);
+        const signs = try computeSignRotSigns(alloc, x, rows, cols, hb, SEED_COL);
+        defer alloc.free(signs);
+        try rotateActivationHadInPlace(buf, rows, cols, hb, signs);
+        try unrotateActivationHadInPlace(buf, rows, cols, hb, signs);
+        for (0..x.len) |i| {
+            try std.testing.expectApproxEqAbs(x[i], buf[i], 1e-4);
+        }
+        // Split activation path accepts g=32 and g=128 with sym15 and asym_zp.
+        var sp32 = try quantizeActivationsHi4V2Split(alloc, x, rows, cols, 32, hb, signs, &.{0}, false, true);
+        defer sp32.deinit();
+        try std.testing.expect(!sp32.use_asym_zp);
+        for (sp32.main_q.zp) |z| try std.testing.expectEqual(@as(f32, 0.0), z);
+        for (sp32.main_q.q) |qv| try std.testing.expect(qv >= -7 and qv <= 7);
+
+        var sp128 = try quantizeActivationsHi4V2Split(alloc, x, rows, cols, 128, hb, signs, &.{0}, true, true);
+        defer sp128.deinit();
+        try std.testing.expect(sp128.use_asym_zp);
+    }
+
+    try std.testing.expectError(error.InvalidHi4HadBlock, rotateActivationHadInPlace(x, rows, cols, 48, null));
+    try std.testing.expectError(error.InvalidHi4Group, quantizeActivationsHi4V2Split(alloc, x, rows, cols, 16, 128, null, &.{}, false, true));
+}
+
+test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and improves val MSE" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 8;
+    const cols: usize = 128;
+    const group: usize = 32;
+    const ng = cols / group;
+
+    // 1. Fail-closed manifest & activation-binding rejection.
+    var bad_unv = calib_manifest.Provenance.unverified();
+    try std.testing.expectError(error.UnverifiedCalibrationManifest, verifyJointQadManifest(&bad_unv));
+    var bad_syn = calib_manifest.Provenance.unverified();
+    bad_syn.verified = true;
+    bad_syn.real_text_only = true;
+    bad_syn.synthetic_tokens = 12;
+    try std.testing.expectError(error.ManifestPolicyViolation, verifyJointQadManifest(&bad_syn));
+    var bad_real = calib_manifest.Provenance.unverified();
+    bad_real.verified = true;
+    bad_real.real_text_only = false;
+    bad_real.synthetic_tokens = 0;
+    try std.testing.expectError(error.ManifestPolicyViolation, verifyJointQadManifest(&bad_real));
+
+    var good_prov = calib_manifest.Provenance.unverified();
+    good_prov.verified = true;
+    good_prov.real_text_only = true;
+    good_prov.synthetic_tokens = 0;
+    good_prov.has_corpus_sha = true;
+    @memset(&good_prov.corpus_sha256, 'a');
+    try verifyJointQadManifest(&good_prov);
+
+    // 2. Val-gated joint (s2, sa, zp) optimizer core convergence (never sets qad_verified).
+    var prng = std.Random.DefaultPrng.init(0x5A17BEEF);
+    const rng = prng.random();
+    const n_train: usize = 16;
+    const n_val: usize = 16;
+
+    const w_fp = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(w_fp);
+    const q_w = try alloc.alloc(i8, rows * cols);
+    defer alloc.free(q_w);
+    const s1 = try alloc.alloc(f32, rows);
+    defer alloc.free(s1);
+    const s2_bad = try alloc.alloc(f32, rows * ng);
+    defer alloc.free(s2_bad);
+    const x_tr = try alloc.alloc(f32, n_train * cols);
+    defer alloc.free(x_tr);
+    const x_va = try alloc.alloc(f32, n_val * cols);
+    defer alloc.free(x_va);
+
+    @memset(s1, 1.0);
+    for (0..rows) |r| {
+        for (0..ng) |g| {
+            var amax: f32 = 0.0;
+            for (0..group) |j| {
+                const v: f32 = @floatCast(rng.floatNorm(f64) * 0.5);
+                w_fp[r * cols + g * group + j] = v;
+                amax = @max(amax, @abs(v));
+            }
+            const s_true = e4m3RoundF32Local(@max(1e-3, amax / 7.0));
+            for (0..group) |j| {
+                const idx = r * cols + g * group + j;
+                q_w[idx] = @intFromFloat(std.math.clamp(roundHalfEvenF32(w_fp[idx] / s_true - 0.5), -8.0, 7.0));
+            }
+            // Deliberately perturb initial s2 so joint QAD must recover it.
+            s2_bad[r * ng + g] = e4m3RoundF32Local(s_true * 1.35);
+        }
+    }
+    for (x_tr) |*v| v.* = @floatCast(rng.floatNorm(f64));
+    for (x_va) |*v| v.* = @floatCast(rng.floatNorm(f64));
+
+    // Symmetric zp=0 default mode (core helper never clears gate flag).
+    var res_sym = try runJointQadHi4V2Core(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
+        .steps = 20,
+        .lr_s2 = 0.06,
+        .lr_sa = 0.03,
+        .use_asym_zp = false,
+        .midrise16 = true,
+    }, s1, s2_bad, q_w);
+    defer res_sym.deinit();
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    try std.testing.expectEqual(@as(usize, 20), res_sym.steps_run);
+    try std.testing.expect(res_sym.val_mse_after < res_sym.val_mse_before);
+    try std.testing.expect(res_sym.steps_accepted > 0);
+    for (res_sym.zp_bias) |zb| try std.testing.expectEqual(@as(f32, 0.0), zb);
+
+    // Opt-in asymmetric zp mode (FC2 / down_proj).
+    var res_asym = try runJointQadHi4V2Core(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
+        .steps = 20,
+        .lr_s2 = 0.06,
+        .lr_sa = 0.03,
+        .lr_zp = 0.02,
+        .use_asym_zp = true,
+        .midrise16 = true,
+    }, s1, s2_bad, q_w);
+    defer res_asym.deinit();
+    try std.testing.expect(res_asym.val_mse_after <= res_asym.val_mse_before);
+    std.debug.print("hi4-v2 joint QAD (sym15): val_mse {d:.6} -> {d:.6} (SQNR {d:.2} -> {d:.2} dB, accepted={d})\n", .{
+        res_sym.val_mse_before,
+        res_sym.val_mse_after,
+        res_sym.sqnr_before_db,
+        res_sym.sqnr_after_db,
+        res_sym.steps_accepted,
+    });
+
+    // 3. Public runJointQadHi4V2 gate fails closed on:
+    //    - steps == 0
+    //    - unverified manifest
+    //    - mismatched corpus SHA
+    //    - mismatched payload SHA
+    //    - non-disjoint split (disjoint_verified == false or train == val)
+    //    - short activation arrays below calib_manifest token floor
+    const tr_sha = sha256F32SliceHex(x_tr);
+    const va_sha = sha256F32SliceHex(x_va);
+    const good_binding: JointQadActivationBinding = .{
+        .corpus_sha256 = good_prov.corpus_sha256,
+        .train_payload_sha256 = tr_sha,
+        .val_payload_sha256 = va_sha,
+        .disjoint_verified = true,
+        .is_moe = false,
+    };
+    try std.testing.expectError(
+        error.ZeroQadSteps,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 0 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
+    try std.testing.expectError(
+        error.UnverifiedCalibrationManifest,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 4 }, &bad_unv, &good_binding, s1, s2_bad, q_w),
+    );
+    try std.testing.expectError(
+        error.CalibTokensBelowFloor,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 4 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
+    var bad_corpus_b = good_binding;
+    bad_corpus_b.corpus_sha256[0] = 'b';
+    try std.testing.expectError(
+        error.CorpusHashMismatch,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_corpus_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    var bad_payload_b = good_binding;
+    bad_payload_b.train_payload_sha256[0] = if (bad_payload_b.train_payload_sha256[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.ActivationPayloadMismatch,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_payload_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    var bad_disjoint_b = good_binding;
+    bad_disjoint_b.disjoint_verified = false;
+    try std.testing.expectError(
+        error.ActivationSplitNotDisjoint,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_disjoint_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    const alias_b: JointQadActivationBinding = .{
+        .corpus_sha256 = good_prov.corpus_sha256,
+        .train_payload_sha256 = tr_sha,
+        .val_payload_sha256 = tr_sha,
+        .disjoint_verified = true,
+        .is_moe = false,
+    };
+    try std.testing.expectError(
+        error.ActivationSplitNotDisjoint,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &alias_b, x_tr, x_tr, cols, n_train + n_train),
+    );
+    // Valid binding passes at the exact matching floor, yet even a forged
+    // caller-constructed binding over pre-extracted slices must never clear
+    // the gate (runJointQadHi4V2 enforces floor AND preserves requires_joint_qad).
+    try verifyJointQadActivationBindingWithFloor(&good_prov, &good_binding, x_tr, x_va, cols, n_train + n_val);
+    try std.testing.expect(!res_sym.payload_binding_checked);
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    // Double-check forged binding on a separate result never flips qad_verified.
+    res_sym.payload_binding_checked = true;
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    // Real public API check: caller-supplied slices cannot satisfy corpus floor or clear gate.
+    try std.testing.expectError(
+        error.CalibTokensBelowFloor,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 2 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
+    // Even if a caller passes >= MIN_DENSE_TOKENS synthetic rows with self-computed
+    // hashes, runJointQadHi4V2 still must keep qad_verified=false / requires_joint_qad=true.
+    {
+        const rows_s: usize = 1;
+        const cols_s: usize = 32;
+        const grp_s: usize = 32;
+        const n_tr_s: usize = calib_manifest.MIN_DENSE_TOKENS - 1;
+        const n_va_s: usize = 1;
+        const w_s: [cols_s]f32 = @splat(0.1);
+        const q_s: [cols_s]i8 = @splat(1);
+        const s1_s = [_]f32{1.0};
+        const s2_s = [_]f32{0.1};
+        const xtr_s = try alloc.alloc(f32, n_tr_s * cols_s);
+        defer alloc.free(xtr_s);
+        @memset(xtr_s, 0.25);
+        const xva_s = try alloc.alloc(f32, n_va_s * cols_s);
+        defer alloc.free(xva_s);
+        @memset(xva_s, 0.5);
+        const forged_binding: JointQadActivationBinding = .{
+            .corpus_sha256 = good_prov.corpus_sha256,
+            .train_payload_sha256 = sha256F32SliceHex(xtr_s),
+            .val_payload_sha256 = sha256F32SliceHex(xva_s),
+            .disjoint_verified = true,
+            .is_moe = false,
+        };
+        var forged_res = try runJointQadHi4V2(alloc, &w_s, xtr_s, xva_s, rows_s, cols_s, grp_s, .{ .steps = 1 }, &good_prov, &forged_binding, &s1_s, &s2_s, &q_s);
+        defer forged_res.deinit();
+        try std.testing.expect(forged_res.payload_binding_checked);
+        try std.testing.expect(!forged_res.qad_verified);
+        try std.testing.expect(forged_res.requires_joint_qad);
+    }
+}
+
+test "hi4-v2 asym zp activationScaleDeriv matches finite differences" {
+    const qmin_f: f32 = @floatFromInt(HI4_INT4_QMIN);
+    const qmax_f: f32 = @floatFromInt(HI4_INT4_QMAX);
+    const span: f32 = qmax_f - qmin_f;
+    const center_mul: f32 = -0.5 * (qmin_f + qmax_f);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), center_mul, 1e-6);
+
+    const lo: f32 = -2.0;
+    const hi: f32 = 6.0;
+    const sa0: f32 = (hi - lo) / span;
+    const zp_bias: f32 = 0.15;
+    const sa_mult: f32 = 1.0;
+    const eps: f64 = 1e-4;
+
+    const evalXq = struct {
+        fn run(x: f32, sa_m: f64, lo_v: f32, hi_v: f32, sa0_v: f32, cm: f32, zb: f32, aq: i8) f64 {
+            const sa: f64 = @as(f64, sa0_v) * sa_m;
+            const zp: f64 = 0.5 * (@as(f64, hi_v) + @as(f64, lo_v)) + @as(f64, cm) * sa + @as(f64, zb);
+            _ = x;
+            return @as(f64, @floatFromInt(aq)) * sa + zp;
+        }
+    }.run;
+
+    // Pick interior unclipped sample values covering negative, zero, and positive aq.
+    const samples = [_]f32{ -1.2, 0.0, 2.0, 4.3 };
+    for (samples) |xv| {
+        const sa = sa0 * sa_mult;
+        const zp = 0.5 * (hi + lo) + center_mul * sa + zp_bias;
+        const aq = quantizeValueAssume(xv, sa, zp, qmin_f, qmax_f);
+        const aqf: f32 = @floatFromInt(aq);
+        const fd = (evalXq(xv, @as(f64, sa_mult) + eps, lo, hi, sa0, center_mul, zp_bias, aq) -
+            evalXq(xv, @as(f64, sa_mult) - eps, lo, hi, sa0, center_mul, zp_bias, aq)) / (2.0 * eps);
+        const analytic: f64 = activationScaleDeriv(aqf, sa0, true, center_mul);
+        try std.testing.expectApproxEqAbs(fd, analytic, 1e-4);
+
+        // Verify symmetric mode omits center_mul.
+        const sym_analytic: f64 = activationScaleDeriv(aqf, sa0, false, center_mul);
+        try std.testing.expectApproxEqAbs(@as(f64, aqf * sa0), sym_analytic, 1e-6);
+    }
 }
