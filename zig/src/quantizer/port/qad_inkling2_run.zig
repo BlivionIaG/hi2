@@ -25,6 +25,7 @@ pub const usage =
     \\  --final-kl             run opt-in post-QAD final KL calibration (disabled by default; not recommended)
     \\  --plan-only            verify config/shards and emit qad_plan.json without running quantization
     \\  --manifest-sha HEX     corpus manifest SHA-256 recorded in qad.json provenance
+    \\  --scratch DIR          scratch directory for ping-pong calibration stores
     \\  --report PATH          optional report JSON output path
     \\  --help                 show this help
     \\
@@ -46,6 +47,7 @@ pub const Options = struct {
     final_kl: bool = false,
     plan_only: bool = false,
     manifest_sha: []const u8 = "unverified-local",
+    scratch_dir: ?[]const u8 = null,
     report_path: ?[]const u8 = null,
 };
 
@@ -110,6 +112,8 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.plan_only = true;
         } else if (std.mem.eql(u8, name, "manifest-sha")) {
             opts.manifest_sha = try nextVal(raw_args, &i, inline_v);
+        } else if (std.mem.eql(u8, name, "scratch")) {
+            opts.scratch_dir = try nextVal(raw_args, &i, inline_v);
         } else if (std.mem.eql(u8, name, "report")) {
             opts.report_path = try nextVal(raw_args, &i, inline_v);
         } else {
@@ -188,12 +192,19 @@ pub fn runCliWithEncoder(
     );
 
     if (!opts.plan_only) {
+        const default_scratch = if (opts.scratch_dir == null)
+            try std.fmt.allocPrint(allocator, "{s}.scratch", .{std.mem.trimEnd(u8, opts.out_dir, "/")})
+        else
+            null;
+        defer if (default_scratch) |p| allocator.free(p);
+        const sdir = opts.scratch_dir orelse default_scratch.?;
         try i2_engine.runInkling2Pipeline(
             allocator,
             io,
             opts.model_dir,
             opts.corpus_path,
             opts.out_dir,
+            sdir,
             opts.manifest_sha,
             opts.train_seqs,
             opts.eval_seqs,

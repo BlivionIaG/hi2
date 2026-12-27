@@ -145,6 +145,163 @@ pub fn staticCausalSconv(
     }
 }
 
+/// Dynamic depthwise causal short convolution (`k = 4`, residual `+ x`, scaled by `1/3`)
+/// for full-attention layers, matching `hix2/src/model/inkling2/layer0.zig:evalSconvF64`.
+pub fn dynamicCausalSconv(
+    x: []const f32,
+    static_w: []const f32, // [4, channels] (newest..oldest)
+    dyn_w: []const f32, // [m, num_heads, 4]
+    out: []f32,
+    m: usize,
+    channels: usize,
+    num_heads: usize,
+) void {
+    const head_dim = if (num_heads > 0) channels / num_heads else channels;
+    const inv_denom: f64 = 1.0 / 3.0;
+    for (0..m) |t| {
+        for (0..channels) |c| {
+            const head = if (head_dim > 0) c / head_dim else 0;
+            const dw = dyn_w[(t * num_heads + head) * 4 ..];
+            const x0: f64 = x[t * channels + c];
+            const h1: f64 = if (t >= 1) x[(t - 1) * channels + c] else 0.0;
+            const h2: f64 = if (t >= 2) x[(t - 2) * channels + c] else 0.0;
+            const h3: f64 = if (t >= 3) x[(t - 3) * channels + c] else 0.0;
+            const w0: f64 = @as(f64, static_w[0 * channels + c]) + @as(f64, dw[0]);
+            const w1: f64 = @as(f64, static_w[1 * channels + c]) + @as(f64, dw[1]);
+            const w2: f64 = @as(f64, static_w[2 * channels + c]) + @as(f64, dw[2]);
+            const w3: f64 = @as(f64, static_w[3 * channels + c]) + @as(f64, dw[3]);
+            out[t * channels + c] = @floatCast((x0 * w0 + h1 * w1 + h2 * w2 + h3 * w3 + x0) * inv_denom);
+        }
+    }
+}
+
+/// Inkling-2 relative-position GQA attention with L2-clipped Q/K/rel, unit-RMS-normed V,
+/// optional log scaling (full attention when `window == 0`), attention sinks, and sigmoid gate.
+/// Matches `hix2/src/model/inkling2/layer0.zig:evalKvPrep` + `evalRelAttnF64`.
+pub fn relAttnForward(
+    allocator: Allocator,
+    q_raw: []const f32, // [m, nh * hd]
+    k_conv: []const f32, // [m, nkv * hd]
+    v_conv: []const f32, // [m, nkv * hd]
+    q_scale: []const f32, // [nh * hd]
+    rel_raw: []const f32, // [m, nh * d_rel]
+    rel_scale: []const f32, // [nh * d_rel]
+    rel_proj_t: []const f32, // [rel_extent, d_rel]
+    sinks: []const f32, // [m, nh]
+    gate_raw: []const f32, // [m, nh * hd]
+    out: []f32, // [m, nh * hd]
+    m: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    rel_extent: usize,
+    window: usize,
+    qk_clip: f32,
+    rel_clip: f32,
+    log_alpha: f32,
+    log_n_floor: f32,
+    rms_eps: f32,
+) !void {
+    const groups = num_heads / num_kv_heads;
+    const attn_scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+    const qkc: f64 = qk_clip;
+    const rlc: f64 = rel_clip;
+    const eps: f64 = rms_eps;
+
+    const k_prep = try allocator.alloc(f32, m * num_kv_heads * head_dim);
+    defer allocator.free(k_prep);
+    const v_prep = try allocator.alloc(f32, m * num_kv_heads * head_dim);
+    defer allocator.free(v_prep);
+    for (0..m) |t| {
+        for (0..num_kv_heads) |kh| {
+            const off = (t * num_kv_heads + kh) * head_dim;
+            var k_sq: f64 = 0.0;
+            var v_sq: f64 = 0.0;
+            for (0..head_dim) |d| {
+                const kv: f64 = k_conv[off + d];
+                const vv: f64 = v_conv[off + d];
+                k_sq += kv * kv;
+                v_sq += vv * vv;
+            }
+            const ks = @min(1.0, qkc / (@sqrt(k_sq) + 1.0e-6));
+            const vi = 1.0 / @sqrt(v_sq / @as(f64, @floatFromInt(head_dim)) + eps);
+            for (0..head_dim) |d| {
+                k_prep[off + d] = @floatCast(@as(f64, k_conv[off + d]) * ks);
+                v_prep[off + d] = @floatCast(@as(f64, v_conv[off + d]) * vi);
+            }
+        }
+    }
+
+    const q_vec = try allocator.alloc(f64, head_dim);
+    defer allocator.free(q_vec);
+    const r_vec = try allocator.alloc(f64, d_rel);
+    defer allocator.free(r_vec);
+    const o_vec = try allocator.alloc(f64, head_dim);
+    defer allocator.free(o_vec);
+
+    for (0..m) |t| {
+        const tau: f64 = if (window == 0)
+            1.0 + @as(f64, log_alpha) * @log(@max(@as(f64, @floatFromInt(t + 1)) / @as(f64, log_n_floor), 1.0))
+        else
+            1.0;
+        const lo: usize = if (window > 0 and t >= window) t - window + 1 else 0;
+        for (0..num_heads) |qh| {
+            const kh = qh / groups;
+            const q_off = (t * num_heads + qh) * head_dim;
+            const qs_off = qh * head_dim;
+            var q_sq: f64 = 0.0;
+            for (0..head_dim) |d| {
+                const v = @as(f64, q_raw[q_off + d]) * @as(f64, q_scale[qs_off + d]);
+                q_vec[d] = v;
+                q_sq += v * v;
+            }
+            const qm = @min(1.0, qkc / (@sqrt(q_sq) + 1.0e-6)) * tau;
+            for (0..head_dim) |d| q_vec[d] *= qm;
+
+            const r_off = (t * num_heads + qh) * d_rel;
+            const rs_off = qh * d_rel;
+            var r_sq: f64 = 0.0;
+            for (0..d_rel) |d| {
+                const v = @as(f64, rel_raw[r_off + d]) * @as(f64, rel_scale[rs_off + d]);
+                r_vec[d] = v;
+                r_sq += v * v;
+            }
+            const rm = @min(1.0, rlc / (@sqrt(r_sq) + 1.0e-6)) * tau;
+            for (0..d_rel) |d| r_vec[d] *= rm;
+
+            var m_max: f64 = sinks[t * num_heads + qh];
+            var l_sum: f64 = 1.0;
+            @memset(o_vec, 0.0);
+            for (lo..t + 1) |p| {
+                const kv_off = (p * num_kv_heads + kh) * head_dim;
+                var dot_qk: f64 = 0.0;
+                for (0..head_dim) |d| dot_qk += q_vec[d] * @as(f64, k_prep[kv_off + d]);
+                var score = dot_qk * attn_scale;
+                const dist = t - p;
+                if (dist < rel_extent) {
+                    var rb: f64 = 0.0;
+                    for (0..d_rel) |d| rb += r_vec[d] * @as(f64, rel_proj_t[dist * d_rel + d]);
+                    score += rb;
+                }
+                const new_m = @max(m_max, score);
+                const alpha = @exp(m_max - new_m);
+                const pv = @exp(score - new_m);
+                l_sum = l_sum * alpha + pv;
+                for (0..head_dim) |d| {
+                    o_vec[d] = o_vec[d] * alpha + pv * @as(f64, v_prep[kv_off + d]);
+                }
+                m_max = new_m;
+            }
+            const inv_l = 1.0 / l_sum;
+            for (0..head_dim) |d| {
+                const g = sigmoidF64(gate_raw[q_off + d]);
+                out[q_off + d] = @floatCast((o_vec[d] * inv_l) * g);
+            }
+        }
+    }
+}
+
 /// Softcapped SwiGLU activation: `(g_cap * tanh(g/g_cap)) * sigmoid(g) * (u_cap * tanh(u/u_cap))`.
 pub fn softcappedSwiGlu(gate: f64, up: f64, gate_cap: f64, up_cap: f64) f64 {
     const tg = std.math.tanh(gate / gate_cap);
