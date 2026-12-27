@@ -6859,7 +6859,7 @@ pub fn quantizeMatrixHi4V2(
         defer allocator.free(err_row);
         const q_off: f64 = if (options.midrise16) 0.5 else 0.0;
 
-        if (group <= had_block) {
+        if (group < had_block) {
             const g_per_blk = had_block / group;
             for (0..n_in_blk) |bi| {
                 const b0 = bi * had_block;
@@ -6909,7 +6909,7 @@ pub fn quantizeMatrixHi4V2(
                 }
             }
         } else {
-            // APEX4 g=128 spanning multiple smaller had_block sub-blocks:
+            // APEX4 g=128 with had_block in {32, 64, 128} (`group >= had_block`):
             // assemble exact rotated block-diagonal Hessian cost (preserving all
             // within-block off-diagonal terms in the encoder's rotated basis).
             const n_sub = group / had_block;
@@ -6934,6 +6934,11 @@ pub fn quantizeMatrixHi4V2(
                     }
                     hgg = hgg_heap;
                     dw_g = diag_g;
+                } else if (pre_h) |ph| {
+                    dw_g = ph.diag_w[g0..][0..group];
+                    @memset(hgg_heap, 0.0);
+                    for (0..group) |i| hgg_heap[i * group + i] = @max(0.0, dw_g.?[i]);
+                    hgg = hgg_heap;
                 }
                 for (0..r) |ri| {
                     @memcpy(blk_row[0..group], work[ri * k + g0 ..][0..group]);
@@ -7365,6 +7370,40 @@ test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fa
     const d_diag = try evalBlkDist(alloc, w, &res_diag.tensor, h_blocks, r, k, hb);
     std.debug.print("hi4-v2 g=128/had=64 rotated blockdiag vs diag-only Hessian cost: {d:.6} vs {d:.6}\n", .{ d_full, d_diag });
     try std.testing.expect(d_full <= d_diag + 1e-9);
+
+    // group == had_block == 128 must also use the full rotated 128x128 block.
+    const h128_full = try alloc.alloc(f64, k * k);
+    defer alloc.free(h128_full);
+    const h128_diag = try alloc.alloc(f64, k * k);
+    defer alloc.free(h128_diag);
+    @memset(h128_diag, 0.0);
+    for (0..k) |i| {
+        for (0..k) |j| {
+            const dist: f64 = @floatFromInt(if (i > j) i - j else j - i);
+            h128_full[i * k + j] = std.math.exp(-0.2 * dist);
+        }
+        h128_diag[i * k + i] = h128_full[i * k + i];
+    }
+    var res_eq_full = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 128,
+        .had_block = 128,
+        .k_out = 0,
+        .h_in_blocks = h128_full,
+        .cd_passes = 3,
+    });
+    defer res_eq_full.deinit(alloc);
+    var res_eq_diag = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 128,
+        .had_block = 128,
+        .k_out = 0,
+        .h_in_blocks = h128_diag,
+        .cd_passes = 3,
+    });
+    defer res_eq_diag.deinit(alloc);
+    const d_eq_full = try evalBlkDist(alloc, w, &res_eq_full.tensor, h128_full, r, k, 128);
+    const d_eq_diag = try evalBlkDist(alloc, w, &res_eq_diag.tensor, h128_full, r, k, 128);
+    std.debug.print("hi4-v2 g=128/had=128 full vs diag-only rotated Hessian cost: {d:.6} vs {d:.6}\n", .{ d_eq_full, d_eq_diag });
+    try std.testing.expect(d_eq_full < d_eq_diag);
 
     // Pre-factored pre_h_in (which lacks raw off-diagonal H_b blocks) fails closed.
     var pre = try v7q.factorInBlocksWithDeadCols(alloc, h_blocks, @intCast(k), @intCast(hb), v7q.DEFAULT_DAMP, null, 0.0);
