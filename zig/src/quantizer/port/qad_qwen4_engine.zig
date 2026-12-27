@@ -27,6 +27,7 @@ const shards = @import("safetensors_shards");
 const sw = @import("safetensors_write");
 const tok_mod = @import("tokenizer");
 const calib_m = @import("calib_manifest.zig");
+const qad_eval = @import("qad_eval.zig");
 const layerwise = @import("qad_layerwise.zig");
 const q4_cfg = @import("qwen4_config.zig");
 const q4_ops = @import("qad_qwen4_ops.zig");
@@ -460,6 +461,7 @@ pub const RunConfig = struct {
     l2_reg: f32 = 1e-2,
     eval_every: usize = 25,
     final_kl: bool = false,
+    final_kl_warned: bool = false,
     kl_seqs: usize = 32,
     beam_width: u16 = 128,
     damp: f64 = hi2_v7_quant.DEFAULT_DAMP,
@@ -3213,6 +3215,7 @@ pub fn runFullQwen4Pipeline(
 
     var final_kl_res: ?q4_model.FinalHeadKlResult = null;
     if (rcfg.final_kl) {
+        if (!rcfg.final_kl_warned) qad_eval.warnFinalKlOptIn("--final-kl");
         const kl_n = @min(n_train, rcfg.kl_seqs);
         if (kl_n >= 1) {
             const ks = try sampleStratifiedSeqIndices(allocator, &splits.per_cat_train_tokens, seq_len, kl_n);

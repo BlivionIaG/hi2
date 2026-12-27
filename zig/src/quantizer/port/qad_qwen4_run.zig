@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const q4_cfg = @import("qwen4_config.zig");
 const q4_model = @import("qad_qwen4_model.zig");
 const q4_engine = @import("qad_qwen4_engine.zig");
+const qad_eval = @import("qad_eval.zig");
 const calib_m = @import("calib_manifest.zig");
 const shards = @import("safetensors_shards");
 
@@ -29,7 +30,7 @@ pub const usage =
     \\  --rfs-a F              RFS-Act backward factor (default: 0.06)
     \\  --l2-reg F             PTQ trust-region L2 penalty (default: 0.01)
     \\  --eval-every N         keep-best val eval interval (default: 25)
-    \\  --final-kl             run val-gated post-QAD frozen-code final KL calibration
+    \\  --final-kl             run val-gated post-QAD frozen-code final KL calibration (disabled by default; not recommended)
     \\  --plan-only            verify config/shards and emit qad_plan.json without running QAD
     \\  --share-static-from D  APFS cp -c clone PLE/static shards from existing HI2 v7 dir
     \\  --manifest-sha HEX     corpus manifest SHA-256 recorded in qad.json provenance
@@ -116,6 +117,7 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.eval_every = std.fmt.parseInt(usize, try nextVal(raw_args, &i, inline_v), 10) catch return error.InvalidEvalEvery;
         } else if (std.mem.eql(u8, name, "final-kl") or std.mem.eql(u8, name, "final_kl")) {
             opts.final_kl = true;
+            qad_eval.warnFinalKlOptIn("--final-kl");
         } else if (std.mem.eql(u8, name, "plan-only") or std.mem.eql(u8, name, "plan_only")) {
             opts.plan_only = true;
         } else if (std.mem.eql(u8, name, "share-static-from")) {
@@ -244,6 +246,7 @@ pub fn runCliWithEncoder(
                 .l2_reg = opts.l2_reg,
                 .eval_every = opts.eval_every,
                 .final_kl = opts.final_kl,
+                .final_kl_warned = opts.final_kl,
                 .trellis_batch_fn = trellis_batch_fn,
                 .trellis_batch_ctx = trellis_batch_ctx,
             },
@@ -345,6 +348,8 @@ test "qad_qwen4_run parses recipes and enforces mandatory 524,288 real-token MoE
         "--seq-len",
         "2048",
     });
+    try std.testing.expect(!ok_375.options.?.final_kl);
+    try std.testing.expect(!(q4_engine.RunConfig{}).final_kl);
     try std.testing.expectEqual(q4_cfg.Recipe.bpw_375, ok_375.options.?.recipe);
     try std.testing.expectApproxEqAbs(@as(f64, 3.52), ok_375.options.?.recipe.routedMeanTargetBpw(), 1e-9);
 

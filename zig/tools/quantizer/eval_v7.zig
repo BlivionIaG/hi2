@@ -18,6 +18,7 @@ const hess = @import("hi2_hessian");
 const sfp = @import("safetensors_portable");
 const tok_mod = @import("tokenizer");
 const eval_common = @import("eval_common");
+const qad_eval = @import("port_mod").qad_eval;
 const ops = @import("port_mod").qad_lfm3_ops;
 
 extern fn kir_metal_encode_batch_codec(
@@ -308,7 +309,7 @@ const Config = struct {
     gen_prompts: usize = 4, // 0 disables Pillar 5 free generation
     gen_steps: usize = 32,
     eos_token_id: u32 = 124900, // LFM3-1.7B config.json
-    kfc_kl_steps: u32 = 20,
+    kfc_kl_steps: u32 = 0, // disabled by default; not recommended
     kfc_kl_tokens: usize = 256,
     kfc_kl_l2_reg: f64 = 1e-2,
     kfc_fisher_tokens: usize = 128,
@@ -328,7 +329,7 @@ fn parseArgs(args: []const []const u8) !Config {
                 \\                       [--v7-damp F] [--v7-beam N] [--v7-scale-iters N]
                 \\                       [--v7-smooth-alpha F] [--v7-k-out N] [--v7-blk-k N] [--no-probe]
                 \\                       [--post-window-pos N] [--gen-prompts N] [--gen-steps N]
-                \\                       [--eos-id N] [--kfc-kl-steps N] [--kfc-kl-tokens N]
+                \\                       [--eos-id N] [--kfc-kl-steps N (default: 0; disabled by default; not recommended)] [--kfc-kl-tokens N]
                 \\                       [--kfc-fisher-tokens N] [--kfc-dead-thresh F]
                 \\
             , .{});
@@ -401,6 +402,7 @@ fn parseArgs(args: []const []const u8) !Config {
             cfg.eos_token_id = try std.fmt.parseInt(u32, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-kl-steps")) {
             cfg.kfc_kl_steps = try std.fmt.parseInt(u32, try need(args, &i), 10);
+            if (cfg.kfc_kl_steps > 0) qad_eval.warnFinalKlOptIn("--kfc-kl-steps");
         } else if (std.mem.eql(u8, a, "--kfc-kl-tokens")) {
             cfg.kfc_kl_tokens = try std.fmt.parseInt(usize, try need(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--kfc-kl-l2-reg")) {
@@ -3130,31 +3132,37 @@ fn runE2eCompare(alloc: std.mem.Allocator, io: std.Io, cfg: Config) !void {
         std.debug.print("  [E2E] layer {d:>2}/24 done\n", .{li + 1});
     }
 
-    // Zero-byte frozen-code `embed_norm` + last-layer `w2` `row_scale` full-vocab KL calibration on train split.
-    const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
+    // Zero-byte frozen-code `embed_norm` + last-layer `w2` `row_scale` full-vocab KL calibration (opt-in; disabled by default).
     const kfc_embed_norm = try alloc.alloc(f32, hidden);
     defer alloc.free(kfc_embed_norm);
     const kfc_w2_mult = try alloc.alloc(f32, hidden);
     defer alloc.free(kfc_w2_mult);
-    std.debug.print("[KFC] Zero-byte frozen-code KL calib (embed_norm + L23.w2 row_scale, {d} train tok, {d} steps)...\n", .{ n_kl, cfg.kfc_kl_steps });
-    const kl_cal = try calibrateLfm3OutputNormAndLastScaleKl(
-        alloc,
-        embed_raw,
-        embed_norm,
-        last_post_ffn_nw.?,
-        h_tr[0][0 .. n_kl * hidden],
-        last_pre_ffn_tr.?,
-        last_w2_tr.?,
-        n_kl,
-        hidden,
-        128000,
-        eps,
-        cfg.kfc_kl_steps,
-        cfg.kfc_kl_l2_reg,
-        kfc_embed_norm,
-        kfc_w2_mult,
-    );
-    std.debug.print("[KFC] Train full-vocab KL: tr {d:.5} -> {d:.5} | val {d:.5} -> {d:.5} (best_step={d}, l2_reg={e:.1}, 0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl, kl_cal.init_val_kl, kl_cal.best_val_kl, kl_cal.best_step, cfg.kfc_kl_l2_reg });
+    if (cfg.kfc_kl_steps > 0) {
+        const n_kl = @min(n_tr_tok, cfg.kfc_kl_tokens);
+        std.debug.print("[KFC] Zero-byte frozen-code KL calib (embed_norm + L23.w2 row_scale, {d} train tok, {d} steps)...\n", .{ n_kl, cfg.kfc_kl_steps });
+        const kl_cal = try calibrateLfm3OutputNormAndLastScaleKl(
+            alloc,
+            embed_raw,
+            embed_norm,
+            last_post_ffn_nw.?,
+            h_tr[0][0 .. n_kl * hidden],
+            last_pre_ffn_tr.?,
+            last_w2_tr.?,
+            n_kl,
+            hidden,
+            128000,
+            eps,
+            cfg.kfc_kl_steps,
+            cfg.kfc_kl_l2_reg,
+            kfc_embed_norm,
+            kfc_w2_mult,
+        );
+        std.debug.print("[KFC] Train full-vocab KL: tr {d:.5} -> {d:.5} | val {d:.5} -> {d:.5} (best_step={d}, l2_reg={e:.1}, 0 extra HI2BLOB7 bytes)\n", .{ kl_cal.init_kl, kl_cal.final_kl, kl_cal.init_val_kl, kl_cal.best_val_kl, kl_cal.best_step, cfg.kfc_kl_l2_reg });
+    } else {
+        @memcpy(kfc_embed_norm, embed_norm);
+        @memset(kfc_w2_mult, 1.0);
+        std.debug.print("[KFC] Zero-byte frozen-code KL calib skipped (kfc_kl_steps=0; disabled by default)\n", .{});
+    }
 
     const h_ev_kfc = try alloc.alloc(f32, n_ev_tok * hidden);
     defer alloc.free(h_ev_kfc);
@@ -3831,4 +3839,12 @@ test "bf16MatmulNoTransAccum matches finite diff and accumHessianBlocksMt matche
             }
         }
     }
+}
+
+test "eval_v7 kfc_kl_steps defaults to 0 and accepts explicit opt-in" {
+    const def_cfg = try parseArgs(&.{});
+    try std.testing.expectEqual(@as(u32, 0), def_cfg.kfc_kl_steps);
+    try std.testing.expectEqual(@as(u32, 0), (Config{}).kfc_kl_steps);
+    const opt_cfg = try parseArgs(&.{ "--kfc-kl-steps", "5" });
+    try std.testing.expectEqual(@as(u32, 5), opt_cfg.kfc_kl_steps);
 }

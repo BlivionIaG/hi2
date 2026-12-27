@@ -254,7 +254,8 @@ hi2 quantize "$MODEL" out/model --workdir work/model --devices "$DEVICES" \
 ```
 
 This recipe requests calibrated HI2 v4.1 GPTQ + sensitivity + layer-wise QAD
-(200 steps/layer by default; add `--final-kl 200` if desired). Check the phase
+(200 steps/layer by default; `--final-kl` is **disabled by default and not
+recommended** — see [qad.md](qad.md)). Check the phase
 messages to see whether QAD completed or if `--no-qad` was requested.
 
 To select PTQ only, use `--no-qad` with fresh paths.
