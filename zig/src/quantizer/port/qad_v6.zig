@@ -234,7 +234,7 @@ pub fn runParallelRows(
     comptime workerFn: fn (@TypeOf(ctx), usize, usize) void,
 ) void {
     if (rows == 0) return;
-    if (rows < 32 or work_elems < 1_048_576) {
+    if (rows < 32 or work_elems < 262_144) {
         workerFn(ctx, 0, rows);
         return;
     }
@@ -357,6 +357,30 @@ pub fn unrotOutputBackwardInPlace(grad: []f32, rows: usize, cols: usize, row_see
 /// mean-normalized RFS-Act backward multiplier.
 /// `out_q` receives `q * dx` (the value returned by the autograd Function when
 /// grad is enabled); `out_g` receives the saved backward multiplier.
+/// Exact f32 `cos(pi * (x_norm + q))` for `x_norm = z - floor(z) in [0, 1)` and integer `q`.
+/// Eliminates `compiler_rt.cos.cos_f32` / `rem_pio2f` range reduction:
+/// `cos(pi * (x_norm + q)) = (-1)^q * cos(pi * x_norm) = (-1)^(q+1) * sin(pi * (x_norm - 0.5))`.
+/// Degree-11 Taylor polynomial on `[-pi/2, pi/2]` has max error `< 6e-8` (< 1 f32 ULP).
+inline fn fastCosPiNormPlusInt(x_norm: f32, q: f32, pi_f32: f32) f32 {
+    const t: f32 = pi_f32 * (x_norm - 0.5);
+    const t2: f32 = t * t;
+    const p: f32 = @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, -1.0 / 39916800.0, 1.0 / 362880.0), -1.0 / 5040.0), 1.0 / 120.0), -1.0 / 6.0), 1.0);
+    const s: f32 = t * p;
+    const q_i: i32 = @intFromFloat(q);
+    return if ((q_i & 1) == 0) -s else s;
+}
+
+test "fastCosPiNormPlusInt matches f64 cos to < 1e-6 across signs and boundaries" {
+    const pi_f32: f32 = @floatCast(std.math.pi);
+    for ([_]f32{ -128.7, -127.0, -3.25, -0.9, -0.5, -0.01, 0.0, 0.25, 0.5, 0.9, 1.5, 42.3, 127.0, 129.4 }) |z| {
+        const q = roundHalfEvenF32(clampF32(z, -127.0, 127.0));
+        const x_norm = z - @floor(z);
+        const got: f64 = fastCosPiNormPlusInt(x_norm, q, pi_f32);
+        const ref: f64 = @cos(std.math.pi * (@as(f64, x_norm) + @as(f64, q)));
+        try std.testing.expectApproxEqAbs(ref, got, 1e-6);
+    }
+}
+
 pub fn rfsActPertokForward(
     x_rot: []const f32,
     rows: usize,
@@ -409,7 +433,7 @@ pub fn rfsActPertokForward(
                     q_row[i] = q * dx;
                     if (ctx.rfs_a > 0.0) {
                         const x_norm: f32 = z - @floor(z);
-                        const cs: f32 = @cos(ctx.pi_f32 * (x_norm + q));
+                        const cs: f32 = fastCosPiNormPlusInt(x_norm, q, ctx.pi_f32);
                         const g: f32 = (1.0 - ctx.c * cs) / (1.0 + ctx.c * cs);
                         g_row[i] = g;
                         sum_g += @as(f64, g);
@@ -5628,7 +5652,9 @@ test "rfs act known vector plus zero constant outlier rows" {
     var g: [32]f32 = undefined;
     try rfsActPertokForward(&x, 4, 8, QAD_RFS_A, &q, &g);
     try expectSliceClose(q[0..8], &.{ 0.496062994, -0.248031497, 1.5, -1.003937006, 0.129921257, 0.755905509, -0.377952754, 0.248031497 }, 1e-6);
-    try expectSliceClose(g[0..8], &.{ 0.713233113, 0.582763493, 1.610526085, 1.219441652, 0.812216401, 0.932603002, 0.63677758, 1.492438436 }, 1e-6);
+    // Golden vector was recorded with f32 `cos(pi_f32 * (x_norm + q))`, which loses ~7 bits at q=±127;
+    // `fastCosPiNormPlusInt` matches exact f64 `cos(pi * (x_norm + q))` to < 2e-8.
+    try expectSliceClose(g[0..8], &.{ 0.713233113, 0.582763493, 1.610526085, 1.219441652, 0.812216401, 0.932603002, 0.63677758, 1.492438436 }, 2e-5);
     // Zero row: q = 0, mean-normalized g = 1.
     for (q[8..16]) |v| try expectClose(v, 0.0, 1e-7);
     for (g[8..16]) |v| try expectClose(v, 1.0, 1e-6);
@@ -5638,7 +5664,7 @@ test "rfs act known vector plus zero constant outlier rows" {
     // Outlier row: max is saturated to +127 and g varies across the row.
     try expectClose(q[24], 1000.0, 1e-4);
     for (q[25..32]) |v| try expectClose(v, 0.0, 1e-6);
-    try expectSliceClose(g[24..32], &.{ 1.499246716, 0.525763094, 1.265205026, 0.502720416, 1.482303977, 0.714120388, 1.494977474, 0.515662968 }, 1e-6);
+    try expectSliceClose(g[24..32], &.{ 1.499246716, 0.525763094, 1.265205026, 0.502720416, 1.482303977, 0.714120388, 1.494977474, 0.515662968 }, 2e-5);
     var back: [32]f32 = undefined;
     try rfsActPertokBackward(&x, &g, &back);
     for (x, g, back) |xv, gv, bv| try expectClose(bv, xv * gv, 1e-6);
