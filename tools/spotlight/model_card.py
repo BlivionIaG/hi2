@@ -25,6 +25,8 @@ from pathlib import Path
 import re
 import struct
 import sys
+import urllib.error
+import urllib.request
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
@@ -52,17 +54,87 @@ REQUIRED_CONFIG_KEYS: tuple[str, ...] = (
     "created_utc",
 )
 
+# Compact fallback profiles for all 6 supported model families.
+# Live `probe_arch_from_hix2_serve()` and `derive_arch_from_hf_config()` always take precedence.
+_MISTRAL5_DEFAULT_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+
+
+def parse_mistral_layer_pattern(pattern: str) -> tuple[int, list[int]]:
+    """Parses Mistral-5 hybrid `hybrid_layer_pattern` (`M`, `-`, `*`, `*E`, `ME`).
+
+    Returns `(num_populated_blocks, dsa_source_layer_indices)` where `*` marks DSA global layers
+    using source/physical layer positions (matching `zig/src/quantizer/port/mistral5_config.zig`).
+    """
+    if not pattern:
+        raise ValueError("Mistral layer pattern must be non-empty")
+    blocks = 0
+    dsa_indices: list[int] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch in ("M", "*"):
+            if ch == "*":
+                dsa_indices.append(i)
+            blocks += 1
+            if i + 1 < len(pattern) and pattern[i + 1] == "E":
+                i += 2
+            else:
+                i += 1
+        elif ch in ("E", "-"):
+            if ch == "E":
+                blocks += 1
+            i += 1
+        else:
+            raise ValueError(f"Unsupported symbol {ch!r} in Mistral layer pattern at index {i}")
+    return blocks, dsa_indices
+
+
+_M5_BLOCKS, _M5_DSA_LAYERS = parse_mistral_layer_pattern(_MISTRAL5_DEFAULT_PATTERN)
+
 MODEL_ARCH_PRESETS: dict[str, dict[str, Any]] = {
     "lfm3": {
         "n_global_layers": 6,
         "n_q_heads": 16,
         "global_layers": [2, 6, 10, 14, 18, 22],
+        "attention_kind": "hybrid_full_sliding_conv",
         "serve_extra_flags": ["--spotlight"],
     },
     "qwen4": {
         "n_global_layers": 10,
         "n_q_heads": 16,
-        "global_layers": [],
+        "global_layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+        "attention_kind": "hybrid_qsa",
+        "serve_extra_flags": [],
+    },
+    "inkling2": {
+        "n_global_layers": 8,
+        "n_q_heads": 24,
+        "global_layers": [5, 11, 17, 23, 29, 35, 41, 47],
+        "physical_global_layers": [5, 11, 17, 11, 17, 11, 17, 23],
+        "visit_call_indices": [0, 0, 0, 1, 1, 2, 2, 0],
+        "attention_kind": "looped_full_visit",
+        "serve_extra_flags": [],
+    },
+    "muse_glimmer": {
+        "n_global_layers": 13,
+        "n_q_heads": 32,
+        "global_layers": [l for l in range(52) if (l + 1) % 4 == 0],
+        "attention_kind": "hybrid_swa_global_nope",
+        "serve_extra_flags": [],
+    },
+    "mistral5": {
+        "n_global_layers": len(_M5_DSA_LAYERS),
+        "n_q_heads": 16,
+        "global_layers": _M5_DSA_LAYERS,
+        "num_populated_blocks": _M5_BLOCKS,
+        "attention_kind": "hybrid_gdp_dsa",
+        "serve_extra_flags": [],
+    },
+    "deepseek41": {
+        "n_global_layers": 50,
+        "n_q_heads": 64,
+        "global_layers": list(range(50)),
+        "attention_kind": "sparse_mla",
         "serve_extra_flags": [],
     },
 }
@@ -74,7 +146,7 @@ def utc_now_iso() -> str:
 
 def infer_model_family(base_model: str) -> str:
     low = base_model.lower()
-    if "qwen4" in low or "qwen-4" in low or "qwen3.8" in low:
+    if "qwen4" in low or "qwen-4" in low or "qwen3.8" in low or "qwen3_8" in low:
         return "qwen4"
     if "lfm3" in low or "lfm-3" in low:
         return "lfm3"
@@ -89,6 +161,201 @@ def infer_model_family(base_model: str) -> str:
     stem = base_model.rsplit("/", 1)[-1].lower()
     cleaned = re.sub(r"[^a-z0-9]+", "_", stem).strip("_")
     return cleaned or "custom"
+
+
+def _infer_family_from_hf_config(cfg: Mapping[str, Any], hint: str = "") -> str:
+    mt = str(cfg.get("model_type", "")).lower()
+    archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
+    cfg_probe = f"{mt} {archs}".strip()
+    if cfg_probe:
+        inferred_cfg = infer_model_family(cfg_probe)
+        if inferred_cfg in MODEL_ARCH_PRESETS:
+            return inferred_cfg
+    if cfg.get("kv_lora_rank") is not None:
+        return "deepseek41"
+    if hint:
+        inferred_hint = infer_model_family(hint)
+        if inferred_hint in MODEL_ARCH_PRESETS:
+            return inferred_hint
+    return infer_model_family(cfg_probe or hint)
+
+
+def derive_arch_from_hf_config(
+    config_or_path: Mapping[str, Any] | str | Path,
+    *,
+    model_hint: str = "",
+) -> dict[str, Any]:
+    """Dynamically derives Spotlight `(family, n_global_layers, n_q_heads, global_layers)` from HF `config.json`.
+
+    Supports omni wrappers (`text_config`), `layer_types`, Mistral `layer_pattern` /
+    `hybrid_pattern`, Inkling2 looped visits, `full_attn_layer_mask`,
+    `full_attention_interval`, and DeepSeek-V4.1 sparse MLA configs.
+    """
+    if isinstance(config_or_path, (str, Path)):
+        p = Path(config_or_path)
+        if p.is_dir():
+            p = p / "config.json"
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not model_hint:
+            model_hint = str(p.parent.name)
+    else:
+        raw = dict(config_or_path)
+
+    cfg = dict(raw["text_config"]) if isinstance(raw.get("text_config"), Mapping) else dict(raw)
+    family = _infer_family_from_hf_config(raw, hint=model_hint)
+    if family not in MODEL_ARCH_PRESETS:
+        family = _infer_family_from_hf_config(cfg, hint=model_hint)
+
+    preset = MODEL_ARCH_PRESETS.get(family, {})
+    global_layers: list[int] = []
+    physical_global_layers: list[int] | None = None
+    visit_call_indices: list[int] | None = None
+    source = "hf_config"
+
+    pattern = (
+        cfg.get("hybrid_layer_pattern")
+        or cfg.get("layer_pattern")
+        or cfg.get("hybrid_pattern")
+        or raw.get("hybrid_layer_pattern")
+        or raw.get("layer_pattern")
+    )
+    if isinstance(pattern, str) and pattern.strip():
+        _blocks, global_layers = parse_mistral_layer_pattern(pattern.strip())
+        source = "hf_config:layer_pattern"
+    elif isinstance(cfg.get("layer_types"), list) and cfg["layer_types"]:
+        for idx, ltype in enumerate(cfg["layer_types"]):
+            lt = str(ltype).lower()
+            if lt in ("full_attention", "full", "global", "global_attention", "dsa", "mla"):
+                global_layers.append(idx)
+        source = "hf_config:layer_types"
+    elif isinstance(cfg.get("full_attn_layer_mask"), int) and cfg["full_attn_layer_mask"] > 0:
+        mask_lo = int(cfg["full_attn_layer_mask"])
+        mask_hi = int(cfg.get("full_attn_layer_mask_hi", 0) or 0)
+        n_layers = int(cfg.get("num_hidden_layers") or 64)
+        for li in range(min(n_layers, 128)):
+            if li < 64 and (mask_lo & (1 << li)):
+                global_layers.append(li)
+            elif li >= 64 and (mask_hi & (1 << (li - 64))):
+                global_layers.append(li)
+        source = "hf_config:full_attn_layer_mask"
+    elif cfg.get("loop_num_passes") and cfg.get("n_layers_per_attn_res_block"):
+        n_phys = int(cfg.get("num_hidden_layers") or 24)
+        l_start = max(0, min(n_phys, int(cfg.get("loop_start") or 0)))
+        l_end = max(l_start, min(n_phys, int(cfg.get("loop_end") or n_phys)))
+        passes = max(1, int(cfg.get("loop_num_passes") or 1))
+        visit_order = list(range(l_start)) + list(range(l_start, l_end)) * passes + list(range(l_end, n_phys))
+        stride = max(1, int(cfg.get("n_layers_per_attn_res_block") or 1))
+        global_layers = [vi for vi in range(len(visit_order)) if (vi + 1) % stride == 0]
+        seen_phys: dict[int, int] = {}
+        phys_all: list[int] = []
+        call_all: list[int] = []
+        for phys_li in visit_order:
+            c_idx = seen_phys.get(phys_li, 0)
+            seen_phys[phys_li] = c_idx + 1
+            phys_all.append(phys_li)
+            call_all.append(c_idx)
+        physical_global_layers = [phys_all[vi] for vi in global_layers]
+        visit_call_indices = [call_all[vi] for vi in global_layers]
+        source = "hf_config:looped_visits"
+    elif cfg.get("full_attention_interval") and cfg.get("num_hidden_layers"):
+        interval = max(1, int(cfg["full_attention_interval"]))
+        n_layers = int(cfg["num_hidden_layers"])
+        global_layers = [li for li in range(n_layers) if (li + 1) % interval == 0]
+        source = "hf_config:full_attention_interval"
+    elif cfg.get("num_hidden_layers"):
+        n_layers = int(cfg["num_hidden_layers"])
+        global_layers = list(range(n_layers))
+        source = "hf_config:all_layers"
+    elif preset.get("global_layers"):
+        global_layers = list(preset["global_layers"])
+        source = "preset_fallback"
+
+    n_q_heads = int(
+        cfg.get("dsa_n_heads")
+        or cfg.get("num_attention_heads")
+        or raw.get("num_attention_heads")
+        or preset.get("n_q_heads")
+        or 16
+    )
+    n_global = len(global_layers) if global_layers else int(preset.get("n_global_layers") or 0)
+    out: dict[str, Any] = {
+        "model_family": family,
+        "n_global_layers": n_global,
+        "n_q_heads": n_q_heads,
+        "global_layers": global_layers,
+        "head_dim": int(cfg.get("head_dim") or cfg.get("dsa_head_dim") or 0),
+        "is_mla": cfg.get("kv_lora_rank") is not None or family == "deepseek41",
+        "source": source,
+    }
+    if physical_global_layers is not None and visit_call_indices is not None:
+        out["physical_global_layers"] = physical_global_layers
+        out["visit_call_indices"] = visit_call_indices
+    return out
+
+
+def probe_arch_from_hix2_serve(url: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    """Probes running `hix2 serve` (`/v1/models` + `/v1/spotlight` `per_head`) for exact runtime shape."""
+    origin = url.strip().rstrip("/")
+    if origin.endswith("/v1/spotlight"):
+        origin = origin[: -len("/v1/spotlight")]
+
+    model_id = ""
+    max_model_len: int | None = None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{origin}/v1/models", method="GET"), timeout=min(10.0, timeout)) as resp:
+            models_data = json.loads(resp.read().decode("utf-8"))
+        entries = models_data.get("data")
+        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            model_id = str(entries[0].get("id") or "")
+            for key in ("max_model_len", "context_window"):
+                val = entries[0].get(key)
+                if isinstance(val, int) and val > 0:
+                    max_model_len = val
+                    break
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+
+    payload = json.dumps(
+        {
+            "query": "probe",
+            "lines": ["alpha"],
+            "per_head": True,
+            "aggregation": "sum",
+            "top_k": 0,
+            "threshold": 0.0,
+            "return_lines": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{origin}/v1/spotlight",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        probe = json.loads(resp.read().decode("utf-8"))
+
+    head_scores = probe.get("head_scores")
+    if not isinstance(head_scores, list) or not head_scores:
+        raise ValueError("Server probe missing 'head_scores'; verify engine supports per_head=true")
+    keys = sorted({(int(h["layer"]), int(h["head"])) for h in head_scores})
+    layers = sorted({k[0] for k in keys})
+    heads = sorted({k[1] for k in keys})
+    if len(layers) * len(heads) != len(keys):
+        raise ValueError(f"Non-rectangular per_head grid from server: {len(keys)} entries across {len(layers)}x{len(heads)}")
+    if not model_id:
+        model_id = str(probe.get("model") or "")
+    family = infer_model_family(model_id) if model_id else "custom"
+    return {
+        "model_id": model_id,
+        "model_family": family,
+        "n_global_layers": len(layers),
+        "n_q_heads": len(heads),
+        "global_layers": layers,
+        "bypass_layer": layers[0],
+        "max_model_len": max_model_len,
+        "source": "hix2-serve-probe",
+    }
 
 
 def slugify_adapter_name(base_model: str, version: str = "v1") -> str:
@@ -554,6 +821,63 @@ def render_model_card(
             lines.append(f"| {ctx_len} | {r1} | {ratio} | {margin} | {tps} |")
         niah_section = "\n".join(lines) + "\n"
 
+    calib_section = ""
+    calib_data = eval_report.get("calibration") if isinstance(eval_report, Mapping) else None
+    if isinstance(calib_data, Mapping):
+        c_lines = ["", "## Per-Head Calibration", ""]
+        fit = calib_data.get("temperature_fit")
+        if isinstance(fit, Mapping):
+            c_lines.append(
+                f"Fitted `logit_scale={_format_metric(fit.get('logit_scale'))}`, "
+                f"`logit_bias={_format_metric(fit.get('logit_bias'))}`, "
+                f"ECE `{_format_metric(fit.get('ece_before'))}` -> `{_format_metric(fit.get('ece_after'))}`."
+            )
+            c_lines.append("")
+        top_heads = calib_data.get("heads") or []
+        diags = {(int(d["layer"]), int(d["head"])): d for d in (calib_data.get("diagnostics") or []) if isinstance(d, Mapping) and "layer" in d and "head" in d}
+        if isinstance(top_heads, list) and top_heads:
+            c_lines.extend(
+                [
+                    "| Layer | Head | Weight | MRR | Top-1 | Contrast |",
+                    "|---:|---:|---:|---:|---:|---:|",
+                ]
+            )
+            for h in top_heads[:12]:
+                if not isinstance(h, Mapping):
+                    continue
+                ly = int(h.get("layer", 0))
+                hd = int(h.get("head", 0))
+                dg = diags.get((ly, hd), {})
+                c_lines.append(
+                    f"| {ly} | {hd} | {_format_metric(h.get('weight'))} | "
+                    f"{_format_metric(dg.get('mrr'))} | "
+                    f"{_format_metric(dg.get('top1_rate'), percent=True)} | "
+                    f"{_format_metric(dg.get('mean_contrast'))} |"
+                )
+        calib_section = "\n".join(c_lines) + "\n"
+
+    corpus_section = ""
+    corpus_info = eval_report.get("corpus_v7") if isinstance(eval_report, Mapping) else None
+    if isinstance(corpus_info, Mapping) and isinstance(corpus_info.get("domains"), Mapping):
+        d_lines = [
+            "",
+            "## Multi-Domain Calibration Corpus (`corpus_v7`)",
+            "",
+            f"Bundle `{corpus_info.get('bundle_id', 'unknown')}` (`public_only={corpus_info.get('public_only', False)}`, eval tail `{corpus_info.get('eval_tail_frac', 0.10)}`).",
+            "",
+            "| Domain | Weight % | Public | Train | Eval |",
+            "|---|---:|---|---:|---:|",
+        ]
+        for dom_name, st in sorted(corpus_info["domains"].items()):
+            if not isinstance(st, Mapping):
+                continue
+            d_lines.append(
+                f"| {dom_name} | {_format_metric(st.get('weight_pct'))} | "
+                f"{'yes' if st.get('public_source') else 'no'} | "
+                f"{int(st.get('train_examples', 0))} | {int(st.get('eval_examples', 0))} |"
+            )
+        corpus_section = "\n".join(d_lines) + "\n"
+
     preset = MODEL_ARCH_PRESETS.get(family, {})
     extra_flags = " ".join(preset.get("serve_extra_flags", []))
     extra_part = f" {extra_flags}" if extra_flags else ""
@@ -598,6 +922,8 @@ def render_model_card(
         + "\n".join(metric_lines)
         + "\n"
         + niah_section
+        + calib_section
+        + corpus_section
         + "\n"
         f"## Serving with `hix2`\n"
         f"\n"
@@ -835,6 +1161,12 @@ def validate_adapter_dir(
                 errors.append(f"Tensor 'head_temps' shape {ht['shape']} != [{n_global}, {n_heads}]")
             if any(v <= 0.0 for v in ht["values"]):
                 errors.append("Tensor 'head_temps' must contain strictly positive values")
+        if config.get("per_head_calibrated") is True:
+            if "head_temps" not in tensors:
+                errors.append("adapter_config.json sets per_head_calibrated=true but 'head_temps' tensor is missing")
+            for req_cal in ("logit_scale", "logit_bias"):
+                if req_cal not in tensors:
+                    errors.append(f"adapter_config.json sets per_head_calibrated=true but '{req_cal}' tensor is missing")
 
         for scalar_name in ("logit_scale", "logit_bias"):
             if scalar_name in tensors and _numel(tensors[scalar_name]["shape"]) != 1:
