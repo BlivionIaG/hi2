@@ -5002,7 +5002,7 @@ pub fn quantizeMatrixHi4V1(
     const use_dense_h = options.h_rot != null and
         options.pre_h_in == null and
         (options.x_max_kurt == null or options.x_max_kurt.? < options.kurt_gate);
-    if (!use_dense_h and options.h_in_blocks != null and
+    if (!use_dense_h and (options.h_in_blocks != null or options.pre_h_in != null) and
         (options.col_off != 0 or options.col_seed != kir.SEED_COL))
     {
         return error.UnsupportedHi4RotationOffset;
@@ -5098,12 +5098,19 @@ pub fn quantizeMatrixHi4V1(
         // LDLQ (`damp = dense_damp`, default 0.01) to preserve cross-block correlations.
         const h64_dense = try denseToF64(allocator, options.h_rot.?, k);
         defer allocator.free(h64_dense);
-        const owned_u_hinv: []f64 = if (options.pre_u_hinv == null)
+        if (n_ec > 0) {
+            // Strip escaped raw columns orthogonally in rotated space:
+            // H' = (I - P_esc) H_rot (I - P_esc), independent of column signs.
+            try projectOutRawColsRotatedHessian(allocator, h64_dense, k, sel_u16);
+        }
+        const use_pre_u = (n_ec == 0 and options.pre_u_hinv != null);
+        const owned_u_hinv: []f64 = if (!use_pre_u)
             try prepareHessianInvV6(allocator, try F64View.init(h64_dense, k, k), options.dense_damp)
         else
             &.{};
         defer if (owned_u_hinv.len != 0) allocator.free(owned_u_hinv);
-        const u_hinv: []const f64 = if (options.pre_u_hinv) |pu| blk: {
+        const u_hinv: []const f64 = if (use_pre_u) blk: {
+            const pu = options.pre_u_hinv.?;
             if (pu.len != try mulSize(k, k)) return error.InvalidHessianShape;
             break :blk pu;
         } else owned_u_hinv;
@@ -5583,4 +5590,126 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     const expected = try dequantizeHi4V1(alloc, &res.tensor, 0, kir.SEED_COL);
     defer alloc.free(expected);
     try std.testing.expectEqualSlices(f32, expected, got);
+
+    // 5. pre_h_in also rejects non-default col_off / col_seed.
+    var pre_h = try v7q.factorInBlocksWithDeadCols(alloc, hb, @intCast(k), HI4_ROT, 1.0, null, 0.0);
+    defer pre_h.deinit(alloc);
+    try std.testing.expectError(error.UnsupportedHi4RotationOffset, quantizeMatrixHi4V1(alloc, wv, .{
+        .pre_h_in = &pre_h,
+        .col_off = 128,
+    }));
+
+    // 6. Dense H_rot masks escaped raw columns (matching raw-masked rotation) and ignores stale pre_u_hinv.
+    const h_raw = try alloc.alloc(f64, k * k);
+    defer alloc.free(h_raw);
+    const h_raw_masked = try alloc.alloc(f64, k * k);
+    defer alloc.free(h_raw_masked);
+    for (0..k) |i| {
+        for (0..k) |j| {
+            const fi: f64 = @floatFromInt(i);
+            const fj: f64 = @floatFromInt(j);
+            const v: f64 = (if (i == j) @as(f64, 2.0) else @as(f64, 0.0)) +
+                0.05 * (@cos(fi) * @cos(fj) + @sin(fi) * @sin(fj));
+            h_raw[i * k + j] = v;
+            h_raw_masked[i * k + j] = v;
+        }
+    }
+    const esc_test = [_]u16{ 5, 19 };
+    for (esc_test) |ec| {
+        @memset(h_raw_masked[@as(usize, ec) * k ..][0..k], 0.0);
+        for (0..k) |i| h_raw_masked[i * k + ec] = 0.0;
+    }
+    const h_rot_full = try alloc.alloc(f64, k * k);
+    defer alloc.free(h_rot_full);
+    const h_rot_masked_ref = try alloc.alloc(f64, k * k);
+    defer alloc.free(h_rot_masked_ref);
+    const tmp_row = try alloc.alloc(f32, k);
+    defer alloc.free(tmp_row);
+    // Rotate rows then columns: R * H * R^T (R is orthogonal, rows transformed by rot1dSeed).
+    for (0..2) |which| {
+        const src_h = if (which == 0) h_raw else h_raw_masked;
+        const dst_h = if (which == 0) h_rot_full else h_rot_masked_ref;
+        for (0..k) |i| {
+            for (0..k) |j| tmp_row[j] = @floatCast(src_h[i * k + j]);
+            try kir.rot1dSeed(tmp_row, 0, kir.SEED_COL);
+            for (0..k) |j| dst_h[i * k + j] = tmp_row[j];
+        }
+        for (0..k) |j| {
+            for (0..k) |i| tmp_row[i] = @floatCast(dst_h[i * k + j]);
+            try kir.rot1dSeed(tmp_row, 0, kir.SEED_COL);
+            for (0..k) |i| dst_h[i * k + j] = tmp_row[i];
+        }
+    }
+    const h_rot_unmasked = try alloc.dupe(f64, h_rot_full);
+    defer alloc.free(h_rot_unmasked);
+    try projectOutRawColsRotatedHessian(alloc, h_rot_full, k, &esc_test);
+    for (h_rot_full, h_rot_masked_ref) |got_h, exp_h| {
+        try std.testing.expectApproxEqAbs(exp_h, got_h, 1e-4);
+    }
+    const stale_u = try prepareHessianInvV6(alloc, try F64View.init(h_rot_unmasked, k, k), HI4_V1_DEFAULT_DENSE_DAMP);
+    defer alloc.free(stale_u);
+    var res_dense_masked = try quantizeMatrixHi4V1(alloc, wv, .{
+        .k_out = 4,
+        .x_max_kurt = 10.0,
+        .h_rot = .{ .f64 = try F64View.init(h_rot_unmasked, k, k) },
+        .pre_u_hinv = stale_u,
+    });
+    defer res_dense_masked.deinit(alloc);
+    var res_dense_fresh = try quantizeMatrixHi4V1(alloc, wv, .{
+        .k_out = 4,
+        .x_max_kurt = 10.0,
+        .h_rot = .{ .f64 = try F64View.init(h_rot_unmasked, k, k) },
+    });
+    defer res_dense_fresh.deinit(alloc);
+    try std.testing.expect(res_dense_masked.used_dense_h);
+    try std.testing.expectEqualSlices(u32, res_dense_fresh.tensor.weight, res_dense_masked.tensor.weight);
+    try std.testing.expectEqualSlices(u8, res_dense_fresh.tensor.group_scale, res_dense_masked.tensor.group_scale);
+}
+
+fn projectOutRawColsRotatedHessian(
+    allocator: std.mem.Allocator,
+    h_rot: []f64,
+    k: usize,
+    esc_cols: []const u16,
+) !void {
+    if (esc_cols.len == 0) return;
+    const inv_sqrt128: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(HI4_ROT)));
+    const v = try allocator.alloc(f64, k);
+    defer allocator.free(v);
+    var u: [HI4_ROT]f64 = undefined;
+
+    for (esc_cols) |c_u16| {
+        const c: usize = c_u16;
+        const bi = c / HI4_ROT;
+        const lc = c % HI4_ROT;
+        const b0 = bi * HI4_ROT;
+        for (0..HI4_ROT) |j| {
+            u[j] = if ((@popCount(lc & j) & 1) == 0) inv_sqrt128 else -inv_sqrt128;
+        }
+        var u_dot_v: f64 = 0.0;
+        for (0..k) |i| {
+            var acc: f64 = 0.0;
+            const row_off = i * k + b0;
+            for (0..HI4_ROT) |j| acc += h_rot[row_off + j] * u[j];
+            v[i] = acc;
+        }
+        for (0..HI4_ROT) |j| u_dot_v += u[j] * v[b0 + j];
+        for (0..HI4_ROT) |r_loc| {
+            const i = b0 + r_loc;
+            const ui = u[r_loc];
+            const row = h_rot[i * k ..][0..k];
+            for (0..k) |col| row[col] -= ui * v[col];
+        }
+        for (0..k) |i| {
+            const vi = v[i];
+            const row = h_rot[i * k + b0 ..][0..HI4_ROT];
+            for (0..HI4_ROT) |j| row[j] -= vi * u[j];
+        }
+        for (0..HI4_ROT) |r_loc| {
+            const i = b0 + r_loc;
+            const coeff = u_dot_v * u[r_loc];
+            const row = h_rot[i * k + b0 ..][0..HI4_ROT];
+            for (0..HI4_ROT) |j| row[j] += coeff * u[j];
+        }
+    }
 }
