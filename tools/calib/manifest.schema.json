@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hi2_real_corpus_manifest_v1",
+  "title": "HI2 v7 Non-Synthetic Calibration Corpus Manifest",
+  "type": "object",
+  "required": [
+    "schema",
+    "bundle_id",
+    "real_text_only",
+    "synthetic_tokens",
+    "est_tokens_min",
+    "min_moe_tokens",
+    "min_dense_tokens",
+    "holdout_policy",
+    "framing",
+    "corpus",
+    "categories"
+  ],
+  "properties": {
+    "schema": { "const": "hi2_real_corpus_manifest_v1" },
+    "bundle_id": { "type": "string", "minLength": 1 },
+    "real_text_only": { "const": true },
+    "synthetic_tokens": { "const": 0 },
+    "est_tokens_min": { "type": "integer", "minimum": 16000000 },
+    "min_moe_tokens": { "type": "integer", "minimum": 524288 },
+    "min_dense_tokens": { "type": "integer", "minimum": 262144 },
+    "holdout_policy": {
+      "type": "object",
+      "required": ["per_category_eval_tail_frac", "final_kl_source", "disjoint_required"],
+      "properties": {
+        "per_category_eval_tail_frac": { "type": "number", "minimum": 0.05, "maximum": 0.25 },
+        "final_kl_source": { "type": "string" },
+        "disjoint_required": { "const": true }
+      }
+    },
+    "framing": {
+      "type": "object",
+      "required": ["header_template", "footer", "reconciled_framing_bytes", "reconciled_framing_lines"],
+      "properties": {
+        "header_template": { "type": "string" },
+        "footer": { "type": "string" },
+        "reconciled_framing_bytes": { "type": "integer", "minimum": 0 },
+        "reconciled_framing_lines": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "required": ["filename", "bytes", "lines", "sha256"],
+      "properties": {
+        "filename": { "type": "string" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "lines": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 15,
+      "maxItems": 15,
+      "items": {
+        "type": "object",
+        "required": ["name", "file", "bytes", "lines", "sha256", "weight_pct", "source", "public_source"],
+        "properties": {
+          "name": { "type": "string" },
+          "file": { "type": "string" },
+          "bytes": { "type": "integer", "minimum": 1 },
+          "lines": { "type": "integer", "minimum": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "weight_pct": { "type": "number", "minimum": 0.1 },
+          "source": { "type": "string" },
+          "public_source": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

@@ -445,6 +445,44 @@ pub fn rfsActPertokForward(
     );
 }
 
+/// Bit-exact forward-only counterpart to `rfsActPertokForward`: quantizes each
+/// rotated activation row to symmetric int8 * `dx` without allocating or computing
+/// the RFS cosine straight-through gain (`cos(pi * (x_norm + q))`).
+pub fn rfsActPertokForwardNoGrad(
+    x_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    out_q: []f32,
+) !void {
+    if (cols == 0 and rows != 0) return error.InvalidInputShape;
+    if (x_rot.len != rows * cols or out_q.len != rows * cols) {
+        return error.InvalidInputShape;
+    }
+    for (0..rows) |r| {
+        const row = x_rot[r * cols ..][0..cols];
+        const q_row = out_q[r * cols ..][0..cols];
+        var amax_v: SimdVec8 = @splat(0.0);
+        var ki: usize = 0;
+        while (ki + 8 <= cols) : (ki += 8) {
+            const vv: SimdVec8 = row[ki..][0..8].*;
+            amax_v = @max(amax_v, @abs(vv));
+        }
+        var amax: f32 = @reduce(.Max, amax_v);
+        while (ki < cols) : (ki += 1) amax = @max(amax, @abs(row[ki]));
+        if (!std.math.isFinite(amax)) {
+            @memset(q_row, std.math.nan(f32));
+            continue;
+        }
+        amax = @max(amax, QAD_ACT_AMAX_MIN);
+        const dx: f32 = amax / 127.0;
+        for (row, 0..) |v, i| {
+            const z: f32 = v / dx;
+            const z_clamped: f32 = clampF32(z, -127.0, 127.0);
+            q_row[i] = roundHalfEvenF32(z_clamped) * dx;
+        }
+    }
+}
+
 pub fn rfsActPertokBackward(grad_out: []const f32, g_saved: []const f32, out: []f32) !void {
     if (grad_out.len != g_saved.len or out.len != grad_out.len) return error.InvalidInputShape;
     for (grad_out, g_saved, out) |g, s, *o| o.* = g * s;

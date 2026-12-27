@@ -58,6 +58,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
+
+static pthread_mutex_t g_metal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void set_error(char *buf, size_t cap, NSString *msg) {
     if (buf == NULL || cap == 0) return;
@@ -89,9 +92,17 @@ static const BatchCodecSpec kCodecs[] = {
 };
 #undef HIX2_KIR_CODEC
 
+static const BatchCodecSpec kV7MxfpCodecs[] = {
+    { 41u, 8u, 16u, 9u, 0u, 0u, "viterbi_u24_generic.metal" },
+    { 42u, 12u, 24u, 9u, 0u, 0u, "viterbi_u24_generic.metal" },
+};
+
 static const BatchCodecSpec *codec_find(uint32_t cid) {
     for (size_t i = 0; i < sizeof(kCodecs) / sizeof(kCodecs[0]); i++) {
         if (kCodecs[i].cid == cid) return &kCodecs[i];
+    }
+    for (size_t i = 0; i < sizeof(kV7MxfpCodecs) / sizeof(kV7MxfpCodecs[0]); i++) {
+        if (kV7MxfpCodecs[i].cid == cid) return &kV7MxfpCodecs[i];
     }
     return NULL;
 }
@@ -287,6 +298,7 @@ typedef struct {
     uint32_t ht_n;
     uint32_t nsg;
     bool simd32;
+    bool weighted;
     char path[4096];
 } BatchCache;
 
@@ -327,15 +339,15 @@ static void resolve_beam_mode(uint32_t *beam_cands_out, bool *exact_legacy_out) 
 }
 
 static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
-                             char *err, size_t err_cap) {
+                             bool weighted, char *err, size_t err_cap) {
     uint32_t beam_cands = 512u;
     bool exact_legacy = false;
     resolve_beam_mode(&beam_cands, &exact_legacy);
-    const uint32_t cand_beam = exact_legacy ? 128u : (beam_cands / 4u);
+    const uint32_t cand_beam = (weighted || exact_legacy) ? 128u : (beam_cands / 4u);
     // At full 512 candidates (beam=128) on KS=10, the 8-warp/tile s_head kernel
     // keeps higher core occupancy across the 1024-branch inner loop. All other
-    // widths (KS<=9, KS>=11) and reduced-beam runs use simd32.
-    const bool use_simd32 = (!exact_legacy && spec->fam != 6u &&
+    // widths (KS<=9, KS>=11), reduced-beam runs, and weighted HI2 v7 runs use simd32.
+    const bool use_simd32 = weighted || (!exact_legacy && spec->fam != 6u &&
                              !(cand_beam == 128u && spec->ks == 10u));
     const uint32_t beam = use_simd32 ? cand_beam : 128u;
     const uint32_t ht_n = use_simd32 ? (beam * 8u) : 1024u;
@@ -351,7 +363,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
         if (c->cid == spec->cid && c->ks == spec->ks && c->nw == spec->nw &&
             c->fam == spec->fam && c->fb == spec->fb &&
             c->delta == spec->delta && c->beam == beam && c->ht_n == ht_n &&
-            c->nsg == nsg && c->simd32 == use_simd32 &&
+            c->nsg == nsg && c->simd32 == use_simd32 && c->weighted == weighted &&
             strcmp(c->path, path) == 0) {
             return c;
         }
@@ -379,9 +391,10 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     NSString *source = [NSString stringWithFormat:
         @"#define KIR_KS %uu\n#define KIR_NW %uu\n#define KIR_FAM %uu\n"
         @"#define KIR_FB %uu\n#define KIR_DELTA %uu\n"
-        @"#define KIR_BEAM %uu\n#define KIR_HT_N %uu\n#define KIR_NSG %uu\n%@",
+        @"#define KIR_BEAM %uu\n#define KIR_HT_N %uu\n#define KIR_NSG %uu\n"
+        @"#define KIR_WEIGHTED %uu\n%@",
         spec->ks, spec->nw, spec->fam, spec->fb, spec->delta,
-        beam, ht_n, nsg, body];
+        beam, ht_n, nsg, weighted ? 1u : 0u, body];
     id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&e];
     if (lib == nil) {
         set_error(err, err_cap, e != nil ? e.localizedDescription : @"failed to compile MSL");
@@ -437,6 +450,7 @@ static BatchCache *cache_get(const char *path, const BatchCodecSpec *spec,
     c->ht_n = ht_n;
     c->nsg = nsg;
     c->simd32 = use_simd32;
+    c->weighted = weighted;
     memcpy(c->path, path, path_len + 1);
     g_cache_count++;
     return c;
@@ -613,14 +627,18 @@ void kir_metal_wait_count_reset(void) {
 }
 
 static int encode_batch_impl(const char *msl_path,
-                             const float *src, uint32_t n_tiles,
+                             const float *src, const float *weights,
+                             uint32_t n_tiles,
                              const BatchCodecSpec *spec,
                              int8_t *q, uint32_t *words,
                              char *err, size_t err_cap) {
     @autoreleasepool {
-        BatchCache *c = cache_get(msl_path, spec, err, err_cap);
+        pthread_mutex_lock(&g_metal_lock);
+        const bool weighted = (weights != NULL);
+        BatchCache *c = cache_get(msl_path, spec, weighted, err, err_cap);
         if (c == NULL) {
             if (g_session.active) session_clear();
+            pthread_mutex_unlock(&g_metal_lock);
             return 2;
         }
         const bool in_session = g_session.active;
@@ -640,6 +658,7 @@ static int encode_batch_impl(const char *msl_path,
             bs = shared_buffer(src_bytes, src, false, err, err_cap);
             if (bs == nil) {
                 if (in_session) session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
             if (in_session) {
@@ -647,6 +666,7 @@ static int encode_batch_impl(const char *msl_path,
                     pool_release(bs);
                     set_error(err, err_cap, @"Metal session buffer table is full");
                     session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
                     return 3;
                 }
             } else {
@@ -658,6 +678,7 @@ static int encode_batch_impl(const char *msl_path,
         if (bq == nil) {
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 3;
         }
         if (in_session) {
@@ -665,6 +686,7 @@ static int encode_batch_impl(const char *msl_path,
                 pool_release(bq);
                 set_error(err, err_cap, @"Metal session buffer table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
         } else {
@@ -674,6 +696,7 @@ static int encode_batch_impl(const char *msl_path,
         if (bw == nil) {
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 3;
         }
         int iw = -1;
@@ -683,6 +706,7 @@ static int encode_batch_impl(const char *msl_path,
                 pool_release(bw);
                 set_error(err, err_cap, @"Metal session buffer table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
         } else {
@@ -704,6 +728,7 @@ static int encode_batch_impl(const char *msl_path,
             if (bbt == nil) {
                 if (in_session) session_clear();
                 call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
             if (in_session) {
@@ -711,6 +736,7 @@ static int encode_batch_impl(const char *msl_path,
                     pool_release(bbt);
                     set_error(err, err_cap, @"Metal session buffer table is full");
                     session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
                     return 3;
                 }
             } else {
@@ -718,11 +744,33 @@ static int encode_batch_impl(const char *msl_path,
             }
         }
 
+        id<MTLBuffer> bwt = nil;
+        if (weighted) {
+            bwt = shared_buffer(src_bytes, weights, false, err, err_cap);
+            if (bwt == nil) {
+                if (in_session) session_clear();
+                call_release(&held);
+                pthread_mutex_unlock(&g_metal_lock);
+                return 3;
+            }
+            if (in_session) {
+                if (session_add_buffer(bwt) < 0) {
+                    pool_release(bwt);
+                    set_error(err, err_cap, @"Metal session buffer table is full");
+                    session_clear();
+                    pthread_mutex_unlock(&g_metal_lock);
+                    return 3;
+                }
+            } else {
+                call_hold(&held, bwt);
+            }
+        }
         id<MTLCommandBuffer> cb = in_session ? g_session.cb : [g_queue commandBuffer];
         if (cb == nil) {
             set_error(err, err_cap, @"failed to create command buffer");
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 4;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -730,6 +778,7 @@ static int encode_batch_impl(const char *msl_path,
             set_error(err, err_cap, @"failed to create compute encoder");
             if (in_session) session_clear();
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 4;
         }
         [enc setComputePipelineState:c->pipeline];
@@ -739,6 +788,9 @@ static int encode_batch_impl(const char *msl_path,
         if (c->simd32) {
             [enc setBuffer:bbt offset:0 atIndex:3];
             [enc setBytes:&n_tiles length:sizeof(n_tiles) atIndex:4];
+            if (weighted) {
+                [enc setBuffer:bwt offset:0 atIndex:5];
+            }
         }
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
@@ -748,23 +800,32 @@ static int encode_batch_impl(const char *msl_path,
             if (session_add_copy(words, w_bytes, iw, false) != 0) {
                 set_error(err, err_cap, @"Metal session table is full");
                 session_clear();
+                pthread_mutex_unlock(&g_metal_lock);
                 return 3;
             }
+            pthread_mutex_unlock(&g_metal_lock);
             return 0;
         }
         [cb commit];
-        const double t0 = metal_trace() ? CACurrentMediaTime() : 0.0;
+        const bool trace = metal_trace();
+        pthread_mutex_unlock(&g_metal_lock);
+        const double t0 = trace ? CACurrentMediaTime() : 0.0;
         [cb waitUntilCompleted];
-        trace_cb("encode", cb, metal_trace() ? CACurrentMediaTime() - t0 : 0.0);
-        g_wait_count++;
+        if (trace) trace_cb("encode", cb, CACurrentMediaTime() - t0);
         if (cb.status != MTLCommandBufferStatusCompleted) {
+            pthread_mutex_lock(&g_metal_lock);
+            g_wait_count++;
             set_error(err, err_cap, cb.error != nil ? cb.error.localizedDescription : @"command buffer failed");
             call_release(&held);
+            pthread_mutex_unlock(&g_metal_lock);
             return 5;
         }
         memcpy(q, [bq contents], q_bytes);
         memcpy(words, [bw contents], w_bytes);
+        pthread_mutex_lock(&g_metal_lock);
+        g_wait_count++;
         call_release(&held);
+        pthread_mutex_unlock(&g_metal_lock);
     }
     return 0;
 }
@@ -821,6 +882,27 @@ int kir_metal_preprocess_rows_mapped(const char *msl_path,
                                           blk_scale, error_buf, error_cap);
 }
 
+int kir_metal_encode_batch_codec_weighted(const char *msl_path,
+                                          const float *src,
+                                          const float *weights,
+                                          uint32_t n_tiles,
+                                          uint32_t cid,
+                                          int8_t *q, uint32_t *words,
+                                          char *err, size_t err_cap) {
+    if (msl_path == NULL || src == NULL || weights == NULL ||
+        q == NULL || words == NULL || n_tiles == 0u) {
+        set_error(err, err_cap, @"invalid weighted batch arguments");
+        return 1;
+    }
+    const BatchCodecSpec *spec = codec_find(cid);
+    if (spec == NULL || spec->fam == 6u) {
+        set_error(err, err_cap,
+                  [NSString stringWithFormat:@"unsupported weighted batch codec cid %u", cid]);
+        return 1;
+    }
+    return encode_batch_impl(msl_path, src, weights, n_tiles, spec, q, words, err, err_cap);
+}
+
 int kir_metal_encode_batch_codec(const char *msl_path,
                                  const float *src, uint32_t n_tiles,
                                  uint32_t cid,
@@ -837,7 +919,7 @@ int kir_metal_encode_batch_codec(const char *msl_path,
                   [NSString stringWithFormat:@"unsupported batch codec cid %u", cid]);
         return 1;
     }
-    return encode_batch_impl(msl_path, src, n_tiles, spec, q, words, err, err_cap);
+    return encode_batch_impl(msl_path, src, NULL, n_tiles, spec, q, words, err, err_cap);
 }
 
 int kir_metal_encode_batch(const char *msl_path,

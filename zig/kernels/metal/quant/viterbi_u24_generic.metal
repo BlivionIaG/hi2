@@ -69,12 +69,15 @@ kernel void kir_metal_viterbi_plain8(
 
 #else
 
+#ifndef KIR_BEAM
+#define KIR_BEAM 128u
+#endif
 constant uint KS = KIR_KS;
 constant uint NW = KIR_NW;
 constant uint FB = KIR_FB;
 constant uint DELTA = KIR_DELTA;
-constant uint BEAM = 128u;
-constant uint CAND = 512u;
+constant uint BEAM = KIR_BEAM;
+constant uint CAND = 4u * BEAM;
 constant uint BRANCH_N = 1u << KS;
 constant uint HALF_N = BRANCH_N / 2u;
 constant uint WC = (64u * KS + 31u) / 32u;
@@ -90,6 +93,8 @@ constant int CB4_A[16] = {-54, -40, -30, -23, -17, -12, -7, -2,
                           2, 7, 12, 17, 23, 30, 40, 54};
 constant int CB4_B[16] = {-26, -18, -14, -10, -7, -5, -3, -1,
                           1, 3, 5, 7, 10, 14, 18, 26};
+constant int OCP_E2M1_X2_LUT[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+                                    0, -1, -2, -3, -4, -6, -8, -12};
 
 #if KIR_KS < 6 || KIR_KS > 12
 #error "viterbi_u24_generic supports KIR_KS 6..12"
@@ -97,8 +102,8 @@ constant int CB4_B[16] = {-26, -18, -14, -10, -7, -5, -3, -1,
 #if KIR_FB > 4
 #error "viterbi_u24_generic supports KIR_FB 0..4"
 #endif
-#if KIR_FAM != 0 && KIR_FAM != 1 && KIR_FAM != 3 && KIR_FAM != 4
-#error "viterbi_u24_generic supports KIR_FAM 0, 1, 3, 4 or plain8 (6)"
+#if KIR_FAM != 0 && KIR_FAM != 1 && KIR_FAM != 3 && KIR_FAM != 4 && KIR_FAM != 9
+#error "viterbi_u24_generic supports KIR_FAM 0, 1, 3, 4, 9 or plain8 (6)"
 #endif
 
 // Exact generic step semantics from src/quantizer/hi2_v62.zig
@@ -134,6 +139,12 @@ static inline float eval_step(uint win, uint k0, uint k1,
         const uint sh = 8u * v;
         const uint bk = (a >> sh) & 0xFFu;
         base[v] = CB3_A[(bk >> 5u) & 7u] + CB3_B[(bk >> 1u) & 7u];
+    }
+#elif KIR_FAM == 9
+    (void)k1;
+    for (uint v = 0u; v < 4u; v++) {
+        const uint idx = (a >> (8u * v + 4u)) & 0xFu;
+        base[v] = OCP_E2M1_X2_LUT[idx];
     }
 #else
     (void)k1;
@@ -193,7 +204,7 @@ static inline float eval_step(uint win, uint k0, uint k1,
 constant uint HIST_BINS = KIR_HIST_BINS;
 #if KIR_KS <= 9 || KIR_FAM != 4
 #define KIR_USE_SD_LUT 1
-#if KIR_FAM == 0
+#if KIR_FAM == 0 || KIR_FAM == 9
 constant uint SD_LEN = 128u;
 #elif KIR_FAM == 1 || KIR_FAM == 3
 constant uint SD_LEN = 256u;
@@ -246,6 +257,12 @@ static inline void fill_sd(uint tid, threadgroup const float* yt, threadgroup fl
         const int c = CB3_A[idx6 >> 3u] + CB3_B[idx6 & 7u];
         s_d[tid] = kir_tot_from_c(c, yt[v]) - yt[v];
     }
+#elif KIR_FAM == 9
+    if (tid < 64u) {
+        const uint v = tid >> 4u;
+        const int c = OCP_E2M1_X2_LUT[tid & 15u];
+        s_d[tid] = (float)c - yt[v];
+    }
 #else
     for (uint v = 0u; v < 4u; v++) {
         const int c = CB4_A[(tid >> 4u) & 15u] + CB4_B[tid & 15u];
@@ -277,6 +294,12 @@ static inline float eval_lut_prod(uint a_cur, uint b_cur, threadgroup const floa
     const float d1 = s_d[64u + (((a_cur >> 10u) & 0x38u) | ((a_cur >> 9u) & 0x7u))];
     const float d2 = s_d[128u + (((a_cur >> 18u) & 0x38u) | ((a_cur >> 17u) & 0x7u))];
     const float d3 = s_d[192u + (((a_cur >> 26u) & 0x38u) | ((a_cur >> 25u) & 0x7u))];
+#elif KIR_FAM == 9
+    (void)b_cur;
+    const float d0 = s_d[(a_cur >> 4u) & 0xFu];
+    const float d1 = s_d[16u + ((a_cur >> 12u) & 0xFu)];
+    const float d2 = s_d[32u + ((a_cur >> 20u) & 0xFu)];
+    const float d3 = s_d[48u + ((a_cur >> 28u) & 0xFu)];
 #else
     (void)b_cur;
     const float d0 = s_d[a_cur & 0xFFu];
@@ -736,10 +759,10 @@ kernel void kir_metal_viterbi_u24_generic(
 #else
                         for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
                             const uint branch = b_start + b;
-                            const uint win = base_win | branch;
 #if KIR_USE_SD_LUT
                             const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
 #else
+                            const uint win = base_win | branch;
                             const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
 #endif
                             if (tot < c0) { c1 = c0; b1 = b0; c0 = tot; b0 = branch; }
@@ -750,10 +773,10 @@ kernel void kir_metal_viterbi_u24_generic(
                         for (uint b = 0u; b < HALF_N; b++, a_cur += k0, b_cur += k1) {
                             const uint branch = b_start + b;
                             if ((branch & req_mask) != req_val) continue;
-                            const uint win = base_win | branch;
 #if KIR_USE_SD_LUT
                             const float tot = pc + eval_lut_prod(a_cur, b_cur, s_d);
 #else
+                            const uint win = base_win | branch;
                             const float tot = pc + eval_step(win, k0, k1, s_y + t * 4u, nullptr, 0u, nullptr);
 #endif
                             if (tot < c0) { c1 = c0; b1 = b0; c0 = tot; b0 = branch; }
@@ -1018,6 +1041,9 @@ kernel void kir_metal_viterbi_u24_generic(
 #define KIR_NSG 3u
 #endif
 #endif
+#ifndef KIR_WEIGHTED
+#define KIR_WEIGHTED 0u
+#endif
 
 constant uint S32_BEAM = KIR_BEAM;
 constant uint S32_HT_N = KIR_HT_N;
@@ -1025,7 +1051,7 @@ constant uint S32_HT_MASK = S32_HT_N - 1u;
 constant uint S32_NSG = KIR_NSG;
 constant uint S32_S_PER_LANE = S32_BEAM / 32u;
 constant uint S32_C_PER_LANE = 4u * S32_S_PER_LANE;
-#if KIR_FAM == 0
+#if KIR_FAM == 0 || KIR_FAM == 9
 constant uint S32_SD_LEN = 128u;
 #elif KIR_FAM == 1 || KIR_FAM == 3
 constant uint S32_SD_LEN = 256u;
@@ -1061,7 +1087,7 @@ static inline float s32_tot_from_c(int c, float yv) {
 }
 
 static inline float s32_eval_step_vec(uint win, uint k0, uint k1,
-                                      float4 y,
+                                      float4 y, float4 wt,
                                       device int8_t* q, uint lane,
                                       threadgroup uint* fw_out) {
     const uint x = win & 0xFFFFFFu;
@@ -1089,6 +1115,12 @@ static inline float s32_eval_step_vec(uint win, uint k0, uint k1,
         const uint sh = 8u * v;
         const uint bk = (a >> sh) & 0xFFu;
         base[v] = CB3_A[(bk >> 5u) & 7u] + CB3_B[(bk >> 1u) & 7u];
+    }
+#elif KIR_FAM == 9
+    (void)k1;
+    for (uint v = 0u; v < 4u; v++) {
+        const uint idx = (a >> (8u * v + 4u)) & 0xFu;
+        base[v] = OCP_E2M1_X2_LUT[idx];
     }
 #else
     (void)k1;
@@ -1133,26 +1165,41 @@ static inline float s32_eval_step_vec(uint win, uint k0, uint k1,
 #endif
         if (q != nullptr) q[lane * 4u + v] = (int8_t)tot;
         const float d = (float)tot - yv;
+#if KIR_WEIGHTED
+        err += wt[v] * d * d;
+#else
+        (void)wt;
         err += d * d;
+#endif
     }
     if (fw_out != nullptr) *fw_out = fw;
     return err;
 }
 
-static inline void s32_fill_sd_sq(uint lane, float4 yt, threadgroup float* s_d2) {
+static inline void s32_fill_sd_sq(uint lane, float4 yt, float4 wt, threadgroup float* s_d2) {
 #if KIR_FAM == 0
     for (uint idx = lane; idx < 124u; idx += 32u) {
         const uint v = idx / 31u;
         const int c = (int)(idx % 31u) - 15;
         const float d = s32_tot_from_c(c, yt[v]) - yt[v];
+#if KIR_WEIGHTED
+        s_d2[v * 32u + (uint)(c + 15)] = wt[v] * d * d;
+#else
+        (void)wt;
         s_d2[v * 32u + (uint)(c + 15)] = d * d;
+#endif
     }
 #elif KIR_FAM == 1
     for (uint idx = lane; idx < 244u; idx += 32u) {
         const uint v = idx / 61u;
         const int c = (int)(idx % 61u) - 30;
         const float d = s32_tot_from_c(c, yt[v]) - yt[v];
+#if KIR_WEIGHTED
+        s_d2[v * 64u + (uint)(c + 30)] = wt[v] * d * d;
+#else
+        (void)wt;
         s_d2[v * 64u + (uint)(c + 30)] = d * d;
+#endif
     }
 #elif KIR_FAM == 3
     for (uint idx = lane; idx < 256u; idx += 32u) {
@@ -1160,14 +1207,36 @@ static inline void s32_fill_sd_sq(uint lane, float4 yt, threadgroup float* s_d2)
         const uint idx6 = idx & 63u;
         const int c = CB3_A[idx6 >> 3u] + CB3_B[idx6 & 7u];
         const float d = s32_tot_from_c(c, yt[v]) - yt[v];
+#if KIR_WEIGHTED
+        s_d2[idx] = wt[v] * d * d;
+#else
+        (void)wt;
         s_d2[idx] = d * d;
+#endif
+    }
+#elif KIR_FAM == 9
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+        const uint v = idx >> 4u;
+        const int c = OCP_E2M1_X2_LUT[idx & 15u];
+        const float d = (float)c - yt[v];
+#if KIR_WEIGHTED
+        s_d2[idx] = wt[v] * d * d;
+#else
+        (void)wt;
+        s_d2[idx] = d * d;
+#endif
     }
 #else
     for (uint idx = lane; idx < 256u; idx += 32u) {
         const int c = CB4_A[(idx >> 4u) & 15u] + CB4_B[idx & 15u];
         for (uint v = 0u; v < 4u; v++) {
             const float d = s32_tot_from_c(c, yt[v]) - yt[v];
+#if KIR_WEIGHTED
+            s_d2[v * 256u + idx] = wt[v] * d * d;
+#else
+            (void)wt;
             s_d2[v * 256u + idx] = d * d;
+#endif
         }
     }
 #endif
@@ -1197,6 +1266,12 @@ static inline float s32_eval_lut_sq(uint a_cur, uint b_cur, threadgroup const fl
     const float e1 = s_d2[64u + (((a_cur >> 10u) & 0x38u) | ((a_cur >> 9u) & 0x7u))];
     const float e2 = s_d2[128u + (((a_cur >> 18u) & 0x38u) | ((a_cur >> 17u) & 0x7u))];
     const float e3 = s_d2[192u + (((a_cur >> 26u) & 0x38u) | ((a_cur >> 25u) & 0x7u))];
+#elif KIR_FAM == 9
+    (void)b_cur;
+    const float e0 = s_d2[(a_cur >> 4u) & 0xFu];
+    const float e1 = s_d2[16u + ((a_cur >> 12u) & 0xFu)];
+    const float e2 = s_d2[32u + ((a_cur >> 20u) & 0xFu)];
+    const float e3 = s_d2[48u + ((a_cur >> 28u) & 0xFu)];
 #else
     (void)b_cur;
     const float e0 = s_d2[a_cur & 0xFFu];
@@ -1225,6 +1300,9 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
     device uint* words [[buffer(2)]],
     device uint* bt_scratch [[buffer(3)]],
     constant uint& n_tiles [[buffer(4)]],
+#if KIR_WEIGHTED
+    device const float* weights [[buffer(5)]],
+#endif
     uint tid [[thread_position_in_threadgroup]],
     uint gid [[threadgroup_position_in_grid]],
     uint n_tgs [[threadgroups_per_grid]])
@@ -1253,6 +1331,14 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
         device const float* ysrc = src + (size_t)tile * 256u;
         const float4 y_lo = ((device const float4*)ysrc)[lane];
         const float4 y_hi = ((device const float4*)ysrc)[32u + lane];
+#if KIR_WEIGHTED
+        device const float* wsrc = weights + (size_t)tile * 256u;
+        const float4 w_lo = ((device const float4*)wsrc)[lane];
+        const float4 w_hi = ((device const float4*)wsrc)[32u + lane];
+#else
+        const float4 w_lo = float4(1.0f);
+        const float4 w_hi = float4(1.0f);
+#endif
 
         uint s0_state = 0u;
         for (uint pass = 0u; pass < 2u; pass++) {
@@ -1280,17 +1366,23 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                 }
 
                 const float4 yt_src = (t < 32u) ? y_lo : y_hi;
+                const float4 wt_src = (t < 32u) ? w_lo : w_hi;
                 const ushort owner_lane = (ushort)(t & 31u);
                 const float4 yt = float4(
                     simd_shuffle(yt_src.x, owner_lane),
                     simd_shuffle(yt_src.y, owner_lane),
                     simd_shuffle(yt_src.z, owner_lane),
                     simd_shuffle(yt_src.w, owner_lane));
+                const float4 wt = float4(
+                    simd_shuffle(wt_src.x, owner_lane),
+                    simd_shuffle(wt_src.y, owner_lane),
+                    simd_shuffle(wt_src.z, owner_lane),
+                    simd_shuffle(wt_src.w, owner_lane));
                 const uint k0 = K0[t & 3u];
                 const uint k1 = K1[t & 3u];
 
                 if (t > 0u) {
-                    s32_fill_sd_sq(lane, yt, s->d2);
+                    s32_fill_sd_sq(lane, yt, wt, s->d2);
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
 
@@ -1310,7 +1402,7 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                             const uint branch = (k << 5u) | lane;
                             if ((branch & req_mask) == req_val) {
                                 const uint win = (base_win | branch) & 0xFFFFFFu;
-                                cc[k] = as_type<uint>(s32_eval_step_vec(win, k0, k1, yt, nullptr, 0u, nullptr));
+                                cc[k] = as_type<uint>(s32_eval_step_vec(win, k0, k1, yt, wt, nullptr, 0u, nullptr));
                                 sm[k] = sm_make(win & STATE_MASK, meta_pack(0u, branch));
                             }
                         }
@@ -1322,7 +1414,7 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                             const uint branch = (k << 5u) | lane;
                             if ((branch & req_mask) != req_val) continue;
                             const uint win = (base_win | branch) & 0xFFFFFFu;
-                            const float c_val = s32_eval_step_vec(win, k0, k1, yt, nullptr, 0u, nullptr);
+                            const float c_val = s32_eval_step_vec(win, k0, k1, yt, wt, nullptr, 0u, nullptr);
                             const uint cand_sm = sm_make(win & STATE_MASK, meta_pack(0u, branch));
                             if (filled < S32_C_PER_LANE) {
                                 cc[filled] = as_type<uint>(c_val);
@@ -1354,6 +1446,32 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                         if (pc < 1e29f) {
                             const uint ps = sm_state(beam_sm[s_idx]);
                             const uint base_win = (ps << KS) & 0xFFFFFFu;
+#if KIR_FAM == 9 && KIR_KS == 8
+                            {
+                                uint a_cur = base_win * k0;
+                                float e0 = inf, e1 = inf, e2 = inf, e3 = inf;
+                                uint b0 = 0xFFFFFFFFu, b1 = 0xFFFFFFFFu, b2 = 0xFFFFFFFFu, b3 = 0xFFFFFFFFu;
+                                for (uint br = 0u; br < BRANCH_N; br++, a_cur += k0) {
+                                    if (req_mask != 0u && ((br & req_mask) != req_val)) continue;
+                                    const float ea = s32_eval_lut_sq(a_cur, 0u, s->d2);
+                                    if (ea < e3) {
+                                        if (ea < e2) {
+                                            e3 = e2; b3 = b2;
+                                            if (ea < e1) {
+                                                e2 = e1; b2 = b1;
+                                                if (ea < e0) { e1 = e0; b1 = b0; e0 = ea; b0 = br; }
+                                                else { e1 = ea; b1 = br; }
+                                            } else { e2 = ea; b2 = br; }
+                                        } else { e3 = ea; b3 = br; }
+                                    }
+                                }
+                                const uint out_base = s_idx * 4u;
+                                if (b0 != 0xFFFFFFFFu) { cc[out_base + 0u] = as_type<uint>(pc + e0); sm[out_base + 0u] = sm_make((base_win | b0) & STATE_MASK, meta_pack(pi, b0)); }
+                                if (b1 != 0xFFFFFFFFu) { cc[out_base + 1u] = as_type<uint>(pc + e1); sm[out_base + 1u] = sm_make((base_win | b1) & STATE_MASK, meta_pack(pi, b1)); }
+                                if (b2 != 0xFFFFFFFFu) { cc[out_base + 2u] = as_type<uint>(pc + e2); sm[out_base + 2u] = sm_make((base_win | b2) & STATE_MASK, meta_pack(pi, b2)); }
+                                if (b3 != 0xFFFFFFFFu) { cc[out_base + 3u] = as_type<uint>(pc + e3); sm[out_base + 3u] = sm_make((base_win | b3) & STATE_MASK, meta_pack(pi, b3)); }
+                            }
+#else
                             _Pragma("clang loop unroll(full)")
                             for (uint h = 0u; h < 2u; h++) {
                                 const uint b_start = h * HALF_N;
@@ -1397,6 +1515,7 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
                                     sm[out_base + 1u] = sm_make((base_win | b1) & STATE_MASK, meta_pack(pi, b1));
                                 }
                             }
+#endif
                         }
                     }
                 }
@@ -1680,7 +1799,8 @@ kernel void kir_metal_viterbi_u24_generic_simd32(
             }
             win &= 0xFFFFFFu;
             const float4 yt = (h == 0u) ? y_lo : y_hi;
-            (void)s32_eval_step_vec(win, K0[step & 3u], K1[step & 3u], yt,
+            const float4 wt = (h == 0u) ? w_lo : w_hi;
+            (void)s32_eval_step_vec(win, K0[step & 3u], K1[step & 3u], yt, wt,
                                     qout + (size_t)tile * 256u, step, fw_buf + step);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
