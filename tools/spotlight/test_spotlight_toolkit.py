@@ -1086,6 +1086,49 @@ class SpotlightToolkitTests(unittest.TestCase):
             train_adapter._train_with_hf_torch(args, [], [], 50, 64, list(range(50)), "deepseek41", is_mla=True)
         self.assertIn("hix2-serve", str(ctx_mla.exception))
 
+        # Q/K cache identity validation rejects missing metadata, wrong base_model, and wrong layers.
+        good_blob = {
+            "meta": {
+                "base_model": "LiquidAI/LFM3-Omni-2B",
+                "n_global_layers": 6,
+                "n_q_heads": 16,
+                "global_layers": [2, 6, 10, 14, 18, 22],
+            },
+            "train": [],
+            "eval": [],
+        }
+        train_adapter.validate_qk_cache_meta(
+            good_blob,
+            base_model="LiquidAI/LFM3-Omni-2B",
+            n_global=6,
+            n_q=16,
+            global_layers=[2, 6, 10, 14, 18, 22],
+        )
+        with self.assertRaises(ValueError):
+            train_adapter.validate_qk_cache_meta(
+                {"train": [], "eval": []},
+                base_model="LiquidAI/LFM3-Omni-2B",
+                n_global=6,
+                n_q=16,
+                global_layers=[2, 6, 10, 14, 18, 22],
+            )
+        with self.assertRaises(ValueError):
+            train_adapter.validate_qk_cache_meta(
+                good_blob,
+                base_model="LiquidAI/LFM3-1.7B",
+                n_global=6,
+                n_q=16,
+                global_layers=[2, 6, 10, 14, 18, 22],
+            )
+        with self.assertRaises(ValueError):
+            train_adapter.validate_qk_cache_meta(
+                good_blob,
+                base_model="LiquidAI/LFM3-Omni-2B",
+                n_global=6,
+                n_q=16,
+                global_layers=[1, 5, 9, 13, 17, 21],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

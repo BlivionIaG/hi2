@@ -1213,6 +1213,35 @@ def resolve_hf_hook_targets(
     return targets
 
 
+def validate_qk_cache_meta(
+    blob: Any,
+    *,
+    base_model: str,
+    n_global: int,
+    n_q: int,
+    global_layers: Sequence[int],
+) -> None:
+    """Validates that a `--cache-qk` payload matches the requested checkpoint & head layout."""
+    if not isinstance(blob, dict):
+        raise ValueError("Invalid Q/K cache payload: expected a mapping with 'meta', 'train', and 'eval'.")
+    meta = blob.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("Q/K cache is missing 'meta' checkpoint identity; regenerate with --cache-qk.")
+    exp_bm = base_model.strip()
+    cached_bm = str(meta.get("base_model", "")).strip()
+    if cached_bm != exp_bm:
+        raise ValueError(f"Q/K cache was extracted for base_model={cached_bm!r}, expected {exp_bm!r}.")
+    if int(meta.get("n_global_layers", -1)) != int(n_global) or int(meta.get("n_q_heads", -1)) != int(n_q):
+        raise ValueError(
+            f"Q/K cache head shape [{meta.get('n_global_layers')}, {meta.get('n_q_heads')}] "
+            f"does not match [{n_global}, {n_q}]."
+        )
+    exp_gl = [int(x) for x in global_layers]
+    cached_gl = [int(x) for x in (meta.get("global_layers") or [])]
+    if cached_gl != exp_gl:
+        raise ValueError(f"Q/K cache global_layers={cached_gl} does not match expected {exp_gl}.")
+
+
 def _train_with_hf_torch(
     args: argparse.Namespace,
     train_examples: Sequence[SpotlightExample],
@@ -1539,7 +1568,14 @@ def _train_with_hf_torch(
 
     if args.lora_rank <= 0:
         if cache_p is not None and cache_p.is_file():
-            blob = torch.load(str(cache_p), map_location="cpu", weights_only=False)
+            blob = torch.load(str(cache_p), map_location="cpu", weights_only=True)
+            validate_qk_cache_meta(
+                blob,
+                base_model=args.base_model,
+                n_global=n_global,
+                n_q=n_q,
+                global_layers=global_layers,
+            )
             train_cached, eval_cached = blob["train"], blob["eval"]
         else:
             tok_local, mdl, lyr_list = _load_backbone()
@@ -1550,7 +1586,19 @@ def _train_with_hf_torch(
                 torch.cuda.empty_cache()
             if cache_p is not None:
                 cache_p.parent.mkdir(parents=True, exist_ok=True)
-                torch.save({"train": train_cached, "eval": eval_cached}, str(cache_p))
+                torch.save(
+                    {
+                        "meta": {
+                            "base_model": args.base_model.strip(),
+                            "n_global_layers": int(n_global),
+                            "n_q_heads": int(n_q),
+                            "global_layers": [int(x) for x in global_layers],
+                        },
+                        "train": train_cached,
+                        "eval": eval_cached,
+                    },
+                    str(cache_p),
+                )
         if not train_cached:
             raise RuntimeError("No training examples fit within --max-seq-len under hf-torch backend")
 
