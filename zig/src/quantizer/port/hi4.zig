@@ -6427,6 +6427,9 @@ pub fn quantizeMatrixHi4V2(
     if (!use_dense_h and options.pre_h_in != null and n_ec > 0) {
         return error.PreFactoredHessianIncompatibleWithOutlierStrip;
     }
+    if (!use_dense_h and group > had_block and options.pre_h_in != null) {
+        return error.UnsupportedGroupExceedsHadBlock;
+    }
 
     const rot_signs: []i8 = if (options.signrot_calib_x) |cx| blk: {
         if (cx.len == 0 or cx.len % k != 0) return error.InvalidActivationShape;
@@ -6466,18 +6469,19 @@ pub fn quantizeMatrixHi4V2(
 
     var owned_pre: ?v7q.PreFactoredInHessian = null;
     defer if (owned_pre) |*op| op.deinit(allocator);
+    var hb_work_outer: []f64 = &.{};
+    defer if (hb_work_outer.len != 0) allocator.free(hb_work_outer);
+    var hb_masked_opt: ?[]const f64 = null;
     if (!use_dense_h) {
         if (options.h_in_blocks) |hb| {
             const use_dead = (options.act_rms != null and options.dead_neuron_rms_thresh > 0.0) or n_ec > 0;
-            var hb_work: []f64 = &.{};
-            defer if (hb_work.len != 0) allocator.free(hb_work);
             var arms_work: []f64 = &.{};
             defer if (arms_work.len != 0) allocator.free(arms_work);
             var hb_use: []const f64 = hb;
             var arms_use: ?[]const f64 = options.act_rms;
             var thresh_use: f64 = options.dead_neuron_rms_thresh;
             if (n_ec > 0) {
-                hb_work = try allocator.dupe(f64, hb);
+                hb_work_outer = try allocator.dupe(f64, hb);
                 arms_work = try allocator.alloc(f64, k);
                 if (options.act_rms) |ar| @memcpy(arms_work, ar) else @memset(arms_work, 1.0);
                 for (sel_u16) |c_u16| {
@@ -6485,14 +6489,15 @@ pub fn quantizeMatrixHi4V2(
                     const bi = c / had_block;
                     const lc = c % had_block;
                     const off = bi * had_block * had_block;
-                    @memset(hb_work[off + lc * had_block ..][0..had_block], 0.0);
-                    for (0..had_block) |row_i| hb_work[off + row_i * had_block + lc] = 0.0;
+                    @memset(hb_work_outer[off + lc * had_block ..][0..had_block], 0.0);
+                    for (0..had_block) |row_i| hb_work_outer[off + row_i * had_block + lc] = 0.0;
                     arms_work[c] = 0.0;
                 }
-                hb_use = hb_work;
+                hb_use = hb_work_outer;
                 arms_use = arms_work;
                 if (!(thresh_use > 0.0)) thresh_use = 1e-4;
             }
+            hb_masked_opt = hb_use;
             owned_pre = try v7q.factorInBlocksWithDeadCols(
                 allocator,
                 hb_use,
@@ -6693,14 +6698,32 @@ pub fn quantizeMatrixHi4V2(
                 }
             }
         } else {
+            // APEX4 g=128 spanning multiple smaller had_block sub-blocks:
+            // assemble exact block-diagonal Hessian cost (preserving all
+            // within-block off-diagonal terms) from `hb_masked_opt`.
+            const n_sub = group / had_block;
+            const bb = had_block * had_block;
             for (0..ng) |g| {
                 const g0 = g * group;
-                const dw_g: ?[]const f64 = if (pre_h) |ph| ph.diag_w[g0..][0..group] else null;
-                const hgg: ?[]const f64 = if (dw_g) |dv| hgg_blk: {
+                const first_bi = g0 / had_block;
+                var hgg: ?[]const f64 = null;
+                var dw_g: ?[]const f64 = null;
+                if (hb_masked_opt) |hb_m| {
                     @memset(hgg_heap, 0.0);
-                    for (0..group) |i| hgg_heap[i * group + i] = @max(0.0, dv[i]);
-                    break :hgg_blk hgg_heap;
-                } else null;
+                    for (0..n_sub) |si| {
+                        const bi = first_bi + si;
+                        const sub_off = si * had_block;
+                        const src_blk = hb_m[bi * bb ..][0..bb];
+                        for (0..had_block) |i| {
+                            for (0..had_block) |j| {
+                                hgg_heap[(sub_off + i) * group + (sub_off + j)] = src_blk[i * had_block + j];
+                            }
+                            diag_g[sub_off + i] = @max(0.0, src_blk[i * had_block + i]);
+                        }
+                    }
+                    hgg = hgg_heap;
+                    dw_g = diag_g;
+                }
                 for (0..r) |ri| {
                     @memcpy(blk_row[0..group], work[ri * k + g0 ..][0..group]);
                     var s_sel = try searchScaleRowMode(blk_row[0..group], hgg, -8, 7, clips, options.qad, options.midrise16, qrow[0..group]);
@@ -7033,4 +7056,107 @@ test "hi4-v2 MoE router/lm_head preservation predicate, FC2 helper, and cold-exp
     const empty_rep = checkColdExpertCoverage(&empty_counts, 32);
     try std.testing.expect(!empty_rep.coverage_ok);
     try std.testing.expectError(error.MissingExpertCoverageCounts, validateColdExpertCoverage(&empty_counts, 32));
+}
+
+test "hi4-v2 group=128 with had_block<128 preserves block-diagonal Hessian or fails closed on pre_h_in" {
+    const alloc = std.testing.allocator;
+    const r: usize = 8;
+    const k: usize = 128;
+    const hb: usize = 64;
+    const n_blk = k / hb;
+    var prng = std.Random.DefaultPrng.init(0xB10C1280);
+    const rng = prng.random();
+
+    const w = try alloc.alloc(f32, r * k);
+    defer alloc.free(w);
+    for (w) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.5);
+
+    const h_blocks = try alloc.alloc(f64, n_blk * hb * hb);
+    defer alloc.free(h_blocks);
+    const h_diag_only = try alloc.alloc(f64, n_blk * hb * hb);
+    defer alloc.free(h_diag_only);
+    @memset(h_diag_only, 0.0);
+    for (0..n_blk) |bi| {
+        const off = bi * hb * hb;
+        for (0..hb) |i| {
+            for (0..hb) |j| {
+                const dist: f64 = @floatFromInt(if (i > j) i - j else j - i);
+                h_blocks[off + i * hb + j] = std.math.exp(-0.2 * dist);
+            }
+            h_diag_only[off + i * hb + i] = h_blocks[off + i * hb + i];
+        }
+    }
+
+    const wv = try F32View.init(w, r, k);
+    var res_full = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 128,
+        .had_block = hb,
+        .k_out = 0,
+        .h_in_blocks = h_blocks,
+        .cd_passes = 3,
+    });
+    defer res_full.deinit(alloc);
+    var res_diag = try quantizeMatrixHi4V2(alloc, wv, .{
+        .group = 128,
+        .had_block = hb,
+        .k_out = 0,
+        .h_in_blocks = h_diag_only,
+        .cd_passes = 3,
+    });
+    defer res_diag.deinit(alloc);
+
+    // Off-diagonal block Hessian terms must yield <= correlated Hessian distortion
+    // than ignoring off-diagonals (and actively run the full blockdiag path).
+    const evalBlkDist = struct {
+        fn run(a: std.mem.Allocator, wr: []const f32, t: *const Hi4Tensor, hbs: []const f64, nr: usize, nc: usize, had_b: usize) !f64 {
+            const w_rot = try a.dupe(f32, wr);
+            defer a.free(w_rot);
+            for (0..nr) |ri| {
+                const sc = @max(MIN_ROW_SCALE, sampleStdF64(wr[ri * nc ..][0..nc]));
+                for (0..nc) |c| w_rot[ri * nc + c] = wr[ri * nc + c] / sc;
+            }
+            try hi4_act_qad.rotateActivationHadInPlace(w_rot, nr, nc, had_b, t.rot_signs);
+            const dq = try a.alloc(f32, nr * nc);
+            defer a.free(dq);
+            const parts: Hi4ByteParts = .{
+                .weight = std.mem.sliceAsBytes(t.weight),
+                .row_scale = std.mem.sliceAsBytes(t.row_scale),
+                .group_scale = t.group_scale,
+            };
+            try dequantizeHi4BytesIntoMode(parts, nr, nc, t.group, false, true, try F32Mut.init(dq, nr, nc));
+            var tot: f64 = 0.0;
+            for (0..nr) |ri| {
+                const sc: f64 = @floatCast(@as(f32, @floatCast(t.row_scale[ri])));
+                for (0..(nc / had_b)) |bi| {
+                    const b0 = bi * had_b;
+                    const h = hbs[bi * had_b * had_b ..][0 .. had_b * had_b];
+                    for (0..had_b) |i| {
+                        const ei = @as(f64, w_rot[ri * nc + b0 + i]) - @as(f64, dq[ri * nc + b0 + i]) / sc;
+                        for (0..had_b) |j| {
+                            const ej = @as(f64, w_rot[ri * nc + b0 + j]) - @as(f64, dq[ri * nc + b0 + j]) / sc;
+                            tot += ei * h[i * had_b + j] * ej;
+                        }
+                    }
+                }
+            }
+            return tot;
+        }
+    }.run;
+    const d_full = try evalBlkDist(alloc, w, &res_full.tensor, h_blocks, r, k, hb);
+    const d_diag = try evalBlkDist(alloc, w, &res_diag.tensor, h_blocks, r, k, hb);
+    std.debug.print("hi4-v2 g=128/had=64 blockdiag vs diag-only Hessian cost: {d:.6} vs {d:.6}\n", .{ d_full, d_diag });
+    try std.testing.expect(d_full <= d_diag + 1e-9);
+
+    // Pre-factored pre_h_in (which lacks raw off-diagonal H_b blocks) fails closed.
+    var pre = try v7q.factorInBlocksWithDeadCols(alloc, h_blocks, @intCast(k), @intCast(hb), v7q.DEFAULT_DAMP, null, 0.0);
+    defer pre.deinit(alloc);
+    try std.testing.expectError(
+        error.UnsupportedGroupExceedsHadBlock,
+        quantizeMatrixHi4V2(alloc, wv, .{
+            .group = 128,
+            .had_block = hb,
+            .k_out = 0,
+            .pre_h_in = &pre,
+        }),
+    );
 }
