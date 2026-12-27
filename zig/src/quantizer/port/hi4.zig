@@ -4999,14 +4999,12 @@ pub fn quantizeMatrixHi4V1(
         }
     }
 
+    if (options.col_off != 0 or options.col_seed != kir.SEED_COL) {
+        return error.UnsupportedHi4RotationOffset;
+    }
     const use_dense_h = options.h_rot != null and
         options.pre_h_in == null and
         (options.x_max_kurt == null or options.x_max_kurt.? < options.kurt_gate);
-    if (!use_dense_h and (options.h_in_blocks != null or options.pre_h_in != null) and
-        (options.col_off != 0 or options.col_seed != kir.SEED_COL))
-    {
-        return error.UnsupportedHi4RotationOffset;
-    }
     if (!use_dense_h and options.pre_h_in != null and n_ec > 0) {
         return error.PreFactoredHessianIncompatibleWithOutlierStrip;
     }
@@ -5251,7 +5249,7 @@ pub fn quantizeMatrixHi4V1(
         defer allocator.free(w_ref_blk);
         const w_q_blk = try allocator.alloc(f64, r * HI4_ROT);
         defer allocator.free(w_q_blk);
-        const dq_raw = try dequantizeHi4(allocator, &.{
+        const dq_raw = try dequantizeHi4V1(allocator, &.{
             .rows = r,
             .cols = k,
             .group = group,
@@ -5259,17 +5257,17 @@ pub fn quantizeMatrixHi4V1(
             .row_scale = row_scale_out,
             .group_scale = group_scale_out,
             .rot_signs = rot_signs,
-        }, false);
+            .esc_cols = esc_cols_out,
+            .esc_col_weight8 = esc_col_weight8_out,
+            .esc_col_scale = esc_col_scale_out,
+        }, options.col_off, options.col_seed);
         defer allocator.free(dq_raw);
-        for (0..r) |ri| {
-            try kir.unrot1dSeed(dq_raw[ri * k ..][0..k], options.col_off, options.col_seed);
-        }
         var sum_d: f64 = 0.0;
         for (0..n_in_blk) |bi| {
             const b0 = bi * HI4_ROT;
             for (0..r) |ri| {
                 for (0..HI4_ROT) |c| {
-                    w_ref_blk[ri * HI4_ROT + c] = w_main[ri * k + b0 + c];
+                    w_ref_blk[ri * HI4_ROT + c] = w.data[ri * k + b0 + c];
                     w_q_blk[ri * HI4_ROT + c] = @floatCast(dq_raw[ri * k + b0 + c]);
                 }
             }
@@ -5567,17 +5565,12 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     defer res.deinit(alloc);
     try std.testing.expect(res.requires_joint_qad);
     try std.testing.expect(res.fisher_distortion != null);
-    const dq_main_raw = try dequantizeHi4Unrotated(alloc, &res.tensor, false);
-    defer alloc.free(dq_main_raw);
+    const dq_full_raw = try dequantizeHi4V1(alloc, &res.tensor, 0, kir.SEED_COL);
+    defer alloc.free(dq_full_raw);
     var ref_sse: f64 = 0.0;
     for (0..r) |ri| {
         for (0..k) |c| {
-            var is_esc = false;
-            for (res.tensor.esc_cols) |ec| {
-                if (@as(usize, @intCast(ec)) == c) is_esc = true;
-            }
-            const w_m: f64 = if (is_esc) 0.0 else @floatCast(w[ri * k + c]);
-            const d = w_m - @as(f64, @floatCast(dq_main_raw[ri * k + c]));
+            const d = @as(f64, w[ri * k + c]) - @as(f64, @floatCast(dq_full_raw[ri * k + c]));
             ref_sse += d * d;
         }
     }

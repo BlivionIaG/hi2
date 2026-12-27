@@ -783,3 +783,20 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   **6-pillar verification suite** (short-context logit & tail flips,
   long-context compounding / `262K` RULER, MoE router fidelity, reasoning &
   tooling, free-generation degeneration / EOS gate, and `175 W` runtime Pareto).
+
+---
+
+## HI4 (W4A4) Mandatory Joint QAD Gate
+
+For the canonical **HI4** W4A4 specification, see
+[`docs/specs/hi4.md`](specs/hi4.md):
+
+- **Joint `(s2, sa, zp)` QAD is mandatory:** pure PTQ HI4 checkpoints are
+  diagnostic/experimental only and must **not** be shipped as production
+  artifacts. Production HI4 runs must execute real-text joint `(s2, sa, zp)`
+  QAD (disjoint train vs held-out splits, zero synthetic calibration tokens,
+  same real-text provenance and token-floor requirements as HI2 v7.0).
+- **Escape stream (`K_out > 0`):** keep pre-FWHT outlier columns separated
+  from the main rotated W4A4 path during calibration and evaluation; loaders
+  must use `version: "hi4-v1"` with default rotation settings (`col_off = 0`,
+  `col_seed = kir.SEED_COL`).
