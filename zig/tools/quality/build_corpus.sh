@@ -23,6 +23,7 @@ trap 'rm -f "$tmp_body" "$tmp_list"' EXIT HUP INT TERM
        -o -path './tools/quantizer/.zig-cache' \
        -o -path './tools/quantizer/zig-out' \
        -o -path './tools/quality' \
+       -o -path './ebpf' \
        -o -path '*/__pycache__' \) -prune -o \
     -type f \( -iname '*.md' -o -iname '*.h' -o -iname '*.hpp' \
                -o -iname '*.c' -o -iname '*.cpp' \) -print
