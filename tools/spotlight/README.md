@@ -1,52 +1,91 @@
 # Spotlight Adapter Toolkit (`tools/spotlight/`)
 
-Standardized tooling to train, package, validate, evaluate, and publish **Spotlight** sidecar adapters (`spotlight_head.safetensors`) for `hix2` (`POST /v1/spotlight`).
+Canonical, model-agnostic tooling to calibrate, train, package, validate, evaluate, and publish **Spotlight** sidecar adapters (`spotlight_head.safetensors`) for `hix2` (`POST /v1/spotlight`).
 
-Zero third-party Python dependencies are required for `--dry-run`, `--backend hix2-serve`, bundle validation, model-card rendering, and live evaluation. `numpy` / `torch` / `transformers` are optional and lazily imported only when `--backend hf-torch` is requested.
+Repo separation: **`hi2`** owns quantization and Spotlight adapter preparation (`tools/spotlight/`); **`hix2`** owns the inference server runtime.
+
+**Zero third-party Python dependencies** are required for `--dry-run`, `--backend hix2-serve`, dataset loading (`git`, JSONL, `corpus_v7_manifest.json`), head calibration & temperature/bias fitting, bundle validation, model-card rendering, and live evaluation. `numpy` / `torch` / `transformers` / `huggingface_hub` / `safetensors` are strictly optional and lazily imported only inside `--backend hf-torch`.
+
+## Toolkit Layout
+
+| Module | Role |
+|---|---|
+| `datasets.py` | Shared unified-diff parser (deletion-first localization, pure additions, graded neighbors), chronological multi-file-grouped git extractor with shuffled distractors, JSONL loader, and `tools/calib/corpus_v7_manifest.json` 15-domain loader (strict per-category eval tail holdout + secret redaction reuse). |
+| `model_card.py` | Dynamic architecture derivation from HF `config.json` (`derive_arch_from_hf_config`) and live `/v1/spotlight` probe (`probe_arch_from_hix2_serve`), fallback profiles for all 6 model families, stdlib F32 `.safetensors` writer/reader, HF-ready Model Card renderer, and strict bundle validator (`per_head_calibrated`, shapes, SHA-256, finite positive `head_temps`, YAML frontmatter). |
+| `calibrate_heads.py` | Multi-depth NIAH retrieval-head ranking (`per_head: true` with auto-discovered `bypass_layer`), optional `--zstd` transport, Stencil roundtrip verification, pure-Python Platt `(logit_scale, logit_bias)` & per-head `head_temps` fitting, and direct `--export-bundle` output to `adapters/<slug>/`. |
+| `train_adapter.py` | Universal trainer supporting `--backend hix2-serve` (zero-BF16, sidecar bypass, pooled feature caching) and `--backend hf-torch` (`LFM3-Omni` text-only weight stripping, Q/K-only LoRA on global layers, Option A teacher distillation, Q/K `.pt` cache, differentiable `head_inv_temps`), composite hard/soft BCE + sharpened ListNet KL loss, optional `--fit-calibration`, and HF bundle export. |
+| `eval_spotlight.py` | Live wire conformance (`GET 204`, `OPTIONS` CORS, identity + `zstd` POST, 1q/32q, `Stencil-Cost-Usd: 0`, `--concurrent-chat-check`), held-out SWE + `corpus_v7` localization metrics, and multi-depth NIAH with `/v1/models` `max_model_len` auto-cap. |
+| `test_spotlight_toolkit.py` | Pure-stdlib unit and mock-server integration test suite covering all modules and all 6 model families. |
+
+## Supported Model Families (Dynamic Config / Probe Resolution)
+
+Architecture shapes are always resolved dynamically in priority order:
+1. Explicit CLI overrides (`--n-global-layers`, `--n-q-heads`, `--global-layers`, `--model-family`)
+2. `--config-json` or local `--base-model/config.json` via `model_card.derive_arch_from_hf_config(...)`
+3. Live `hix2 serve` probe (`GET /v1/models` + `POST /v1/spotlight` `per_head: true`)
+4. Compact fallback presets in `model_card.MODEL_ARCH_PRESETS`:
+
+| Family | Attention Schedule | Default Shape (`[n_global, n_q]`) | Total Heads |
+|---|---|---:|---:|
+| `qwen4` | Hybrid QSA (`full_attention_interval=4`) | `[10, 16]` | 160 |
+| `lfm3` | Hybrid conv / sliding / full (`layer_types`) | `[6, 16]` | 96 |
+| `inkling2` | Looped 24->48 visits (`n_layers_per_attn_res_block=6`) | `[8, 24]` | 192 |
+| `muse_glimmer` | Hybrid SWA-2048 / Global-NoPE (`full_attention_interval=4`) | `[13, 32]` | 416 |
+| `mistral5` | Hybrid GDP / DSA (`layer_pattern` `*` markers) | `[8, 16]` | 128 |
+| `deepseek41` | Sparse MLA (`kv_lora_rank`, config-derived) | `[50, 64]` | 3200 |
 
 ## Per-Adapter Subfolder Convention
 
-Every adapter lives in its own collision-free subfolder under `adapters/` (gitignored):
-
 ```text
-adapters/<adapter-slug>/
+adapters/<model-slug>-spotlight-v1/
   spotlight_head.safetensors   # Canonical little-endian F32 sidecar weights
-  adapter_config.json          # Schema version, shapes, provenance, SHA-256, UTC timestamp
-  eval_report.json             # Optional held-out SWE + NIAH + wire conformance report
+  adapter_config.json          # Schema version, shapes, provenance, SHA-256, calibration flags
+  eval_report.json             # Held-out SWE / corpus_v7 / NIAH / calibration / wire report
   README.md                    # HuggingFace-ready Model Card with YAML frontmatter
 ```
 
-Recommended naming (auto-slugged by `--base-model` + `--version` when `--adapter-name` is omitted):
+## 1. Calibrate Retrieval Heads & Fit Temperatures (`calibrate_heads.py`)
 
-- `adapters/qwen4-35b-a3b-spotlight-v1/` (`[10, 16]`, 160 heads)
-- `adapters/lfm3-omni-2b-spotlight-v1/` (`[6, 16]`, 96 heads)
-- `adapters/lfm3-1.7b-spotlight-v1/` (`[6, 16]`, 96 heads)
+```bash
+python3 tools/spotlight/calibrate_heads.py \
+  --url http://127.0.0.1:8000 \
+  --model Qwen/Qwen4-35B-A3B \
+  --lines 120 --depths 0.1,0.3,0.5,0.7,0.9 \
+  --top-k-heads 8 \
+  --zstd --verify-stencil \
+  --export-bundle --out-root adapters \
+  --out adapters/qwen4-35b-a3b-spotlight-v1/spotlight_heads.json
+```
 
-## 1. Train & Package an Adapter (`train_adapter.py`)
+Pass `--calib-dir <dir>` (with optional `--corpus-manifest`, `--corpus-public-only`, `--corpus-categories`) to build multi-domain background probes from `tools/calib/corpus_v7_manifest.json`.
+
+## 2. Train & Package an Adapter (`train_adapter.py`)
 
 ### Zero-BF16 Mode (`--backend hix2-serve`)
-
-Extracts exact per-head `[n_global_layers, n_q_heads]` attention scores directly from any running `hix2 serve` instance via `POST /v1/spotlight` (`per_head: true`, matching the exact quantized checkpoint being served):
 
 ```bash
 python3 tools/spotlight/train_adapter.py \
   --backend hix2-serve \
   --url http://127.0.0.1:8000 \
   --base-model Qwen/Qwen4-35B-A3B \
-  --from-git-repo /path/to/repo1 \
-  --from-git-repo /path/to/repo2 \
+  --from-git-repo /path/to/repo \
+  --calib-dir /path/to/dsv41-calib --corpus-public-only \
+  --cache-features adapters/qwen4_feats.jsonl \
+  --loss-mode listnet --alpha 0.5 --beta-rank 0.35 \
+  --fit-calibration \
   --out-root adapters
 ```
 
 ### PyTorch Backbone Mode (`--backend hf-torch`)
-
-Optional `mps` / `cuda` / `cpu` backbone training with learned per-head softmax temperatures (`head_temps`):
 
 ```bash
 python3 tools/spotlight/train_adapter.py \
   --backend hf-torch \
   --base-model LiquidAI/LFM3-Omni-2B \
   --from-git-repo /path/to/repo \
+  --lora-rank 0 \
+  --cache-qk adapters/lfm3_qk.pt \
+  --option-a-url http://127.0.0.1:8000 \
   --out-root adapters
 ```
 
@@ -56,56 +95,38 @@ python3 tools/spotlight/train_adapter.py \
 python3 tools/spotlight/train_adapter.py \
   --dry-run \
   --base-model Qwen/Qwen4-35B-A3B \
-  --n-global-layers 10 --n-q-heads 16 \
   --out-root adapters
 ```
 
-Data splits from `--from-git-repo` are strictly chronological (oldest commits train, newest held out for eval -> zero future leakage) and shuffle distractor file blocks uniformly across start/middle/end positions.
-
-## 2. Evaluate Live Endpoints (`eval_spotlight.py`)
-
-Runs:
-
-1. **Wire & concurrency conformance:** `GET /v1/spotlight` (`204`), `OPTIONS /v1/spotlight` CORS (`content-encoding`, `anthropic-version`, `anthropic-beta`, `x-api-key`), identity & `zstd` `POST /v1/spotlight`, 1-probe & 32-probe multi-question requests, `Stencil-Cost-Usd: 0`, finite `[0.0, 1.0]` scores, and optional `--concurrent-chat-check` against streaming `/v1/chat/completions`.
-2. **Held-out SWE localization:** `hit@1`, `hit@3`, `hit@5`, `mrr@10`, `ndcg@10`, `macro_auroc`, `ece`, `tokens_saved@95%_recall`, `tokens_saved@99%_recall`, latency `p50`/`p95`.
-3. **Multi-depth NIAH:** varied technical corpus with unique nonce needles across `--niah-lengths` (auto-capped to `/v1/models` `max_model_len` unless `--force-niah-lengths`), reporting needle rank `#1` rate, needle-vs-p95 contrast, calibrated margin, and `tok/s`.
+## 3. Evaluate Live Endpoints (`eval_spotlight.py`)
 
 ```bash
 python3 tools/spotlight/eval_spotlight.py \
   --base-url http://127.0.0.1:8000 \
   --adapter-url http://127.0.0.1:8001 \
   --from-git-repo /path/to/repo \
+  --calib-dir /path/to/dsv41-calib --corpus-public-only \
   --niah-lengths 4096,16384,65536 \
   --concurrent-chat-check \
   --update-model-card adapters/qwen4-35b-a3b-spotlight-v1
 ```
 
-## 3. Validate & Upload to HuggingFace (`model_card.py`)
-
-Validate any bundle before publishing:
+## 4. Validate & Render Model Cards (`model_card.py`)
 
 ```bash
 python3 tools/spotlight/model_card.py validate adapters/qwen4-35b-a3b-spotlight-v1
+python3 tools/spotlight/model_card.py render adapters/qwen4-35b-a3b-spotlight-v1
 ```
 
-Upload each adapter subfolder to its own HuggingFace model repository:
+## 5. Run Tests (Zero Third-Party Deps)
 
 ```bash
-huggingface-cli upload <org>/qwen4-35b-a3b-spotlight-v1 \
-  adapters/qwen4-35b-a3b-spotlight-v1 . --repo-type model
-```
-
-Serve directly with `hix2`:
-
-```bash
-hix2 serve Qwen/Qwen4-35B-A3B \
-  --spotlight-head adapters/qwen4-35b-a3b-spotlight-v1 \
-  --host 127.0.0.1 --port 8001
-```
-
-## 4. Run Tests
-
-```bash
-python3 tools/spotlight/test_spotlight_toolkit.py
+python3 -m unittest discover -s tools/spotlight -p 'test_*.py' -v
 python3 -m py_compile tools/spotlight/*.py
 ```
+
+## Superseded Legacy Scripts in `hix2/tools/`
+
+This toolkit fully consolidates and supersedes the 6 stranded scripts in `hix2/tools/`:
+`calibrate_spotlight_heads.py`, `spotlight_dataset.py`, `train_spotlight_lfm3.py`,
+`train_spotlight_qwen4.py`, `test_train_spotlight_lfm3.py`, and `test_train_spotlight_qwen4.py`.

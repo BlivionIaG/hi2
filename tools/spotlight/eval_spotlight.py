@@ -19,10 +19,7 @@ import json
 import math
 from pathlib import Path
 import random
-import shutil
-import subprocess
 import sys
-import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -31,6 +28,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import calibrate_heads  # noqa: E402
+import datasets  # noqa: E402
 import model_card  # noqa: E402
 import train_adapter  # noqa: E402
 
@@ -41,12 +40,9 @@ REQUIRED_CORS_ALLOW_HEADERS: tuple[str, ...] = (
     "x-api-key",
 )
 
-
-def _base_origin(url: str) -> str:
-    clean = url.strip().rstrip("/")
-    if clean.endswith("/v1/spotlight"):
-        return clean[: -len("/v1/spotlight")]
-    return clean
+_base_origin = calibrate_heads._base_origin
+_compress_zstd = calibrate_heads.compress_zstd
+_http_request = calibrate_heads.http_request
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -60,44 +56,6 @@ def _percentile(values: Sequence[float], pct: float) -> float:
     hi = min(len(ordered) - 1, lo + 1)
     frac = rank - lo
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
-
-
-def _compress_zstd(data: bytes) -> tuple[bytes | None, str]:
-    try:
-        import zstandard  # type: ignore  # noqa: PLC0415
-
-        return zstandard.ZstdCompressor().compress(data), "zstandard"
-    except ImportError:
-        pass
-    zstd_bin = shutil.which("zstd")
-    if zstd_bin:
-        proc = subprocess.run([zstd_bin, "-q", "-c"], input=data, capture_output=True, check=False)
-        if proc.returncode == 0 and proc.stdout:
-            return proc.stdout, zstd_bin
-    return None, "zstd unavailable"
-
-
-def _http_request(
-    url: str,
-    *,
-    method: str = "GET",
-    body: bytes | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float = 60.0,
-) -> tuple[int, dict[str, str], bytes, float]:
-    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return int(resp.status), hdrs, raw, dt_ms
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        hdrs = {k.lower(): v for k, v in exc.headers.items()}
-        return int(exc.code), hdrs, raw, dt_ms
 
 
 def _check_stencil_response(
@@ -589,6 +547,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-git-repo", action="append", default=[], help="Git repo for chronological SWE evaluation.")
     p.add_argument("--max-commits", type=int, default=20)
     p.add_argument("--eval-jsonl", type=Path, default=None, help="SWE evaluation JSONL file.")
+    p.add_argument("--corpus-manifest", type=Path, default=None, help="Optional corpus_v7_manifest.json path.")
+    p.add_argument("--calib-dir", type=Path, default=None, help="Optional staged corpus_v7 directory for multi-domain eval tail.")
+    p.add_argument("--corpus-public-only", action="store_true")
+    p.add_argument("--corpus-categories", default="", help="Comma-separated subset of corpus_v7 categories.")
+    p.add_argument("--corpus-eval-examples", type=int, default=20)
     p.add_argument("--max-items", type=int, default=96)
 
     p.add_argument("--niah-lengths", default="4096,16384,65536", help="Comma-separated NIAH context lengths in approx tokens.")
@@ -621,10 +584,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not adapter_url and not base_url:
         raise SystemExit("Provide --url or --base-url / --adapter-url.")
 
-    swe_examples: list[train_adapter.SpotlightExample] = []
+    swe_examples: list[datasets.SpotlightExample] = []
+    corpus_summary: dict[str, Any] | None = None
     if args.from_git_repo:
         swe_examples.extend(
-            train_adapter.extract_git_repo_examples(
+            datasets.extract_git_repo_examples(
                 args.from_git_repo,
                 max_commits_per_repo=args.max_commits,
                 max_items=args.max_items,
@@ -632,7 +596,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     if args.eval_jsonl is not None:
-        swe_examples.extend(train_adapter.load_jsonl_examples(args.eval_jsonl))
+        swe_examples.extend(datasets.load_jsonl_examples(args.eval_jsonl))
+    if args.calib_dir is not None:
+        cats = [c.strip() for c in args.corpus_categories.split(",") if c.strip()] or None
+        _c_tr, c_ev, corpus_summary = datasets.load_corpus_v7_examples(
+            args.calib_dir,
+            manifest_path=args.corpus_manifest,
+            categories=cats,
+            public_only=args.corpus_public_only,
+            total_train_examples=0,
+            total_eval_examples=args.corpus_eval_examples,
+            items_per_example=min(32, max(8, args.max_items)),
+            seed=args.seed,
+        )
+        swe_examples.extend(c_ev)
 
     niah_lengths = _parse_int_csv(args.niah_lengths)
     niah_depths = _parse_float_csv(args.niah_depths)
@@ -647,6 +624,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout=args.timeout,
             ),
         }
+        try:
+            out["arch_probe"] = model_card.probe_arch_from_hix2_serve(target_url, timeout=min(15.0, args.timeout))
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
         if swe_examples:
             out["swe_localization"] = evaluate_swe_endpoint(target_url, swe_examples, timeout=args.timeout)
         if not args.skip_niah and niah_lengths:
@@ -664,6 +645,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "mode": "live-compare" if (base_url and adapter_url) else "live-eval",
         "created_utc": model_card.utc_now_iso(),
     }
+    if corpus_summary is not None:
+        report["corpus_v7"] = corpus_summary
     all_ok = True
     if base_url:
         base_res = eval_one(base_url)

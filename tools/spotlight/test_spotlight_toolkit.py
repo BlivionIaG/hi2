@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pure-Python unit & integration tests for `tools/spotlight/`."""
+"""Pure-Python stdlib unit & integration tests for `tools/spotlight/`."""
 
 from __future__ import annotations
 
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -15,11 +16,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import calibrate_heads  # noqa: E402
+import datasets  # noqa: E402
 import eval_spotlight  # noqa: E402
 import model_card  # noqa: E402
 import train_adapter  # noqa: E402
@@ -39,7 +43,18 @@ def _decompress_zstd(data: bytes) -> bytes:
     return zstandard.ZstdDecompressor().decompress(data)
 
 
-def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
+def _make_mock_handler(
+    is_adapter: bool,
+    n_global: int = 6,
+    n_q: int = 16,
+    *,
+    layer_indices: list[int] | None = None,
+    distort_without_heads: bool = False,
+    seen_requests: list[dict] | None = None,
+    model_id: str = "mock-spotlight",
+):
+    eff_layers = layer_indices if layer_indices is not None else [gi * 4 + 2 for gi in range(n_global)]
+
     class MockSpotlightHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
@@ -66,7 +81,7 @@ def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
                 self.end_headers()
                 return
             if self.path == "/v1/models":
-                body = json.dumps({"data": [{"id": "mock-spotlight", "max_model_len": 32768}]}).encode("utf-8")
+                body = json.dumps({"data": [{"id": model_id, "max_model_len": 32768}]}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self._send_cors()
@@ -84,9 +99,10 @@ def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
             if enc == "zstd":
                 raw = _decompress_zstd(raw)
             req = json.loads(raw.decode("utf-8"))
+            if seen_requests is not None:
+                seen_requests.append(req)
 
             if self.path == "/v1/chat/completions":
-                # Small delay so /v1/spotlight overlaps concurrently.
                 time.sleep(0.05)
                 sse = (
                     b'data: {"id":"chat-1","object":"chat.completion.chunk",'
@@ -115,13 +131,18 @@ def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
                     scores: list[float] = []
                     for it in items:
                         low = it.lower()
-                        hit = ("override" in low and "passkey" in probe) or ("target" in low) or ("verify" in low)
+                        hit = (
+                            ("override" in low and "passkey" in probe)
+                            or ("calib_key" in low and "calib_key" in probe)
+                            or ("target" in low)
+                            or ("verify" in low)
+                        )
                         if is_adapter:
                             scores.append(0.92 if hit else 0.04)
                         else:
                             scores.append(0.55 if hit else 0.38)
                     answers[qid] = {"scores": scores}
-                in_toks = sum(train_adapter.estimate_tokens(it) for it in items)
+                in_toks = sum(datasets.estimate_tokens(it) for it in items)
                 body = json.dumps({"answers": answers, "usage": {"input_tokens": in_toks}}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -133,28 +154,29 @@ def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
                 self.wfile.write(body)
                 return
 
-            # Legacy per_head mode used by `train_adapter.py --backend hix2-serve`.
             lines: list[str] = req["lines"]
             agg = req.get("aggregation", "sum")
             mult = {"mean": 0.75, "max": 1.35, "sum": 1.0}.get(agg, 1.0)
+            if distort_without_heads and not req.get("heads"):
+                mult *= 3.0
             head_scores = []
-            for gi in range(n_global):
+            for gi, layer_idx in enumerate(eff_layers):
                 for hi in range(n_q):
-                    informative = (gi == 0 and hi in (0, 1)) or (gi == n_global - 1 and hi == 2)
+                    informative = (gi == 0 and hi in (0, 1)) or (gi == len(eff_layers) - 1 and hi == min(2, n_q - 1))
                     results = []
                     for idx, line in enumerate(lines, start=1):
-                        is_pos = "target" in line.lower() or "patch" in line.lower()
+                        low = line.lower()
+                        is_pos = "target" in low or "patch" in low or "anchor target" in low
                         base = 0.02 + 0.001 * ((gi + hi + idx) % 5)
-                        if informative and is_pos:
-                            sc = 0.25 * mult
-                        else:
-                            sc = base * mult
+                        sc = (0.35 * mult) if (informative and is_pos) else (base * mult)
                         results.append({"line": idx, "score": round(sc, 6)})
-                    head_scores.append({"layer": gi * 4 + 2, "head": hi, "results": results})
+                    # Sort descending to mimic real hix2 per_head ranking order.
+                    results.sort(key=lambda r: (-r["score"], r["line"]))
+                    head_scores.append({"layer": layer_idx, "head": hi, "results": results})
             body = json.dumps(
                 {
                     "object": "spotlight.score",
-                    "model": "mock-spotlight",
+                    "model": model_id,
                     "scored_lines": len(lines),
                     "results": [{"line": i + 1, "score": 0.1} for i in range(len(lines))],
                     "head_scores": head_scores,
@@ -171,10 +193,91 @@ def _make_mock_handler(is_adapter: bool, n_global: int = 6, n_q: int = 16):
 
 
 class SpotlightToolkitTests(unittest.TestCase):
+    def test_zero_third_party_imports_on_load(self) -> None:
+        # Run in an isolated Python subprocess with `-S` (no site-packages) to guarantee pure stdlib.
+        code = (
+            f"import sys; sys.path.insert(0, {str(_SCRIPT_DIR)!r}); "
+            "import datasets, model_card, calibrate_heads, train_adapter, eval_spotlight; "
+            "assert 'numpy' not in sys.modules and 'torch' not in sys.modules and 'transformers' not in sys.modules"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"Pure-stdlib import failed: {proc.stderr}")
+
+    def test_all_six_model_family_profiles_and_dynamic_hf_configs(self) -> None:
+        expected_families = {
+            "qwen4": (10, 16),
+            "lfm3": (6, 16),
+            "inkling2": (8, 24),
+            "muse_glimmer": (13, 32),
+            "mistral5": (8, 16),
+            "deepseek41": (50, 64),
+        }
+        for fam, (exp_g, exp_q) in expected_families.items():
+            preset = model_card.MODEL_ARCH_PRESETS[fam]
+            self.assertEqual((preset["n_global_layers"], preset["n_q_heads"]), (exp_g, exp_q), fam)
+            self.assertEqual(len(preset["global_layers"]), exp_g, fam)
+
+        # Dynamic HF config derivation for all 6 families (no hardcoded table lookup needed).
+        qwen_cfg = {"model_type": "qwen4_moe", "num_hidden_layers": 40, "full_attention_interval": 4, "num_attention_heads": 16}
+        d_qwen = model_card.derive_arch_from_hf_config(qwen_cfg)
+        self.assertEqual((d_qwen["model_family"], d_qwen["n_global_layers"], d_qwen["n_q_heads"]), ("qwen4", 10, 16))
+        self.assertEqual(d_qwen["source"], "hf_config:full_attention_interval")
+
+        lfm_cfg = {
+            "model_type": "lfm3_omni",
+            "text_config": {
+                "num_attention_heads": 16,
+                "layer_types": ["conv", "conv", "full_attention", "conv", "sliding_attention", "conv", "full_attention"],
+            },
+        }
+        d_lfm = model_card.derive_arch_from_hf_config(lfm_cfg)
+        self.assertEqual((d_lfm["model_family"], d_lfm["n_global_layers"], d_lfm["global_layers"]), ("lfm3", 2, [2, 6]))
+
+        ink_cfg = {
+            "model_type": "inkling2",
+            "num_hidden_layers": 24,
+            "loop_start": 6,
+            "loop_end": 18,
+            "loop_num_passes": 3,
+            "n_layers_per_attn_res_block": 6,
+            "num_attention_heads": 24,
+        }
+        d_ink = model_card.derive_arch_from_hf_config(ink_cfg)
+        self.assertEqual(d_ink["n_global_layers"], 8)
+        self.assertEqual(d_ink["global_layers"], [5, 11, 17, 23, 29, 35, 41, 47])
+        self.assertEqual(d_ink["source"], "hf_config:looped_visits")
+
+        glim_cfg = {"model_type": "muse_glimmer", "num_hidden_layers": 52, "full_attention_interval": 4, "num_attention_heads": 32}
+        d_glim = model_card.derive_arch_from_hf_config(glim_cfg)
+        self.assertEqual((d_glim["model_family"], d_glim["n_global_layers"], d_glim["n_q_heads"]), ("muse_glimmer", 13, 32))
+
+        m5_cfg = {
+            "model_type": "mistral5",
+            "layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "dsa_n_heads": 16,
+        }
+        d_m5 = model_card.derive_arch_from_hf_config(m5_cfg)
+        self.assertEqual((d_m5["model_family"], d_m5["n_global_layers"], d_m5["n_q_heads"]), ("mistral5", 8, 16))
+        self.assertEqual(d_m5["source"], "hf_config:layer_pattern")
+
+        ds_cfg = {"model_type": "deepseek_v4", "num_hidden_layers": 50, "num_attention_heads": 64, "kv_lora_rank": 512}
+        d_ds = model_card.derive_arch_from_hf_config(ds_cfg)
+        self.assertEqual((d_ds["model_family"], d_ds["n_global_layers"], d_ds["n_q_heads"], d_ds["is_mla"]), ("deepseek41", 50, 64, True))
+
+        # Dynamic config.json file overrides CLI defaults cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "config.json"
+            cfg_p.write_text(json.dumps(m5_cfg), encoding="utf-8")
+            args = train_adapter.build_parser().parse_args(["--dry-run", "--config-json", str(cfg_p)])
+            fam, ng, nq, gl, src = train_adapter._resolve_arch(args)
+            self.assertEqual((fam, ng, nq, len(gl), src), ("mistral5", 8, 16, 8, "hf_config:layer_pattern"))
+
     def test_slugify_and_dry_run_qwen4_and_lfm3(self) -> None:
         self.assertEqual(model_card.slugify_adapter_name("Qwen/Qwen4-35B-A3B", "v1"), "qwen4-35b-a3b-spotlight-v1")
         self.assertEqual(model_card.slugify_adapter_name("LiquidAI/LFM3-Omni-2B", "v1"), "lfm3-omni-2b-spotlight-v1")
         self.assertEqual(model_card.slugify_adapter_name("LiquidAI/LFM3-1.7B", "v1"), "lfm3-1.7b-spotlight-v1")
+        self.assertEqual(model_card.slugify_adapter_name("Mistral/Mistral-5-Nano", "v1"), "mistral-5-nano-spotlight-v1")
+        self.assertEqual(model_card.slugify_adapter_name("deepseek-ai/DeepSeek-V4.1", "v1"), "deepseek-v4.1-spotlight-v1")
 
         with tempfile.TemporaryDirectory() as tmp:
             out_root = Path(tmp) / "adapters"
@@ -200,6 +303,7 @@ class SpotlightToolkitTests(unittest.TestCase):
                         "12",
                         "--dry-run-items",
                         "12",
+                        "--fit-calibration",
                         "--out-root",
                         str(out_root),
                     ]
@@ -223,9 +327,8 @@ class SpotlightToolkitTests(unittest.TestCase):
                 readme = (bundle / "README.md").read_text(encoding="utf-8")
                 self.assertIn(f"hix2 serve {base_model}", readme)
                 self.assertIn(f"--spotlight-head adapters/{expected_slug}", readme)
-                self.assertIn("~/.omp/agent/config.yml", readme)
 
-    def test_validate_rejects_corrupted_sha256_and_nan(self) -> None:
+    def test_validate_rejects_corrupted_sha256_nan_and_bad_temps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_root = Path(tmp) / "adapters"
             train_adapter.main(
@@ -258,7 +361,6 @@ class SpotlightToolkitTests(unittest.TestCase):
                 model_card.validate_adapter_dir(bundle)
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
 
-            # Restore sha256 and confirm missing YAML frontmatter is rejected.
             orig_sha = model_card.sha256_file(bundle / "spotlight_head.safetensors")
             cfg["sha256"] = orig_sha
             cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -267,13 +369,278 @@ class SpotlightToolkitTests(unittest.TestCase):
                 model_card.validate_adapter_dir(bundle)
             self.assertIn("YAML frontmatter", str(ctx_fm.exception))
 
-            # Writer rejects non-finite tensors.
             with self.assertRaises(ValueError):
                 model_card.write_safetensors(Path(tmp) / "bad.safetensors", {"head_weights": [[math.nan]]})
 
+            # Restore README, then verify negative head_temps and per_head_calibrated parity checks.
+            bad_bundle = Path(tmp) / "bad_temps_bundle"
+            bad_bundle.mkdir()
+            bad_st = bad_bundle / "spotlight_head.safetensors"
+            model_card.write_safetensors(
+                bad_st,
+                {
+                    "head_weights": [[0.5, 0.5]],
+                    "head_temps": [[1.0, -0.5]],
+                    "logit_scale": [1.0],
+                    "logit_bias": [0.0],
+                },
+            )
+            bad_cfg = {
+                "schema_version": model_card.SCHEMA_VERSION,
+                "adapter_slug": "bad-temps",
+                "model_family": "qwen4",
+                "base_model": "Qwen/Qwen4-35B-A3B",
+                "n_global_layers": 1,
+                "n_q_heads": 2,
+                "mlp_hidden": 0,
+                "mlp_in_dim": 0,
+                "feature_mode": "linear_sum",
+                "train_source": "unit-test",
+                "sha256": model_card.sha256_file(bad_st),
+                "created_utc": model_card.utc_now_iso(),
+                "per_head_calibrated": True,
+            }
+            (bad_bundle / "adapter_config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+            (bad_bundle / "README.md").write_text(model_card.render_model_card(bad_cfg), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx_t:
+                model_card.validate_adapter_dir(bad_bundle)
+            self.assertIn("strictly positive", str(ctx_t.exception))
+
+    def test_parse_unified_diff_pure_additions_replacement_and_graded(self) -> None:
+        new_file_diff = (
+            "diff --git a/src/new_helper.py b/src/new_helper.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/src/new_helper.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def compute_score(x):\n"
+            "+    return x * 2\n"
+        )
+        exs = datasets.parse_unified_diff_to_items(new_file_diff, query="Add compute_score helper", source_id="new1")
+        self.assertEqual(len(exs), 1)
+        self.assertTrue(any("compute_score" in it and lbl == 1.0 for it, lbl in zip(exs[0].items, exs[0].hard_labels)))
+        self.assertTrue(any("return x * 2" in it and lbl == 1.0 for it, lbl in zip(exs[0].items, exs[0].hard_labels)))
+
+        top_diff = (
+            "diff --git a/src/top.py b/src/top.py\n"
+            "--- a/src/top.py\n"
+            "+++ b/src/top.py\n"
+            "@@ -1,3 +1,4 @@ def existing():\n"
+            "+import math\n"
+            " def existing():\n"
+            "     return 1\n"
+        )
+        top_ex = datasets.parse_unified_diff_to_items(
+            top_diff, query="Import math at top", graded_neighbor_score=0.35, source_id="top1"
+        )
+        self.assertEqual(len(top_ex), 1)
+        self.assertTrue(any("import math" in it and lbl == 1.0 for it, lbl in zip(top_ex[0].items, top_ex[0].hard_labels)))
+        self.assertTrue(any(lbl == 0.35 for lbl in top_ex[0].hard_labels))
+
+        rep_diff = (
+            "diff --git a/src/rep.py b/src/rep.py\n"
+            "--- a/src/rep.py\n"
+            "+++ b/src/rep.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def f():\n"
+            "-    return old_val\n"
+            "+    return new_val\n"
+            " pass\n"
+        )
+        rep_ex = datasets.parse_unified_diff_to_items(rep_diff, query="Switch return value", source_id="rep1")
+        self.assertEqual(len(rep_ex), 1)
+        self.assertTrue(any("old_val" in it and lbl == 1.0 for it, lbl in zip(rep_ex[0].items, rep_ex[0].hard_labels)))
+        self.assertFalse(any("new_val" in it for it in rep_ex[0].items))
+
+    def test_listnet_soft_scores_finite_diff_and_alpha_forwarding(self) -> None:
+        logits = [-0.5, 0.5, 0.1]
+        labels = [0.0, 1.0, 0.0]
+        soft = [0.2, 0.75, 0.1]
+        eps = 1e-6
+        _, gs = train_adapter.compute_bce_and_listnet_grads(
+            logits, labels, soft_scores=soft, alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+        )
+        for idx in range(len(logits)):
+            lp = list(logits)
+            lm = list(logits)
+            lp[idx] += eps
+            lm[idx] -= eps
+            fp, _ = train_adapter.compute_bce_and_listnet_grads(
+                lp, labels, soft_scores=soft, alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+            )
+            fm, _ = train_adapter.compute_bce_and_listnet_grads(
+                lm, labels, soft_scores=soft, alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+            )
+            self.assertAlmostEqual(gs[idx], (fp - fm) / (2.0 * eps), places=5)
+
+        # Verify pooled cache roundtrip preserves soft_scores + --alpha forwards cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_p = Path(tmp) / "cache.jsonl"
+            out_root = Path(tmp) / "adapters"
+            _tr, _ev, tr_p, ev_p = train_adapter.generate_synthetic_examples(
+                num_examples=6, items_per_example=9, n_global_layers=2, n_q_heads=2, seed=3
+            )
+            for pe in tr_p + ev_p:
+                pe.soft_scores = [0.2] * len(pe.hard_labels)
+            train_adapter.save_pooled_cache(cache_p, tr_p + ev_p, n_global_layers=2, n_q_heads=2)
+            loaded, dg, dq = train_adapter.load_pooled_cache(cache_p)
+            self.assertEqual((dg, dq), (2, 2))
+            self.assertEqual(loaded[0].soft_scores, tr_p[0].soft_scores)
+
+            with mock.patch.object(train_adapter, "train_pure_python", wraps=train_adapter.train_pure_python) as spy:
+                rc = train_adapter.main(
+                    [
+                        "--cache-features",
+                        str(cache_p),
+                        "--base-model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--mlp-hidden",
+                        "0",
+                        "--epochs",
+                        "2",
+                        "--alpha",
+                        "0.15",
+                        "--out-root",
+                        str(out_root),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(spy.call_count, 1)
+            self.assertAlmostEqual(spy.call_args.kwargs["alpha"], 0.15, places=8)
+
+    def test_corpus_v7_manifest_loading_holdout_and_redaction(self) -> None:
+        manifest = datasets.load_corpus_v7_manifest()
+        self.assertGreaterEqual(len(manifest["categories"]), 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            calib_dir = Path(tmp) / "calib"
+            cat_dir = calib_dir / "categories"
+            cat_dir.mkdir(parents=True)
+            pub_text = "\n".join(f"Public math line {i}: solve equation alpha_{i} + beta_{i} = {i * 3}." for i in range(40)) + "\n"
+            priv_text = "\n".join(
+                f"Private agentic trace {i}: Authorization: Bearer tok_secret_value_{i}_abcdef123456." for i in range(40)
+            ) + "\n"
+            (cat_dir / "math.txt").write_text(pub_text, encoding="utf-8")
+            (cat_dir / "agentic.txt").write_text(priv_text, encoding="utf-8")
+
+            custom_manifest = {
+                "schema": "hi2_real_corpus_manifest_v1",
+                "bundle_id": "test-v7-mini",
+                "holdout_policy": {"per_category_eval_tail_frac": 0.25},
+                "categories": [
+                    {
+                        "name": "math",
+                        "file": "categories/math.txt",
+                        "sha256": hashlib.sha256(pub_text.encode("utf-8")).hexdigest(),
+                        "weight_pct": 60.0,
+                        "public_source": True,
+                    },
+                    {
+                        "name": "agentic",
+                        "file": "categories/agentic.txt",
+                        "sha256": hashlib.sha256(priv_text.encode("utf-8")).hexdigest(),
+                        "weight_pct": 40.0,
+                        "public_source": False,
+                    },
+                ],
+            }
+            m_path = Path(tmp) / "manifest.json"
+            m_path.write_text(json.dumps(custom_manifest), encoding="utf-8")
+
+            tr_pub, ev_pub, sum_pub = datasets.load_corpus_v7_examples(
+                calib_dir, manifest_path=m_path, public_only=True, total_train_examples=6, total_eval_examples=2, items_per_example=8, verify_sha256=True, seed=11
+            )
+            self.assertEqual(set(sum_pub["domains"].keys()), {"math"})
+            self.assertGreaterEqual(len(tr_pub), 1)
+            self.assertGreaterEqual(len(ev_pub), 1)
+
+            tr_all, ev_all, sum_all = datasets.load_corpus_v7_examples(
+                calib_dir, manifest_path=m_path, public_only=False, total_train_examples=10, total_eval_examples=4, items_per_example=8, verify_sha256=True, seed=11
+            )
+            self.assertEqual(set(sum_all["domains"].keys()), {"math", "agentic"})
+            self.assertGreater(sum_all["redactions"], 0)
+            # Ensure redacted tokens never appear in generated items.
+            for ex in tr_all + ev_all:
+                for it in ex.items:
+                    self.assertNotIn("tok_secret_value_", it)
+            # Disjoint tail holdout check: math lines 0..29 train vs 30..39 eval.
+            tr_math_lines = {it for ex in tr_all if ex.meta["domain"] == "math" for it in ex.items}
+            ev_math_lines = {it for ex in ev_all if ex.meta["domain"] == "math" for it in ex.items}
+            self.assertEqual(tr_math_lines & ev_math_lines, set())
+
+    def test_calibrate_heads_bypass_platt_fit_and_bundle_export(self) -> None:
+        seen_reqs: list[dict] = []
+        qsa_layers = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
+        srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _make_mock_handler(
+                is_adapter=True,
+                n_global=10,
+                n_q=16,
+                layer_indices=qsa_layers,
+                distort_without_heads=True,
+                seen_requests=seen_reqs,
+                model_id="Qwen/Qwen4-35B-A3B",
+            ),
+        )
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            probe = model_card.probe_arch_from_hix2_serve(url)
+            self.assertEqual((probe["model_family"], probe["n_global_layers"], probe["n_q_heads"]), ("qwen4", 10, 16))
+            self.assertEqual(probe["bypass_layer"], 3)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_json = Path(tmp) / "heads.json"
+                out_root = Path(tmp) / "adapters"
+                seen_reqs.clear()
+                rc = calibrate_heads.main(
+                    [
+                        "--url",
+                        url,
+                        "--model",
+                        "Qwen/Qwen4-35B-A3B",
+                        "--lines",
+                        "24",
+                        "--depths",
+                        "0.1,0.5,0.9",
+                        "--top-k-heads",
+                        "4",
+                        "--verify-stencil",
+                        "--export-bundle",
+                        "--out-root",
+                        str(out_root),
+                        "--out",
+                        str(out_json),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                cal = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(cal["bypass_layer"], 3)
+                self.assertTrue(cal["stencil_verification"]["verified"])
+                self.assertLessEqual(cal["temperature_fit"]["ece_after"], cal["temperature_fit"]["ece_before"] + 1e-6)
+                # First per_head POST discovers layer; calibration POSTs pass explicit bypass `heads`.
+                per_head_reqs = [r for r in seen_reqs if r.get("per_head")]
+                self.assertGreaterEqual(len(per_head_reqs), 4)
+                self.assertIsNone(per_head_reqs[0].get("heads"))
+                for r in per_head_reqs[1:]:
+                    self.assertEqual(r.get("heads"), [{"layer": 3, "head": 0, "weight": 1.0}])
+
+                bundle = out_root / "qwen4-35b-a3b-spotlight-v1"
+                val = model_card.validate_adapter_dir(bundle, expected_shape=(10, 16))
+                self.assertTrue(val["valid"])
+                readme = (bundle / "README.md").read_text(encoding="utf-8")
+                self.assertIn("Per-Head Calibration", readme)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_hix2_serve_training_and_eval_mock_server(self) -> None:
         base_srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_mock_handler(is_adapter=False, n_global=6, n_q=16))
-        adap_srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_mock_handler(is_adapter=True, n_global=6, n_q=16))
+        adap_srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _make_mock_handler(is_adapter=True, n_global=6, n_q=16, distort_without_heads=True),
+        )
         base_url = f"http://127.0.0.1:{base_srv.server_address[1]}"
         adap_url = f"http://127.0.0.1:{adap_srv.server_address[1]}"
         t1 = threading.Thread(target=base_srv.serve_forever, daemon=True)
@@ -372,7 +739,6 @@ class SpotlightToolkitTests(unittest.TestCase):
                 self.assertEqual(ev["adapter"]["niah"]["overall_rank_1_rate"], 1.0)
                 self.assertLess(ev["adapter"]["swe_localization"]["ece"], ev["base"]["swe_localization"]["ece"])
 
-                # Validate updated bundle still passes all checks and contains live NIAH table.
                 model_card.validate_adapter_dir(bundle, expected_shape=(6, 16))
                 readme = (bundle / "README.md").read_text(encoding="utf-8")
                 self.assertIn("Multi-Depth NIAH", readme)
@@ -382,6 +748,23 @@ class SpotlightToolkitTests(unittest.TestCase):
             adap_srv.shutdown()
             base_srv.server_close()
             adap_srv.server_close()
+
+    def test_build_prompt_bounds_probe_span_excluding_suffix(self) -> None:
+        class CharTok:
+            def __call__(self, text: str, return_offsets_mapping: bool = True, add_special_tokens: bool = False):
+                return {
+                    "input_ids": [ord(c) for c in text],
+                    "offset_mapping": [(i, i + 1) for i in range(len(text))],
+                }
+
+        tok = CharTok()
+        ids, c0, c1, q0, q1, iw = train_adapter.build_prompt_and_item_weights(tok, ["alpha", "beta"], "find beta")
+        probe_slice = "".join(chr(t) for t in ids[q0:q1])
+        self.assertEqual(probe_slice, "find beta")
+        self.assertLess(q1, len(ids))
+        self.assertEqual(len(iw), 2)
+        self.assertTrue(iw[0] and iw[1])
+        self.assertLess(c0, c1)
 
     def test_chronological_git_repo_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,13 +804,10 @@ class SpotlightToolkitTests(unittest.TestCase):
                     env={**env, "GIT_AUTHOR_DATE": str(ts), "GIT_COMMITTER_DATE": str(ts)},
                 )
 
-            # Add a multi-file commit touching 3 files at the newest timestamp so a flat split
-            # would cut inside one commit while grouped splitting keeps all 3 files together.
             ts_multi = 1_700_000_400
             for mf in ("alpha.py", "beta.py", "gamma.py"):
                 p = repo / mf
-                content = p.read_text(encoding="utf-8") + f"# multi-file bump {mf}\n"
-                p.write_text(content, encoding="utf-8")
+                p.write_text(p.read_text(encoding="utf-8") + f"# multi-file bump {mf}\n", encoding="utf-8")
                 subprocess.run(["git", "-C", str(repo), "add", mf], check=True, capture_output=True)
             subprocess.run(
                 ["git", "-C", str(repo), "commit", "-m", "Multi-file refactor"],
@@ -438,16 +818,12 @@ class SpotlightToolkitTests(unittest.TestCase):
 
             exs = train_adapter.extract_git_repo_examples([repo], max_commits_per_repo=20, max_items=64, seed=7)
             self.assertGreaterEqual(len(exs), 6)
-            # Chronological ordering verified (zero future leakage).
             ts_list = [e.timestamp for e in exs]
             self.assertEqual(ts_list, sorted(ts_list))
             tr, ev = train_adapter.chronological_split(exs, eval_frac=0.33)
             self.assertLess(max(e.timestamp for e in tr), min(e.timestamp for e in ev))
-            tr_commits = {e.meta["commit_id"] for e in tr}
-            ev_commits = {e.meta["commit_id"] for e in ev}
-            self.assertEqual(tr_commits & ev_commits, set())
-            multi_evs = [e for e in ev if e.timestamp == ts_multi]
-            self.assertEqual(len(multi_evs), 3)
+            self.assertEqual({e.meta["commit_id"] for e in tr} & {e.meta["commit_id"] for e in ev}, set())
+            self.assertEqual(len([e for e in ev if e.timestamp == ts_multi]), 3)
 
     def test_chronological_split_groups_commits_and_rejects_singleton(self) -> None:
         with self.assertRaises(ValueError):
@@ -464,7 +840,6 @@ class SpotlightToolkitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             train_adapter.chronological_split([singleton])
 
-        # Multiple files from the same single commit still represent only 1 group.
         same_commit_second = train_adapter.SpotlightExample(
             query="only one",
             items=["c", "d"],
@@ -476,7 +851,6 @@ class SpotlightToolkitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             train_adapter.chronological_split([singleton, same_commit_second])
 
-        # With 2 commits where commit 2 has 3 files, all 3 files stay in eval.
         c2_files = [
             train_adapter.SpotlightExample(
                 query="second commit",
