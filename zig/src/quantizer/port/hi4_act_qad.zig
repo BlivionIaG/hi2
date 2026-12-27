@@ -3733,9 +3733,10 @@ pub const JointQadResult = struct {
     val_mse_after: f64,
     sqnr_before_db: f64,
     sqnr_after_db: f64,
+    steps_run: usize,
     steps_accepted: usize,
-    qad_verified: bool = true,
-    requires_joint_qad: bool = false,
+    qad_verified: bool = false,
+    requires_joint_qad: bool = true,
 
     pub fn deinit(self: *JointQadResult) void {
         if (self.s2.len != 0) self.allocator.free(self.s2);
@@ -3744,6 +3745,92 @@ pub const JointQadResult = struct {
         self.* = undefined;
     }
 };
+
+/// Cryptographic binding proving that the activation slices supplied to
+/// `runJointQadHi4V2` came from the verified, disjoint real-text calibration
+/// corpus rather than short, synthetic, or unbound tensors.
+pub const JointQadActivationBinding = struct {
+    /// Corpus SHA-256 hex digest matching `prov.corpus_sha256`.
+    corpus_sha256: [64]u8,
+    /// Lowercase SHA-256 hex digest of `std.mem.sliceAsBytes(x_train_rot)`.
+    train_payload_sha256: [64]u8,
+    /// Lowercase SHA-256 hex digest of `std.mem.sliceAsBytes(x_val_rot)`.
+    val_payload_sha256: [64]u8,
+    /// True iff `x_train_rot` and `x_val_rot` came from a strictly disjoint split.
+    disjoint_verified: bool = false,
+    /// Selects `calib_manifest.MIN_MOE_TOKENS` vs `MIN_DENSE_TOKENS`.
+    is_moe: bool = false,
+};
+
+pub fn sha256F32SliceHex(data: []const f32) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(data), &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn verifyJointQadActivationBindingWithFloor(
+    prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    cols: usize,
+    min_tokens: usize,
+) !void {
+    try verifyJointQadManifest(prov);
+    if (!prov.has_corpus_sha) return error.MissingCorpusDigest;
+    if (!std.ascii.eqlIgnoreCase(&prov.corpus_sha256, &binding.corpus_sha256)) {
+        return error.CorpusHashMismatch;
+    }
+    if (!binding.disjoint_verified) return error.ActivationSplitNotDisjoint;
+    if (cols == 0 or x_train_rot.len == 0 or x_train_rot.len % cols != 0) {
+        return error.InvalidActivationShape;
+    }
+    if (x_val_rot.len == 0 or x_val_rot.len % cols != 0) {
+        return error.InvalidActivationShape;
+    }
+    const n_train = x_train_rot.len / cols;
+    const n_val = x_val_rot.len / cols;
+    if (n_train + n_val < min_tokens) return error.CalibTokensBelowFloor;
+    for (x_train_rot) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+    }
+    for (x_val_rot) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteActivation;
+    }
+    const got_train = sha256F32SliceHex(x_train_rot);
+    if (!std.ascii.eqlIgnoreCase(&got_train, &binding.train_payload_sha256)) {
+        return error.ActivationPayloadMismatch;
+    }
+    const got_val = sha256F32SliceHex(x_val_rot);
+    if (!std.ascii.eqlIgnoreCase(&got_val, &binding.val_payload_sha256)) {
+        return error.ActivationPayloadMismatch;
+    }
+    if (std.ascii.eqlIgnoreCase(&got_train, &got_val)) {
+        return error.ActivationSplitNotDisjoint;
+    }
+}
+
+/// Validates that activation payloads are bound to a verified real-text
+/// manifest, strictly disjoint, finite, and meet the mandatory token floor
+/// (`calib_manifest.MIN_DENSE_TOKENS` / `MIN_MOE_TOKENS`).
+pub fn verifyJointQadActivationBinding(
+    prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    cols: usize,
+) !void {
+    const floor = if (binding.is_moe) calib_manifest.MIN_MOE_TOKENS else calib_manifest.MIN_DENSE_TOKENS;
+    return verifyJointQadActivationBindingWithFloor(prov, binding, x_train_rot, x_val_rot, cols, floor);
+}
+
+/// Exact derivative `d(x_q) / d(sa_mult)` inside the unclipped region:
+/// when `use_asym_zp` is true, `zp = 0.5*(hi+lo) + center_mul*sa + zp_bias`,
+/// so `d(aq*sa + zp)/d(sa_mult) = (aq + center_mul) * sa0`.
+pub fn activationScaleDeriv(aqf: f32, sa0: f32, use_asym_zp: bool, center_mul: f32) f32 {
+    const zp_scale_off: f32 = if (use_asym_zp) center_mul else 0.0;
+    return (aqf + zp_scale_off) * sa0;
+}
 
 fn evalJointOutputMseSqnr(
     w_rot_fp: []const f32,
@@ -3829,8 +3916,12 @@ fn evalJointOutputMseSqnr(
 /// Trust Gradient Estimator (`ICML 2025`, `arXiv:2502.05003`) with val-gated
 /// keep-best acceptance (`docs/specs/hi4.md` §3.12).
 ///
-/// Fails closed if `prov` does not carry `verified == true`,
-/// `real_text_only == true`, and `synthetic_tokens == 0`.
+/// Fails closed unless:
+/// - `prov` carries `verified == true`, `real_text_only == true`,
+///   `synthetic_tokens == 0`, and a corpus SHA-256;
+/// - `binding` cryptographically binds `x_train_rot` / `x_val_rot` to `prov`,
+///   confirms disjoint finite splits, and meets the real-token floor;
+/// - `config.steps > 0` and at least one optimization step completes.
 pub fn runJointQadHi4V2(
     allocator: std.mem.Allocator,
     w_rot_fp: []const f32,
@@ -3841,11 +3932,38 @@ pub fn runJointQadHi4V2(
     group: usize,
     config: JointQadConfig,
     prov: *const calib_manifest.Provenance,
+    binding: *const JointQadActivationBinding,
     s1: []const f32,
     s2_in: []const f32,
     q_w: []const i8,
 ) !JointQadResult {
-    try verifyJointQadManifest(prov);
+    if (config.steps == 0) return error.ZeroQadSteps;
+    try verifyJointQadActivationBinding(prov, binding, x_train_rot, x_val_rot, cols);
+    var res = try runJointQadHi4V2Core(allocator, w_rot_fp, x_train_rot, x_val_rot, rows, cols, group, config, s1, s2_in, q_w);
+    if (res.steps_run == 0) {
+        res.deinit();
+        return error.ZeroQadSteps;
+    }
+    res.qad_verified = true;
+    res.requires_joint_qad = false;
+    return res;
+}
+
+/// Internal optimizer core (never clears `requires_joint_qad` / `qad_verified`).
+fn runJointQadHi4V2Core(
+    allocator: std.mem.Allocator,
+    w_rot_fp: []const f32,
+    x_train_rot: []const f32,
+    x_val_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    group: usize,
+    config: JointQadConfig,
+    s1: []const f32,
+    s2_in: []const f32,
+    q_w: []const i8,
+) !JointQadResult {
+    if (config.steps == 0) return error.ZeroQadSteps;
     if (!groupSupportedV2(group)) return error.InvalidHi4Group;
     if (rows == 0 or cols == 0 or cols % group != 0) return error.InvalidHi4Shape;
     const ng = cols / group;
@@ -3906,6 +4024,7 @@ pub fn runJointQadHi4V2(
         config.use_asym_zp,
     );
     var best_val = init_val;
+    var steps_run: usize = 0;
     var steps_accepted: usize = 0;
 
     const qmin_f: f32 = if (config.use_asym_zp) @floatFromInt(HI4_INT4_QMIN) else @floatFromInt(HI4_INT4_SYM15_QMIN);
@@ -3988,7 +4107,7 @@ pub fn runJointQadHi4V2(
                         const wq = qeff * (s1_r * s2_rg);
                         const tge = trustGradientEstimate(xv, sa, zp, qmin_f, qmax_f);
                         grad_s2[r * ng + g] += err * @as(f64, qeff * s1_r * xq);
-                        grad_sa[g] += err * @as(f64, wq * aqf * sa0 * tge);
+                        grad_sa[g] += err * @as(f64, wq * activationScaleDeriv(aqf, sa0, config.use_asym_zp, center_mul) * tge);
                         if (config.use_asym_zp) {
                             grad_zp[g] += err * @as(f64, wq * tge);
                         }
@@ -4044,6 +4163,7 @@ pub fn runJointQadHi4V2(
             @memcpy(zp_bias_best, zp_bias_cur);
             steps_accepted += 1;
         }
+        steps_run += 1;
     }
 
     return .{
@@ -4055,9 +4175,10 @@ pub fn runJointQadHi4V2(
         .val_mse_after = best_val.mse,
         .sqnr_before_db = init_val.sqnr_db,
         .sqnr_after_db = best_val.sqnr_db,
+        .steps_run = steps_run,
         .steps_accepted = steps_accepted,
-        .qad_verified = true,
-        .requires_joint_qad = false,
+        .qad_verified = false,
+        .requires_joint_qad = true,
     };
 }
 
@@ -4204,7 +4325,7 @@ test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and impro
     const group: usize = 32;
     const ng = cols / group;
 
-    // 1. Fail-closed manifest rejection.
+    // 1. Fail-closed manifest & activation-binding rejection.
     var bad_unv = calib_manifest.Provenance.unverified();
     try std.testing.expectError(error.UnverifiedCalibrationManifest, verifyJointQadManifest(&bad_unv));
     var bad_syn = calib_manifest.Provenance.unverified();
@@ -4222,9 +4343,11 @@ test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and impro
     good_prov.verified = true;
     good_prov.real_text_only = true;
     good_prov.synthetic_tokens = 0;
+    good_prov.has_corpus_sha = true;
+    @memset(&good_prov.corpus_sha256, 'a');
     try verifyJointQadManifest(&good_prov);
 
-    // 2. Val-gated joint (s2, sa, zp) convergence on synthetic-free test vectors.
+    // 2. Val-gated joint (s2, sa, zp) optimizer core convergence (never sets qad_verified).
     var prng = std.Random.DefaultPrng.init(0x5A17BEEF);
     const rng = prng.random();
     const n_train: usize = 16;
@@ -4264,30 +4387,31 @@ test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and impro
     for (x_tr) |*v| v.* = @floatCast(rng.floatNorm(f64));
     for (x_va) |*v| v.* = @floatCast(rng.floatNorm(f64));
 
-    // Symmetric zp=0 default mode.
-    var res_sym = try runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
+    // Symmetric zp=0 default mode (core helper never clears gate flag).
+    var res_sym = try runJointQadHi4V2Core(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
         .steps = 20,
         .lr_s2 = 0.06,
         .lr_sa = 0.03,
         .use_asym_zp = false,
         .midrise16 = true,
-    }, &good_prov, s1, s2_bad, q_w);
+    }, s1, s2_bad, q_w);
     defer res_sym.deinit();
-    try std.testing.expect(res_sym.qad_verified);
-    try std.testing.expect(!res_sym.requires_joint_qad);
+    try std.testing.expect(!res_sym.qad_verified);
+    try std.testing.expect(res_sym.requires_joint_qad);
+    try std.testing.expectEqual(@as(usize, 20), res_sym.steps_run);
     try std.testing.expect(res_sym.val_mse_after < res_sym.val_mse_before);
     try std.testing.expect(res_sym.steps_accepted > 0);
     for (res_sym.zp_bias) |zb| try std.testing.expectEqual(@as(f32, 0.0), zb);
 
     // Opt-in asymmetric zp mode (FC2 / down_proj).
-    var res_asym = try runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
+    var res_asym = try runJointQadHi4V2Core(alloc, w_fp, x_tr, x_va, rows, cols, group, .{
         .steps = 20,
         .lr_s2 = 0.06,
         .lr_sa = 0.03,
         .lr_zp = 0.02,
         .use_asym_zp = true,
         .midrise16 = true,
-    }, &good_prov, s1, s2_bad, q_w);
+    }, s1, s2_bad, q_w);
     defer res_asym.deinit();
     try std.testing.expect(res_asym.val_mse_after <= res_asym.val_mse_before);
     std.debug.print("hi4-v2 joint QAD (sym15): val_mse {d:.6} -> {d:.6} (SQNR {d:.2} -> {d:.2} dB, accepted={d})\n", .{
@@ -4298,9 +4422,104 @@ test "hi4-v2 joint (s2, sa, zp) QAD gate enforces fail-closed manifest and impro
         res_sym.steps_accepted,
     });
 
-    // Reject unverified manifest inside runJointQadHi4V2.
+    // 3. Public runJointQadHi4V2 gate fails closed on:
+    //    - steps == 0
+    //    - unverified manifest
+    //    - mismatched corpus SHA
+    //    - mismatched payload SHA
+    //    - non-disjoint split (disjoint_verified == false or train == val)
+    //    - short activation arrays below calib_manifest token floor
+    const tr_sha = sha256F32SliceHex(x_tr);
+    const va_sha = sha256F32SliceHex(x_va);
+    const good_binding: JointQadActivationBinding = .{
+        .corpus_sha256 = good_prov.corpus_sha256,
+        .train_payload_sha256 = tr_sha,
+        .val_payload_sha256 = va_sha,
+        .disjoint_verified = true,
+        .is_moe = false,
+    };
+    try std.testing.expectError(
+        error.ZeroQadSteps,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 0 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
     try std.testing.expectError(
         error.UnverifiedCalibrationManifest,
-        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{}, &bad_unv, s1, s2_bad, q_w),
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 4 }, &bad_unv, &good_binding, s1, s2_bad, q_w),
     );
+    try std.testing.expectError(
+        error.CalibTokensBelowFloor,
+        runJointQadHi4V2(alloc, w_fp, x_tr, x_va, rows, cols, group, .{ .steps = 4 }, &good_prov, &good_binding, s1, s2_bad, q_w),
+    );
+    var bad_corpus_b = good_binding;
+    bad_corpus_b.corpus_sha256[0] = 'b';
+    try std.testing.expectError(
+        error.CorpusHashMismatch,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_corpus_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    var bad_payload_b = good_binding;
+    bad_payload_b.train_payload_sha256[0] = if (bad_payload_b.train_payload_sha256[0] == '0') '1' else '0';
+    try std.testing.expectError(
+        error.ActivationPayloadMismatch,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_payload_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    var bad_disjoint_b = good_binding;
+    bad_disjoint_b.disjoint_verified = false;
+    try std.testing.expectError(
+        error.ActivationSplitNotDisjoint,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &bad_disjoint_b, x_tr, x_va, cols, n_train + n_val),
+    );
+    const alias_b: JointQadActivationBinding = .{
+        .corpus_sha256 = good_prov.corpus_sha256,
+        .train_payload_sha256 = tr_sha,
+        .val_payload_sha256 = tr_sha,
+        .disjoint_verified = true,
+        .is_moe = false,
+    };
+    try std.testing.expectError(
+        error.ActivationSplitNotDisjoint,
+        verifyJointQadActivationBindingWithFloor(&good_prov, &alias_b, x_tr, x_tr, cols, n_train + n_train),
+    );
+    // Valid binding passes at the exact matching floor.
+    try verifyJointQadActivationBindingWithFloor(&good_prov, &good_binding, x_tr, x_va, cols, n_train + n_val);
+}
+
+test "hi4-v2 asym zp activationScaleDeriv matches finite differences" {
+    const qmin_f: f32 = @floatFromInt(HI4_INT4_QMIN);
+    const qmax_f: f32 = @floatFromInt(HI4_INT4_QMAX);
+    const span: f32 = qmax_f - qmin_f;
+    const center_mul: f32 = -0.5 * (qmin_f + qmax_f);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), center_mul, 1e-6);
+
+    const lo: f32 = -2.0;
+    const hi: f32 = 6.0;
+    const sa0: f32 = (hi - lo) / span;
+    const zp_bias: f32 = 0.15;
+    const sa_mult: f32 = 1.0;
+    const eps: f64 = 1e-4;
+
+    const evalXq = struct {
+        fn run(x: f32, sa_m: f64, lo_v: f32, hi_v: f32, sa0_v: f32, cm: f32, zb: f32, aq: i8) f64 {
+            const sa: f64 = @as(f64, sa0_v) * sa_m;
+            const zp: f64 = 0.5 * (@as(f64, hi_v) + @as(f64, lo_v)) + @as(f64, cm) * sa + @as(f64, zb);
+            _ = x;
+            return @as(f64, @floatFromInt(aq)) * sa + zp;
+        }
+    }.run;
+
+    // Pick interior unclipped sample values covering negative, zero, and positive aq.
+    const samples = [_]f32{ -1.2, 0.0, 2.0, 4.3 };
+    for (samples) |xv| {
+        const sa = sa0 * sa_mult;
+        const zp = 0.5 * (hi + lo) + center_mul * sa + zp_bias;
+        const aq = quantizeValueAssume(xv, sa, zp, qmin_f, qmax_f);
+        const aqf: f32 = @floatFromInt(aq);
+        const fd = (evalXq(xv, @as(f64, sa_mult) + eps, lo, hi, sa0, center_mul, zp_bias, aq) -
+            evalXq(xv, @as(f64, sa_mult) - eps, lo, hi, sa0, center_mul, zp_bias, aq)) / (2.0 * eps);
+        const analytic: f64 = activationScaleDeriv(aqf, sa0, true, center_mul);
+        try std.testing.expectApproxEqAbs(fd, analytic, 1e-4);
+
+        // Verify symmetric mode omits center_mul.
+        const sym_analytic: f64 = activationScaleDeriv(aqf, sa0, false, center_mul);
+        try std.testing.expectApproxEqAbs(@as(f64, aqf * sa0), sym_analytic, 1e-6);
+    }
 }
