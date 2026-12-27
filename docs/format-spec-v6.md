@@ -21,7 +21,7 @@
 
 ## 1. Upstream Snapshot & Strategy (2026-12-06)
 
-Both scalar `HI2 v5.0` (active default) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.2` addresses:
+Both scalar `HI2 v5.0` (historical default as of 2026-12-06; now superseded by `HI2 v6.2`/`v7.0`) and `FITQ v1` are qualified on `4x Radeon PRO V620 (gfx1030)` in `opengfx1030/vllm-rdna`, defining the decode, prefill, and quality bounds that `HI2 v6.2` addresses:
 
 | System | Upstream Receipt | Measured Quality | Decode Throughput (`4x V620`) | Heavy Prefill / TTFT (`4x V620`) | Bottleneck Addressed by `v6` |
 |---|---|---|---|---|---|
