@@ -290,8 +290,11 @@ promoted outlier experts and protected projections), follow
 - Enforce real-text provenance (`real_text_calib == true`, zero synthetic QAD)
   and the `>= 524,288`-token MoE calibration floor (`>= 262,144` dense).
 - Keep the optional `hi2v7_qad_delta.safetensors` overlay separate (`0` extra
-  bytes in `HI2BLOB7`) and keep zero-byte frozen-code KL calibration **opt-in**
-  until executed at or above the `>= 262,144` / `>= 524,288`-token floor.
+  bytes in `HI2BLOB7`). Final-KL / frozen-code KL calibration (`--final-kl`,
+  `final_kl`, `--kfc-kl-steps`) is **disabled by default (`false` / `0`) and
+  not recommended** across `qad-qwen4`, `pipeline.zig`, and `eval-v7`; explicit
+  opt-in emits a shared warning (`qad_eval.warnFinalKlOptIn`; see
+  [`docs/qad.md`](qad.md)).
 - Gate releases on the normative **6-pillar verification suite** in
   [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite)
   (including Pillar 3 MoE router top-k agreement & gate KL vs BF16).
