@@ -14,11 +14,12 @@
 //!   `had_block in {32,64,128}`, `K_out`, `SignRot`, `Qronos/GPTAQ`, `CDQuant`,
 //!   `use_asym_zp`, damping).
 //! - Joint weight-scale QAD optimization via `hi4_act_qad.optimizeJointQadHi4V2`
-//!   (with `optimize_act_params = false` so validation scores and `qad_verified`
-//!   strictly evaluate the persisted `s2` E4M3 scales with runtime dynamic
-//!   `sa_mult=1, zp_bias=0` activation quantization), attesting `qad_verified = true`
-//!   **only** when verified on-disk corpus provenance, token floor, disjoint
-//!   extraction, distinct finite payload SHA-256s, and `steps_run > 0` all hold.
+//!   (with `optimize_act_params = false` so validation scores strictly evaluate
+//!   the persisted `s2` E4M3 scales with runtime dynamic `sa_mult=1, zp_bias=0`),
+//!   recording `export_qad_passed = true` when verified on-disk corpus
+//!   provenance, token floor, disjoint extraction, distinct finite payload
+//!   SHA-256s, and `steps_run > 0` all hold. `qad_verified` remains `false`
+//!   (reserved strictly for the production layer-wise runner `qad-dsv41`).
 //! - Complete emission of `config.json` (`quantization_config`),
 //!   `model.safetensors.index.json` (both single-file and sharded), and
 //!   `hi4_report.json`.
@@ -719,7 +720,7 @@ fn writeQuantConfigJson(
     token_count: usize,
     train_tokens: usize,
     val_tokens: usize,
-    qad_verified: bool,
+    export_qad_passed: bool,
     preserved: PreservedCounts,
     stats: []const LayerReportStat,
 ) !void {
@@ -767,10 +768,12 @@ fn writeQuantConfigJson(
     try w.write(opts.qad_steps);
     try w.objectField("qad");
     try w.write(opts.qad);
+    try w.objectField("export_qad_passed");
+    try w.write(export_qad_passed);
     try w.objectField("qad_verified");
-    try w.write(qad_verified);
+    try w.write(false);
     try w.objectField("requires_joint_qad");
-    try w.write(!qad_verified);
+    try w.write(true);
     try w.objectField("calibrated");
     try w.write(true);
     try w.objectField("gptq");
@@ -885,7 +888,7 @@ fn writeV2ReportJson(
     token_count: usize,
     train_tokens: usize,
     val_tokens: usize,
-    qad_verified: bool,
+    export_qad_passed: bool,
     stats: []const LayerReportStat,
 ) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
@@ -935,10 +938,12 @@ fn writeV2ReportJson(
     try w.write(opts.qad);
     try w.objectField("qad_steps");
     try w.write(opts.qad_steps);
+    try w.objectField("export_qad_passed");
+    try w.write(export_qad_passed);
     try w.objectField("qad_verified");
-    try w.write(qad_verified);
+    try w.write(false);
     try w.objectField("requires_joint_qad");
-    try w.write(!qad_verified);
+    try w.write(true);
     try w.objectField("trusted_exporter_extraction");
     try w.write(true);
     try w.objectField("quantized_layers");
@@ -1072,6 +1077,7 @@ fn writeV2ReportJson(
 pub const ExportSummary = struct {
     quantized_layers: usize,
     preserved: PreservedCounts,
+    export_qad_passed: bool,
     qad_verified: bool,
     token_count: usize,
     train_tokens: usize,
@@ -1488,15 +1494,16 @@ fn quantizeModelHi4V2Internal(
         }
     }
 
-    // Trusted exporter-side attestation: qad_verified is true IFF every single
-    // condition below holds from our own verified on-disk corpus extraction.
-    const qad_verified: bool = prov.verified and
+    // Record exporter-side scale-QAD checks separately; `qad_verified` is
+    // reserved strictly for the production layer-wise runner (`qad-dsv41`).
+    const export_qad_passed: bool = prov.verified and
         prov.has_corpus_sha and
         (prov.real_text_only orelse false) and
         (prov.synthetic_tokens orelse 1) == 0 and
         meets_token_floor and
         all_layers_qad_ok and
         nq > 0;
+    const qad_verified = false;
 
     // 6. Write safetensors (single-file or sharded) + model.safetensors.index.json.
     const act_fields = try hi4ActQadFields(allocator, all_fields.items);
@@ -1513,6 +1520,7 @@ fn quantizeModelHi4V2Internal(
         .{ .key = "had_block", .value = hb_str },
         .{ .key = "use_asym_zp", .value = boolStr(opts.use_asym_zp) },
         .{ .key = "calibrated", .value = "true" },
+        .{ .key = "export_qad_passed", .value = boolStr(export_qad_passed) },
         .{ .key = "qad_verified", .value = boolStr(qad_verified) },
         .{ .key = "corpus_hash", .value = corpus.hash[0..] },
     };
@@ -1557,7 +1565,7 @@ fn quantizeModelHi4V2Internal(
         corpus.tokens.len,
         train_tokens.len,
         val_tokens.len,
-        qad_verified,
+        export_qad_passed,
         preserved,
         layer_stats.items,
     );
@@ -1582,25 +1590,26 @@ fn quantizeModelHi4V2Internal(
         corpus.tokens.len,
         train_tokens.len,
         val_tokens.len,
-        qad_verified,
+        export_qad_passed,
         layer_stats.items,
     );
     defer allocator.free(report_path);
 
     if (shard_plan) |plan| {
-        std.debug.print("wrote {s} ({d} shards), {s}, and {s}: {d} quantized, {d} preserved (hi4-v2, qad_verified={s})\n", .{
-            shard_dir_owned.?, plan.shardCount(), out_cfg, report_path, nq, preserved.total, boolStr(qad_verified),
+        std.debug.print("wrote {s} ({d} shards), {s}, and {s}: {d} quantized, {d} preserved (hi4, export_qad_passed={s}, qad_verified=false)\n", .{
+            shard_dir_owned.?, plan.shardCount(), out_cfg, report_path, nq, preserved.total, boolStr(export_qad_passed),
         });
     } else {
-        std.debug.print("wrote {s}, {s}, and {s}: {d} quantized, {d} preserved (hi4-v2, qad_verified={s})\n", .{
-            out_st, out_cfg, report_path, nq, preserved.total, boolStr(qad_verified),
+        std.debug.print("wrote {s}, {s}, and {s}: {d} quantized, {d} preserved (hi4, export_qad_passed={s}, qad_verified=false)\n", .{
+            out_st, out_cfg, report_path, nq, preserved.total, boolStr(export_qad_passed),
         });
     }
 
     return .{
         .quantized_layers = nq,
         .preserved = preserved,
-        .qad_verified = qad_verified,
+        .export_qad_passed = export_qad_passed,
+        .qad_verified = false,
         .token_count = corpus.tokens.len,
         .train_tokens = train_tokens.len,
         .val_tokens = val_tokens.len,
@@ -1807,7 +1816,8 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
         "second distinct line with numbers 123 456 789 and code fn main() {}\n" ++
         "third validation line ensuring strictly disjoint token splits!\n";
 
-    // Case A: Verified bundle -> qad_verified = true, requires_joint_qad = false.
+    // Case A: Verified bundle -> export_qad_passed = true, while qad_verified stays
+    // false (reserved for the production layer-wise runner `qad-dsv41`).
     const verified_dir = try std.fmt.allocPrint(alloc, "{s}/verified_corpus", .{dir_path});
     defer alloc.free(verified_dir);
     try std.Io.Dir.cwd().createDirPath(io, verified_dir);
@@ -1837,7 +1847,8 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
         .qad_steps = 4,
     };
     const sum_v = try quantizeModelHi4V2Internal(alloc, io, src_st, src_cfg, out_st_v, out_cfg_v, &opts_v, 16);
-    try std.testing.expect(sum_v.qad_verified);
+    try std.testing.expect(sum_v.export_qad_passed);
+    try std.testing.expect(!sum_v.qad_verified);
     try std.testing.expect(sum_v.quantized_layers > 0);
     try std.testing.expectEqual(@as(usize, 3), sum_v.preserved.vision);
     try std.testing.expectEqual(@as(usize, 1), sum_v.preserved.mtp);
@@ -1856,8 +1867,9 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
     var parsed_cfg = try std.json.parseFromSlice(std.json.Value, alloc, cfg_bytes, .{});
     defer parsed_cfg.deinit();
     const qc = parsed_cfg.value.object.get("quantization_config").?.object;
-    try std.testing.expectEqual(true, qc.get("qad_verified").?.bool);
-    try std.testing.expectEqual(false, qc.get("requires_joint_qad").?.bool);
+    try std.testing.expectEqual(true, qc.get("export_qad_passed").?.bool);
+    try std.testing.expectEqual(false, qc.get("qad_verified").?.bool);
+    try std.testing.expectEqual(true, qc.get("requires_joint_qad").?.bool);
     try std.testing.expectEqual(@as(i64, 32), qc.get("group_size").?.integer);
     try std.testing.expectEqual(@as(i64, 64), qc.get("had_block").?.integer);
     try std.testing.expectEqual(@as(i64, 8), qc.get("k_out").?.integer);
@@ -1946,15 +1958,16 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
         try std.testing.expectEqual(hi4.FieldDType.f16, kept_g.dtype);
     }
 
-    // Check hi4_report.json exists and records qad_verified=true.
+    // Check hi4_report.json exists: export_qad_passed=true while qad_verified stays false.
     const rep_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ out_dir_v, HI4_V2_REPORT_FILENAME });
     defer alloc.free(rep_path);
     const rep_bytes = try std.Io.Dir.cwd().readFileAlloc(io, rep_path, alloc, .limited(1 << 20));
     defer alloc.free(rep_bytes);
     var parsed_rep = try std.json.parseFromSlice(std.json.Value, alloc, rep_bytes, .{});
     defer parsed_rep.deinit();
-    try std.testing.expectEqual(true, parsed_rep.value.object.get("qad_verified").?.bool);
-    try std.testing.expectEqual(false, parsed_rep.value.object.get("requires_joint_qad").?.bool);
+    try std.testing.expectEqual(true, parsed_rep.value.object.get("export_qad_passed").?.bool);
+    try std.testing.expectEqual(false, parsed_rep.value.object.get("qad_verified").?.bool);
+    try std.testing.expectEqual(true, parsed_rep.value.object.get("requires_joint_qad").?.bool);
     try std.testing.expectEqualStrings("hi4", parsed_rep.value.object.get("version").?.string);
     try std.testing.expectEqualStrings(&expected_sha, parsed_rep.value.object.get("corpus_sha256").?.string);
     try std.testing.expectEqual(sum_v.quantized_layers, parsed_rep.value.object.get("layers").?.array.items.len);
@@ -1978,6 +1991,7 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
         .qad_steps = 2,
     };
     const sum_u = try quantizeModelHi4V2Internal(alloc, io, src_st, src_cfg, out_st_u, out_cfg_u, &opts_u, 16);
+    try std.testing.expect(!sum_u.export_qad_passed);
     try std.testing.expect(!sum_u.qad_verified);
 
     // Case B2: Sharded export emits valid model.safetensors.index.json + preserved tensors.
@@ -1991,7 +2005,8 @@ test "hi4-v2 exporter end-to-end: preservation, index/config/report, and trusted
     var opts_sh = opts_v;
     opts_sh.shard_bytes = 200_000;
     const sum_sh = try quantizeModelHi4V2Internal(alloc, io, src_st, src_cfg, out_st_sh, out_cfg_sh, &opts_sh, 16);
-    try std.testing.expect(sum_sh.qad_verified);
+    try std.testing.expect(sum_sh.export_qad_passed);
+    try std.testing.expect(!sum_sh.qad_verified);
     try std.testing.expectEqual(@as(usize, 3), sum_sh.preserved.vision);
     try std.testing.expectEqual(@as(usize, 1), sum_sh.preserved.mtp);
     try std.testing.expectEqual(@as(usize, 2), sum_sh.preserved.attn_gate);
