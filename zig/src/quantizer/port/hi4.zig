@@ -3237,7 +3237,9 @@ fn parseIsHi4V1FromConfig(allocator: std.mem.Allocator, config_json: []const u8)
         .string => |s| s,
         else => return error.InvalidConfigJson,
     };
-    return std.mem.eql(u8, ver, HI4_V1_VERSION);
+    if (std.mem.eql(u8, ver, HI4_V1_VERSION)) return true;
+    if (std.mem.eql(u8, ver, HI4_VERSION)) return false;
+    return error.UnsupportedHi4Version;
 }
 
 fn applyPreFwhtEscColsBytes(
@@ -5578,8 +5580,10 @@ test "hi4-v1 fail-closed checks, Fisher basis parity, and version-aware loadDequ
     try std.testing.expectApproxEqRel(ref_sse, res.fisher_distortion.?, 1e-4);
 
     // 4. loadDequantizedHi4 with version="hi4-v1" matches dequantizeHi4V1 bit-for-bit,
-    //    and legacy "quantization_config": null is treated as HI4 v0.
+    //    legacy "quantization_config": null / "hi4-v0" map to v0, and unknown versions fail closed.
     try std.testing.expect(!(try parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":null}")));
+    try std.testing.expect(!(try parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":{\"version\":\"hi4-v0\"}}")));
+    try std.testing.expectError(error.UnsupportedHi4Version, parseIsHi4V1FromConfig(alloc, "{\"quantization_config\":{\"version\":\"hi4-v2\"}}"));
     var field_set = try toTensorsHi4(alloc, &res.tensor, "layer");
     defer field_set.deinit();
     const cfg_v1 = "{\"quantization_config\":{\"version\":\"hi4-v1\",\"rotation\":\"had\"}}";
