@@ -1161,6 +1161,37 @@ def prepare_example_for_max_seq(
     return prep[:8]
 
 
+def resolve_hf_hook_targets(
+    global_layers: Sequence[int],
+    *,
+    physical_layers: Sequence[int] | None = None,
+    visit_call_indices: Sequence[int] | None = None,
+    num_physical_layers: int | None = None,
+) -> list[tuple[int, int]]:
+    """Maps logical global layer visits to `(physical_layer_idx, call_idx)` pairs for HF hooks."""
+    if physical_layers is not None:
+        if len(physical_layers) != len(global_layers):
+            raise ValueError(
+                f"physical_layers length {len(physical_layers)} != global_layers length {len(global_layers)}"
+            )
+        calls = list(visit_call_indices) if visit_call_indices is not None else [0] * len(physical_layers)
+        if len(calls) != len(physical_layers):
+            raise ValueError(
+                f"visit_call_indices length {len(calls)} != physical_layers length {len(physical_layers)}"
+            )
+        targets = [(int(p), int(c)) for p, c in zip(physical_layers, calls)]
+    else:
+        targets = [(int(li), 0) for li in global_layers]
+    if num_physical_layers is not None:
+        for phys_li, _c in targets:
+            if phys_li < 0 or phys_li >= num_physical_layers:
+                raise ValueError(
+                    f"Physical global layer index {phys_li} out of range for model with {num_physical_layers} layers; "
+                    "pass --config-json for looped architectures."
+                )
+    return targets
+
+
 def _train_with_hf_torch(
     args: argparse.Namespace,
     train_examples: Sequence[SpotlightExample],
@@ -1169,8 +1200,18 @@ def _train_with_hf_torch(
     n_q: int,
     global_layers: Sequence[int],
     family: str,
+    *,
+    physical_layers: Sequence[int] | None = None,
+    visit_call_indices: Sequence[int] | None = None,
+    is_mla: bool = False,
 ) -> tuple[dict[str, Any], dict[str, float], dict[str, float]]:
     """Optional PyTorch backbone trainer with `LFM3-Omni` text-only load, Q/K LoRA & Q/K caching."""
+    if is_mla or family == "deepseek41":
+        raise SystemExit(
+            f"--backend hf-torch does not support MLA architecture ({family!r}); "
+            "use --backend hix2-serve for MLA checkpoints."
+        )
+
     import torch  # noqa: PLC0415
     import torch.nn as nn  # noqa: PLC0415
     import torch.nn.functional as F  # noqa: PLC0415
@@ -1310,12 +1351,31 @@ def _train_with_hf_torch(
         return ((x.float() * cos.unsqueeze(1).float()) + (_rotate_half(x.float()) * sin.unsqueeze(1).float())).to(dtype=x.dtype)
 
     def _extract_qk(mdl: Any, lyr_list: Any, inp: Any, q0: int, q1: int) -> tuple[Any, Any]:
+        targets = resolve_hf_hook_targets(
+            global_layers,
+            physical_layers=physical_layers,
+            visit_call_indices=visit_call_indices,
+            num_physical_layers=len(lyr_list),
+        )
+        visit_to_gi: dict[tuple[int, int], int] = {vc: gi for gi, vc in enumerate(targets)}
+        unique_phys = sorted({p for p, _c in targets})
+        seen_calls: dict[int, int] = {}
         cap_q: dict[int, Any] = {}
         cap_k: dict[int, Any] = {}
         hooks = []
 
-        def _make_hook(gi: int):
+        def _make_hook(phys_li: int):
             def _fn(mod: Any, fargs: tuple[Any, ...], fkw: dict[str, Any]) -> None:
+                call_idx = seen_calls.get(phys_li, 0)
+                seen_calls[phys_li] = call_idx + 1
+                gi = visit_to_gi.get((phys_li, call_idx))
+                if gi is None:
+                    return
+                if not (hasattr(mod, "q_proj") and hasattr(mod, "k_proj")):
+                    raise RuntimeError(
+                        f"Attention module at physical layer {phys_li} lacks q_proj/k_proj "
+                        "(e.g. MLA checkpoint); use --backend hix2-serve instead."
+                    )
                 hs = fkw.get("hidden_states", fargs[0] if fargs else None)
                 pe = fkw.get("position_embeddings", fargs[1] if len(fargs) > 1 else None)
                 if hs is None or pe is None:
@@ -1334,8 +1394,8 @@ def _train_with_hf_torch(
 
             return _fn
 
-        for gi, li in enumerate(global_layers):
-            hooks.append(lyr_list[li].self_attn.register_forward_pre_hook(_make_hook(gi), with_kwargs=True))
+        for phys_li in unique_phys:
+            hooks.append(lyr_list[phys_li].self_attn.register_forward_pre_hook(_make_hook(phys_li), with_kwargs=True))
         try:
             mdl(input_ids=inp, use_cache=False)
         finally:
@@ -1519,17 +1579,27 @@ def _train_with_hf_torch(
         eval_after = _eval_cached()
     else:
         tok_local, mdl, lyr_list = _load_backbone()
+        hook_targets = resolve_hf_hook_targets(
+            global_layers,
+            physical_layers=physical_layers,
+            visit_call_indices=visit_call_indices,
+            num_physical_layers=len(lyr_list),
+        )
         lora_attached: list[tuple[int, str, Any]] = []
-        for li in global_layers:
-            attn = getattr(lyr_list[li], "self_attn", None)
+        wrapped_keys: set[tuple[int, str]] = set()
+        for phys_li in sorted({p for p, _c in hook_targets}):
+            attn = getattr(lyr_list[phys_li], "self_attn", None)
             if attn is None:
                 continue
             for pname in ("q_proj", "k_proj"):
+                if (phys_li, pname) in wrapped_keys:
+                    continue
                 mod = getattr(attn, pname, None)
                 if isinstance(mod, nn.Linear):
                     wrapped = GlobalQKLoRALinear(mod, rank=args.lora_rank, alpha_lora=args.lora_alpha)
                     setattr(attn, pname, wrapped)
-                    lora_attached.append((li, pname, wrapped))
+                    lora_attached.append((phys_li, pname, wrapped))
+                    wrapped_keys.add((phys_li, pname))
         params = list(head.parameters()) + [p for _, _, m in lora_attached for p in (m.lora_a, m.lora_b)]
         opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
         eval_cached_0 = _cache_qk(mdl, lyr_list, tok_local, eval_examples) if eval_examples else []
@@ -1583,15 +1653,8 @@ def _train_with_hf_torch(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_arch(args: argparse.Namespace) -> tuple[str, int, int, list[int], str]:
-    """Resolves `(family, n_global, n_q, global_layers, source)` dynamically.
-
-    Precedence:
-      1. Explicit `--config-json` or local `--base-model/config.json`
-      2. Live `hix2-serve` probe (when `--backend hix2-serve` and not `--dry-run`)
-      3. `model_card.MODEL_ARCH_PRESETS` fallback
-    CLI flags (`--model-family`, `--n-global-layers`, `--n-q-heads`, `--global-layers`) override.
-    """
+def _resolve_arch_details(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolves full architecture metadata including looped physical mappings and `is_mla`."""
     derived: dict[str, Any] = {}
     if getattr(args, "config_json", None) is not None:
         derived = model_card.derive_arch_from_hf_config(args.config_json, model_hint=args.base_model)
@@ -1613,10 +1676,42 @@ def _resolve_arch(args: argparse.Namespace) -> tuple[str, int, int, list[int], s
     n_q = args.n_q_heads or int(derived.get("n_q_heads") or preset.get("n_q_heads") or 16)
     if args.global_layers:
         global_layers = [int(x.strip()) for x in args.global_layers.split(",") if x.strip()]
+        physical_global_layers: list[int] | None = None
+        visit_call_indices: list[int] | None = None
     else:
         global_layers = list(derived.get("global_layers") or preset.get("global_layers") or [])
+        physical_global_layers = list(derived["physical_global_layers"]) if "physical_global_layers" in derived else None
+        visit_call_indices = list(derived["visit_call_indices"]) if "visit_call_indices" in derived else None
     src = str(derived.get("source") or ("preset_fallback" if preset else "cli_default"))
-    return family, n_global, n_q, global_layers, src
+    return {
+        "model_family": family,
+        "n_global_layers": n_global,
+        "n_q_heads": n_q,
+        "global_layers": global_layers,
+        "physical_global_layers": physical_global_layers,
+        "visit_call_indices": visit_call_indices,
+        "is_mla": bool(derived.get("is_mla", family == "deepseek41")),
+        "source": src,
+    }
+
+
+def _resolve_arch(args: argparse.Namespace) -> tuple[str, int, int, list[int], str]:
+    """Resolves `(family, n_global, n_q, global_layers, source)` dynamically.
+
+    Precedence:
+      1. Explicit `--config-json` or local `--base-model/config.json`
+      2. Live `hix2-serve` probe (when `--backend hix2-serve` and not `--dry-run`)
+      3. `model_card.MODEL_ARCH_PRESETS` fallback
+    CLI flags (`--model-family`, `--n-global-layers`, `--n-q-heads`, `--global-layers`) override.
+    """
+    info = _resolve_arch_details(args)
+    return (
+        info["model_family"],
+        info["n_global_layers"],
+        info["n_q_heads"],
+        info["global_layers"],
+        info["source"],
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1704,7 +1799,12 @@ def _fit_and_apply_calibration(
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    family, n_global, n_q, global_layers, arch_source = _resolve_arch(args)
+    arch_info = _resolve_arch_details(args)
+    family = arch_info["model_family"]
+    n_global = arch_info["n_global_layers"]
+    n_q = arch_info["n_q_heads"]
+    global_layers = arch_info["global_layers"]
+    arch_source = arch_info["source"]
     slug = args.adapter_name or model_card.slugify_adapter_name(args.base_model, version=args.version)
     feature_mode = "mean_max_sum_log" if args.mlp_hidden > 0 else "linear_sum"
     corpus_summary: dict[str, Any] | None = None
@@ -1847,7 +1947,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not global_layers:
                 raise SystemExit("Specify --global-layers or --config-json for --backend hf-torch on this model family.")
             tensors, eval_before, eval_after = _train_with_hf_torch(
-                args, train_ex, eval_ex, n_global, n_q, global_layers, family
+                args,
+                train_ex,
+                eval_ex,
+                n_global,
+                n_q,
+                global_layers,
+                family,
+                physical_layers=arch_info.get("physical_global_layers"),
+                visit_call_indices=arch_info.get("visit_call_indices"),
+                is_mla=bool(arch_info.get("is_mla", False)),
             )
             n_train_examples = len(train_ex)
             n_eval_examples = len(eval_ex)

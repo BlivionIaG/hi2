@@ -205,6 +205,8 @@ def derive_arch_from_hf_config(
 
     preset = MODEL_ARCH_PRESETS.get(family, {})
     global_layers: list[int] = []
+    physical_global_layers: list[int] | None = None
+    visit_call_indices: list[int] | None = None
     source = "hf_config"
 
     pattern = cfg.get("layer_pattern") or cfg.get("hybrid_pattern") or raw.get("layer_pattern")
@@ -229,12 +231,22 @@ def derive_arch_from_hf_config(
         source = "hf_config:full_attn_layer_mask"
     elif cfg.get("loop_num_passes") and cfg.get("n_layers_per_attn_res_block"):
         n_phys = int(cfg.get("num_hidden_layers") or 24)
-        l_start = int(cfg.get("loop_start") or 0)
-        l_end = int(cfg.get("loop_end") or n_phys)
+        l_start = max(0, min(n_phys, int(cfg.get("loop_start") or 0)))
+        l_end = max(l_start, min(n_phys, int(cfg.get("loop_end") or n_phys)))
         passes = max(1, int(cfg.get("loop_num_passes") or 1))
-        total_visits = n_phys + (passes - 1) * max(0, l_end - l_start)
+        visit_order = list(range(l_start)) + list(range(l_start, l_end)) * passes + list(range(l_end, n_phys))
         stride = max(1, int(cfg.get("n_layers_per_attn_res_block") or 1))
-        global_layers = [vi for vi in range(total_visits) if (vi + 1) % stride == 0]
+        global_layers = [vi for vi in range(len(visit_order)) if (vi + 1) % stride == 0]
+        seen_phys: dict[int, int] = {}
+        phys_all: list[int] = []
+        call_all: list[int] = []
+        for phys_li in visit_order:
+            c_idx = seen_phys.get(phys_li, 0)
+            seen_phys[phys_li] = c_idx + 1
+            phys_all.append(phys_li)
+            call_all.append(c_idx)
+        physical_global_layers = [phys_all[vi] for vi in global_layers]
+        visit_call_indices = [call_all[vi] for vi in global_layers]
         source = "hf_config:looped_visits"
     elif cfg.get("full_attention_interval") and cfg.get("num_hidden_layers"):
         interval = max(1, int(cfg["full_attention_interval"]))
@@ -257,7 +269,7 @@ def derive_arch_from_hf_config(
         or 16
     )
     n_global = len(global_layers) if global_layers else int(preset.get("n_global_layers") or 0)
-    return {
+    out: dict[str, Any] = {
         "model_family": family,
         "n_global_layers": n_global,
         "n_q_heads": n_q_heads,
@@ -266,6 +278,10 @@ def derive_arch_from_hf_config(
         "is_mla": cfg.get("kv_lora_rank") is not None or family == "deepseek41",
         "source": source,
     }
+    if physical_global_layers is not None and visit_call_indices is not None:
+        out["physical_global_layers"] = physical_global_layers
+        out["visit_call_indices"] = visit_call_indices
+    return out
 
 
 def probe_arch_from_hix2_serve(url: str, *, timeout: float = 30.0) -> dict[str, Any]:

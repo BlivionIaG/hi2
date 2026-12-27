@@ -1037,6 +1037,36 @@ class SpotlightToolkitTests(unittest.TestCase):
             train_adapter.estimate_tokens(items[len(hard_h) - 1]),
         )
 
+    def test_looped_visit_physical_mapping_and_mla_rejection(self) -> None:
+        ink_cfg = {
+            "model_type": "inkling2",
+            "num_hidden_layers": 24,
+            "loop_start": 6,
+            "loop_end": 18,
+            "loop_num_passes": 3,
+            "n_layers_per_attn_res_block": 6,
+            "num_attention_heads": 24,
+        }
+        d_ink = model_card.derive_arch_from_hf_config(ink_cfg)
+        self.assertEqual(d_ink["global_layers"], [5, 11, 17, 23, 29, 35, 41, 47])
+        self.assertEqual(d_ink["physical_global_layers"], [5, 11, 17, 11, 17, 11, 17, 23])
+        self.assertEqual(d_ink["visit_call_indices"], [0, 0, 0, 1, 1, 2, 2, 0])
+        targets = train_adapter.resolve_hf_hook_targets(
+            d_ink["global_layers"],
+            physical_layers=d_ink["physical_global_layers"],
+            visit_call_indices=d_ink["visit_call_indices"],
+            num_physical_layers=24,
+        )
+        self.assertEqual(targets, [(5, 0), (11, 0), (17, 0), (11, 1), (17, 1), (11, 2), (17, 2), (23, 0)])
+        with self.assertRaises(ValueError):
+            train_adapter.resolve_hf_hook_targets(d_ink["global_layers"], num_physical_layers=24)
+
+        # MLA models are rejected early before loading torch / model weights.
+        args = train_adapter.build_parser().parse_args(["--backend", "hf-torch", "--model-family", "deepseek41"])
+        with self.assertRaises(SystemExit) as ctx_mla:
+            train_adapter._train_with_hf_torch(args, [], [], 50, 64, list(range(50)), "deepseek41", is_mla=True)
+        self.assertIn("hix2-serve", str(ctx_mla.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
