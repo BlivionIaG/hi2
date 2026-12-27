@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "msl_include.h"
+
 enum {
     KIR_METAL_BUFFER_READ = 1u << 0,
     KIR_METAL_BUFFER_WRITE = 1u << 1,
@@ -72,9 +74,7 @@ int kir_metal_dispatch_file(
             kir_metal_set_error_cstr(error_buf, error_cap, "invalid MSL path encoding");
             return 2;
         }
-        NSString *source = [NSString stringWithContentsOfFile:path
-                                                     encoding:NSUTF8StringEncoding
-                                                        error:&error];
+        NSString *source = kir_metal_load_msl_with_includes(path, &error);
         if (source == nil) {
             kir_metal_set_error(error_buf, error_cap, error != nil ? error.localizedDescription : @"failed to read MSL file");
             return 3;
