@@ -925,15 +925,18 @@ class SpotlightToolkitTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             passed_tr, passed_ev = spy.call_args.args[1], spy.call_args.args[2]
+            exp_n_cal = max(1, len(ev_p) // 2)
             self.assertEqual([p.source_id for p in passed_tr], [p.source_id for p in tr_p])
-            self.assertEqual([p.source_id for p in passed_ev], [p.source_id for p in ev_p])
+            # Calibration fits on older held-out slice; newest slice remains untouched for reported eval.
+            self.assertEqual([p.source_id for p in passed_ev], [p.source_id for p in ev_p[:exp_n_cal]])
             bundle_on = out_root / "cached-cal-on"
             cfg_on = json.loads((bundle_on / "adapter_config.json").read_text(encoding="utf-8"))
             ev_on = json.loads((bundle_on / "eval_report.json").read_text(encoding="utf-8"))
             self.assertTrue(cfg_on["per_head_calibrated"])
             self.assertTrue(ev_on["per_head_calibrated"])
             self.assertEqual(ev_on["train_examples"], len(tr_p))
-            self.assertEqual(ev_on["eval_examples"], len(ev_p))
+            self.assertEqual(ev_on["calibration_examples"], exp_n_cal)
+            self.assertEqual(ev_on["eval_examples"], len(ev_p) - exp_n_cal)
 
             # 3. Cached run without --fit-calibration records per_head_calibrated=False.
             rc_off = train_adapter.main(

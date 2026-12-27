@@ -1782,23 +1782,87 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _split_calibration_and_eval(
+    train_pooled: Sequence[PooledExample],
+    eval_pooled: Sequence[PooledExample],
+    fit_calibration: bool,
+) -> tuple[list[PooledExample], list[PooledExample]]:
+    """Splits held-out `eval_pooled` chronologically into `(cal_pooled, report_eval)`."""
+    if not fit_calibration or not eval_pooled:
+        return [], list(eval_pooled)
+    if len(eval_pooled) >= 2:
+        # Older held-out examples calibrate Platt scaling; newest remain untouched for reporting.
+        n_cal = max(1, len(eval_pooled) // 2)
+        return list(eval_pooled[:n_cal]), list(eval_pooled[n_cal:])
+    # Single held-out example cannot be split; calibrate on train_pooled so report_eval stays untouched.
+    return list(train_pooled), list(eval_pooled)
+
+
 def _fit_and_apply_calibration(
     head: PurePythonSpotlightHead,
-    eval_pooled: Sequence[PooledExample],
+    cal_pooled: Sequence[PooledExample],
+    report_eval: Sequence[PooledExample],
 ) -> tuple[bool, dict[str, float]]:
-    """Fits Platt `(logit_scale, logit_bias)` on `eval_pooled` and scales all output branches."""
-    if not eval_pooled:
+    """Fits Platt `(logit_scale, logit_bias)` on `cal_pooled` and evaluates on untouched `report_eval`."""
+    if not cal_pooled:
         return False, {}
     raw_pairs = [
         (
             [head.forward_item(r.f_mean[i], r.f_max[i], r.f_sum[i], r.f_log[i]) for i in range(len(r.hard_labels))],
             r.hard_labels,
         )
-        for r in eval_pooled
+        for r in cal_pooled
     ]
     fit = calibrate_heads.fit_temperature_and_bias(raw_pairs, init_scale=1.0, init_bias=0.0)
     head.apply_affine_calibration(fit["logit_scale"], fit["logit_bias"])
-    return True, head.evaluate(eval_pooled)
+    return True, (head.evaluate(report_eval) if report_eval else {})
+
+
+def _run_pure_python_training(
+    args: argparse.Namespace,
+    n_global: int,
+    n_q: int,
+    train_pooled: Sequence[PooledExample],
+    eval_pooled: Sequence[PooledExample],
+) -> tuple[dict[str, Any], dict[str, float], dict[str, float], bool, int, int, int]:
+    """Trains `PurePythonSpotlightHead`, keeping calibration data disjoint from reported eval."""
+    cal_pooled, report_eval = _split_calibration_and_eval(train_pooled, eval_pooled, bool(args.fit_calibration))
+    sel_eval = cal_pooled if (args.fit_calibration and len(eval_pooled) >= 2) else report_eval
+    head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
+    eval_before = head.evaluate(report_eval) if report_eval else {}
+    _sel_before, sel_after = train_pure_python(
+        head,
+        train_pooled,
+        sel_eval,
+        epochs=args.epochs,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        alpha=args.alpha,
+        beta_rank=args.beta_rank,
+        rank_temp=args.rank_temp,
+        pos_weight_cap=args.pos_weight_cap,
+        loss_mode=args.loss_mode,
+        seed=args.seed,
+    )
+    calibrated = False
+    if args.fit_calibration and cal_pooled:
+        cal_ok, cal_eval = _fit_and_apply_calibration(head, cal_pooled, report_eval)
+        if cal_ok:
+            calibrated = True
+            eval_after = cal_eval
+        else:
+            eval_after = head.evaluate(report_eval) if report_eval else sel_after
+    else:
+        eval_after = head.evaluate(report_eval) if report_eval else sel_after
+    return (
+        head.export_tensors(),
+        eval_before,
+        eval_after,
+        calibrated,
+        len(train_pooled),
+        len(cal_pooled),
+        len(report_eval),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1814,6 +1878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus_summary: dict[str, Any] | None = None
     calibrated = False
     n_train_examples = 0
+    n_cal_examples = 0
     n_eval_examples = 0
 
     if args.dry_run:
@@ -1825,29 +1890,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_q_heads=n_q,
             seed=args.seed,
         )
-        head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
-        eval_before, eval_after = train_pure_python(
-            head,
-            train_pooled,
-            eval_pooled,
-            epochs=args.epochs,
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            alpha=args.alpha,
-            beta_rank=args.beta_rank,
-            rank_temp=args.rank_temp,
-            pos_weight_cap=args.pos_weight_cap,
-            loss_mode=args.loss_mode,
-            seed=args.seed,
-        )
-        if args.fit_calibration:
-            cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
-            if cal_ok:
-                calibrated = True
-                eval_after = cal_eval
-        n_train_examples = len(train_pooled)
-        n_eval_examples = len(eval_pooled)
-        tensors = head.export_tensors()
+        (
+            tensors,
+            eval_before,
+            eval_after,
+            calibrated,
+            n_train_examples,
+            n_cal_examples,
+            n_eval_examples,
+        ) = _run_pure_python_training(args, n_global, n_q, train_pooled, eval_pooled)
     elif args.cache_features is not None and args.cache_features.is_file() and args.backend == "hix2-serve":
         cached_pooled, det_g, det_q = load_pooled_cache(args.cache_features)
         if det_g > 0 and det_q > 0:
@@ -1869,30 +1920,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             split_idx = len(cached_pooled) - n_eval
             train_pooled = cached_pooled[:split_idx] if n_eval else cached_pooled
             eval_pooled = cached_pooled[split_idx:] if n_eval else []
-        n_train_examples = len(train_pooled)
-        n_eval_examples = len(eval_pooled)
         train_source = f"cache:{args.cache_features.name}"
-        head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
-        eval_before, eval_after = train_pure_python(
-            head,
-            train_pooled,
-            eval_pooled,
-            epochs=args.epochs,
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            alpha=args.alpha,
-            beta_rank=args.beta_rank,
-            rank_temp=args.rank_temp,
-            pos_weight_cap=args.pos_weight_cap,
-            loss_mode=args.loss_mode,
-            seed=args.seed,
-        )
-        if args.fit_calibration:
-            cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
-            if cal_ok:
-                calibrated = True
-                eval_after = cal_eval
-        tensors = head.export_tensors()
+        (
+            tensors,
+            eval_before,
+            eval_after,
+            calibrated,
+            n_train_examples,
+            n_cal_examples,
+            n_eval_examples,
+        ) = _run_pure_python_training(args, n_global, n_q, train_pooled, eval_pooled)
     else:
         swe_sources: list[SpotlightExample] = []
         source_labels: list[str] = []
@@ -1995,29 +2032,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pe.split = "eval"
                 save_pooled_cache(args.cache_features, [*train_pooled, *eval_pooled], n_global_layers=n_global, n_q_heads=n_q)
 
-            head = PurePythonSpotlightHead(n_global, n_q, mlp_hidden=args.mlp_hidden, seed=args.seed)
-            eval_before, eval_after = train_pure_python(
-                head,
-                train_pooled,
-                eval_pooled,
-                epochs=args.epochs,
-                lr=args.lr,
-                weight_decay=args.weight_decay,
-                alpha=args.alpha,
-                beta_rank=args.beta_rank,
-                rank_temp=args.rank_temp,
-                pos_weight_cap=args.pos_weight_cap,
-                loss_mode=args.loss_mode,
-                seed=args.seed,
-            )
-            if args.fit_calibration:
-                cal_ok, cal_eval = _fit_and_apply_calibration(head, eval_pooled)
-                if cal_ok:
-                    calibrated = True
-                    eval_after = cal_eval
-            n_train_examples = len(train_pooled)
-            n_eval_examples = len(eval_pooled)
-            tensors = head.export_tensors()
+            (
+                tensors,
+                eval_before,
+                eval_after,
+                calibrated,
+                n_train_examples,
+                n_cal_examples,
+                n_eval_examples,
+            ) = _run_pure_python_training(args, n_global, n_q, train_pooled, eval_pooled)
 
     mlp_in_dim = (4 * n_global * n_q) if args.mlp_hidden > 0 else 0
     eval_report: dict[str, Any] = {
@@ -2026,6 +2049,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "loss_mode": args.loss_mode,
         "alpha": args.alpha,
         "train_examples": n_train_examples,
+        "calibration_examples": n_cal_examples,
         "eval_examples": n_eval_examples,
         "per_head_calibrated": calibrated,
         "train_source": train_source,
