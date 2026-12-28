@@ -1552,6 +1552,53 @@ pub fn processLayerStreaming(
     const ple_cw = if (is_ple) try readF32Field(allocator, sr, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.ple.conv1d.weight", .{layer_idx})) else null;
     defer if (ple_cw) |p| allocator.free(p);
 
+    // Pre-quantize the safe dense projections to `hi2v7` `plain8` (cid=23, rot_in=128,
+    // rot_out=1, k_out=0, blk_k=0) and overwrite the in-memory f32 buffers with their
+    // dequantized values so FrozenPrefixCache + MoE QAD compensate for plain8 error.
+    var p8_sh_gate = try q4_model.quantizePlain8AndDequantInplace(allocator, sh_gate, @intCast(cfg.shared_expert_intermediate_size), @intCast(h));
+    defer p8_sh_gate.deinit(allocator);
+    var p8_sh_up = try q4_model.quantizePlain8AndDequantInplace(allocator, sh_up, @intCast(cfg.shared_expert_intermediate_size), @intCast(h));
+    defer p8_sh_up.deinit(allocator);
+    var p8_sh_down = try q4_model.quantizePlain8AndDequantInplace(allocator, sh_down, @intCast(h), @intCast(cfg.shared_expert_intermediate_size));
+    defer p8_sh_down.deinit(allocator);
+
+    var p8_gdn_qkv: ?q4_model.Plain8DenseV7 = if (!is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, gdn_qkv.?, @intCast(cfg.gdnConvDim()), @intCast(h))
+    else
+        null;
+    defer if (p8_gdn_qkv) |*p| p.deinit(allocator);
+    var p8_gdn_z: ?q4_model.Plain8DenseV7 = if (!is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, gdn_z.?, @intCast(cfg.gdnVDim()), @intCast(h))
+    else
+        null;
+    defer if (p8_gdn_z) |*p| p.deinit(allocator);
+    var p8_gdn_out: ?q4_model.Plain8DenseV7 = if (!is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, gdn_out.?, @intCast(h), @intCast(cfg.gdnVDim()))
+    else
+        null;
+    defer if (p8_gdn_out) |*p| p.deinit(allocator);
+
+    var p8_qsa_q: ?q4_model.Plain8DenseV7 = if (is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, qsa_q.?, @intCast(cfg.num_attention_heads * 2 * cfg.head_dim), @intCast(h))
+    else
+        null;
+    defer if (p8_qsa_q) |*p| p.deinit(allocator);
+    var p8_qsa_k: ?q4_model.Plain8DenseV7 = if (is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, qsa_k.?, @intCast(cfg.num_key_value_heads * cfg.head_dim), @intCast(h))
+    else
+        null;
+    defer if (p8_qsa_k) |*p| p.deinit(allocator);
+    var p8_qsa_v: ?q4_model.Plain8DenseV7 = if (is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, qsa_v.?, @intCast(cfg.num_key_value_heads * cfg.head_dim), @intCast(h))
+    else
+        null;
+    defer if (p8_qsa_v) |*p| p.deinit(allocator);
+    var p8_qsa_o: ?q4_model.Plain8DenseV7 = if (is_qsa)
+        try q4_model.quantizePlain8AndDequantInplace(allocator, qsa_o.?, @intCast(h), @intCast(cfg.num_attention_heads * cfg.head_dim))
+    else
+        null;
+    defer if (p8_qsa_o) |*p| p.deinit(allocator);
+
     // 1. Run frozen prefix ONCE across all sequences & cache compact FrozenPrefixSeq.
     const prefix_seqs = try allocator.alloc(q4_layer.FrozenPrefixSeq, n_seqs);
     var built_seqs: usize = 0;
@@ -2013,7 +2060,10 @@ pub fn processLayerStreaming(
     }
     var fields = std.ArrayList(sw.Field).empty;
     var owned_bufs = std.ArrayList([]u8).empty;
+    var owned_shapes = std.ArrayList([]usize).empty;
     defer {
+        for (owned_shapes.items) |s| allocator.free(s);
+        owned_shapes.deinit(allocator);
         for (owned_bufs.items) |b| allocator.free(b);
         owned_bufs.deinit(allocator);
         fields.deinit(allocator);
@@ -2391,7 +2441,7 @@ pub fn processLayerStreaming(
     // 5. Patch trained row_scales in-place & export layer_{l:02}.safetensors
     //    (including frozen prefix weights so the output shard is self-contained).
     const copyPrefix = struct {
-        fn go(alloc: Allocator, reader: *shards.SourceReader, fs: *std.ArrayList(sw.Field), obs: *std.ArrayList([]u8), name: []const u8) !void {
+        fn go(alloc: Allocator, reader: *shards.SourceReader, fs: *std.ArrayList(sw.Field), obs: *std.ArrayList([]u8), osh: *std.ArrayList([]usize), name: []const u8) !void {
             const f = reader.getField(name) orelse return;
             const raw = try reader.readField(alloc, f);
             errdefer alloc.free(raw);
@@ -2401,7 +2451,7 @@ pub fn processLayerStreaming(
             errdefer alloc.free(shp);
             try obs.append(alloc, nm);
             try obs.append(alloc, raw);
-            try obs.append(alloc, std.mem.sliceAsBytes(shp));
+            try osh.append(alloc, shp);
             try fs.append(alloc, .{ .name = nm, .dtype = f.dtype, .shape = shp, .data = raw });
         }
     }.go;
@@ -2449,7 +2499,23 @@ pub fn processLayerStreaming(
     };
     for (prefix_keys) |pk| {
         const full_k = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.{s}", .{ layer_idx, pk });
-        try copyPrefix(allocator, sr, &fields, &owned_bufs, full_k);
+        if (q4_cfg.isPlain8DenseProjection(full_k)) continue;
+        try copyPrefix(allocator, sr, &fields, &owned_bufs, &owned_shapes, full_k);
+    }
+
+    // Export the pre-quantized `hi2v7` `plain8` safe dense projections for this layer.
+    try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{layer_idx}), &p8_sh_gate);
+    try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{layer_idx}), &p8_sh_up);
+    try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{layer_idx}), &p8_sh_down);
+    if (!is_qsa) {
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{layer_idx}), &p8_gdn_qkv.?);
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{layer_idx}), &p8_gdn_z.?);
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{layer_idx}), &p8_gdn_out.?);
+    } else {
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{layer_idx}), &p8_qsa_q.?);
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{layer_idx}), &p8_qsa_k.?);
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{layer_idx}), &p8_qsa_v.?);
+        try q4_model.appendPlain8FieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{layer_idx}), &p8_qsa_o.?);
     }
 
     for (0..n_exp) |ei| {
@@ -2461,8 +2527,8 @@ pub fn processLayerStreaming(
         defer allocator.free(p13);
         const p2 = try std.fmt.allocPrint(allocator, "L{d}.moe.e{d}.w2", .{ layer_idx, ei });
         defer allocator.free(p2);
-        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p13, ew13);
-        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, p2, ew2);
+        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, p13, ew13);
+        try q4_model.appendEncodedFieldsV7(allocator, &fields, &owned_bufs, &owned_shapes, p2, ew2);
     }
     try std.Io.Dir.cwd().createDirPath(io, out_dir);
     const out_shard = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.safetensors", .{ out_dir, layer_idx });
@@ -2700,13 +2766,14 @@ pub fn exportStaticPleAndHead(
         }
     }
     if (fields.items.len > 0) try sw.write(allocator, io, ple_path, fields.items);
-    try exportHeadShard(allocator, io, sr, out_dir, null, null);
+    try exportHeadShard(allocator, io, sr, out_dir, null, null, true);
 }
 
-/// Writes `head.safetensors` (`final_hc.{norm,down,up}` + `lm_head.weight`),
-/// optionally folding calibrated `lm_head_row_scale` directly into `lm_head.weight`
-/// rows and saving calibrated `final_hc_norm_override` (`0` extra bytes) without
-/// touching the CoW-shared `ple_static.safetensors`.
+/// Writes `head.safetensors` (`final_hc.{norm,down,up}` in BF16 + `lm_head`).
+/// When `plain8_lm_head` is true (default for `qad-qwen4`), folds optional
+/// `lm_head_row_scale` in f32 and exports `lm_head.hi2v7_{codes,row_scale,uniform_cid}`
+/// (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`, `blk_k=0`); otherwise preserves
+/// legacy BF16 `lm_head.weight`.
 pub fn exportHeadShard(
     allocator: Allocator,
     io: std.Io,
@@ -2714,6 +2781,7 @@ pub fn exportHeadShard(
     out_dir: []const u8,
     lm_head_row_scale: ?[]const f32,
     final_hc_norm_override: ?[]const f32,
+    plain8_lm_head: bool,
 ) !void {
     const out_path = try std.fs.path.join(allocator, &.{ out_dir, "head.safetensors" });
     defer allocator.free(out_path);
@@ -2758,30 +2826,62 @@ pub fn exportHeadShard(
     if (sr.getField("lm_head.weight")) |lmf| {
         const raw = try sr.readField(allocator, lmf);
         defer allocator.free(raw);
-        const dn = try allocator.dupe(u8, "lm_head.weight");
-        try owned.append(allocator, dn);
-        var dtype_out = lmf.dtype;
-        const dd = if (lm_head_row_scale) |rs| blk: {
+        if (plain8_lm_head) {
             const rows = lmf.shape[0];
             const cols = lmf.shape[1];
-            if (rs.len != rows) return error.LengthMismatch;
             const dec = try q4_model.decodeTensorToF32(allocator, lmf.dtype, raw);
             defer allocator.free(dec);
-            const buf = try allocator.alloc(u8, rows * cols * 2);
-            for (0..rows) |r| {
-                const sc: f64 = rs[r];
-                for (0..cols) |c| {
-                    const idx = (r * cols + c) * 2;
-                    std.mem.writeInt(u16, buf[idx..][0..2], f32ToBf16(@floatCast(@as(f64, dec[r * cols + c]) * sc)), .little);
+            if (lm_head_row_scale) |rs| {
+                if (rs.len != rows) return error.LengthMismatch;
+                for (0..rows) |r| {
+                    const sc: f64 = rs[r];
+                    for (0..cols) |c| {
+                        dec[r * cols + c] = @floatCast(@as(f64, dec[r * cols + c]) * sc);
+                    }
                 }
             }
-            dtype_out = "BF16";
-            break :blk buf;
-        } else try allocator.dupe(u8, raw);
-        try owned.append(allocator, dd);
-        const ds = try allocator.dupe(usize, lmf.shape);
-        try owned_shapes.append(allocator, ds);
-        try fields.append(allocator, .{ .name = dn, .dtype = dtype_out, .shape = ds, .data = dd });
+            var p8 = try q4_model.quantizeDensePlain8V7(allocator, dec, @intCast(rows), @intCast(cols));
+            defer p8.deinit(allocator);
+            const names = [_][]const u8{ "lm_head.hi2v7_codes", "lm_head.hi2v7_row_scale", "lm_head.hi2v7_uniform_cid" };
+            const dtypes = [_][]const u8{ "U32", "F32", "U8" };
+            const meta_cid = [_]u8{q4_cfg.CID_PLAIN8};
+            const raws = [_][]const u8{ std.mem.sliceAsBytes(p8.codes), std.mem.sliceAsBytes(p8.row_scale), &meta_cid };
+            const lens = [_]usize{ p8.codes.len, p8.row_scale.len, 1 };
+            for (0..3) |ki| {
+                const dn = try allocator.dupe(u8, names[ki]);
+                try owned.append(allocator, dn);
+                const dd = try allocator.dupe(u8, raws[ki]);
+                try owned.append(allocator, dd);
+                const ds = try allocator.dupe(usize, &.{lens[ki]});
+                try owned_shapes.append(allocator, ds);
+                try fields.append(allocator, .{ .name = dn, .dtype = dtypes[ki], .shape = ds, .data = dd });
+            }
+        } else {
+            const dn = try allocator.dupe(u8, "lm_head.weight");
+            try owned.append(allocator, dn);
+            var dtype_out = lmf.dtype;
+            const dd = if (lm_head_row_scale) |rs| blk: {
+                const rows = lmf.shape[0];
+                const cols = lmf.shape[1];
+                if (rs.len != rows) return error.LengthMismatch;
+                const dec = try q4_model.decodeTensorToF32(allocator, lmf.dtype, raw);
+                defer allocator.free(dec);
+                const buf = try allocator.alloc(u8, rows * cols * 2);
+                for (0..rows) |r| {
+                    const sc: f64 = rs[r];
+                    for (0..cols) |c| {
+                        const idx = (r * cols + c) * 2;
+                        std.mem.writeInt(u16, buf[idx..][0..2], f32ToBf16(@floatCast(@as(f64, dec[r * cols + c]) * sc)), .little);
+                    }
+                }
+                dtype_out = "BF16";
+                break :blk buf;
+            } else try allocator.dupe(u8, raw);
+            try owned.append(allocator, dd);
+            const ds = try allocator.dupe(usize, lmf.shape);
+            try owned_shapes.append(allocator, ds);
+            try fields.append(allocator, .{ .name = dn, .dtype = dtype_out, .shape = ds, .data = dd });
+        }
     }
     if (fields.items.len > 0) try sw.write(allocator, io, out_path, fields.items);
 }
@@ -2901,6 +3001,10 @@ pub fn writeQuantizedConfigJson(
     try qc_obj.put(arena, "format_version", .{ .string = "7.0" });
     try qc_obj.put(arena, "recipe", .{ .string = recipe.name() });
     try qc_obj.put(arena, "avg_layer_bpw", .{ .float = avg_layer_bpw });
+    try qc_obj.put(arena, "dense_dtype", .{ .string = "hi2v7_plain8" });
+    try qc_obj.put(arena, "lm_head_dtype", .{ .string = "hi2v7_plain8" });
+    try qc_obj.put(arena, "vision_dtype", .{ .string = "bfloat16" });
+    try qc_obj.put(arena, "mtp_dtype", .{ .string = "bfloat16" });
     try qc_obj.put(arena, "has_vision", .{ .bool = has_vision });
     try qc_obj.put(arena, "has_mtp", .{ .bool = has_mtp });
     try root.put(arena, "quantization_config", .{ .object = qc_obj });
@@ -3355,7 +3459,7 @@ pub fn runFullQwen4Pipeline(
         const ple_src = try std.fs.path.join(allocator, &.{ src_dir, "ple_static.safetensors" });
         defer allocator.free(ple_src);
         try q4_model.cloneStaticShard(allocator, io, ple_src, ple_dst);
-        try exportHeadShard(allocator, io, &sr, out_dir, null, null);
+        try exportHeadShard(allocator, io, &sr, out_dir, null, null, true);
     } else {
         try exportStaticPleAndHead(allocator, io, &sr, cfg, out_dir);
     }
@@ -3500,7 +3604,7 @@ pub fn runFullQwen4Pipeline(
                     },
                 );
                 final_kl_res = res;
-                if (res.applied) try exportHeadShard(allocator, io, &sr, out_dir, rs, final_norm);
+                if (res.applied) try exportHeadShard(allocator, io, &sr, out_dir, rs, final_norm, true);
                 std.debug.print(
                     "qad-qwen4: final-kl init_val={d:.5} best_val={d:.5} best_step={d} applied={}\n",
                     .{ res.init_val_kl, res.best_val_kl, res.best_step, res.applied },
@@ -3637,7 +3741,7 @@ test "qad_qwen4_engine preserves vision and MTP shards, emits HI2 v7.0 quantizat
     const has_mtp = try exportMtpShard(alloc, io, &sr, out_dir);
     try std.testing.expect(has_vision);
     try std.testing.expect(has_mtp);
-    try exportHeadShard(alloc, io, &sr, out_dir, null, null);
+    try exportHeadShard(alloc, io, &sr, out_dir, null, null, false);
 
     // Emit a synthetic layer shard alongside companion shards to verify full indexing.
     const layer_bytes = [_]u8{ 1, 2, 3, 4 };
@@ -3688,6 +3792,10 @@ test "qad_qwen4_engine preserves vision and MTP shards, emits HI2 v7.0 quantizat
     try std.testing.expectEqualStrings("7.0", qc.get("format_version").?.string);
     try std.testing.expectEqualStrings("3.9bpw", qc.get("recipe").?.string);
     try std.testing.expectApproxEqAbs(@as(f64, 3.6875), qc.get("avg_layer_bpw").?.float, 1e-6);
+    try std.testing.expectEqualStrings("hi2v7_plain8", qc.get("dense_dtype").?.string);
+    try std.testing.expectEqualStrings("hi2v7_plain8", qc.get("lm_head_dtype").?.string);
+    try std.testing.expectEqualStrings("bfloat16", qc.get("vision_dtype").?.string);
+    try std.testing.expectEqualStrings("bfloat16", qc.get("mtp_dtype").?.string);
     try std.testing.expect(qc.get("has_vision").?.bool);
     try std.testing.expect(qc.get("has_mtp").?.bool);
 
@@ -3724,4 +3832,253 @@ test "qad_qwen4_engine preserves vision and MTP shards, emits HI2 v7.0 quantizat
     defer empty_sr.deinit();
     try std.testing.expect(!(try exportVisionShard(alloc, io, &empty_sr, empty_out_dir)));
     try std.testing.expect(!(try exportMtpShard(alloc, io, &empty_sr, empty_out_dir)));
+}
+
+test "qad_qwen4_engine exports lm_head as plain8 hi2v7 and preserves sensitive head/layer tensors BF16" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const src_dir = try std.fs.path.join(alloc, &.{ root, "src_p8" });
+    defer alloc.free(src_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out_p8" });
+    defer alloc.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+
+    const rows: usize = 32;
+    const cols: usize = 128;
+    var prng = std.Random.DefaultPrng.init(0xA1B2_C3D4);
+    const rng = prng.random();
+    const lm_bf16 = try alloc.alloc(u16, rows * cols);
+    defer alloc.free(lm_bf16);
+    const lm_ref = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(lm_ref);
+    for (0..rows * cols) |i| {
+        const b = f32ToBf16(rng.floatNorm(f32) * 0.3);
+        lm_bf16[i] = b;
+        lm_ref[i] = bf16ToF32(b);
+    }
+    const hc_norm_bf16 = [_]u16{ f32ToBf16(1.0), f32ToBf16(0.5) };
+    const src_fields = [_]sw.Field{
+        .{ .name = "lm_head.weight", .dtype = "BF16", .shape = &.{ rows, cols }, .data = std.mem.sliceAsBytes(lm_bf16) },
+        .{ .name = "model.language_model.hyper_connection_mixer.hc_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = std.mem.sliceAsBytes(&hc_norm_bf16) },
+    };
+    const src_model_path = try std.fs.path.join(alloc, &.{ src_dir, "model.safetensors" });
+    defer alloc.free(src_model_path);
+    try sw.write(alloc, io, src_model_path, &src_fields);
+
+    var sr = try shards.SourceReader.open(alloc, io, src_dir, .{});
+    defer sr.deinit();
+    try exportHeadShard(alloc, io, &sr, out_dir, null, null, true);
+
+    const head_path = try std.fs.path.join(alloc, &.{ out_dir, "head.safetensors" });
+    defer alloc.free(head_path);
+    var head_sr = try shards.SourceReader.open(alloc, io, head_path, .{});
+    defer head_sr.deinit();
+    // Legacy lm_head.weight must NOT be emitted when plain8_lm_head=true.
+    try std.testing.expect(head_sr.getField("lm_head.weight") == null);
+    // final_hc.norm stays strictly BF16.
+    try std.testing.expectEqualStrings("BF16", head_sr.getField("final_hc.norm").?.dtype);
+    // Verify plain8 fields and round-trip NMSE < 1e-4.
+    try std.testing.expectEqualStrings("U32", head_sr.getField("lm_head.hi2v7_codes").?.dtype);
+    try std.testing.expectEqualStrings("F32", head_sr.getField("lm_head.hi2v7_row_scale").?.dtype);
+    try std.testing.expectEqualStrings("U8", head_sr.getField("lm_head.hi2v7_uniform_cid").?.dtype);
+    const cid_b = try head_sr.readByName(alloc, "lm_head.hi2v7_uniform_cid");
+    defer alloc.free(cid_b);
+    try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cid_b[0]);
+    const codes_b = try head_sr.readByName(alloc, "lm_head.hi2v7_codes");
+    defer alloc.free(codes_b);
+    const rs_b = try head_sr.readByName(alloc, "lm_head.hi2v7_row_scale");
+    defer alloc.free(rs_b);
+    const codes = try alloc.alloc(u32, codes_b.len / 4);
+    defer alloc.free(codes);
+    for (codes, 0..) |*w, i| w.* = std.mem.readInt(u32, codes_b[i * 4 ..][0..4], .little);
+    const rs = try alloc.alloc(f32, rs_b.len / 4);
+    defer alloc.free(rs);
+    for (rs, 0..) |*s, i| s.* = @bitCast(std.mem.readInt(u32, rs_b[i * 4 ..][0..4], .little));
+    const enc = q4_model.Plain8DenseV7{ .rows = rows, .cols = cols, .codes = codes, .row_scale = rs };
+    const deq = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(deq);
+    try q4_model.dequantizePlain8DenseV7Into(alloc, &enc, deq);
+    var err_ss: f64 = 0.0;
+    var sig_ss: f64 = 0.0;
+    for (lm_ref, deq) |a, b| {
+        const d = @as(f64, a) - @as(f64, b);
+        err_ss += d * d;
+        sig_ss += @as(f64, a) * @as(f64, a);
+    }
+    try std.testing.expect(err_ss / @max(sig_ss, 1e-12) < 1e-4);
+}
+
+test "qad_qwen4_engine processLayerStreaming exports plain8 safe dense linears and keeps sensitive tensors BF16" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const src_dir = try std.fs.path.join(alloc, &.{ root, "src_l" });
+    defer alloc.free(src_dir);
+    const out_dir = try std.fs.path.join(alloc, &.{ root, "out_l" });
+    defer alloc.free(out_dir);
+    const scratch_dir = try std.fs.path.join(alloc, &.{ root, "scr_l" });
+    defer alloc.free(scratch_dir);
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, scratch_dir);
+
+    const cfg = q4_cfg.Config{
+        .vocab_size = 128,
+        .hidden_size = 128,
+        .num_hidden_layers = 1,
+        .num_experts = 16,
+        .num_experts_per_tok = 1,
+        .moe_intermediate_size = 128,
+        .shared_expert_intermediate_size = 128,
+        .hc_count = 2,
+        .hc_lowrank = 16,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .rotary_dim = 16,
+        .full_attention_interval = 4,
+        .linear_conv_kernel_dim = 4,
+        .linear_key_head_dim = 128,
+        .linear_num_key_heads = 1,
+        .linear_num_value_heads = 1,
+        .linear_value_head_dim = 128,
+        .ple_layer_id_1idx = 99,
+    };
+    const h = cfg.hidden_size;
+    const hc = cfg.hc_count;
+    const hch = cfg.hcHidden();
+    const r_hc = cfg.hc_lowrank;
+    const c_gdn = cfg.gdnConvDim();
+    const vdim = cfg.gdnVDim();
+
+    var prng = std.Random.DefaultPrng.init(0x51C0_4201);
+    const rng = prng.random();
+    var fields = std.ArrayList(sw.Field).empty;
+    var bufs = std.ArrayList([]u8).empty;
+    var shps = std.ArrayList([]usize).empty;
+    defer {
+        for (shps.items) |s| alloc.free(s);
+        shps.deinit(alloc);
+        for (bufs.items) |b| alloc.free(b);
+        bufs.deinit(alloc);
+        fields.deinit(alloc);
+    }
+    const pushBf16 = struct {
+        fn go(al: Allocator, r: std.Random, fs: *std.ArrayList(sw.Field), bs: *std.ArrayList([]u8), ss: *std.ArrayList([]usize), name: []const u8, shape: []const usize, scale: f32) !void {
+            var n: usize = 1;
+            for (shape) |d| n *= d;
+            const raw = try al.alloc(u8, n * 2);
+            for (0..n) |i| std.mem.writeInt(u16, raw[i * 2 ..][0..2], f32ToBf16(r.floatNorm(f32) * scale), .little);
+            const nm = try al.dupe(u8, name);
+            const sh = try al.dupe(usize, shape);
+            try bs.append(al, nm);
+            try bs.append(al, raw);
+            try ss.append(al, sh);
+            try fs.append(al, .{ .name = nm, .dtype = "BF16", .shape = sh, .data = raw });
+        }
+    }.go;
+
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", &.{hch}, 0.1);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", &.{ r_hc, hch }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", &.{ hch, r_hc }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", &.{ hc, hch }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", &.{hch}, 0.1);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", &.{ r_hc, hch }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", &.{ hch, r_hc }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight", &.{ hc, hch }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.gate.weight", &.{ 16, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.shared_expert_gate.weight", &.{h}, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", &.{ 128, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", &.{ 128, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", &.{ h, 128 }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", &.{ c_gdn, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.in_proj_z.weight", &.{ vdim, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.out_proj.weight", &.{ h, vdim }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.in_proj_a.weight", &.{ 1, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.in_proj_b.weight", &.{ 1, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.conv1d.weight", &.{ c_gdn, 4 }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.A_log", &.{1}, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.dt_bias", &.{1}, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.linear_attn.norm.weight", &.{128}, 0.1);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.experts.gate_up_proj", &.{ 16, 256, h }, 0.05);
+    try pushBf16(alloc, rng, &fields, &bufs, &shps, "model.language_model.layers.0.mlp.experts.down_proj", &.{ 16, h, 128 }, 0.05);
+
+    const src_p = try std.fs.path.join(alloc, &.{ src_dir, "model.safetensors" });
+    defer alloc.free(src_p);
+    try sw.write(alloc, io, src_p, fields.items);
+    var sr = try shards.SourceReader.open(alloc, io, src_dir, .{});
+    defer sr.deinit();
+
+    const sa_p = try std.fs.path.join(alloc, &.{ scratch_dir, "a.bf16" });
+    defer alloc.free(sa_p);
+    const sb_p = try std.fs.path.join(alloc, &.{ scratch_dir, "b.bf16" });
+    defer alloc.free(sb_p);
+    var sta = try Bf16CalibStore.initFile(alloc, io, sa_p, 2, 4, hch);
+    defer sta.deinit();
+    var stb = try Bf16CalibStore.initFile(alloc, io, sb_p, 2, 4, hch);
+    defer stb.deinit();
+    const s_init = try alloc.alloc(f32, 4 * hch);
+    defer alloc.free(s_init);
+    for (s_init) |*v| v.* = rng.floatNorm(f32) * 0.2;
+    try sta.writeSeq(0, s_init);
+    try sta.writeSeq(1, s_init);
+    const toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    _ = try processLayerStreaming(alloc, io, &sr, cfg, 0, &toks, &sta, &stb, out_dir, .{
+        .recipe = .bpw_375,
+        .steps = 1,
+        .batch = 1,
+        .eval_seqs = 1,
+        .beam_width = 16,
+        .scale_iters = 0,
+        .fisher_seqs = 0,
+    }, null);
+
+    const out_lp = try std.fs.path.join(alloc, &.{ out_dir, "layer_00.safetensors" });
+    defer alloc.free(out_lp);
+    var lsr = try shards.SourceReader.open(alloc, io, out_lp, .{});
+    defer lsr.deinit();
+
+    // All 6 GDN/shared safe dense projections must be exported as plain8 hi2v7 (no legacy BF16 .weight).
+    inline for (.{
+        "model.language_model.layers.0.linear_attn.in_proj_qkv",
+        "model.language_model.layers.0.linear_attn.in_proj_z",
+        "model.language_model.layers.0.linear_attn.out_proj",
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.0.mlp.shared_expert.up_proj",
+        "model.language_model.layers.0.mlp.shared_expert.down_proj",
+    }) |pref| {
+        const wt_k = pref ++ ".weight";
+        try std.testing.expect(lsr.getField(wt_k) == null);
+        try std.testing.expectEqualStrings("U32", lsr.getField(pref ++ ".hi2v7_codes").?.dtype);
+        try std.testing.expectEqualStrings("F32", lsr.getField(pref ++ ".hi2v7_row_scale").?.dtype);
+        try std.testing.expectEqualStrings("U8", lsr.getField(pref ++ ".hi2v7_uniform_cid").?.dtype);
+        const cb = try lsr.readByName(alloc, pref ++ ".hi2v7_uniform_cid");
+        defer alloc.free(cb);
+        try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cb[0]);
+    }
+
+    // All sensitive tensors must remain strictly BF16.
+    inline for (.{
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.language_model.layers.0.linear_attn.dt_bias",
+        "model.language_model.layers.0.linear_attn.norm.weight",
+        "model.language_model.layers.0.mlp.gate.weight",
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+        "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight",
+    }) |bfk| {
+        try std.testing.expectEqualStrings("BF16", lsr.getField(bfk).?.dtype);
+    }
 }

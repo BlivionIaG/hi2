@@ -31,13 +31,14 @@ pub const LADDER_390 = [_]u8{
 };
 
 /// Routed-expert uniform codec ladder for the `3.75 bpw` HI2 v7 recipe
-/// (target knapsack mean `3.52` code bpw; top 1.25% outlier experts -> `plain8`).
+/// (target knapsack mean `3.75` code bpw; top 2.0% outlier experts -> `plain8`;
+/// removes `3.00 bpw` floor and unlocks `4.25 bpw` `cid=10`).
 pub const LADDER_375 = [_]u8{
-    CID_U24_TRI_K3,
     CID_U24_P3SUM_K3P25,
     CID_U24_P3SUM_K3P5,
     CID_U24_P3SUM_K3P75,
     CID_U24_TRI_K4,
+    CID_U24_TRI_K4P25,
     CID_PLAIN8,
 };
 
@@ -99,7 +100,7 @@ pub const Recipe = enum {
     pub fn routedMeanTargetBpw(self: Recipe) f64 {
         return switch (self) {
             .bpw_390 => 3.69,
-            .bpw_375 => 3.52,
+            .bpw_375 => 3.75,
             .bpw_350 => 3.27,
             .bpw_275 => 2.55,
         };
@@ -108,7 +109,7 @@ pub const Recipe = enum {
     pub fn outlierPromoteFrac(self: Recipe) f64 {
         return switch (self) {
             .bpw_390 => 0.015, // top 1-2% outlier experts -> plain8
-            .bpw_375 => 0.0125, // top 1.25% outlier experts -> plain8
+            .bpw_375 => 0.020, // top 2.0% worst-Fisher outlier experts -> plain8
             .bpw_350 => 0.010, // top 1% outlier experts -> plain8
             .bpw_275 => 0.010, // top 1% outlier experts -> plain8
         };
@@ -143,6 +144,34 @@ pub fn lrForCodec(cid: u8, bpw_x100: u16, recipe: Recipe) f32 {
         .bpw_350 => if (bpw_x100 >= 300) 1e-4 else 3e-4,
         .bpw_275 => if (bpw_x100 >= 275) 1.5e-4 else 4e-4,
     };
+}
+
+/// Returns true for the exact 251 safe dense + `lm_head` projections exported as
+/// `hi2v7` `plain8` (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`, `blk_k=0`):
+///   - `lm_head.weight` (1)
+///   - `linear_attn.{in_proj_qkv,in_proj_z,out_proj}.weight` (30 x 3 = 90)
+///   - `self_attn.{q_proj,k_proj,v_proj,o_proj}.weight` (10 x 4 = 40)
+///   - `mlp.shared_expert.{gate_proj,up_proj,down_proj}.weight` (40 x 3 = 120)
+/// All other tensors (a/b/conv/norm/A_log/dt_bias, indexer/q_norm/k_norm, router,
+/// shared_expert_gate, hyper_connection, PLE conv/proj/norms, vision, MTP) stay BF16.
+pub fn isPlain8DenseProjection(tensor_name: []const u8) bool {
+    if (std.mem.eql(u8, tensor_name, "lm_head.weight")) return true;
+    const suffixes = [_][]const u8{
+        ".linear_attn.in_proj_qkv.weight",
+        ".linear_attn.in_proj_z.weight",
+        ".linear_attn.out_proj.weight",
+        ".self_attn.q_proj.weight",
+        ".self_attn.k_proj.weight",
+        ".self_attn.v_proj.weight",
+        ".self_attn.o_proj.weight",
+        ".mlp.shared_expert.gate_proj.weight",
+        ".mlp.shared_expert.up_proj.weight",
+        ".mlp.shared_expert.down_proj.weight",
+    };
+    for (suffixes) |suf| {
+        if (std.mem.endsWith(u8, tensor_name, suf)) return true;
+    }
+    return false;
 }
 
 /// Returns true for projections kept strictly `plain8` / FP16-frozen in Qwen4:
@@ -453,6 +482,17 @@ test "qwen4_config parses nested text_config, validates recipes, and maps LRs" {
     try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("3.75"));
     try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("375"));
     try std.testing.expectEqualStrings("3.75bpw", Recipe.bpw_375.name());
+    try std.testing.expectEqualSlices(u8, &.{
+        CID_U24_P3SUM_K3P25,
+        CID_U24_P3SUM_K3P5,
+        CID_U24_P3SUM_K3P75,
+        CID_U24_TRI_K4,
+        CID_U24_TRI_K4P25,
+        CID_PLAIN8,
+    }, Recipe.bpw_375.ladder());
+    try std.testing.expectApproxEqAbs(@as(f64, 3.75), Recipe.bpw_375.routedMeanTargetBpw(), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.020), Recipe.bpw_375.outlierPromoteFrac(), 1e-9);
+    try std.testing.expectEqual(@as(usize, 6), outlierPromoteCount(256, .bpw_375));
     try std.testing.expectEqual(@as(f32, 0.0), lrForCodec(CID_PLAIN8, 800, .bpw_375));
     try std.testing.expectEqual(@as(f32, 5e-5), lrForCodec(CID_U24_TRI_K4, 400, .bpw_375));
     try std.testing.expectEqual(@as(f32, 1e-4), lrForCodec(CID_U24_P3SUM_K3P5, 350, .bpw_375));
@@ -463,4 +503,34 @@ test "qwen4_config parses nested text_config, validates recipes, and maps LRs" {
     try std.testing.expectEqual(@as(f32, 3e-4), lrForCodec(CID_U24_TRI_K2P75, 275, .bpw_350));
     try std.testing.expect(isFrozenBodyProjection("model.language_model.layers.0.linear_attn.out_proj.weight"));
     try std.testing.expect(!isFrozenBodyProjection("model.language_model.layers.0.mlp.experts.down.weight"));
+
+    try std.testing.expect(isPlain8DenseProjection("lm_head.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.linear_attn.in_proj_z.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.linear_attn.out_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.3.self_attn.q_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.3.self_attn.k_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.3.self_attn.v_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.3.self_attn.o_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.mlp.shared_expert.up_proj.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.language_model.layers.0.mlp.shared_expert.down_proj.weight"));
+
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.in_proj_a.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.in_proj_b.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.conv1d.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.norm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.A_log"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.linear_attn.dt_bias"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.3.self_attn.q_norm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.3.self_attn.k_norm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.3.self_attn.indexer.q_layernorm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.3.self_attn.indexer.k_layernorm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.mlp.gate.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.mlp.shared_expert_gate.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.language_model.layers.1.ple.key_proj.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.visual.patch_embed.proj.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("mtp.fc_embedding.weight"));
 }
