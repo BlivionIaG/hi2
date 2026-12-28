@@ -876,6 +876,36 @@ pub fn build(b: *std.Build) void {
     port_qad_qwen4_layer_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_layer_tests).step);
 
+    const port_qad_qwen4_bench = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_qwen4_bench.addImport("kfd_aql", kh);
+    port_qad_qwen4_bench.addImport("hi2_v6", v6);
+    port_qad_qwen4_bench.addImport("hi2_v7", v7_loader);
+    port_qad_qwen4_bench.addImport("hi2_v7_quant", v7_quant);
+    port_qad_qwen4_bench.addImport("kir_compute", kir_compute);
+    port_qad_qwen4_bench.addImport("safetensors_write", sfw);
+    port_qad_qwen4_bench.addImport("safetensors_shards", sf_shards);
+    if (is_macos) {
+        port_qad_qwen4_bench.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_qwen4_bench.linkFramework("Metal", .{ .needed = true });
+        port_qad_qwen4_bench.linkFramework("Foundation", .{ .needed = true });
+        port_qad_qwen4_bench.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_qwen4_bench.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_qwen4_bench.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const bench_qad_exe = b.addExecutable(.{ .name = "qad-qwen4-bench", .root_module = port_qad_qwen4_bench });
+    bench_qad_exe.link_gc_sections = false;
+    const bench_qad_step = b.step("bench-qad", "Run Qwen4 MoE QAD microbenchmark and profiler");
+    bench_qad_step.dependOn(&b.addRunArtifact(bench_qad_exe).step);
+
     const port_qad_qwen4_model = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_qwen4_model.zig"),
         .target = target,

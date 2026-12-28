@@ -42,6 +42,420 @@ extern fn cblas_sgemm(
 ) void;
 
 extern fn vvexpf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
+extern fn vvcosf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
+
+pub const QAD_ACT_AMAX_MIN: f32 = 1.0e-12;
+pub const QAD_RFS_MEAN_MIN: f32 = 1.0e-3;
+
+/// IEEE-754 round-to-nearest ties-to-even for `|x| < 2^23` (vectorized `@Vector(8, f32)`).
+pub inline fn roundHalfEvenVec8(x: @Vector(8, f32)) @Vector(8, f32) {
+    const V8 = @Vector(8, f32);
+    const c23: V8 = @splat(8388608.0);
+    const zero: V8 = @splat(0.0);
+    const a = @abs(x);
+    const r = (a + c23) - c23;
+    return @select(f32, x < zero, -r, r);
+}
+
+/// Computes `exp(-|x|)` for `n` elements (always in `(0, 1]`, never overflows),
+/// using macOS Accelerate `vvexpf` when available.
+inline fn expNegAbsSlice(src: []const f32, out: []f32) void {
+    const V8 = @Vector(8, f32);
+    const n = src.len;
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const v: V8 = src[i..][0..8].*;
+        out[i..][0..8].* = -@abs(v);
+    }
+    while (i < n) : (i += 1) out[i] = -@abs(src[i]);
+    if (comptime use_cblas) {
+        const n_c: c_int = @intCast(n);
+        vvexpf(out.ptr, out.ptr, &n_c);
+    } else {
+        i = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const v: V8 = out[i..][0..8].*;
+            out[i..][0..8].* = @exp(v);
+        }
+        while (i < n) : (i += 1) out[i] = @exp(out[i]);
+    }
+}
+
+/// Vectorized SwiGLU forward: `out[j] = silu(g[j]) * u[j]` (zero heap alloc, L1-chunked).
+pub fn swigluFwdRow(g: []const f32, u: []const f32, out: []f32) void {
+    std.debug.assert(g.len == u.len and g.len == out.len);
+    const V8 = @Vector(8, f32);
+    const one: V8 = @splat(1.0);
+    const zero: V8 = @splat(0.0);
+    var ebuf: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < g.len) {
+        const len = @min(ebuf.len, g.len - off);
+        const gs = g[off..][0..len];
+        const us = u[off..][0..len];
+        const os = out[off..][0..len];
+        const es = ebuf[0..len];
+        expNegAbsSlice(gs, es);
+        var j: usize = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const gv: V8 = gs[j..][0..8].*;
+            const uv: V8 = us[j..][0..8].*;
+            const ev: V8 = es[j..][0..8].*;
+            const sig = @select(f32, gv >= zero, one / (one + ev), ev / (one + ev));
+            os[j..][0..8].* = (gv * sig) * uv;
+        }
+        while (j < len) : (j += 1) {
+            const gv = gs[j];
+            const ev = es[j];
+            const sig = if (gv >= 0.0) 1.0 / (1.0 + ev) else ev / (1.0 + ev);
+            os[j] = (gv * sig) * us[j];
+        }
+        off += len;
+    }
+}
+
+/// Fused `w13` scale + SwiGLU forward: `out[j] = silu(g_raw[j] * rs_g[j]) * (u_raw[j] * rs_u[j])`.
+pub fn scaledSwigluFwdRow(
+    g_raw: []const f32,
+    u_raw: []const f32,
+    rs_g: []const f32,
+    rs_u: []const f32,
+    out: []f32,
+) void {
+    const V8 = @Vector(8, f32);
+    const one: V8 = @splat(1.0);
+    const zero: V8 = @splat(0.0);
+    var gbuf: [256]f32 = undefined;
+    var ebuf: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < g_raw.len) {
+        const len = @min(ebuf.len, g_raw.len - off);
+        const gs = gbuf[0..len];
+        const es = ebuf[0..len];
+        var j: usize = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const gv = @as(V8, g_raw[off + j ..][0..8].*) * @as(V8, rs_g[off + j ..][0..8].*);
+            gs[j..][0..8].* = gv;
+            es[j..][0..8].* = -@abs(gv);
+        }
+        while (j < len) : (j += 1) {
+            const gv = g_raw[off + j] * rs_g[off + j];
+            gs[j] = gv;
+            es[j] = -@abs(gv);
+        }
+        if (comptime use_cblas) {
+            const n_c: c_int = @intCast(len);
+            vvexpf(es.ptr, es.ptr, &n_c);
+        } else {
+            j = 0;
+            while (j + 8 <= len) : (j += 8) es[j..][0..8].* = @exp(@as(V8, es[j..][0..8].*));
+            while (j < len) : (j += 1) es[j] = @exp(es[j]);
+        }
+        j = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const gv: V8 = gs[j..][0..8].*;
+            const ev: V8 = es[j..][0..8].*;
+            const uv = @as(V8, u_raw[off + j ..][0..8].*) * @as(V8, rs_u[off + j ..][0..8].*);
+            const sig = @select(f32, gv >= zero, one / (one + ev), ev / (one + ev));
+            out[off + j ..][0..8].* = (gv * sig) * uv;
+        }
+        while (j < len) : (j += 1) {
+            const gv = gs[j];
+            const ev = es[j];
+            const uv = u_raw[off + j] * rs_u[off + j];
+            const sig = if (gv >= 0.0) 1.0 / (1.0 + ev) else ev / (1.0 + ev);
+            out[off + j] = (gv * sig) * uv;
+        }
+        off += len;
+    }
+}
+
+/// Vectorized SwiGLU backward: `dg = gm * u * silu'(g)`, `du = gm * silu(g)`.
+pub fn swigluBwdRow(g: []const f32, u: []const f32, gm: []const f32, dg: []f32, du: []f32) void {
+    const V8 = @Vector(8, f32);
+    const one: V8 = @splat(1.0);
+    const zero: V8 = @splat(0.0);
+    var ebuf: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < g.len) {
+        const len = @min(ebuf.len, g.len - off);
+        const gs = g[off..][0..len];
+        const es = ebuf[0..len];
+        expNegAbsSlice(gs, es);
+        var j: usize = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const gv: V8 = gs[j..][0..8].*;
+            const ev: V8 = es[j..][0..8].*;
+            const uv: V8 = u[off + j ..][0..8].*;
+            const gmv: V8 = gm[off + j ..][0..8].*;
+            const sig = @select(f32, gv >= zero, one / (one + ev), ev / (one + ev));
+            const sgrad = sig * (one + gv * (one - sig));
+            dg[off + j ..][0..8].* = gmv * uv * sgrad;
+            du[off + j ..][0..8].* = gmv * (gv * sig);
+        }
+        while (j < len) : (j += 1) {
+            const gv = gs[j];
+            const ev = es[j];
+            const sig = if (gv >= 0.0) 1.0 / (1.0 + ev) else ev / (1.0 + ev);
+            const sgrad = sig * (1.0 + gv * (1.0 - sig));
+            dg[off + j] = gm[off + j] * u[off + j] * sgrad;
+            du[off + j] = gm[off + j] * (gv * sig);
+        }
+        off += len;
+    }
+}
+
+/// Fused `w13` scale + SwiGLU backward + `f64` `grad_row_scale` accumulation.
+pub fn scaledSwigluBwdAccumRow(
+    g_raw: []const f32,
+    u_raw: []const f32,
+    rs_g: []const f32,
+    rs_u: []const f32,
+    gm: []const f32,
+    acc_g: []f64,
+    acc_u: []f64,
+) void {
+    const V8 = @Vector(8, f32);
+    const V4f = @Vector(4, f32);
+    const V4d = @Vector(4, f64);
+    const one: V8 = @splat(1.0);
+    const zero: V8 = @splat(0.0);
+    var gbuf: [256]f32 = undefined;
+    var ebuf: [256]f32 = undefined;
+    var off: usize = 0;
+    while (off < g_raw.len) {
+        const len = @min(ebuf.len, g_raw.len - off);
+        const gs = gbuf[0..len];
+        const es = ebuf[0..len];
+        var j: usize = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const gv = @as(V8, g_raw[off + j ..][0..8].*) * @as(V8, rs_g[off + j ..][0..8].*);
+            gs[j..][0..8].* = gv;
+            es[j..][0..8].* = -@abs(gv);
+        }
+        while (j < len) : (j += 1) {
+            const gv = g_raw[off + j] * rs_g[off + j];
+            gs[j] = gv;
+            es[j] = -@abs(gv);
+        }
+        if (comptime use_cblas) {
+            const n_c: c_int = @intCast(len);
+            vvexpf(es.ptr, es.ptr, &n_c);
+        } else {
+            j = 0;
+            while (j + 8 <= len) : (j += 8) es[j..][0..8].* = @exp(@as(V8, es[j..][0..8].*));
+            while (j < len) : (j += 1) es[j] = @exp(es[j]);
+        }
+        j = 0;
+        while (j + 8 <= len) : (j += 8) {
+            const grv: V8 = g_raw[off + j ..][0..8].*;
+            const urv: V8 = u_raw[off + j ..][0..8].*;
+            const rsuv: V8 = rs_u[off + j ..][0..8].*;
+            const gmv: V8 = gm[off + j ..][0..8].*;
+            const gv: V8 = gs[j..][0..8].*;
+            const ev: V8 = es[j..][0..8].*;
+            const uv = urv * rsuv;
+            const sig = @select(f32, gv >= zero, one / (one + ev), ev / (one + ev));
+            const sgrad = sig * (one + gv * (one - sig));
+            const dg = gmv * uv * sgrad;
+            const du = gmv * (gv * sig);
+            const ag0: V4d = @floatCast(@as(V4f, @as([8]f32, dg)[0..4].*));
+            const ag1: V4d = @floatCast(@as(V4f, @as([8]f32, dg)[4..8].*));
+            const gr0: V4d = @floatCast(@as(V4f, @as([8]f32, grv)[0..4].*));
+            const gr1: V4d = @floatCast(@as(V4f, @as([8]f32, grv)[4..8].*));
+            const au0: V4d = @floatCast(@as(V4f, @as([8]f32, du)[0..4].*));
+            const au1: V4d = @floatCast(@as(V4f, @as([8]f32, du)[4..8].*));
+            const ur0: V4d = @floatCast(@as(V4f, @as([8]f32, urv)[0..4].*));
+            const ur1: V4d = @floatCast(@as(V4f, @as([8]f32, urv)[4..8].*));
+            acc_g[off + j ..][0..4].* = @as(V4d, acc_g[off + j ..][0..4].*) + ag0 * gr0;
+            acc_g[off + j + 4 ..][0..4].* = @as(V4d, acc_g[off + j + 4 ..][0..4].*) + ag1 * gr1;
+            acc_u[off + j ..][0..4].* = @as(V4d, acc_u[off + j ..][0..4].*) + au0 * ur0;
+            acc_u[off + j + 4 ..][0..4].* = @as(V4d, acc_u[off + j + 4 ..][0..4].*) + au1 * ur1;
+        }
+        while (j < len) : (j += 1) {
+            const grv = g_raw[off + j];
+            const urv = u_raw[off + j];
+            const gv = gs[j];
+            const ev = es[j];
+            const uv = urv * rs_u[off + j];
+            const gmv = gm[off + j];
+            const sig = if (gv >= 0.0) 1.0 / (1.0 + ev) else ev / (1.0 + ev);
+            const sgrad = sig * (1.0 + gv * (1.0 - sig));
+            const dg = gmv * uv * sgrad;
+            const du = gmv * (gv * sig);
+            acc_g[off + j] += @as(f64, dg) * @as(f64, grv);
+            acc_u[off + j] += @as(f64, du) * @as(f64, urv);
+        }
+        off += len;
+    }
+}
+
+/// Fast SIMD forward-only symmetric INT8 activation quantization (matches `qad_v6.rfsActPertokForwardNoGrad`).
+pub fn rfsActPertokForwardNoGradFast(
+    x_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    out_q: []f32,
+) void {
+    const V8 = @Vector(8, f32);
+    const lo: V8 = @splat(-127.0);
+    const hi: V8 = @splat(127.0);
+    for (0..rows) |r| {
+        const row = x_rot[r * cols ..][0..cols];
+        const q_row = out_q[r * cols ..][0..cols];
+        var amax_v: V8 = @splat(0.0);
+        var ki: usize = 0;
+        while (ki + 8 <= cols) : (ki += 8) {
+            amax_v = @max(amax_v, @abs(@as(V8, row[ki..][0..8].*)));
+        }
+        var amax: f32 = @reduce(.Max, amax_v);
+        while (ki < cols) : (ki += 1) amax = @max(amax, @abs(row[ki]));
+        if (!std.math.isFinite(amax)) {
+            @memset(q_row, std.math.nan(f32));
+            continue;
+        }
+        amax = @max(amax, QAD_ACT_AMAX_MIN);
+        const dx: f32 = amax / 127.0;
+        const dx_v: V8 = @splat(dx);
+        ki = 0;
+        while (ki + 8 <= cols) : (ki += 8) {
+            const z: V8 = @as(V8, row[ki..][0..8].*) / dx_v;
+            const zc = @min(@max(z, lo), hi);
+            q_row[ki..][0..8].* = roundHalfEvenVec8(zc) * dx_v;
+        }
+        while (ki < cols) : (ki += 1) {
+            const z: f32 = row[ki] / dx;
+            const zc: f32 = @min(@max(z, -127.0), 127.0);
+            const r_scalar: f32 = if (zc < 0.0) -(((-zc) + 8388608.0) - 8388608.0) else ((zc + 8388608.0) - 8388608.0);
+            q_row[ki] = r_scalar * dx;
+        }
+    }
+}
+
+/// Fast SIMD symmetric INT8 activation quantization + RFS cosine straight-through gain.
+/// Uses Accelerate `vvcosf` on macOS (portable `@cos` SIMD fallback off macOS), zero heap alloc.
+pub fn rfsActPertokForwardFast(
+    x_rot: []const f32,
+    rows: usize,
+    cols: usize,
+    rfs_a: f64,
+    out_q: []f32,
+    out_g: []f32,
+) void {
+    const V8 = @Vector(8, f32);
+    const lo: V8 = @splat(-127.0);
+    const hi: V8 = @splat(127.0);
+    const lim: V8 = @splat(127.5);
+    const one: V8 = @splat(1.0);
+    const zero: V8 = @splat(0.0);
+    const c_val: f32 = @floatCast(@sqrt(2.0) * std.math.pi * rfs_a);
+    const c_v: V8 = @splat(c_val);
+    const pi_val: f32 = @floatCast(std.math.pi);
+    const pi_v: V8 = @splat(pi_val);
+    var cbuf: [256]f32 = undefined;
+
+    for (0..rows) |r| {
+        const row = x_rot[r * cols ..][0..cols];
+        const q_row = out_q[r * cols ..][0..cols];
+        const g_row = out_g[r * cols ..][0..cols];
+        var amax_v: V8 = @splat(0.0);
+        var ki: usize = 0;
+        while (ki + 8 <= cols) : (ki += 8) {
+            amax_v = @max(amax_v, @abs(@as(V8, row[ki..][0..8].*)));
+        }
+        var amax: f32 = @reduce(.Max, amax_v);
+        while (ki < cols) : (ki += 1) amax = @max(amax, @abs(row[ki]));
+        if (!std.math.isFinite(amax)) {
+            const nan = std.math.nan(f32);
+            @memset(q_row, nan);
+            @memset(g_row, nan);
+            continue;
+        }
+        amax = @max(amax, QAD_ACT_AMAX_MIN);
+        const dx: f32 = amax / 127.0;
+        const dx_v: V8 = @splat(dx);
+
+        if (rfs_a <= 0.0) {
+            ki = 0;
+            while (ki + 8 <= cols) : (ki += 8) {
+                const z: V8 = @as(V8, row[ki..][0..8].*) / dx_v;
+                const zc = @min(@max(z, lo), hi);
+                const q = roundHalfEvenVec8(zc);
+                q_row[ki..][0..8].* = q * dx_v;
+                g_row[ki..][0..8].* = @select(f32, @abs(z) <= lim, one, zero);
+            }
+            while (ki < cols) : (ki += 1) {
+                const z: f32 = row[ki] / dx;
+                const zc: f32 = @min(@max(z, -127.0), 127.0);
+                const q: f32 = if (zc < 0.0) -(((-zc) + 8388608.0) - 8388608.0) else ((zc + 8388608.0) - 8388608.0);
+                q_row[ki] = q * dx;
+                g_row[ki] = if (@abs(z) <= 127.5) 1.0 else 0.0;
+            }
+            continue;
+        }
+
+        var sum_g: f64 = 0.0;
+        var off: usize = 0;
+        while (off < cols) {
+            const len = @min(cbuf.len, cols - off);
+            const cs_buf = cbuf[0..len];
+            var j: usize = 0;
+            while (j + 8 <= len) : (j += 8) {
+                const z: V8 = @as(V8, row[off + j ..][0..8].*) / dx_v;
+                const zc = @min(@max(z, lo), hi);
+                const q = roundHalfEvenVec8(zc);
+                q_row[off + j ..][0..8].* = q * dx_v;
+                const x_norm = z - @floor(z);
+                cs_buf[j..][0..8].* = pi_v * (x_norm + q);
+            }
+            while (j < len) : (j += 1) {
+                const z: f32 = row[off + j] / dx;
+                const zc: f32 = @min(@max(z, -127.0), 127.0);
+                const q: f32 = if (zc < 0.0) -(((-zc) + 8388608.0) - 8388608.0) else ((zc + 8388608.0) - 8388608.0);
+                q_row[off + j] = q * dx;
+                const x_norm = z - @floor(z);
+                cs_buf[j] = pi_val * (x_norm + q);
+            }
+            if (comptime use_cblas) {
+                const n_c: c_int = @intCast(len);
+                vvcosf(cs_buf.ptr, cs_buf.ptr, &n_c);
+            } else {
+                j = 0;
+                while (j + 8 <= len) : (j += 8) cs_buf[j..][0..8].* = @cos(@as(V8, cs_buf[j..][0..8].*));
+                while (j < len) : (j += 1) cs_buf[j] = @cos(cs_buf[j]);
+            }
+            j = 0;
+            while (j + 8 <= len) : (j += 8) {
+                const cs: V8 = cs_buf[j..][0..8].*;
+                const g = (one - c_v * cs) / (one + c_v * cs);
+                g_row[off + j ..][0..8].* = g;
+                const ga: [8]f32 = g;
+                inline for (0..8) |lane| sum_g += @as(f64, ga[lane]);
+            }
+            while (j < len) : (j += 1) {
+                const cs = cs_buf[j];
+                const g = (1.0 - c_val * cs) / (1.0 + c_val * cs);
+                g_row[off + j] = g;
+                sum_g += @as(f64, g);
+            }
+            off += len;
+        }
+        const mean: f32 = @floatCast(sum_g / @as(f64, @floatFromInt(cols)));
+        const denom: f32 = @max(mean, QAD_RFS_MEAN_MIN);
+        const den_v: V8 = @splat(denom);
+        ki = 0;
+        while (ki + 8 <= cols) : (ki += 8) {
+            const z: V8 = @as(V8, row[ki..][0..8].*) / dx_v;
+            const in_r = @select(f32, @abs(z) <= lim, one, zero);
+            g_row[ki..][0..8].* = (@as(V8, g_row[ki..][0..8].*) / den_v) * in_r;
+        }
+        while (ki < cols) : (ki += 1) {
+            const z: f32 = row[ki] / dx;
+            const in_r: f32 = if (@abs(z) <= 127.5) 1.0 else 0.0;
+            g_row[ki] = (g_row[ki] / denom) * in_r;
+        }
+    }
+}
 
 pub const sigmoidF64 = common.sigmoidF64;
 pub const siluF64 = common.siluF64;

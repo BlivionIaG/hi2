@@ -144,9 +144,103 @@ fn dispatchGeneric(requested_workers: usize, ctx: *anyopaque, worker_fn: WorkerF
     for (threads[0..spawned]) |th| th.join();
 }
 
+// macOS persistent pthread mutex/condvar pool state (zero dynamic allocations, zero external deps).
+var mac_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var mac_cv_start: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+var mac_cv_done: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+var mac_init_done: bool = false;
+var mac_epoch: u32 = 0;
+var mac_done_count: u32 = 0;
+var mac_pool_workers: usize = 0;
+var mac_active_workers: usize = 0;
+var mac_job_ctx: ?*anyopaque = null;
+var mac_job_fn: ?WorkerFn = null;
+
+fn macosWorkerLoop(my_id: usize) void {
+    var my_epoch: u32 = 0;
+    while (true) {
+        _ = std.c.pthread_mutex_lock(&mac_mutex);
+        while (mac_epoch == my_epoch) {
+            _ = std.c.pthread_cond_wait(&mac_cv_start, &mac_mutex);
+        }
+        my_epoch = mac_epoch;
+        const n_act = mac_active_workers;
+        const ctx = mac_job_ctx;
+        const f = mac_job_fn;
+        _ = std.c.pthread_mutex_unlock(&mac_mutex);
+
+        if (my_id < n_act) {
+            f.?(ctx.?, my_id, n_act);
+        }
+
+        _ = std.c.pthread_mutex_lock(&mac_mutex);
+        mac_done_count += 1;
+        if (mac_done_count >= mac_pool_workers) {
+            _ = std.c.pthread_cond_signal(&mac_cv_done);
+        }
+        _ = std.c.pthread_mutex_unlock(&mac_mutex);
+    }
+}
+
+fn ensureMacosPool() void {
+    _ = std.c.pthread_mutex_lock(&mac_mutex);
+    defer _ = std.c.pthread_mutex_unlock(&mac_mutex);
+    if (mac_init_done) return;
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+    const target_bg = @min(MAX_BG_WORKERS, cpu_n -| 1);
+    var spawned: usize = 0;
+    for (0..target_bg) |_| {
+        const id = spawned + 1;
+        const th = std.Thread.spawn(.{ .stack_size = WORKER_STACK_BYTES }, macosWorkerLoop, .{id}) catch break;
+        th.detach();
+        spawned += 1;
+    }
+    mac_pool_workers = spawned;
+    mac_init_done = true;
+}
+
+fn dispatchMacos(requested_workers: usize, ctx: *anyopaque, worker_fn: WorkerFn) void {
+    if (requested_workers <= 1) {
+        worker_fn(ctx, 0, 1);
+        return;
+    }
+    // Re-entrant or concurrent callers execute inline to avoid deadlock/nesting.
+    if (busy.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) {
+        worker_fn(ctx, 0, 1);
+        return;
+    }
+    defer busy.store(0, .release);
+
+    ensureMacosPool();
+    const total = @min(requested_workers, mac_pool_workers + 1);
+    if (total <= 1 or mac_pool_workers == 0) {
+        worker_fn(ctx, 0, 1);
+        return;
+    }
+
+    _ = std.c.pthread_mutex_lock(&mac_mutex);
+    mac_job_ctx = ctx;
+    mac_job_fn = worker_fn;
+    mac_active_workers = total;
+    mac_done_count = 0;
+    mac_epoch +%= 1;
+    _ = std.c.pthread_cond_broadcast(&mac_cv_start);
+    _ = std.c.pthread_mutex_unlock(&mac_mutex);
+
+    worker_fn(ctx, 0, total);
+
+    _ = std.c.pthread_mutex_lock(&mac_mutex);
+    while (mac_done_count < mac_pool_workers) {
+        _ = std.c.pthread_cond_wait(&mac_cv_done, &mac_mutex);
+    }
+    _ = std.c.pthread_mutex_unlock(&mac_mutex);
+}
+
 pub fn parallelDispatch(requested_workers: usize, ctx: *anyopaque, worker_fn: WorkerFn) void {
     if (comptime builtin.os.tag == .linux) {
         dispatchLinux(requested_workers, ctx, worker_fn);
+    } else if (comptime builtin.os.tag == .macos) {
+        dispatchMacos(requested_workers, ctx, worker_fn);
     } else {
         dispatchGeneric(requested_workers, ctx, worker_fn);
     }
