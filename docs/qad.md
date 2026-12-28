@@ -806,6 +806,22 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   (`hcSublayerInBackward` using `s_post_ple` before `pleBackwardInplace` on
   `sl.s_in`). This matches the canonical runtime execution order in
   `hix2/src/model/qwen4/forward.zig:10729-10742`.
+- **Qwen4 `plain8` dense/`lm_head` export & `3.75bpw` rate plan (`qad-qwen4`):**
+  by default, `qad-qwen4` pre-quantizes and exports the 251 safe dense
+  projections (`qwen4_config.isPlain8DenseProjection`: `lm_head.weight` (1),
+  `linear_attn.{in_proj_qkv,in_proj_z,out_proj}.weight` (90),
+  `self_attn.{q_proj,k_proj,v_proj,o_proj}.weight` (40), and
+  `mlp.shared_expert.{gate_proj,up_proj,down_proj}.weight` (120)) as `hi2v7`
+  `plain8` (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`, `blk_k=0`) and
+  overwrites their in-memory `f32` buffers with the dequantized values so
+  `FrozenPrefixCache` and MoE QAD compensate for `plain8` error. All other
+  non-MoE tensors (`a`/`b`/conv/norm/`A_log`/`dt_bias`, indexer/`q_norm`/`k_norm`,
+  router, `shared_expert_gate`, hyper-connection, PLE, vision, MTP) remain
+  BF16. The upgraded `3.75bpw` recipe (`Recipe.bpw_375`, `LADDER_375`) targets
+  a routed mean of **`3.75` code bpw** (up from `3.52`), promotes the top
+  **`2.0%`** worst-Fisher outlier experts to `plain8` (up from `1.25%`), drops
+  the `3.00 bpw` floor (`cid=6`), and adds `4.25 bpw` (`cid=10`,
+  `CID_U24_TRI_K4P25`).
 
 ---
 
