@@ -11,6 +11,7 @@ const qad_v6 = @import("qad_v6.zig");
 const q4_cfg = @import("qwen4_config.zig");
 const q4_ops = @import("qad_qwen4_ops.zig");
 const q4_layer = @import("qad_qwen4_layer.zig");
+const q4_metal = @import("qad_qwen4_metal.zig");
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
@@ -434,6 +435,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var last_loss: f64 = 0.0;
+    q4_metal.resetMetalCalls();
     const t_mb0 = nowNs(io);
     for (0..steps) |_| {
         for (experts) |*ep| {
@@ -443,6 +445,7 @@ pub fn main(init: std.process.Init) !void {
         last_loss = try q4_layer.evalRoutedMoeMicrobatch(alloc, &ws, experts, seqs, &idxs, rfs_a, 1.0, true);
     }
     const mb_ms = diffMs(t_mb0, nowNs(io)) / @as(f64, @floatFromInt(steps));
+    const tr_metal_calls = q4_metal.metalCalls();
 
     var g13_sq: f64 = 0.0;
     var g2_sq: f64 = 0.0;
@@ -454,16 +457,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Measure eval-only (compute_grad=false).
+    q4_metal.resetMetalCalls();
     const t_ev0 = nowNs(io);
     var ev_loss: f64 = 0.0;
     for (0..steps) |_| {
         ev_loss = try q4_layer.evalRoutedMoeMicrobatch(alloc, &ws, experts, seqs, &idxs, rfs_a, 1.0, false);
     }
     const ev_ms = diffMs(t_ev0, nowNs(io)) / @as(f64, @floatFromInt(steps));
+    const ev_metal_calls = q4_metal.metalCalls();
 
     std.debug.print(
-        "evalRoutedMoeMicrobatch: train={d:.2} ms/step  eval={d:.2} ms/step  loss={d:.6}  ev_loss={d:.6}  ||g13||={d:.6}  ||g2||={d:.6}\n",
-        .{ mb_ms, ev_ms, last_loss, ev_loss, @sqrt(g13_sq), @sqrt(g2_sq) },
+        "evalRoutedMoeMicrobatch: train={d:.2} ms/step (metal={d})  eval={d:.2} ms/step (metal={d})  loss={d:.6}  ev_loss={d:.6}  ||g13||={d:.6}  ||g2||={d:.6}\n",
+        .{ mb_ms, tr_metal_calls, ev_ms, ev_metal_calls, last_loss, ev_loss, @sqrt(g13_sq), @sqrt(g2_sq) },
     );
 
     // Serial per-substage breakdown (3 steps).

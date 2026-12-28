@@ -19,6 +19,7 @@ const layerwise = @import("qad_layerwise.zig");
 const q4_cfg = @import("qwen4_config.zig");
 const q4_ops = @import("qad_qwen4_ops.zig");
 const qad_pool = @import("qad_pool.zig");
+const q4_metal = @import("qad_qwen4_metal.zig");
 
 inline fn fwhtButterfliesF32(s: []f32, t: usize) void {
     const V8 = @Vector(8, f32);
@@ -738,6 +739,18 @@ pub const QadWorkspace = struct {
     y_raw_save: []f32 = &.{},
     mid_g_save: []f32 = &.{},
     workers: []WorkerScratch = &.{},
+    // Reusable buffers & state for Metal GPU offload (HI2_QAD_METAL=auto|0|1).
+    metal_state: q4_metal.MetalQadState = .{},
+    metal_eligible: bool = false,
+    metal_pair_exp: []u32 = &.{},
+    metal_tok_dst_p: []u32 = &.{},
+    metal_tok_exp: []u32 = &.{},
+    metal_tok_rw: []f32 = &.{},
+    metal_tiles: []q4_metal.TileDesc = &.{},
+    metal_w13_rs: []f32 = &.{},
+    metal_w2_rs: []f32 = &.{},
+    metal_w13_grad: []f32 = &.{},
+    metal_w2_grad: []f32 = &.{},
     // Frozen w13 cache (exact across all row_scale updates & rfs_a values).
     w13_cache_max_bytes: usize = DEFAULT_W13_CACHE_MAX_BYTES,
     w13_cache_mode: W13CacheMode = .none,
@@ -769,6 +782,8 @@ pub const QadWorkspace = struct {
     },
 
     pub fn resetW13Cache(self: *QadWorkspace, allocator: Allocator) void {
+        self.metal_state.invalidateStatic();
+        self.metal_eligible = false;
         if (self.w13_gu_raw.len > 0) allocator.free(self.w13_gu_raw);
         if (self.w13_out_term.len > 0) allocator.free(self.w13_out_term);
         if (self.w13_x_q.len > 0) allocator.free(self.w13_x_q);
@@ -785,6 +800,16 @@ pub const QadWorkspace = struct {
 
     pub fn deinit(self: *QadWorkspace, allocator: Allocator) void {
         self.resetW13Cache(allocator);
+        self.metal_state.deinit();
+        if (self.metal_pair_exp.len > 0) allocator.free(self.metal_pair_exp);
+        if (self.metal_tok_dst_p.len > 0) allocator.free(self.metal_tok_dst_p);
+        if (self.metal_tok_exp.len > 0) allocator.free(self.metal_tok_exp);
+        if (self.metal_tok_rw.len > 0) allocator.free(self.metal_tok_rw);
+        if (self.metal_tiles.len > 0) allocator.free(self.metal_tiles);
+        if (self.metal_w13_rs.len > 0) allocator.free(self.metal_w13_rs);
+        if (self.metal_w2_rs.len > 0) allocator.free(self.metal_w2_rs);
+        if (self.metal_w13_grad.len > 0) allocator.free(self.metal_w13_grad);
+        if (self.metal_w2_grad.len > 0) allocator.free(self.metal_w2_grad);
         for (self.workers) |*w| w.deinit(allocator);
         if (self.workers.len > 0) allocator.free(self.workers);
         if (self.counts.len > 0) allocator.free(self.counts);
@@ -891,13 +916,16 @@ pub const QadWorkspace = struct {
 
         var any_outliers = false;
         var any_complex = false;
+        var all_metal_ok = true;
         const shared_rot_in: u16 = experts[0].w13.rot_in;
         var same_rot_in = true;
         for (experts) |*ep| {
             if (ep.w13.out_idx.len > 0) any_outliers = true;
             if (ep.w13.hasComplexOut()) any_complex = true;
             if (ep.w13.rot_in != shared_rot_in) same_rot_in = false;
+            if (ep.w13.hasComplexOut() or ep.w2.hasComplexOut() or ep.w2.rot_in != 128) all_metal_ok = false;
         }
+        self.metal_eligible = all_metal_ok;
         self.w13_any_outliers = any_outliers;
         self.w13_any_complex = any_complex;
         self.cache_experts_ptr = experts.ptr;
@@ -1193,6 +1221,132 @@ pub fn evalRoutedMoeMicrobatch(
     var max_cnt: usize = 0;
     for (counts) |cnt| max_cnt = @max(max_cnt, cnt);
     if (max_cnt == 0) return 0.0;
+
+    // --- Fast Metal GPU path (single command buffer for full post-w13 step) ---
+    if (cache_mode == .gu_raw and ws.metal_eligible and q4_metal.shouldTry(total_pairs, h, inter)) {
+        const metal_loss = blk: {
+            if (!ws.metal_state.valid_static) {
+                const sgn_i = try allocator.alloc(f32, inter);
+                defer allocator.free(sgn_i);
+                fillSignTable(sgn_i, hi2_v6.SEED_COL, 0);
+                const w2_qs = try allocator.alloc([]const f32, n_exp);
+                defer allocator.free(w2_qs);
+                const tr13 = try allocator.alloc(u8, n_exp);
+                defer allocator.free(tr13);
+                const tr2 = try allocator.alloc(u8, n_exp);
+                defer allocator.free(tr2);
+                for (experts, 0..) |*ep, e| {
+                    w2_qs[e] = ep.w2.q_unit;
+                    tr13[e] = if (ep.w13.isTrainable()) 1 else 0;
+                    tr2[e] = if (ep.w2.isTrainable()) 1 else 0;
+                }
+                if (!ws.metal_state.ensureStatic(ws.w13_gu_raw, n_exp, h, inter, sgn_i, w2_qs, tr13, tr2)) break :blk null;
+            }
+            const tile_bm: usize = 32;
+            var n_tiles: usize = 0;
+            for (counts) |cnt| {
+                if (cnt > 0) n_tiles += (cnt + tile_bm - 1) / tile_bm;
+            }
+            try QadWorkspace.ensureSlice(u32, allocator, &ws.metal_pair_exp, total_pairs);
+            try QadWorkspace.ensureSlice(u32, allocator, &ws.metal_tok_dst_p, total_pairs);
+            try QadWorkspace.ensureSlice(u32, allocator, &ws.metal_tok_exp, total_pairs);
+            try QadWorkspace.ensureSlice(f32, allocator, &ws.metal_tok_rw, total_pairs);
+            try QadWorkspace.ensureSlice(q4_metal.TileDesc, allocator, &ws.metal_tiles, @max(n_tiles, 1));
+            try QadWorkspace.ensureSlice(f32, allocator, &ws.metal_w13_rs, n_exp * inter2);
+            try QadWorkspace.ensureSlice(f32, allocator, &ws.metal_w2_rs, n_exp * h);
+            try QadWorkspace.ensureSlice(f32, allocator, &ws.metal_w13_grad, n_exp * inter2);
+            try QadWorkspace.ensureSlice(f32, allocator, &ws.metal_w2_grad, n_exp * h);
+
+            // Upload y_star and alpha_sum directly into storageModeShared Metal buffers (single copy!).
+            const ys_slices = try allocator.alloc([]const f32, seqs.len);
+            defer allocator.free(ys_slices);
+            const as_slices = try allocator.alloc([]const f32, seqs.len);
+            defer allocator.free(as_slices);
+            for (seqs, 0..) |*s, si| {
+                ys_slices[si] = s.y_star;
+                as_slices[si] = s.alpha_sum;
+            }
+            if (!ws.metal_state.ensureYStarTarget(ys_slices, as_slices, idxs, t_len, h)) break :blk null;
+
+            // Build tiles and pair_exp in CSR order, plus deterministic inverse map for token reduce.
+            var ti: usize = 0;
+            for (0..n_exp) |e| {
+                const cnt = counts[e];
+                if (cnt == 0) continue;
+                const s0 = offsets[e];
+                for (0..cnt) |i| ws.metal_pair_exp[s0 + i] = @intCast(e);
+                var off: usize = 0;
+                while (off < cnt) : (off += tile_bm) {
+                    ws.metal_tiles[ti] = .{
+                        .exp_id = @intCast(e),
+                        .p_start = @intCast(s0 + off),
+                        .m_len = @intCast(@min(tile_bm, cnt - off)),
+                    };
+                    ti += 1;
+                }
+            }
+            @memcpy(cursors, offsets[0..n_exp]);
+            for (idxs, 0..) |si, bi| {
+                const s = &seqs[si];
+                const base_tok = bi * t_len;
+                for (0..t_len) |t| {
+                    const flat_t = base_tok + t;
+                    const t_base = flat_t * top_k;
+                    for (0..top_k) |kk| {
+                        const p = t * top_k + kk;
+                        const e = s.route_ids[p];
+                        const dst = cursors[e];
+                        cursors[e] = dst + 1;
+                        ws.metal_tok_dst_p[t_base + kk] = @intCast(dst);
+                        ws.metal_tok_exp[t_base + kk] = @intCast(e);
+                        ws.metal_tok_rw[t_base + kk] = s.route_weights[p];
+                    }
+                }
+            }
+            for (experts, 0..) |*ep, e| {
+                @memcpy(ws.metal_w13_rs[e * inter2 ..][0..inter2], ep.w13.row_scale);
+                @memcpy(ws.metal_w2_rs[e * h ..][0..h], ep.w2.row_scale);
+                if (compute_grad) {
+                    @memcpy(ws.metal_w13_grad[e * inter2 ..][0..inter2], ep.w13.grad_row_scale);
+                    @memcpy(ws.metal_w2_grad[e * h ..][0..h], ep.w2.grad_row_scale);
+                }
+            }
+            const res = ws.metal_state.runStep(.{
+                .n_exp = n_exp,
+                .total_tok = total_tok,
+                .total_pairs = total_pairs,
+                .t_len = t_len,
+                .h = h,
+                .inter = inter,
+                .top_k = top_k,
+                .rfs_a = rfs_a,
+                .loss_scale = loss_scale,
+                .compute_grad = compute_grad,
+                .counts = counts,
+                .offsets = offsets,
+                .tok_idx = tok_idx,
+                .pair_src = pair_src,
+                .pair_exp = ws.metal_pair_exp[0..total_pairs],
+                .pair_rw = pair_rw,
+                .tok_dst_p = ws.metal_tok_dst_p[0..total_pairs],
+                .tok_exp = ws.metal_tok_exp[0..total_pairs],
+                .tok_rw = ws.metal_tok_rw[0..total_pairs],
+                .tiles = ws.metal_tiles[0..ti],
+                .w13_rs_flat = ws.metal_w13_rs[0 .. n_exp * inter2],
+                .w2_rs_flat = ws.metal_w2_rs[0 .. n_exp * h],
+                .w13_grad_flat = ws.metal_w13_grad[0 .. n_exp * inter2],
+                .w2_grad_flat = ws.metal_w2_grad[0 .. n_exp * h],
+            });
+            if (res != null and compute_grad) {
+                for (experts, 0..) |*ep, e| {
+                    @memcpy(ep.w13.grad_row_scale, ws.metal_w13_grad[e * inter2 ..][0..inter2]);
+                    @memcpy(ep.w2.grad_row_scale, ws.metal_w2_grad[e * h ..][0..h]);
+                }
+            }
+            break :blk res;
+        };
+        if (metal_loss) |ml| return ml;
+    }
 
     const n_workers: usize = if (n_exp >= 16 and total_tok >= 64) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
     const chunk_cap: usize = @min(max_cnt, @as(usize, 512));
@@ -2493,7 +2647,7 @@ test "qad_qwen4_layer SIMD fast ops + w13 cache modes (.gu_raw, .x_q, .none) wit
     var enc13 = try hi2_v7_quant.quantizeMatrixV7(alloc, .{
         .cid = q4_cfg.CID_U24_P3SUM_K3P5,
         .rot_in = 128,
-        .rot_out = 128,
+        .rot_out = 1,
         .k_out = 4,
         .beam_width = 16,
         .scale_iters = 0,
@@ -2503,7 +2657,7 @@ test "qad_qwen4_layer SIMD fast ops + w13 cache modes (.gu_raw, .x_q, .none) wit
         .cid = q4_cfg.CID_U24_TRI_K4,
         .rot_in = 128,
         .rot_out = 128,
-        .k_out = 4,
+        .k_out = 0,
         .beam_width = 16,
         .scale_iters = 0,
     }, h, inter, w2);
@@ -2619,6 +2773,81 @@ test "qad_qwen4_layer SIMD fast ops + w13 cache modes (.gu_raw, .x_q, .none) wit
                 }
                 for (ep.w13.row_scale) |*rs| rs.* /= 1.05;
             }
+        }
+    }
+
+    // 5. Metal GPU parity test (rot_out=1, k_out=0, rfs_a=0.06 & 0.0) vs CPU reference.
+    if (comptime @import("builtin").os.tag == .macos) {
+        try std.testing.expect(q4_metal.metalAvailable());
+    }
+    if (q4_metal.metalAvailable()) {
+        var enc13_m = try hi2_v7_quant.quantizeMatrixV7(alloc, .{
+            .cid = q4_cfg.CID_U24_P3SUM_K3P5,
+            .rot_in = 128,
+            .rot_out = 1,
+            .k_out = 0,
+            .beam_width = 16,
+            .scale_iters = 0,
+        }, 2 * inter, h, w13);
+        defer enc13_m.deinit(alloc);
+        var enc2_m = try hi2_v7_quant.quantizeMatrixV7(alloc, .{
+            .cid = q4_cfg.CID_U24_TRI_K4,
+            .rot_in = 128,
+            .rot_out = 1,
+            .k_out = 0,
+            .beam_width = 16,
+            .scale_iters = 0,
+        }, h, inter, w2);
+        defer enc2_m.deinit(alloc);
+        const m_exp = try alloc.alloc(QuantExpertPair, n_exp);
+        defer {
+            for (m_exp) |*ep| ep.deinit(alloc);
+            alloc.free(m_exp);
+        }
+        for (m_exp) |*ep| {
+            ep.* = .{
+                .w13 = try QuantExpertProj.fromEncoded(alloc, &enc13_m),
+                .w2 = try QuantExpertProj.fromEncoded(alloc, &enc2_m),
+            };
+        }
+        // Check CPU path by passing cap=0 (.none), then Metal path with cap=DEFAULT.
+        var ws_cpu = QadWorkspace{ .w13_cache_max_bytes = 0 };
+        defer ws_cpu.deinit(alloc);
+        var ws_gpu = QadWorkspace{};
+        defer ws_gpu.deinit(alloc);
+        for ([_]f64{ 0.0, 0.06 }) |ra| {
+            for (m_exp) |*ep| {
+                @memset(ep.w13.grad_row_scale, 0.0);
+                @memset(ep.w2.grad_row_scale, 0.0);
+            }
+            const cpu_loss = try evalRoutedMoeMicrobatch(alloc, &ws_cpu, m_exp, &seqs_mb, &idxs_mb, ra, 1.5, true);
+            for (m_exp, 0..) |*ep, e| {
+                @memcpy(ref_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale);
+                @memcpy(ref_g2[e * h ..][0..h], ep.w2.grad_row_scale);
+                @memset(ep.w13.grad_row_scale, 0.0);
+                @memset(ep.w2.grad_row_scale, 0.0);
+            }
+            const prev_calls = q4_metal.metalCalls();
+            const gpu_loss = try evalRoutedMoeMicrobatch(alloc, &ws_gpu, m_exp, &seqs_mb, &idxs_mb, ra, 1.5, true);
+            try std.testing.expect(q4_metal.metalCalls() > prev_calls);
+            try std.testing.expectApproxEqAbs(cpu_loss, gpu_loss, 1e-5);
+            var max_r13: f32 = 0.0;
+            var max_r2: f32 = 0.0;
+            var max_g2: f32 = 0.0;
+            for (m_exp, 0..) |*ep, e| {
+                for (ref_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale) |a, b| {
+                    max_r13 = @max(max_r13, @abs(a - b) / @max(@abs(a), 1.0));
+                }
+                for (ref_g2[e * h ..][0..h], ep.w2.grad_row_scale) |a, b| {
+                    const d = @abs(a - b);
+                    max_g2 = @max(max_g2, d);
+                    max_r2 = @max(max_r2, d / @max(@abs(a), 1.0));
+                }
+            }
+            const r13_tol: f32 = if (ra == 0.0) 1e-5 else 2e-4;
+            try std.testing.expect(max_r13 <= r13_tol);
+            try std.testing.expect(max_r2 <= 1e-5);
+            try std.testing.expect(max_g2 <= 1e-5);
         }
     }
 }
