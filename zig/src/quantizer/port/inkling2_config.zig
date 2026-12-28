@@ -26,11 +26,38 @@ pub const VisitEntry = struct {
 
 /// Returns true for projections kept strictly dense/BF16 in Inkling-2-Mini HI2 v7.
 /// Only routed MoE experts (`mlp.experts.*`) are quantized to HI2 v7 lattice codes;
-/// attention, loop message gates, sinks, short convs, router, norms, embeddings,
-/// vision tower, and MTP/DSpark stay verbatim/dense.
+/// core safe dense attention + `lm_head` linears are exported as `hi2v7` `plain8`
+/// (`isPlain8DenseProjection`), while norms, routers, AttnRes/cross-pass queries,
+/// loop controllers, short convs, embeddings, vision, and MTP/DSpark stay BF16.
 pub fn isFrozenBodyProjection(tensor_name: []const u8) bool {
     if (std.mem.indexOf(u8, tensor_name, ".mlp.experts.") != null) return false;
     return true;
+}
+
+/// Returns true for the 121 core safe dense + `lm_head` projections exported as
+/// `hi2v7` `plain8` (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`, `blk_k=0`):
+///   - `model.llm.unembed.weight` (1)
+///   - `model.llm.layers.{l}.attn.wq_du.weight` (24)
+///   - `model.llm.layers.{l}.attn.wk_dv.weight` (24)
+///   - `model.llm.layers.{l}.attn.wv_dv.weight` (24)
+///   - `model.llm.layers.{l}.attn.wo_ud.weight` (24)
+///   - `model.llm.layers.{l}.attn.gate_attn.weight` (24)
+/// All other non-expert tensors (embeddings, norms, routers, `attn_res`,
+/// `middle_cycle_cross_pass*`, `controllers.*`, `*_sconv.*`, `wr_du`,
+/// `attn_sink_proj`, `rel_logits_proj`, `*_l2_clip.scale`, vision, MTP) stay BF16.
+pub fn isPlain8DenseProjection(tensor_name: []const u8) bool {
+    if (std.mem.eql(u8, tensor_name, "model.llm.unembed.weight")) return true;
+    const suffixes = [_][]const u8{
+        ".attn.wq_du.weight",
+        ".attn.wk_dv.weight",
+        ".attn.wv_dv.weight",
+        ".attn.wo_ud.weight",
+        ".attn.gate_attn.weight",
+    };
+    for (suffixes) |suf| {
+        if (std.mem.endsWith(u8, tensor_name, suf)) return true;
+    }
+    return false;
 }
 
 /// Inkling-2-Mini architectural configuration matching `thinkingmachines/Inkling-2-Mini/config.json`.
@@ -345,4 +372,23 @@ test "inkling2_config parses official thinkingmachines/Inkling-2-Mini config and
     try std.testing.expect(isFrozenBodyProjection("model.llm.layers.0.attn.wq_du.weight"));
     try std.testing.expect(isFrozenBodyProjection("model.visual.proj_out.weight"));
     try std.testing.expect(!isFrozenBodyProjection("model.llm.layers.0.mlp.experts.w13_weight"));
+
+    try std.testing.expect(isPlain8DenseProjection("model.llm.unembed.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.llm.layers.0.attn.wq_du.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.llm.layers.5.attn.wk_dv.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.llm.layers.11.attn.wv_dv.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.llm.layers.17.attn.wo_ud.weight"));
+    try std.testing.expect(isPlain8DenseProjection("model.llm.layers.23.attn.gate_attn.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.embed.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.embed_norm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.0.attn_norm.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.0.attn.wr_du.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.0.attn.attn_sink_proj.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.0.mlp.gate.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.6.controllers.attn.down_weight"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.attn_res.attn_queries.0"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.middle_cycle_cross_pass_queries"));
+    try std.testing.expect(!isPlain8DenseProjection("model.llm.layers.5.attn.k_sconv.weight_proj"));
+    try std.testing.expect(!isPlain8DenseProjection("model.visual.proj_out.weight"));
+    try std.testing.expect(!isPlain8DenseProjection("mtp.fuse_weight"));
 }
