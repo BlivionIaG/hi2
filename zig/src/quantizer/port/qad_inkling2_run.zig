@@ -12,6 +12,7 @@ const shards = @import("safetensors_shards");
 
 pub const usage =
     \\usage: hi2-zig qad-inkling2 <inkling2_model_dir> <corpus_curated_real_txt> <out_dir> [options]
+    \\  (exports intermediate HI2 v7.0 artifacts pending the companion runtime Inkling HI2 v7 loader)
     \\  --recipe 3.9|3.75|3.5|2.75  target HI2 v7 recipe (default: 3.75)
     \\  --steps N              layerwise QAD steps per layer (default: 200)
     \\  --batch N              sequences per micro-batch (default: 4)

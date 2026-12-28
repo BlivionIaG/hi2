@@ -831,8 +831,11 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   core dense/`lm_head`, and `--plan-only` verification. Preserves
   `vision.safetensors` and standalone `mtp.safetensors` verbatim (excluding
   `mtp.safetensors` from `model.safetensors.index.json` so DSpark loads it
-  separately). `--final-kl` is not yet implemented for Inkling-2 and fails
-  closed with `error.FinalKlNotSupportedForInkling2`.
+  separately). Emitted checkpoints are intermediate HI2 v7.0 export artifacts
+  pending the companion runtime HI2 v7 serving loader (the existing Inkling
+  loader only accepts stock NVFP4/MXFP8 `hf_quant_config.json`; see
+  `docs/inkling-source.md`). `--final-kl` is not yet implemented for Inkling-2
+  and fails closed with `error.FinalKlNotSupportedForInkling2`.
 
 ---
 

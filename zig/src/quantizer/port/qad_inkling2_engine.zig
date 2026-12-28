@@ -16,7 +16,9 @@
 //! - `calib_manifest` (`>= 524,288` real-token MoE floor, 15-domain quotas, provenance)
 //! - `--final-kl` is not yet implemented for Inkling-2 and fails closed if passed
 //!
-//! Export schema (`qad_inkling2_run_v1`):
+//! Export schema (`qad_inkling2_run_v1`, intermediate HI2 v7.0 artifact pending
+//! the companion runtime Inkling HI2 v7 serving loader — the existing Inkling
+//! loader still requires stock NVFP4/MXFP8 `hf_quant_config.json`):
 //! - `static.safetensors`: dense BF16/F16/F32 text tensors (`model.llm.*` verbatim except experts)
 //! - `layer_{l:02}.safetensors`: `L{l}.moe.e{e}.{w13,w2}.hi2v7_*` per routed expert
 //! - `vision.safetensors`: BF16/F16/F32 `model.visual.*` preserved verbatim (when present)
