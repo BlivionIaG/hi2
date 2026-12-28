@@ -711,6 +711,21 @@ pub fn allocateLayerExpertCodecs(
     return q4_model.planRoutedExpertCodecs(allocator, expert_importance, recipe);
 }
 
+/// Abstract pooled visit sample source allowing `quantizeAndTrainLayerStreamed`
+/// to stream activations and routing metadata one sample / microbatch at a time
+/// from disk-backed `Bf16CalibStore` files without materializing every visit in RAM.
+pub const PooledVisitSource = struct {
+    n_samples: usize,
+    seq_len: usize,
+    top_k: usize,
+    h: usize,
+    ctx: ?*const anyopaque,
+    is_train_fn: *const fn (ctx: ?*const anyopaque, idx: usize) bool,
+    read_x_fn: *const fn (ctx: ?*const anyopaque, idx: usize, x_out: []f32) anyerror!void,
+    read_route_fn: *const fn (ctx: ?*const anyopaque, idx: usize, rids_out: []u16, rwts_out: []f32) anyerror!void,
+    read_y_fn: *const fn (ctx: ?*const anyopaque, idx: usize, y_out: []f32) anyerror!void,
+};
+
 /// Quantizes and QAD-trains one Inkling-2-Mini physical layer using **pooled**
 /// samples across ALL scheduled visits (`1` for non-loop layers, `3` for loop
 /// layers `6..17`):
@@ -735,33 +750,114 @@ pub fn quantizeAndTrainLayerFromVisits(
     is_train_sample: []const bool,
     out_dir: []const u8,
 ) !LayerQadSummary {
+    if (samples.len == 0 or is_train_sample.len != samples.len) {
+        return error.InvalidLayerInputs;
+    }
+    const seq_len = samples[0].seq_len;
+    const top_k = samples[0].top_k;
+    for (samples[1..]) |s| {
+        if (s.seq_len != seq_len or s.top_k != top_k) return error.InvalidLayerInputs;
+    }
+    const MemCtx = struct {
+        samples: []const MoeVisitSample,
+        is_train: []const bool,
+        fn isTrain(ptr: ?*const anyopaque, idx: usize) bool {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            return c.is_train[idx];
+        }
+        fn readX(ptr: ?*const anyopaque, idx: usize, x_out: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(x_out, c.samples[idx].x_in);
+        }
+        fn readRoute(ptr: ?*const anyopaque, idx: usize, rids_out: []u16, rwts_out: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(rids_out, c.samples[idx].route_ids);
+            @memcpy(rwts_out, c.samples[idx].route_wts);
+        }
+        fn readY(ptr: ?*const anyopaque, idx: usize, y_out: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(y_out, c.samples[idx].y_target);
+        }
+    };
+    const mctx = MemCtx{ .samples = samples, .is_train = is_train_sample };
+    return quantizeAndTrainLayerStreamed(
+        allocator,
+        io,
+        layer_idx,
+        visit_count,
+        cfg,
+        rcfg,
+        w13_weights,
+        w2_weights,
+        .{
+            .n_samples = samples.len,
+            .seq_len = seq_len,
+            .top_k = top_k,
+            .h = cfg.hidden_size,
+            .ctx = @ptrCast(&mctx),
+            .is_train_fn = MemCtx.isTrain,
+            .read_x_fn = MemCtx.readX,
+            .read_route_fn = MemCtx.readRoute,
+            .read_y_fn = MemCtx.readY,
+        },
+        out_dir,
+    );
+}
+
+/// Streaming variant of `quantizeAndTrainLayerFromVisits`: reads samples on
+/// demand from `source` so peak sample RAM stays bounded to O(`batch * seq_len * h`)
+/// rather than O(`n_visits * total_seqs * seq_len * h`), while producing identical
+/// Hessians, encodings, and QAD updates.
+pub fn quantizeAndTrainLayerStreamed(
+    allocator: Allocator,
+    io: std.Io,
+    layer_idx: usize,
+    visit_count: usize,
+    cfg: i2_cfg.Config,
+    rcfg: RunConfig,
+    w13_weights: []const []const f32,
+    w2_weights: []const []const f32,
+    source: PooledVisitSource,
+    out_dir: []const u8,
+) !LayerQadSummary {
     const h = cfg.hidden_size;
     const inter = cfg.intermediate_size;
     const n_exp = w13_weights.len;
     const rot_in: usize = cfg.hi2_rot_in;
-    if (w2_weights.len != n_exp or samples.len == 0 or is_train_sample.len != samples.len) {
+    const seq_len = source.seq_len;
+    const top_k = source.top_k;
+    const n_samples = source.n_samples;
+    if (w2_weights.len != n_exp or n_samples == 0 or source.h != h) {
         return error.InvalidLayerInputs;
     }
 
-    // Reorder samples so train precede val (required by `qad_layerwise.runLayer`).
-    var ordered = try allocator.alloc(MoeVisitSample, samples.len);
-    defer allocator.free(ordered);
+    // Reorder sample indices so train precede val (required by `qad_layerwise.runLayer`).
+    var ordered_idxs = try allocator.alloc(usize, n_samples);
+    defer allocator.free(ordered_idxs);
     var n_train: usize = 0;
-    for (samples, 0..) |s, i| {
-        if (is_train_sample[i]) {
-            ordered[n_train] = s;
+    for (0..n_samples) |i| {
+        if (source.is_train_fn(source.ctx, i)) {
+            ordered_idxs[n_train] = i;
             n_train += 1;
         }
     }
     var n_val: usize = 0;
-    for (samples, 0..) |s, i| {
-        if (!is_train_sample[i]) {
-            ordered[n_train + n_val] = s;
+    for (0..n_samples) |i| {
+        if (!source.is_train_fn(source.ctx, i)) {
+            ordered_idxs[n_train + n_val] = i;
             n_val += 1;
         }
     }
 
-    // 1. Pool shared w13 input Hessian + RMS across ALL train visits.
+    // Single-sample reusable scratch for Hessian + routing passes.
+    const x_one = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(x_one);
+    const rids_one = try allocator.alloc(u16, seq_len * top_k);
+    defer allocator.free(rids_one);
+    const rwts_one = try allocator.alloc(f32, seq_len * top_k);
+    defer allocator.free(rwts_one);
+
+    // 1. Pool shared w13 input Hessian + RMS and routed expert counts/importance across ALL train visits.
     const n_blk_w13 = h / rot_in;
     const h_in_w13 = try allocator.alloc(f64, n_blk_w13 * rot_in * rot_in);
     defer allocator.free(h_in_w13);
@@ -769,19 +865,30 @@ pub fn quantizeAndTrainLayerFromVisits(
     const sum_sq_w13 = try allocator.alloc(f64, h);
     defer allocator.free(sum_sq_w13);
     @memset(sum_sq_w13, 0.0);
+    const counts = try allocator.alloc(usize, n_exp);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    const importance = try allocator.alloc(f64, n_exp);
+    defer allocator.free(importance);
+    @memset(importance, 0.0);
+
     var n_tok_tr: usize = 0;
-    var max_tl: usize = 1;
-    for (ordered[0..n_train]) |s| max_tl = @max(max_tl, s.seq_len);
-    const blk_buf = try allocator.alloc(f64, @max(max_tl, 512) * rot_in);
+    const blk_buf = try allocator.alloc(f64, @max(seq_len, 512) * rot_in);
     defer allocator.free(blk_buf);
 
-    for (ordered[0..n_train]) |s| {
-        try q4_model.accumInputHessianBlocksInto(h_in_w13, blk_buf, s.x_in, s.seq_len, h, rot_in);
-        for (0..s.seq_len) |t| {
-            const xr = s.x_in[t * h ..][0..h];
+    for (ordered_idxs[0..n_train]) |raw_idx| {
+        try source.read_x_fn(source.ctx, raw_idx, x_one);
+        try source.read_route_fn(source.ctx, raw_idx, rids_one, rwts_one);
+        try q4_model.accumInputHessianBlocksInto(h_in_w13, blk_buf, x_one, seq_len, h, rot_in);
+        for (0..seq_len) |t| {
+            const xr = x_one[t * h ..][0..h];
             for (0..h) |d| sum_sq_w13[d] += @as(f64, xr[d]) * @as(f64, xr[d]);
         }
-        n_tok_tr += s.seq_len;
+        for (rids_one, rwts_one) |eid, rw| {
+            counts[eid] += 1;
+            importance[eid] += @as(f64, rw) * @as(f64, rw);
+        }
+        n_tok_tr += seq_len;
     }
     q4_model.symmetrizeInputHessianBlocks(h_in_w13, h, rot_in);
     const act_rms_w13 = try allocator.alloc(f64, h);
@@ -804,30 +911,18 @@ pub fn quantizeAndTrainLayerFromVisits(
     );
     defer pre_h_in_w13.deinit(allocator);
 
-    // 2. Count routed tokens per expert (for importance allocation + per-expert w2 Hessian).
-    const counts = try allocator.alloc(usize, n_exp);
-    defer allocator.free(counts);
-    @memset(counts, 0);
-    const importance = try allocator.alloc(f64, n_exp);
-    defer allocator.free(importance);
-    @memset(importance, 0.0);
-    for (ordered[0..n_train]) |s| {
-        for (s.route_ids, s.route_wts) |eid, rw| {
-            counts[eid] += 1;
-            importance[eid] += @as(f64, rw) * @as(f64, rw);
-        }
-    }
+    // 2. Allocate per-expert HI2 v7 codecs from pooled importance.
     const cids = try allocateLayerExpertCodecs(allocator, rcfg.recipe, importance);
     defer allocator.free(cids);
 
-    // 3. Per-expert pooled w2 Hessian (softcapped SwiGLU intermediate) + HI2 v7 encode.
+    // 3. Per-expert pooled w2 Hessian (softcapped SwiGLU intermediate) + HI2 v7 encode,
+    //    computed in bounded-memory expert chunks (<= 128 MiB of Hessian state) so each
+    //    chunk reads the disk-backed train visits in a single streaming pass.
     const n_blk_w2 = inter / rot_in;
-    const h_in_w2 = try allocator.alloc(f64, n_blk_w2 * rot_in * rot_in);
-    defer allocator.free(h_in_w2);
-    const sum_sq_w2 = try allocator.alloc(f64, inter);
-    defer allocator.free(sum_sq_w2);
-    const act_rms_w2 = try allocator.alloc(f64, inter);
-    defer allocator.free(act_rms_w2);
+    const h_w2_elems = n_blk_w2 * rot_in * rot_in;
+    const hess_bytes_per_exp = @max(@as(usize, 1), (h_w2_elems + inter) * @sizeOf(f64) + @sizeOf(usize));
+    const hess_budget_bytes: usize = 128 * 1024 * 1024;
+    const chunk_cap: usize = @max(@as(usize, 1), @min(n_exp, hess_budget_bytes / hess_bytes_per_exp));
 
     const enc_w13s = try allocator.alloc(hi2_v7_quant.MatrixEncodedV7, n_exp);
     var enc_w13_inited: usize = 0;
@@ -851,114 +946,180 @@ pub fn quantizeAndTrainLayerFromVisits(
     var layer_bpw_sum: f64 = 0.0;
     var n_p8: usize = 0;
     var dead_w2_tot: usize = 0;
-    const h_blk_cap: usize = 512;
-    const x_h_pack = try allocator.alloc(f32, h_blk_cap * h);
-    defer allocator.free(x_h_pack);
-    const gu_h_pack = try allocator.alloc(f32, h_blk_cap * 2 * inter);
-    defer allocator.free(gu_h_pack);
-    const mid_h_pack = try allocator.alloc(f32, h_blk_cap * inter);
-    defer allocator.free(mid_h_pack);
+    {
+        const h_blk_cap: usize = 512;
+        const x_h_pack = try allocator.alloc(f32, h_blk_cap * h);
+        defer allocator.free(x_h_pack);
+        const gu_h_pack = try allocator.alloc(f32, h_blk_cap * 2 * inter);
+        defer allocator.free(gu_h_pack);
+        const mid_h_pack = try allocator.alloc(f32, h_blk_cap * inter);
+        defer allocator.free(mid_h_pack);
+        const act_rms_w2 = try allocator.alloc(f64, inter);
+        defer allocator.free(act_rms_w2);
 
-    for (0..n_exp) |ei| {
-        @memset(h_in_w2, 0.0);
-        @memset(sum_sq_w2, 0.0);
-        var n_tr_e: usize = 0;
-        var b_fill: usize = 0;
-        for (ordered[0..n_train]) |s| {
-            for (0..s.seq_len) |t| {
-                const x_t = s.x_in[t * h ..][0..h];
-                var hit = false;
-                for (0..s.top_k) |k| {
-                    if (s.route_ids[t * s.top_k + k] == ei) {
-                        hit = true;
-                        break;
+        const h_in_w2_chunk = try allocator.alloc(f64, chunk_cap * h_w2_elems);
+        defer allocator.free(h_in_w2_chunk);
+        const sum_sq_w2_chunk = try allocator.alloc(f64, chunk_cap * inter);
+        defer allocator.free(sum_sq_w2_chunk);
+        const n_tr_e_chunk = try allocator.alloc(usize, chunk_cap);
+        defer allocator.free(n_tr_e_chunk);
+
+        const s_counts = try allocator.alloc(usize, chunk_cap);
+        defer allocator.free(s_counts);
+        const s_offsets = try allocator.alloc(usize, chunk_cap + 1);
+        defer allocator.free(s_offsets);
+        const s_cursor = try allocator.alloc(usize, chunk_cap);
+        defer allocator.free(s_cursor);
+        const s_tok_idx = try allocator.alloc(u32, seq_len * top_k);
+        defer allocator.free(s_tok_idx);
+
+        var e0: usize = 0;
+        while (e0 < n_exp) {
+            const e1 = @min(e0 + chunk_cap, n_exp);
+            const ce = e1 - e0;
+            @memset(h_in_w2_chunk[0 .. ce * h_w2_elems], 0.0);
+            @memset(sum_sq_w2_chunk[0 .. ce * inter], 0.0);
+            @memset(n_tr_e_chunk[0..ce], 0);
+
+            for (ordered_idxs[0..n_train]) |raw_idx| {
+                try source.read_x_fn(source.ctx, raw_idx, x_one);
+                try source.read_route_fn(source.ctx, raw_idx, rids_one, rwts_one);
+                @memset(s_counts[0..ce], 0);
+                var n_hits: usize = 0;
+                for (0..seq_len) |t| {
+                    const row_r = rids_one[t * top_k ..][0..top_k];
+                    for (0..top_k) |k| {
+                        const eid: usize = row_r[k];
+                        if (eid < e0 or eid >= e1) continue;
+                        var dup = false;
+                        for (0..k) |k2| {
+                            if (row_r[k2] == eid) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        s_counts[eid - e0] += 1;
+                        n_hits += 1;
                     }
                 }
-                if (!hit) continue;
-                @memcpy(x_h_pack[b_fill * h ..][0..h], x_t);
-                b_fill += 1;
-                if (b_fill == h_blk_cap) {
-                    i2_ops.matmulNt(x_h_pack, w13_weights[ei], gu_h_pack, b_fill, 2 * inter, h);
-                    i2_ops.softcappedSwiGluForwardSplit(gu_h_pack, mid_h_pack, b_fill, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
-                    try q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_h_pack, b_fill, inter, rot_in);
-                    for (0..b_fill) |bi| {
-                        const row = mid_h_pack[bi * inter ..][0..inter];
-                        for (0..inter) |j| sum_sq_w2[j] += @as(f64, row[j]) * @as(f64, row[j]);
+                if (n_hits == 0) continue;
+                s_offsets[0] = 0;
+                for (0..ce) |le| s_offsets[le + 1] = s_offsets[le] + s_counts[le];
+                @memcpy(s_cursor[0..ce], s_offsets[0..ce]);
+                for (0..seq_len) |t| {
+                    const row_r = rids_one[t * top_k ..][0..top_k];
+                    for (0..top_k) |k| {
+                        const eid: usize = row_r[k];
+                        if (eid < e0 or eid >= e1) continue;
+                        var dup = false;
+                        for (0..k) |k2| {
+                            if (row_r[k2] == eid) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        const le = eid - e0;
+                        const dst = s_cursor[le];
+                        s_cursor[le] = dst + 1;
+                        s_tok_idx[dst] = @intCast(t);
                     }
-                    n_tr_e += b_fill;
-                    b_fill = 0;
+                }
+                for (0..ce) |le| {
+                    const c_total = s_counts[le];
+                    if (c_total == 0) continue;
+                    const ei = e0 + le;
+                    const h_e = h_in_w2_chunk[le * h_w2_elems ..][0..h_w2_elems];
+                    const sq_e = sum_sq_w2_chunk[le * inter ..][0..inter];
+                    const base = s_offsets[le];
+                    var off: usize = 0;
+                    while (off < c_total) {
+                        const b_fill = @min(h_blk_cap, c_total - off);
+                        for (0..b_fill) |bi| {
+                            const t: usize = s_tok_idx[base + off + bi];
+                            @memcpy(x_h_pack[bi * h ..][0..h], x_one[t * h ..][0..h]);
+                        }
+                        i2_ops.matmulNt(x_h_pack[0 .. b_fill * h], w13_weights[ei], gu_h_pack[0 .. b_fill * 2 * inter], b_fill, 2 * inter, h);
+                        i2_ops.softcappedSwiGluForwardSplit(gu_h_pack[0 .. b_fill * 2 * inter], mid_h_pack[0 .. b_fill * inter], b_fill, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+                        try q4_model.accumInputHessianBlocksInto(h_e, blk_buf, mid_h_pack[0 .. b_fill * inter], b_fill, inter, rot_in);
+                        for (0..b_fill) |bi| {
+                            const row = mid_h_pack[bi * inter ..][0..inter];
+                            for (0..inter) |j| sq_e[j] += @as(f64, row[j]) * @as(f64, row[j]);
+                        }
+                        off += b_fill;
+                    }
+                    n_tr_e_chunk[le] += c_total;
                 }
             }
-        }
-        if (b_fill > 0) {
-            i2_ops.matmulNt(x_h_pack[0 .. b_fill * h], w13_weights[ei], gu_h_pack[0 .. b_fill * 2 * inter], b_fill, 2 * inter, h);
-            i2_ops.softcappedSwiGluForwardSplit(gu_h_pack[0 .. b_fill * 2 * inter], mid_h_pack[0 .. b_fill * inter], b_fill, inter, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
-            try q4_model.accumInputHessianBlocksInto(h_in_w2, blk_buf, mid_h_pack[0 .. b_fill * inter], b_fill, inter, rot_in);
-            for (0..b_fill) |bi| {
-                const row = mid_h_pack[bi * inter ..][0..inter];
-                for (0..inter) |j| sum_sq_w2[j] += @as(f64, row[j]) * @as(f64, row[j]);
+
+            for (0..ce) |le| {
+                const ei = e0 + le;
+                const h_in_w2 = h_in_w2_chunk[le * h_w2_elems ..][0..h_w2_elems];
+                const sum_sq_w2 = sum_sq_w2_chunk[le * inter ..][0..inter];
+                const n_tr_e = n_tr_e_chunk[le];
+                q4_model.symmetrizeInputHessianBlocks(h_in_w2, inter, rot_in);
+                const arms_w2_opt: ?[]const f64 = if (rcfg.dead_neuron_rms_thresh > 0.0 and n_tr_e > 0) blk: {
+                    const inv_ne = 1.0 / @as(f64, @floatFromInt(n_tr_e));
+                    for (0..inter) |j| {
+                        const rms = @sqrt(sum_sq_w2[j] * inv_ne);
+                        act_rms_w2[j] = rms;
+                        if (rms < rcfg.dead_neuron_rms_thresh) dead_w2_tot += 1;
+                    }
+                    break :blk act_rms_w2;
+                } else null;
+
+                const cid = cids[ei];
+                if (cid == i2_cfg.CID_PLAIN8) n_p8 += 1;
+                enc_w13s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
+                    .cid = cid,
+                    .rot_in = cfg.hi2_rot_in,
+                    .rot_out = 1,
+                    .k_out = 4,
+                    .pre_h_in = &pre_h_in_w13,
+                    .act_rms = if (rcfg.dead_neuron_rms_thresh > 0.0 and n_tok_tr > 0) act_rms_w13 else null,
+                    .dead_neuron_rms_thresh = if (n_tok_tr > 0) rcfg.dead_neuron_rms_thresh else 0.0,
+                    .beam_width = rcfg.beam_width,
+                    .damp = rcfg.damp,
+                    .scale_iters = rcfg.scale_iters,
+                    .scale_grid_init = false,
+                    .trellis_batch_fn = rcfg.trellis_batch_fn,
+                    .trellis_batch_ctx = rcfg.trellis_batch_ctx,
+                    .allow_inner_threads = true,
+                }, @intCast(2 * inter), @intCast(h), w13_weights[ei]);
+                enc_w13_inited += 1;
+                enc_w2s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
+                    .cid = cid,
+                    .rot_in = cfg.hi2_rot_in,
+                    .rot_out = 128,
+                    .k_out = 0,
+                    .h_in_blocks = if (n_tr_e > 0) h_in_w2 else null,
+                    .act_rms = arms_w2_opt,
+                    .dead_neuron_rms_thresh = if (arms_w2_opt != null) rcfg.dead_neuron_rms_thresh else 0.0,
+                    .beam_width = rcfg.beam_width,
+                    .damp = rcfg.damp,
+                    .scale_iters = rcfg.scale_iters,
+                    .scale_grid_init = false,
+                    .trellis_batch_fn = rcfg.trellis_batch_fn,
+                    .trellis_batch_ctx = rcfg.trellis_batch_ctx,
+                    .allow_inner_threads = true,
+                }, @intCast(h), @intCast(inter), w2_weights[ei]);
+                enc_w2_inited += 1;
+
+                var pw13 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w13s[ei]);
+                errdefer pw13.deinit(allocator);
+                const pw2 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w2s[ei]);
+                pairs[ei] = .{ .w13 = pw13, .w2 = pw2 };
+                pairs_inited += 1;
+
+                const spec = try hi2_v7.codeSpecV7(cid);
+                layer_bpw_sum += @as(f64, @floatFromInt(spec.bpw_x100)) * 0.01;
             }
-            n_tr_e += b_fill;
+            e0 = e1;
         }
-        q4_model.symmetrizeInputHessianBlocks(h_in_w2, inter, rot_in);
-        const arms_w2_opt: ?[]const f64 = if (rcfg.dead_neuron_rms_thresh > 0.0 and n_tr_e > 0) blk: {
-            const inv_ne = 1.0 / @as(f64, @floatFromInt(n_tr_e));
-            for (0..inter) |j| {
-                const rms = @sqrt(sum_sq_w2[j] * inv_ne);
-                act_rms_w2[j] = rms;
-                if (rms < rcfg.dead_neuron_rms_thresh) dead_w2_tot += 1;
-            }
-            break :blk act_rms_w2;
-        } else null;
-
-        const cid = cids[ei];
-        if (cid == i2_cfg.CID_PLAIN8) n_p8 += 1;
-        enc_w13s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
-            .cid = cid,
-            .rot_in = cfg.hi2_rot_in,
-            .rot_out = 1,
-            .k_out = 4,
-            .pre_h_in = &pre_h_in_w13,
-            .act_rms = if (rcfg.dead_neuron_rms_thresh > 0.0 and n_tok_tr > 0) act_rms_w13 else null,
-            .dead_neuron_rms_thresh = if (n_tok_tr > 0) rcfg.dead_neuron_rms_thresh else 0.0,
-            .beam_width = rcfg.beam_width,
-            .damp = rcfg.damp,
-            .scale_iters = rcfg.scale_iters,
-            .scale_grid_init = false,
-            .trellis_batch_fn = rcfg.trellis_batch_fn,
-            .trellis_batch_ctx = rcfg.trellis_batch_ctx,
-            .allow_inner_threads = true,
-        }, @intCast(2 * inter), @intCast(h), w13_weights[ei]);
-        enc_w13_inited += 1;
-        enc_w2s[ei] = try hi2_v7_quant.quantizeMatrixV7(allocator, .{
-            .cid = cid,
-            .rot_in = cfg.hi2_rot_in,
-            .rot_out = 128,
-            .k_out = 0,
-            .h_in_blocks = if (n_tr_e > 0) h_in_w2 else null,
-            .act_rms = arms_w2_opt,
-            .dead_neuron_rms_thresh = if (arms_w2_opt != null) rcfg.dead_neuron_rms_thresh else 0.0,
-            .beam_width = rcfg.beam_width,
-            .damp = rcfg.damp,
-            .scale_iters = rcfg.scale_iters,
-            .scale_grid_init = false,
-            .trellis_batch_fn = rcfg.trellis_batch_fn,
-            .trellis_batch_ctx = rcfg.trellis_batch_ctx,
-            .allow_inner_threads = true,
-        }, @intCast(h), @intCast(inter), w2_weights[ei]);
-        enc_w2_inited += 1;
-
-        var pw13 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w13s[ei]);
-        errdefer pw13.deinit(allocator);
-        const pw2 = try q4_layer.QuantExpertProj.fromEncoded(allocator, &enc_w2s[ei]);
-        pairs[ei] = .{ .w13 = pw13, .w2 = pw2 };
-        pairs_inited += 1;
-
-        const spec = try hi2_v7.codeSpecV7(cid);
-        layer_bpw_sum += @as(f64, @floatFromInt(spec.bpw_x100)) * 0.01;
     }
 
-    // 4. Frozen-code `row_scale` QAD across ALL pooled `(seq, visit)` samples (`l2_reg`, keep-best val rollback).
+    // 4. Frozen-code `row_scale` QAD streaming QAD-sized microbatches (`l2_reg`, keep-best val rollback).
     const params = try q4_layer.buildExpertParams(allocator, pairs, rcfg.recipe);
     defer allocator.free(params);
     var base_val_mse: f64 = 0.0;
@@ -967,36 +1128,114 @@ pub fn quantizeAndTrainLayerFromVisits(
     var skipped_steps: usize = 0;
 
     if (params.len > 0 and n_train > 0 and n_val > 0 and rcfg.steps > 0) {
+        const eff_batch = @min(rcfg.batch, n_train);
+        const max_batch = @max(@as(usize, 1), eff_batch);
+        const BatchBuf = struct { x: []f32, y: []f32, rids: []u16, rwts: []f32 };
+        const batch_bufs = try allocator.alloc(BatchBuf, max_batch);
+        var bb_alloc: usize = 0;
+        defer {
+            for (batch_bufs[0..bb_alloc]) |b| {
+                allocator.free(b.x);
+                allocator.free(b.y);
+                allocator.free(b.rids);
+                allocator.free(b.rwts);
+            }
+            allocator.free(batch_bufs);
+        }
+        const batch_samples = try allocator.alloc(MoeVisitSample, max_batch);
+        defer allocator.free(batch_samples);
+        const seq_idxs = try allocator.alloc(usize, max_batch);
+        defer allocator.free(seq_idxs);
+        for (0..max_batch) |bi| {
+            const xb = try allocator.alloc(f32, seq_len * h);
+            errdefer allocator.free(xb);
+            const yb = try allocator.alloc(f32, seq_len * h);
+            errdefer allocator.free(yb);
+            const rb = try allocator.alloc(u16, seq_len * top_k);
+            errdefer allocator.free(rb);
+            const wb = try allocator.alloc(f32, seq_len * top_k);
+            errdefer allocator.free(wb);
+            batch_bufs[bi] = .{ .x = xb, .y = yb, .rids = rb, .rwts = wb };
+            bb_alloc += 1;
+            batch_samples[bi] = .{
+                .seq_len = seq_len,
+                .top_k = top_k,
+                .x_in = xb,
+                .route_ids = rb,
+                .route_wts = wb,
+                .y_target = yb,
+            };
+            seq_idxs[bi] = bi;
+        }
+
         const Ctx = struct {
             alloc: Allocator,
             pairs: []q4_layer.QuantExpertPair,
-            samples: []const MoeVisitSample,
+            source: PooledVisitSource,
+            ordered_idxs: []const usize,
+            batch_bufs: []BatchBuf,
+            batch_samples: []MoeVisitSample,
+            seq_idxs: []const usize,
+            max_batch: usize,
             gate_cap: f32,
             up_cap: f32,
             rfs_a: f64,
 
+            fn loadBatch(c: *@This(), idxs: []const usize) !void {
+                for (idxs, 0..) |si, bi| {
+                    const raw_idx = c.ordered_idxs[si];
+                    const b = &c.batch_bufs[bi];
+                    try c.source.read_x_fn(c.source.ctx, raw_idx, b.x);
+                    try c.source.read_route_fn(c.source.ctx, raw_idx, b.rids, b.rwts);
+                    try c.source.read_y_fn(c.source.ctx, raw_idx, b.y);
+                }
+            }
+
             fn evalLoss(ptr: ?*anyopaque, si: usize) anyerror!f32 {
                 const c: *@This() = @ptrCast(@alignCast(ptr.?));
                 const one = [_]usize{si};
-                return @floatCast(try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.samples, &one, c.gate_cap, c.up_cap, c.rfs_a, 1.0, false));
+                try c.loadBatch(&one);
+                return @floatCast(try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..1], c.seq_idxs[0..1], c.gate_cap, c.up_cap, c.rfs_a, 1.0, false));
             }
 
             fn evalLossBatch(ptr: ?*anyopaque, idxs: []const usize) anyerror!f32 {
                 const c: *@This() = @ptrCast(@alignCast(ptr.?));
                 if (idxs.len == 0) return 0.0;
-                const s = try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.samples, idxs, c.gate_cap, c.up_cap, c.rfs_a, 1.0, false);
-                return @floatCast(s / @as(f64, @floatFromInt(idxs.len)));
+                var total: f64 = 0.0;
+                var off: usize = 0;
+                while (off < idxs.len) {
+                    const end = @min(off + c.max_batch, idxs.len);
+                    const sub = idxs[off..end];
+                    try c.loadBatch(sub);
+                    total += try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], c.gate_cap, c.up_cap, c.rfs_a, 1.0, false);
+                    off = end;
+                }
+                return @floatCast(total / @as(f64, @floatFromInt(idxs.len)));
             }
 
             fn microbatch(ptr: ?*anyopaque, _: usize, _: usize, idxs: []const usize, loss_scale: f32) anyerror!f32 {
                 const c: *@This() = @ptrCast(@alignCast(ptr.?));
-                return @floatCast(try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.samples, idxs, c.gate_cap, c.up_cap, c.rfs_a, loss_scale, true));
+                var total: f64 = 0.0;
+                var off: usize = 0;
+                while (off < idxs.len) {
+                    const end = @min(off + c.max_batch, idxs.len);
+                    const sub = idxs[off..end];
+                    try c.loadBatch(sub);
+                    total += try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], c.gate_cap, c.up_cap, c.rfs_a, loss_scale, true);
+                    off = end;
+                }
+                return @floatCast(total);
             }
         };
         var lctx = Ctx{
             .alloc = allocator,
             .pairs = pairs,
-            .samples = ordered,
+            .source = source,
+            .ordered_idxs = ordered_idxs,
+            .batch_bufs = batch_bufs,
+            .batch_samples = batch_samples,
+            .seq_idxs = seq_idxs,
+            .max_batch = max_batch,
             .gate_cap = cfg.mlp_gate_softcap,
             .up_cap = cfg.mlp_up_softcap,
             .rfs_a = rcfg.rfs_a,
@@ -1004,14 +1243,14 @@ pub fn quantizeAndTrainLayerFromVisits(
         const report = try layerwise.runLayer(allocator, .{
             .layer_index = layer_idx,
             .steps = rcfg.steps,
-            .batch = @min(rcfg.batch, n_train),
+            .batch = eff_batch,
             .val = n_val,
             .target_bpw = rcfg.recipe.routedMeanTargetBpw(),
             .lr_norm = rcfg.recipe.defaultLrNorm(),
             .lr_lut = rcfg.recipe.defaultLrCb(),
             .l2_reg = rcfg.l2_reg,
             .eval_every = rcfg.eval_every,
-        }, params, ordered.len, .{
+        }, params, n_samples, .{
             .ctx = @ptrCast(&lctx),
             .eval_mse = Ctx.evalLoss,
             .eval_mse_batch = Ctx.evalLossBatch,
@@ -2104,62 +2343,82 @@ pub fn runInkling2Pipeline(
         visits_seen[l] += 1;
 
         // When this layer's final visit completes (visit 3/3 for loop layers 6..17),
-        // materialize its pooled samples, run Hessian + HI2 v7 encode + QAD, export, and free.
+        // stream pooled samples from disk in QAD-sized batches, run Hessian + HI2 v7 encode + QAD,
+        // export, and free.
         if (visits_seen[l] == visit_counts[l]) {
             const nv = pools[l].n_visits;
             const n_samples = nv * total_seqs;
-            const samples = try allocator.alloc(MoeVisitSample, n_samples);
-            var sample_bufs = try allocator.alloc(struct { x: []f32, y: []f32, rids: []u16, rwts: []f32 }, n_samples);
-            var loaded: usize = 0;
+            const rids_files = try allocator.alloc(std.Io.File, nv);
+            var rf_open: usize = 0;
             defer {
-                for (sample_bufs[0..loaded]) |sb| {
-                    allocator.free(sb.x);
-                    allocator.free(sb.y);
-                    allocator.free(sb.rids);
-                    allocator.free(sb.rwts);
-                }
-                allocator.free(sample_bufs);
-                allocator.free(samples);
+                for (rids_files[0..rf_open]) |f| f.close(io);
+                allocator.free(rids_files);
             }
-            const is_tr = try allocator.alloc(bool, n_samples);
-            defer allocator.free(is_tr);
-
+            const rwts_files = try allocator.alloc(std.Io.File, nv);
+            var wf_open: usize = 0;
+            defer {
+                for (rwts_files[0..wf_open]) |f| f.close(io);
+                allocator.free(rwts_files);
+            }
             for (0..nv) |vi| {
-                const rf = try openFileFlex(io, pools[l].rids_paths.items[vi], .{});
-                defer rf.close(io);
-                const wf = try openFileFlex(io, pools[l].rwts_paths.items[vi], .{});
-                defer wf.close(io);
-                for (0..total_seqs) |si| {
-                    const idx = vi * total_seqs + si;
-                    const xb = try allocator.alloc(f32, seq_len * h);
-                    errdefer allocator.free(xb);
-                    const yb = try allocator.alloc(f32, seq_len * h);
-                    errdefer allocator.free(yb);
-                    const rb = try allocator.alloc(u16, seq_len * top_k);
-                    errdefer allocator.free(rb);
-                    const wb = try allocator.alloc(f32, seq_len * top_k);
-                    errdefer allocator.free(wb);
-                    try pools[l].x_stores.items[vi].readSeqInto(si, xb);
-                    try pools[l].y_stores.items[vi].readSeqInto(si, yb);
-                    _ = try rf.readPositionalAll(io, std.mem.sliceAsBytes(rb), @as(u64, si) * rb.len * 2);
-                    _ = try wf.readPositionalAll(io, std.mem.sliceAsBytes(wb), @as(u64, si) * wb.len * 4);
-                    sample_bufs[idx] = .{ .x = xb, .y = yb, .rids = rb, .rwts = wb };
-                    loaded += 1;
-                    samples[idx] = .{
-                        .seq_len = seq_len,
-                        .top_k = top_k,
-                        .x_in = xb,
-                        .route_ids = rb,
-                        .route_wts = wb,
-                        .y_target = yb,
-                    };
-                    is_tr[idx] = (si < n_train);
-                }
+                rids_files[vi] = try openFileFlex(io, pools[l].rids_paths.items[vi], .{});
+                rf_open += 1;
+                rwts_files[vi] = try openFileFlex(io, pools[l].rwts_paths.items[vi], .{});
+                wf_open += 1;
             }
+            const bf16_read_tmp = try allocator.alloc(u16, seq_len * h);
+            defer allocator.free(bf16_read_tmp);
+
+            const DiskCtx = struct {
+                io: std.Io,
+                total_seqs: usize,
+                n_train: usize,
+                x_stores: []const q4_engine.Bf16CalibStore,
+                y_stores: []const q4_engine.Bf16CalibStore,
+                rids_files: []const std.Io.File,
+                rwts_files: []const std.Io.File,
+                bf16_tmp: []u16,
+
+                fn isTrain(ptr: ?*const anyopaque, idx: usize) bool {
+                    const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+                    return (idx % c.total_seqs) < c.n_train;
+                }
+                fn readX(ptr: ?*const anyopaque, idx: usize, x_out: []f32) anyerror!void {
+                    const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+                    const vi = idx / c.total_seqs;
+                    const si = idx % c.total_seqs;
+                    try readBf16SeqPos(&c.x_stores[vi], si, c.bf16_tmp, x_out);
+                }
+                fn readRoute(ptr: ?*const anyopaque, idx: usize, rids_out: []u16, rwts_out: []f32) anyerror!void {
+                    const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+                    const vi = idx / c.total_seqs;
+                    const si = idx % c.total_seqs;
+                    const rn = try c.rids_files[vi].readPositionalAll(c.io, std.mem.sliceAsBytes(rids_out), @as(u64, si) * rids_out.len * 2);
+                    if (rn != rids_out.len * 2) return error.TruncatedCalibStore;
+                    const wn = try c.rwts_files[vi].readPositionalAll(c.io, std.mem.sliceAsBytes(rwts_out), @as(u64, si) * rwts_out.len * 4);
+                    if (wn != rwts_out.len * 4) return error.TruncatedCalibStore;
+                }
+                fn readY(ptr: ?*const anyopaque, idx: usize, y_out: []f32) anyerror!void {
+                    const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+                    const vi = idx / c.total_seqs;
+                    const si = idx % c.total_seqs;
+                    try readBf16SeqPos(&c.y_stores[vi], si, c.bf16_tmp, y_out);
+                }
+            };
+            const dctx = DiskCtx{
+                .io = io,
+                .total_seqs = total_seqs,
+                .n_train = n_train,
+                .x_stores = pools[l].x_stores.items,
+                .y_stores = pools[l].y_stores.items,
+                .rids_files = rids_files,
+                .rwts_files = rwts_files,
+                .bf16_tmp = bf16_read_tmp,
+            };
 
             const w13_const: []const []const f32 = @ptrCast(w13_list);
             const w2_const: []const []const f32 = @ptrCast(w2_list);
-            summaries[l] = try quantizeAndTrainLayerFromVisits(
+            summaries[l] = try quantizeAndTrainLayerStreamed(
                 allocator,
                 io,
                 l,
@@ -2168,8 +2427,17 @@ pub fn runInkling2Pipeline(
                 rcfg,
                 w13_const,
                 w2_const,
-                samples,
-                is_tr,
+                .{
+                    .n_samples = n_samples,
+                    .seq_len = seq_len,
+                    .top_k = top_k,
+                    .h = h,
+                    .ctx = @ptrCast(&dctx),
+                    .is_train_fn = DiskCtx.isTrain,
+                    .read_x_fn = DiskCtx.readX,
+                    .read_route_fn = DiskCtx.readRoute,
+                    .read_y_fn = DiskCtx.readY,
+                },
                 out_dir,
             );
             bpw_sum += summaries[l].mean_routed_bpw;
