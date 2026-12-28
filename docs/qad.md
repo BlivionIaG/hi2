@@ -806,6 +806,28 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   (`hcSublayerInBackward` using `s_post_ple` before `pleBackwardInplace` on
   `sl.s_in`). This matches the canonical runtime execution order in
   `hix2/src/model/qwen4/forward.zig:10729-10742`.
+- **Cached CPU & Metal MoE QAD execution paths (`qad_qwen4_layer.zig`, `qad_qwen4_metal.zig`):**
+  - `QadWorkspace` precomputes frozen `w13` `gu_raw` (and optional outlier term
+    when `k_out > 0`) once per layer up to `2 GiB` (`w13_cache_max_bytes`),
+    falling back to token-shared `x_q` caching (`4×–8×` smaller) when `gu_raw`
+    exceeds the cap and all experts share `rot_in`, and then to on-the-fly
+    evaluation. When `rot_out <= 1 && k_out == 0`, `gu_raw * row_scale` and
+    SwiGLU are fused forward and backward with zero `gu_save`/`gu_raw_save`/`g_gu`
+    traffic. Exact for all `rfs_a >= 0`, `rot_out >= 1`, and `k_out >= 0`.
+  - CPU execution reuses a persistent worker pool (`qad_pool.zig`: futex on
+    Linux, `pthread_mutex_t`/`pthread_cond_t` on macOS), per-worker
+    `WorkerScratch` buffers, precomputed-sign batched FWHT, SIMD `@Vector(8, f32)`
+    / `@Vector(4, f64)` loops, branchless IEEE-754 `roundHalfEvenVec8`, and
+    Accelerate `vvexpf`/`vvcosf` on macOS (portable scalar fallbacks off macOS).
+  - On macOS Metal, `HI2_QAD_METAL=auto|0|1` (default `auto`) offloads the
+    entire post-`w13` microbatch step into one `storageModeShared` command
+    buffer (`qad_qwen4_metal.zig`, zero link-time Metal dependency via `dlopen`)
+    using bit-exact `int8` `w2` packing when integer-valued (else `f32`) and
+    double-float reductions. Metal is eligible when `w13_cache_mode == .gu_raw`,
+    all experts have `rot_in == 128`, `rot_out <= 1`, `out_idx.len == 0`,
+    `h % 64 == 0`, `inter % 128 == 0`, `inter <= 2048`, and (in `auto` mode)
+    `total_pairs >= 256`; otherwise execution falls back cleanly to the cached
+    CPU path with no silent approximation.
 - **Qwen4 `plain8` dense/`lm_head` export & `3.75bpw` rate plan (`qad-qwen4`):**
   by default, `qad-qwen4` pre-quantizes and exports the 251 safe dense
   projections (`qwen4_config.isPlain8DenseProjection`: `lm_head.weight` (1),
