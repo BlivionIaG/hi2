@@ -11,19 +11,20 @@
 //! - `qad_qwen4_model` (`appendEncodedFieldsV7`, `accumInputHessianBlocksInto`,
 //!   `symmetrizeInputHessianBlocks`, `decodeTensorToF32`)
 //! - `qad_qwen4_engine` (`loadRealDomainSplits`, `Bf16CalibStore`, `exportVisionShard`,
-//!   `exportMtpShard`, `writeQuantizedConfigJson`, `writeSafetensorsIndex`)
+//!   `exportMtpShard`, `writeQuantizedConfigJson`)
 //! - `qad_layerwise.runLayer` (AdamW + cosine + `l2_reg` trust-region + `eval_every` keep-best rollback)
 //! - `calib_manifest` (`>= 524,288` real-token MoE floor, 15-domain quotas, provenance)
-//! - `qad_eval.warnFinalKlOptIn` (`--final-kl` strictly OFF by default)
+//! - `--final-kl` is not yet implemented for Inkling-2 and fails closed if passed
 //!
 //! Export schema (`qad_inkling2_run_v1`):
 //! - `static.safetensors`: dense BF16/F16/F32 text tensors (`model.llm.*` verbatim except experts)
 //! - `layer_{l:02}.safetensors`: `L{l}.moe.e{e}.{w13,w2}.hi2v7_*` per routed expert
 //! - `vision.safetensors`: BF16/F16/F32 `model.visual.*` preserved verbatim (when present)
 //! - `mtp.safetensors`: BF16/F16/F32 MTP/DSpark weights preserved verbatim from either
-//!   indexed `mtp.*` tensors OR standalone unindexed `model_dir/mtp.safetensors` (when present)
+//!   indexed `mtp.*` tensors OR standalone unindexed `model_dir/mtp.safetensors` (when present;
+//!   kept out of `model.safetensors.index.json` because DSpark loads it as a companion shard)
 //! - `config.json`: injects `quantization_config: {quant_method: "hi2", format_version: "7.0", ...}`
-//! - `model.safetensors.index.json`: covers every emitted `*.safetensors` shard
+//! - `model.safetensors.index.json`: covers every main `*.safetensors` shard (excludes `mtp.safetensors`)
 //! - `qad.json`: run report with provenance, `avg_layer_bpw`, `has_vision`, `has_mtp`,
 //!   `final_kl_enabled`, and per-layer QAD metrics (`base_val_mse`, `post_val_mse`, `accepted`,
 //!   `skipped_steps`, `dead_w13`, `dead_w2_tot`, `visits`).
@@ -37,7 +38,6 @@ const shards = @import("safetensors_shards");
 const sw = @import("safetensors_write");
 const tok_mod = @import("tokenizer");
 const calib_m = @import("calib_manifest.zig");
-const qad_eval = @import("qad_eval.zig");
 const layerwise = @import("qad_layerwise.zig");
 const q4_layer = @import("qad_qwen4_layer.zig");
 const q4_model = @import("qad_qwen4_model.zig");
@@ -137,6 +137,88 @@ fn readF32FieldReq(allocator: Allocator, sr: *shards.SourceReader, name: []const
         std.debug.print("qad-inkling2: missing required tensor {s}\n", .{name});
         return error.MissingTensor;
     };
+}
+
+/// Writes `model.safetensors.index.json` across every emitted main shard in
+/// `out_dir`, explicitly excluding the standalone `mtp.safetensors` companion
+/// shard (which Inkling's DSpark path loads separately and the main model
+/// loader rejects as unmapped).
+pub fn writeMainSafetensorsIndex(
+    allocator: Allocator,
+    io: std.Io,
+    out_dir: []const u8,
+) !usize {
+    var dir = if (std.fs.path.isAbsolute(out_dir))
+        try std.Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true })
+    else
+        try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var shard_names = std.ArrayList([]u8).empty;
+    defer {
+        for (shard_names.items) |nm| allocator.free(nm);
+        shard_names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (std.mem.eql(u8, entry.name, "mtp.safetensors")) continue;
+        try shard_names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]u8, shard_names.items, {}, struct {
+        fn lt(_: void, lhs: []u8, rhs: []u8) bool {
+            return std.mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.lt);
+
+    var total_size: u64 = 0;
+    var wm_entries = std.ArrayList(struct { key: []u8, shard: []const u8 }).empty;
+    defer {
+        for (wm_entries.items) |e| allocator.free(e.key);
+        wm_entries.deinit(allocator);
+    }
+
+    for (shard_names.items) |sname| {
+        const spath = try std.fs.path.join(allocator, &.{ out_dir, sname });
+        defer allocator.free(spath);
+        var s_reader = try shards.SourceReader.open(allocator, io, spath, .{});
+        defer s_reader.deinit();
+        for (s_reader.names()) |tname| {
+            const f = s_reader.getField(tname) orelse continue;
+            total_size += f.data_len;
+            try wm_entries.append(allocator, .{ .key = try allocator.dupe(u8, tname), .shard = sname });
+        }
+    }
+
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
+    try jw.beginObject();
+    try jw.objectField("metadata");
+    try jw.beginObject();
+    try jw.objectField("total_size");
+    try jw.write(total_size);
+    try jw.endObject();
+    try jw.objectField("weight_map");
+    try jw.beginObject();
+    for (wm_entries.items) |e| {
+        try jw.objectField(e.key);
+        try jw.write(e.shard);
+    }
+    try jw.endObject();
+    try jw.endObject();
+
+    const idx_path = try std.fs.path.join(allocator, &.{ out_dir, shards.INDEX_FILE_NAME });
+    defer allocator.free(idx_path);
+    const f_out = if (std.fs.path.isAbsolute(idx_path))
+        try std.Io.Dir.createFileAbsolute(io, idx_path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, idx_path, .{});
+    defer f_out.close(io);
+    try f_out.writeStreamingAll(io, out.written());
+    return wm_entries.items.len;
 }
 
 /// Preserves MTP/DSpark weights verbatim into `out_dir/mtp.safetensors`:
@@ -1305,9 +1387,7 @@ pub fn runInkling2Pipeline(
     try copyInklingMetadataFiles(allocator, io, model_dir, out_dir);
     std.debug.print("qad-inkling2: preserved companion shards vision={} mtp={}\n", .{ has_vision, has_mtp });
 
-    if (rcfg.final_kl and !rcfg.final_kl_warned) {
-        qad_eval.warnFinalKlOptIn("--final-kl");
-    }
+    if (rcfg.final_kl) return error.FinalKlNotSupportedForInkling2;
 
     const total_seqs = n_train + n_eval;
     const h = cfg.hidden_size;
@@ -2112,7 +2192,7 @@ pub fn runInkling2Pipeline(
 
     const avg_layer_bpw: f64 = if (summaries.len > 0) bpw_sum / @as(f64, @floatFromInt(summaries.len)) else 0.0;
     try q4_engine.writeQuantizedConfigJson(allocator, io, cfg_bytes, out_dir, rcfg.recipe, avg_layer_bpw, has_vision, has_mtp);
-    const indexed_tensors = try q4_engine.writeSafetensorsIndex(allocator, io, out_dir);
+    const indexed_tensors = try writeMainSafetensorsIndex(allocator, io, out_dir);
     std.debug.print("qad-inkling2: wrote config.json (hi2 v7.0, avg_layer_bpw={d:.4}, has_vision={}, has_mtp={}) and {s} ({d} tensors)\n", .{
         avg_layer_bpw,
         has_vision,
@@ -2379,11 +2459,26 @@ test "qad_inkling2_engine pooled looped QAD + softcapped SwiGLU grad parity + co
         try std.testing.expectApproxEqAbs(fd13, @as(f64, qpairs[0].w13.grad_row_scale[ri]), 5e-2 * (@max(1.0, @abs(fd13))));
     }
 
-    // Emit config.json with HI2 v7.0 quantization_config and index across every shard.
+    // Emit config.json with HI2 v7.0 quantization_config and index across main shards (excluding mtp.safetensors).
     const base_cfg = "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}";
     try q4_engine.writeQuantizedConfigJson(alloc, io, base_cfg, out_dir, .bpw_375, 3.75, has_vision, has_mtp);
-    const n_idx = try q4_engine.writeSafetensorsIndex(alloc, io, out_dir);
-    try std.testing.expect(n_idx >= 5);
+    const n_idx = try writeMainSafetensorsIndex(alloc, io, out_dir);
+    try std.testing.expect(n_idx >= 3);
+    const idx_p = try std.fs.path.join(alloc, &.{ out_dir, shards.INDEX_FILE_NAME });
+    defer alloc.free(idx_p);
+    const idx_file = try openFileFlex(io, idx_p, .{});
+    defer idx_file.close(io);
+    var idx_fr = idx_file.reader(io, &.{});
+    const idx_b = try idx_fr.interface.allocRemaining(alloc, .limited(1024 * 1024));
+    defer alloc.free(idx_b);
+    var idx_parsed = try std.json.parseFromSlice(std.json.Value, alloc, idx_b, .{});
+    defer idx_parsed.deinit();
+    const wm = idx_parsed.value.object.get("weight_map").?.object;
+    var wm_it = wm.iterator();
+    while (wm_it.next()) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.key_ptr.*, "mtp."));
+        try std.testing.expect(!std.mem.eql(u8, entry.value_ptr.*.string, "mtp.safetensors"));
+    }
 
     // Verify canonical HI2 v7.0 plain8/dtype metadata in emitted config.json.
     const cfg_out_p = try std.fs.path.join(alloc, &.{ out_dir, "config.json" });

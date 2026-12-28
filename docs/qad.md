@@ -822,6 +822,17 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   **`2.0%`** worst-Fisher outlier experts to `plain8` (up from `1.25%`), drops
   the `3.00 bpw` floor (`cid=6`), and adds `4.25 bpw` (`cid=10`,
   `CID_U24_TRI_K4P25`).
+- **Inkling-2-Mini looped QAD (`qad-inkling2`):**
+  `zig/src/quantizer/port/qad_inkling2_{run,engine}.zig` implements streaming
+  HI2 v7 PTQ (`3.9`/`3.75`/`3.5`/`2.75` recipes, default `3.75`) with 48-visit
+  looped calibration and pooled frozen-code `row_scale` QAD (`steps=200`,
+  `batch=4`, `seq_len=2048`, `train_seqs=256` -> `524,288` real-token MoE
+  floor, `eval_seqs=8`, `rfs_a=0.06`, `l2_reg=1e-2`, `eval_every=25`), `plain8`
+  core dense/`lm_head`, and `--plan-only` verification. Preserves
+  `vision.safetensors` and standalone `mtp.safetensors` verbatim (excluding
+  `mtp.safetensors` from `model.safetensors.index.json` so DSpark loads it
+  separately). `--final-kl` is not yet implemented for Inkling-2 and fails
+  closed with `error.FinalKlNotSupportedForInkling2`.
 
 ---
 

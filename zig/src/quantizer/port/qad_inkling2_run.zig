@@ -7,7 +7,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const i2_cfg = @import("inkling2_config.zig");
 const i2_engine = @import("qad_inkling2_engine.zig");
-const qad_eval = @import("qad_eval.zig");
 const calib_m = @import("calib_manifest.zig");
 const shards = @import("safetensors_shards");
 
@@ -22,7 +21,6 @@ pub const usage =
     \\  --rfs-a F              RFS-Act backward factor (default: 0.06)
     \\  --l2-reg F             PTQ trust-region L2 penalty (default: 0.01)
     \\  --eval-every N         keep-best val eval interval (default: 25)
-    \\  --final-kl             run opt-in post-QAD final KL calibration (disabled by default; not recommended)
     \\  --plan-only            verify config/shards and emit qad_plan.json without running quantization
     \\  --manifest-sha HEX     corpus manifest SHA-256 recorded in qad.json provenance
     \\  --scratch DIR          scratch directory for ping-pong calibration stores
@@ -106,8 +104,8 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
         } else if (std.mem.eql(u8, name, "eval-every") or std.mem.eql(u8, name, "eval_every")) {
             opts.eval_every = std.fmt.parseInt(usize, try nextVal(raw_args, &i, inline_v), 10) catch return error.InvalidEvalEvery;
         } else if (std.mem.eql(u8, name, "final-kl") or std.mem.eql(u8, name, "final_kl")) {
-            opts.final_kl = true;
-            qad_eval.warnFinalKlOptIn("--final-kl");
+            std.debug.print("qad-inkling2: --final-kl is not yet implemented for Inkling-2; failing closed.\n", .{});
+            return error.FinalKlNotSupportedForInkling2;
         } else if (std.mem.eql(u8, name, "plan-only") or std.mem.eql(u8, name, "plan_only")) {
             opts.plan_only = true;
         } else if (std.mem.eql(u8, name, "manifest-sha")) {
@@ -287,16 +285,14 @@ test "qad_inkling2_run keeps final_kl OFF by default and enforces 524,288 real-t
     try std.testing.expect(!ok.options.?.final_kl);
     try std.testing.expect(!(i2_engine.RunConfig{}).final_kl);
 
-    const opt_in = try parseArgs(&.{
+    try std.testing.expectError(error.FinalKlNotSupportedForInkling2, parseArgs(&.{
         "/models/Inkling-2-Mini",
         "/data/corpus-curated-real.txt",
         "/out/inkling2-3.5",
         "--recipe",
         "3.5",
         "--final-kl",
-    });
-    try std.testing.expect(opt_in.options.?.final_kl);
-    try std.testing.expectEqual(i2_cfg.Recipe.bpw_350, opt_in.options.?.recipe);
+    }));
 
     try std.testing.expectError(error.CalibTokensBelowFloor, parseArgs(&.{
         "/models/Inkling-2-Mini",
