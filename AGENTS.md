@@ -73,6 +73,7 @@ zig build
 zig build test --summary all
 ./zig-out/bin/hi2-zig qad-dsv41 --help
 ./zig-out/bin/hi2-zig qad-mistral5 --help
+./zig-out/bin/hi2-zig qad-inkling2 --help
 ```
 
 - Multi-GPU KFD quantization (`--gpus 0,1,...,7`) strictly filters KFD nodes by `arch_filter = "gfx1030"` so Radeon PRO V620 runs never touch co-hosted `gfx1100` (W7800) devices on `par1-cs25`.

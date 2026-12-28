@@ -39,3 +39,7 @@ pub const qad_qwen4_layer = @import("qad_qwen4_layer.zig");
 pub const qad_qwen4_model = @import("qad_qwen4_model.zig");
 pub const qad_qwen4_engine = @import("qad_qwen4_engine.zig");
 pub const qad_qwen4_run = @import("qad_qwen4_run.zig");
+pub const inkling2_config = @import("inkling2_config.zig");
+pub const qad_inkling2_ops = @import("qad_inkling2_ops.zig");
+pub const qad_inkling2_engine = @import("qad_inkling2_engine.zig");
+pub const qad_inkling2_run = @import("qad_inkling2_run.zig");

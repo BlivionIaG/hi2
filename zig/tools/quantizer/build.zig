@@ -965,6 +965,84 @@ pub fn build(b: *std.Build) void {
     port_qad_qwen4_run_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_qwen4_run_tests).step);
 
+    const port_inkling2_config = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/inkling2_config.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = port_inkling2_config })).step);
+
+    const port_qad_inkling2_ops = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_inkling2_ops.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    if (is_macos) port_qad_inkling2_ops.linkFramework("Accelerate", .{ .needed = true });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = port_qad_inkling2_ops })).step);
+
+    const port_qad_inkling2_engine = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_inkling2_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_inkling2_engine.addImport("kfd_aql", kh);
+    port_qad_inkling2_engine.addImport("hi2_v6", v6);
+    port_qad_inkling2_engine.addImport("hi2_v7", v7_loader);
+    port_qad_inkling2_engine.addImport("hi2_v7_quant", v7_quant);
+    port_qad_inkling2_engine.addImport("kir_compute", kir_compute);
+    port_qad_inkling2_engine.addImport("dsv_source", port_dsv_source);
+    port_qad_inkling2_engine.addImport("safetensors_write", sfw);
+    port_qad_inkling2_engine.addImport("safetensors_shards", sf_shards);
+    port_qad_inkling2_engine.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) {
+        port_qad_inkling2_engine.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_inkling2_engine.linkFramework("Metal", .{ .needed = true });
+        port_qad_inkling2_engine.linkFramework("Foundation", .{ .needed = true });
+        port_qad_inkling2_engine.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_inkling2_engine.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_inkling2_engine.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_inkling2_engine_tests = b.addTest(.{ .root_module = port_qad_inkling2_engine });
+    port_qad_inkling2_engine_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_inkling2_engine_tests).step);
+
+    const port_qad_inkling2_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_inkling2_run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_inkling2_run.addImport("kfd_aql", kh);
+    port_qad_inkling2_run.addImport("hi2_v6", v6);
+    port_qad_inkling2_run.addImport("hi2_v7", v7_loader);
+    port_qad_inkling2_run.addImport("hi2_v7_quant", v7_quant);
+    port_qad_inkling2_run.addImport("kir_compute", kir_compute);
+    port_qad_inkling2_run.addImport("dsv_source", port_dsv_source);
+    port_qad_inkling2_run.addImport("safetensors_write", sfw);
+    port_qad_inkling2_run.addImport("safetensors_shards", sf_shards);
+    port_qad_inkling2_run.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) {
+        port_qad_inkling2_run.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_inkling2_run.linkFramework("Metal", .{ .needed = true });
+        port_qad_inkling2_run.linkFramework("Foundation", .{ .needed = true });
+        port_qad_inkling2_run.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_inkling2_run.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_inkling2_run.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const port_qad_inkling2_run_tests = b.addTest(.{ .root_module = port_qad_inkling2_run });
+    port_qad_inkling2_run_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_inkling2_run_tests).step);
+
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
         .target = target,

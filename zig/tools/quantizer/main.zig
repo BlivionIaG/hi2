@@ -6285,6 +6285,33 @@ pub fn main(init: std.process.Init) !void {
         try port.qad_qwen4_run.runCli(qad_alloc, init.io, raw_args.items);
         return;
     }
+    if (std.mem.eql(u8, cmd, "qad-inkling2")) {
+        var raw_args = std.ArrayList([]const u8).empty;
+        defer raw_args.deinit(alloc);
+        while (args.next()) |a| try raw_args.append(alloc, a);
+        const qad_alloc = if (comptime build_options.kfd_available or build_options.metal_available)
+            std.heap.c_allocator
+        else
+            alloc;
+        if (comptime build_options.metal_available) {
+            if (eval_v7.resolveGenericMetalMslPath(qad_alloc, init.io)) |msl| {
+                defer qad_alloc.free(msl);
+                std.debug.print("qad-inkling2: metal_viterbi=ON ({s})\n", .{msl});
+                var mc = eval_v7.MetalV7Ctx{ .msl_path = msl };
+                try port.qad_inkling2_run.runCliWithEncoder(
+                    qad_alloc,
+                    init.io,
+                    raw_args.items,
+                    eval_v7.metalWeightedBatchEncode,
+                    @ptrCast(&mc),
+                );
+                return;
+            }
+            std.debug.print("qad-inkling2: WARNING metal_viterbi=OFF (viterbi_u24_generic.metal not found; falling back to CPU)\n", .{});
+        }
+        try port.qad_inkling2_run.runCli(qad_alloc, init.io, raw_args.items);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "expert-plan")) {
         var raw_args = std.ArrayList([]const u8).empty;
         defer raw_args.deinit(alloc);
@@ -6570,7 +6597,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     std.debug.print(
-        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|qad-qwen4|encode-row|mcp> ...\n",
+        "usage: hi2-zig <selftest|bench|inspect|verify-model|dequant-model|hessian-accumulate|quantize-tensor|quantize-model|quantize-engram|qad-model|qad-dsv41|qad-mistral5|qad-qwen4|qad-inkling2|encode-row|mcp> ...\n",
         .{},
     );
 }
