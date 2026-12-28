@@ -614,8 +614,9 @@ pub const InklingQadWorkspace = struct {
 
     fn ensureSlice(comptime T: type, allocator: Allocator, slice: *[]T, need: usize) !void {
         if (slice.len >= need) return;
+        const next = try allocator.alloc(T, @max(need, 1));
         if (slice.len > 0) allocator.free(slice.*);
-        slice.* = try allocator.alloc(T, @max(need, 1));
+        slice.* = next;
     }
 
     pub fn deinit(self: *InklingQadWorkspace, allocator: Allocator) void {
@@ -4342,4 +4343,23 @@ test "qad_inkling2_engine InklingQadWorkspace CPU/cache/Metal parity (k_out=4 w1
             }
         }
     }
+}
+
+test "InklingQadWorkspace.ensureSlice preserves existing buffer on allocation failure" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const fa = failing.allocator();
+
+    var ws: InklingQadWorkspace = .{};
+    defer ws.deinit(fa);
+
+    try InklingQadWorkspace.ensureSlice(f32, fa, &ws.y_pred, 8);
+    ws.y_pred[0] = 42.0;
+    const old_ptr = ws.y_pred.ptr;
+    const old_len = ws.y_pred.len;
+
+    try std.testing.expectError(error.OutOfMemory, InklingQadWorkspace.ensureSlice(f32, fa, &ws.y_pred, 32));
+    try std.testing.expectEqual(old_ptr, ws.y_pred.ptr);
+    try std.testing.expectEqual(old_len, ws.y_pred.len);
+    try std.testing.expectEqual(@as(f32, 42.0), ws.y_pred[0]);
 }
