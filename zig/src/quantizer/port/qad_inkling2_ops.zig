@@ -696,9 +696,9 @@ pub fn softcappedSwiGluFwdScaledRow(
     const gc: f64 = gate_cap;
     const uc: f64 = up_cap;
     for (0..n_tot) |j| {
-        const gv: f64 = @as(f64, gr[j]) * @as(f64, rs_g[j]) + if (ot_g) |og| @as(f64, og[j]) else 0.0;
-        const uv: f64 = @as(f64, ur[j]) * @as(f64, rs_u[j]) + if (ot_u) |ou| @as(f64, ou[j]) else 0.0;
-        dst[j] = @floatCast(softcappedSwiGlu(gv, uv, gc, uc));
+        const gv_f: f32 = gr[j] * rs_g[j] + if (ot_g) |og| og[j] else 0.0;
+        const uv_f: f32 = ur[j] * rs_u[j] + if (ot_u) |ou| ou[j] else 0.0;
+        dst[j] = @floatCast(softcappedSwiGlu(gv_f, uv_f, gc, uc));
     }
 }
 
@@ -759,8 +759,10 @@ pub fn softcappedSwiGluBwdAccumScaledRow(
     const gc: f64 = gate_cap;
     const uc: f64 = up_cap;
     for (0..n_tot) |j| {
-        const gv: f64 = @as(f64, gr[j]) * @as(f64, rs_g[j]) + if (ot_g) |og| @as(f64, og[j]) else 0.0;
-        const uv: f64 = @as(f64, ur[j]) * @as(f64, rs_u[j]) + if (ot_u) |ou| @as(f64, ou[j]) else 0.0;
+        const gv_f: f32 = gr[j] * rs_g[j] + if (ot_g) |og| og[j] else 0.0;
+        const uv_f: f32 = ur[j] * rs_u[j] + if (ot_u) |ou| ou[j] else 0.0;
+        const gv: f64 = gv_f;
+        const uv: f64 = uv_f;
         const go: f64 = gm[j];
         const tg = std.math.tanh(gv / gc);
         const tu = std.math.tanh(uv / uc);

@@ -4315,6 +4315,9 @@ test "qad_inkling2_engine InklingQadWorkspace CPU/cache/Metal parity (k_out=4 w1
             }
             try std.testing.expect(max_r2 <= tol);
             if (!mc.expect_metal or ra == 0.0) {
+                if (max_r13 > tol) {
+                    std.debug.print("PARITY FAIL metal={} cache={} ra={d:.2} loss_ref={d:.6} loss_got={d:.6} max_r13={e:.4} max_r2={e:.4} exact_exp={d}/{d} tol={e:.2}\n", .{ mc.expect_metal, mc.is_cache, ra, ref_loss, got_loss, max_r13, max_r2, exact_experts, n_exp, tol });
+                }
                 try std.testing.expect(max_r13 <= tol);
             } else {
                 // With ra > 0, rare 1-ULP MSL tanh() vs Accelerate vvtanhf() diffs at z = k + 0.5
