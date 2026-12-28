@@ -485,6 +485,12 @@ pub const LayerQadSummary = struct {
     dead_w13_cols: usize = 0,
     dead_w2_cols_tot: usize = 0,
     fisher_experts_used: usize = 0,
+    prefix_s: f64 = 0.0,
+    hessian_s: f64 = 0.0,
+    viterbi_s: f64 = 0.0,
+    qad_s: f64 = 0.0,
+    export_s: f64 = 0.0,
+    prop_s: f64 = 0.0,
 };
 
 /// Deterministically selects `want_n` sequence indices distributed round-robin across
@@ -2670,9 +2676,16 @@ pub fn processLayerStreaming(
         q4_ops.hcCombineInplace(s_buf, r_all[si * t_len * h ..][0 .. t_len * h], inj_alphas[si * t_len * hc ..][0 .. t_len * hc], t_len, h, hc);
         try next_store.writeSeq(si, s_buf);
     }
+    const prefix_s = @as(f64, @floatFromInt(t_layer0.durationTo(t_after_prefix).raw.nanoseconds)) * 1e-9;
+    const hessian_s = prefac_s + @as(f64, @floatFromInt(exp_ctx.hess_ns.load(.monotonic))) * 1e-9 * inv_nw;
+    const viterbi_s = @as(f64, @floatFromInt(exp_ctx.quant_ns.load(.monotonic))) * 1e-9 * inv_nw;
+    const qad_s = @as(f64, @floatFromInt(t_after_exp.durationTo(t_after_qad).raw.nanoseconds)) * 1e-9;
+    const export_s = @as(f64, @floatFromInt(t_after_qad.durationTo(t_after_save).raw.nanoseconds)) * 1e-9;
+    const prop_s = @as(f64, @floatFromInt(t_after_save.durationTo(t_after_prop).raw.nanoseconds)) * 1e-9;
+    const total_s = @as(f64, @floatFromInt(t_layer0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9;
     std.debug.print(
-        "  [L{d:0>2}] total {d:.1}s\n",
-        .{ layer_idx, @as(f64, @floatFromInt(t_layer0.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) * 1e-9 },
+        "  [L{d:0>2}] phases: prefix={d:.2}s hessian={d:.2}s viterbi={d:.2}s qad={d:.2}s export={d:.2}s prop={d:.2}s total={d:.2}s\n",
+        .{ layer_idx, prefix_s, hessian_s, viterbi_s, qad_s, export_s, prop_s, total_s },
     );
 
     return .{
@@ -2686,6 +2699,12 @@ pub fn processLayerStreaming(
         .dead_w13_cols = pre_h_in_w13.n_dead_cols,
         .dead_w2_cols_tot = exp_ctx.dead_w2_tot.load(.monotonic),
         .fisher_experts_used = exp_ctx.fisher_used.load(.monotonic),
+        .prefix_s = prefix_s,
+        .hessian_s = hessian_s,
+        .viterbi_s = viterbi_s,
+        .qad_s = qad_s,
+        .export_s = export_s,
+        .prop_s = prop_s,
     };
 }
 

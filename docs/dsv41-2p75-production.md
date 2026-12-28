@@ -305,6 +305,11 @@ promoted outlier experts and protected projections), follow
 - Gate releases on the normative **6-pillar verification suite** in
   [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite)
   (including Pillar 3 MoE router top-k agreement & gate KL vs BF16).
+- On the shared Qwen4/Inkling-2 routed MoE QAD path (`qad_qwen4_layer.zig`),
+  frozen `w13` `gu_raw` caching (`2 GiB` cap with `x_q`/on-the-fly fallback)
+  and optional macOS Metal offload (`HI2_QAD_METAL=auto|0|1`, CPU fallback for
+  unsupported shapes/modes) preserve numerical parity; see
+  [`docs/qad.md`](qad.md).
 
 ## HI4 (W4A4) Note
 

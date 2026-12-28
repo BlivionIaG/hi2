@@ -353,6 +353,10 @@ order, `plain5`/`plain6`/`plain7` removed), follow
   fails closed with `error.FinalKlNotSupportedForInkling2`.
 - Qualify final checkpoints with the normative **6-pillar verification suite**
   in [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite).
+- The shared Qwen4/Inkling-2 routed MoE QAD path (`qad_qwen4_layer.zig`) uses
+  frozen `w13` `gu_raw` caching (`2 GiB` cap with `x_q`/on-the-fly fallback),
+  the persistent `qad_pool.zig` worker pool, and optional macOS Metal offload
+  (`HI2_QAD_METAL=auto|0|1`, clean CPU fallback); see [`docs/qad.md`](qad.md).
 
 ## HI4 (W4A4) Note
 
