@@ -37,6 +37,7 @@ const m5_layer = @import("qad_mistral5_layer.zig");
 const mx_decode = @import("mx_source_decode");
 const ops = @import("qad_mistral5_ops.zig");
 const layerwise = @import("qad_layerwise.zig");
+const qad_pool = @import("qad_pool.zig");
 
 const SUF_CODES = ".hi2v6_codes";
 const SUF_ROW_SCALE = ".hi2v6_row_scale";
@@ -1856,18 +1857,13 @@ pub const ModelShell = struct {
             .seq_elems = seq_elems,
             .batch_size = batch_size,
         };
-        if (n_workers <= 1) {
-            state.run();
-        } else {
-            var threads: [8]std.Thread = undefined;
-            var spawned: usize = 0;
-            for (0..n_workers) |_| {
-                threads[spawned] = std.Thread.spawn(.{}, State.run, .{&state}) catch break;
-                spawned += 1;
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const s: *State = @ptrCast(@alignCast(raw));
+                s.run();
             }
-            if (spawned == 0) state.run();
-            for (threads[0..spawned]) |th| th.join();
-        }
+        };
+        qad_pool.parallelDispatch(n_workers, &state, Wrap.dispatch);
         if (state.first_err) |err| return err;
     }
 
@@ -2224,18 +2220,13 @@ pub const FrozenPrefixCache = struct {
             .seq_elems = seq_elems,
             .batch_size = batch_size,
         };
-        if (n_workers <= 1) {
-            st.run();
-        } else {
-            var threads: [8]std.Thread = undefined;
-            var spawned: usize = 0;
-            for (0..n_workers) |_| {
-                threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-                spawned += 1;
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const s: *Worker = @ptrCast(@alignCast(raw));
+                s.run();
             }
-            if (spawned == 0) st.run();
-            for (threads[0..spawned]) |th| th.join();
-        }
+        };
+        qad_pool.parallelDispatch(n_workers, &st, Wrap.dispatch);
         if (st.first_err) |err| return err;
 
         return .{
@@ -2390,18 +2381,13 @@ pub const FrozenPrefixCache = struct {
             .seq_elems = seq_elems,
             .batch_size = batch_size,
         };
-        if (n_workers <= 1) {
-            st.run();
-        } else {
-            var threads: [8]std.Thread = undefined;
-            var spawned: usize = 0;
-            for (0..n_workers) |_| {
-                threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&st}) catch break;
-                spawned += 1;
+        const Wrap = struct {
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const s: *Worker = @ptrCast(@alignCast(raw));
+                s.run();
             }
-            if (spawned == 0) st.run();
-            for (threads[0..spawned]) |th| th.join();
-        }
+        };
+        qad_pool.parallelDispatch(n_workers, &st, Wrap.dispatch);
         if (st.first_err) |err| return err;
     }
 };
