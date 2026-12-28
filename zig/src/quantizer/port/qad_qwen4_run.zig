@@ -351,7 +351,8 @@ test "qad_qwen4_run parses recipes and enforces mandatory 524,288 real-token MoE
     try std.testing.expect(!ok_375.options.?.final_kl);
     try std.testing.expect(!(q4_engine.RunConfig{}).final_kl);
     try std.testing.expectEqual(q4_cfg.Recipe.bpw_375, ok_375.options.?.recipe);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.52), ok_375.options.?.recipe.routedMeanTargetBpw(), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.75), ok_375.options.?.recipe.routedMeanTargetBpw(), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.020), ok_375.options.?.recipe.outlierPromoteFrac(), 1e-9);
 
     const ok_275 = try parseArgs(&.{
         "/models/Qwen4-35B-A3B",

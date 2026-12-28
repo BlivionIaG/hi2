@@ -299,6 +299,7 @@ pub fn appendEncodedFieldsV7(
     allocator: Allocator,
     fields: *std.ArrayList(sw.Field),
     owned_bufs: *std.ArrayList([]u8),
+    owned_shapes: *std.ArrayList([]usize),
     name_prefix: []const u8,
     enc: *const hi2_v7_quant.MatrixEncodedV7,
 ) !void {
@@ -307,6 +308,7 @@ pub fn appendEncodedFieldsV7(
             alloc: Allocator,
             fs: *std.ArrayList(sw.Field),
             obs: *std.ArrayList([]u8),
+            osh: *std.ArrayList([]usize),
             prefix: []const u8,
             suf: []const u8,
             dtype: []const u8,
@@ -314,11 +316,14 @@ pub fn appendEncodedFieldsV7(
             raw: []const u8,
         ) !void {
             const name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, suf });
-            try obs.append(alloc, name);
+            errdefer alloc.free(name);
             const data = try alloc.dupe(u8, raw);
-            try obs.append(alloc, data);
+            errdefer alloc.free(data);
             const shp = try alloc.dupe(usize, shape);
-            try obs.append(alloc, std.mem.sliceAsBytes(shp));
+            errdefer alloc.free(shp);
+            try obs.append(alloc, name);
+            try obs.append(alloc, data);
+            try osh.append(alloc, shp);
             try fs.append(alloc, .{
                 .name = name,
                 .dtype = dtype,
@@ -329,24 +334,218 @@ pub fn appendEncodedFieldsV7(
     }.go;
 
     const n_words_tot = enc.codes.len;
-    try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_codes", "U32", &.{n_words_tot}, std.mem.sliceAsBytes(enc.codes));
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_codes", "U32", &.{n_words_tot}, std.mem.sliceAsBytes(enc.codes));
     const rs_f16 = try allocator.alloc(u16, enc.row_scale.len);
     defer allocator.free(rs_f16);
     for (enc.row_scale, 0..) |v, i| rs_f16[i] = @bitCast(@as(f16, @floatCast(v)));
-    try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_row_scale", "F16", &.{rs_f16.len}, std.mem.sliceAsBytes(rs_f16));
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_row_scale", "F16", &.{rs_f16.len}, std.mem.sliceAsBytes(rs_f16));
     if (enc.exp_u4.len > 0) {
-        try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_exp_u4", "U8", &.{enc.exp_u4.len}, enc.exp_u4);
+        try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_exp_u4", "U8", &.{enc.exp_u4.len}, enc.exp_u4);
     }
     if (enc.outliers.k_out > 0) {
-        try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_out_idx", "U16", &.{enc.outliers.idx.len}, std.mem.sliceAsBytes(enc.outliers.idx));
-        try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_out_w", "I8", &.{ enc.rows, enc.outliers.k_out }, std.mem.sliceAsBytes(enc.outliers.w));
-        try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_out_scale", "F16", &.{enc.outliers.scale.len}, std.mem.sliceAsBytes(enc.outliers.scale));
+        try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_out_idx", "U16", &.{enc.outliers.idx.len}, std.mem.sliceAsBytes(enc.outliers.idx));
+        try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_out_w", "I8", &.{ enc.rows, enc.outliers.k_out }, std.mem.sliceAsBytes(enc.outliers.w));
+        try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_out_scale", "F16", &.{enc.outliers.scale.len}, std.mem.sliceAsBytes(enc.outliers.scale));
     }
     if (enc.w4nl_lut) |lut| {
-        try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_w4nl_lut", "I8", &.{16}, std.mem.sliceAsBytes(&lut));
+        try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_w4nl_lut", "I8", &.{16}, std.mem.sliceAsBytes(&lut));
     }
     const meta_cid = [_]u8{enc.cid};
-    try addBuf(allocator, fields, owned_bufs, name_prefix, ".hi2v7_uniform_cid", "U8", &.{1}, &meta_cid);
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_uniform_cid", "U8", &.{1}, &meta_cid);
+}
+
+/// Pre-quantized `hi2v7` `plain8` (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`,
+/// `blk_k=0`) dense projection matching `hix2`'s canonical `HI2BLOB7` layout bit-for-bit.
+pub const Plain8DenseV7 = struct {
+    rows: u32,
+    cols: u32,
+    codes: []u32, // [n_kt * n_rt * 64], input_major AoS
+    row_scale: []f32, // [rows], exact f32 matching HI2BLOB7
+
+    pub fn deinit(self: *Plain8DenseV7, allocator: Allocator) void {
+        allocator.free(self.codes);
+        allocator.free(self.row_scale);
+        self.* = undefined;
+    }
+};
+
+/// Quantizes a row-major `f32[rows, cols]` dense matrix to canonical `hi2v7` `plain8`
+/// (`cid=23`, `rot_in=128`, `rot_out=1`, `k_out=0`, `blk_k=0`, `SEED_COL`).
+pub fn quantizeDensePlain8V7(
+    allocator: Allocator,
+    w_f32: []const f32,
+    rows: u32,
+    cols: u32,
+) !Plain8DenseV7 {
+    if ((rows % hi2_v7.TILE_H_V7) != 0 or (cols % 128) != 0) return error.InvalidHi2V7Shape;
+    const r_usize: usize = rows;
+    const c_usize: usize = cols;
+    if (w_f32.len != r_usize * c_usize) return error.ShapeMismatch;
+
+    const n_rt: usize = r_usize / hi2_v7.TILE_H_V7;
+    const n_kt: usize = c_usize / hi2_v7.TILE_W_V7;
+    const nw: usize = 64; // plain8: 256 i8 / 4 = 64 u32 words per 16x16 tile
+
+    const q_mat = try allocator.alloc(i8, r_usize * c_usize);
+    defer allocator.free(q_mat);
+    const row_scale = try allocator.alloc(f32, r_usize);
+    errdefer allocator.free(row_scale);
+    const row_f64 = try allocator.alloc(f64, c_usize);
+    defer allocator.free(row_f64);
+    const col_sgn = try allocator.alloc(f64, c_usize);
+    defer allocator.free(col_sgn);
+    for (0..c_usize) |col| col_sgn[col] = hi2_v6.pwSgnF64(@intCast(col), hi2_v7.SEED_COL);
+
+    for (0..r_usize) |r| {
+        const src = w_f32[r * c_usize ..][0..c_usize];
+        for (0..c_usize) |col| row_f64[col] = @as(f64, src[col]) * col_sgn[col];
+        hi2_v6.fwhtTileInplaceF64(row_f64, 128);
+        var max_abs: f64 = 0.0;
+        for (row_f64) |v| max_abs = @max(max_abs, @abs(v));
+        const sc: f64 = if (max_abs > 0.0) max_abs / 127.0 else 0.0;
+        row_scale[r] = @floatCast(sc);
+        const dst = q_mat[r * c_usize ..][0..c_usize];
+        if (sc > 0.0) {
+            const inv_sc = 1.0 / sc;
+            for (0..c_usize) |col| {
+                const q = @round(row_f64[col] * inv_sc);
+                dst[col] = @intFromFloat(std.math.clamp(q, -127.0, 127.0));
+            }
+        } else {
+            @memset(dst, 0);
+        }
+    }
+
+    const codes = try allocator.alloc(u32, n_kt * n_rt * nw);
+    errdefer allocator.free(codes);
+    for (0..n_kt) |kt| {
+        for (0..n_rt) |rt| {
+            const tile_off = (kt * n_rt + rt) * nw;
+            for (0..16) |tr| {
+                const r = rt * 16 + tr;
+                const row_q = q_mat[r * c_usize + kt * 16 ..][0..16];
+                for (0..4) |g| {
+                    var word: u32 = 0;
+                    for (0..4) |b| {
+                        const byte: u8 = @bitCast(row_q[g * 4 + b]);
+                        word |= @as(u32, byte) << @intCast(b * 8);
+                    }
+                    codes[tile_off + tr * 4 + g] = word;
+                }
+            }
+        }
+    }
+
+    return .{
+        .rows = rows,
+        .cols = cols,
+        .codes = codes,
+        .row_scale = row_scale,
+    };
+}
+
+/// Dequantizes a `Plain8DenseV7` back into row-major `f32[rows * cols]` in-place
+/// (exact inverse of `quantizeDensePlain8V7` for `FrozenPrefixCache` and unit tests).
+pub fn dequantizePlain8DenseV7Into(
+    allocator: Allocator,
+    enc: *const Plain8DenseV7,
+    out_f32: []f32,
+) !void {
+    const r_usize: usize = enc.rows;
+    const c_usize: usize = enc.cols;
+    if (out_f32.len != r_usize * c_usize) return error.ShapeMismatch;
+    if ((enc.rows % hi2_v7.TILE_H_V7) != 0 or (enc.cols % 128) != 0) return error.InvalidHi2V7Shape;
+    const n_rt: usize = r_usize / hi2_v7.TILE_H_V7;
+    const n_kt: usize = c_usize / hi2_v7.TILE_W_V7;
+    const nw: usize = 64;
+    if (enc.codes.len != n_kt * n_rt * nw or enc.row_scale.len != r_usize) return error.ShapeMismatch;
+
+    const row_f64 = try allocator.alloc(f64, c_usize);
+    defer allocator.free(row_f64);
+    const col_sgn = try allocator.alloc(f64, c_usize);
+    defer allocator.free(col_sgn);
+    for (0..c_usize) |col| col_sgn[col] = hi2_v6.pwSgnF64(@intCast(col), hi2_v7.SEED_COL);
+
+    for (0..r_usize) |r| {
+        const rt = r / hi2_v7.TILE_H_V7;
+        const tr = r % hi2_v7.TILE_H_V7;
+        const sc: f64 = enc.row_scale[r];
+        for (0..n_kt) |kt| {
+            const tile_off = (kt * n_rt + rt) * nw;
+            for (0..4) |g| {
+                const word = enc.codes[tile_off + tr * 4 + g];
+                for (0..4) |b| {
+                    const byte: u8 = @truncate(word >> @intCast(b * 8));
+                    const q: i8 = @bitCast(byte);
+                    row_f64[kt * 16 + g * 4 + b] = @as(f64, @floatFromInt(q)) * sc;
+                }
+            }
+        }
+        hi2_v6.fwhtTileInplaceF64(row_f64, 128);
+        const dst = out_f32[r * c_usize ..][0..c_usize];
+        for (0..c_usize) |col| dst[col] = @floatCast(row_f64[col] * col_sgn[col]);
+    }
+}
+
+/// Quantizes `w_f32` to `plain8` and immediately overwrites `w_f32` with its
+/// dequantized values so `FrozenPrefixCache` runs with exact `plain8` weights.
+pub fn quantizePlain8AndDequantInplace(
+    allocator: Allocator,
+    w_f32: []f32,
+    rows: u32,
+    cols: u32,
+) !Plain8DenseV7 {
+    var enc = try quantizeDensePlain8V7(allocator, w_f32, rows, cols);
+    errdefer enc.deinit(allocator);
+    try dequantizePlain8DenseV7Into(allocator, &enc, w_f32);
+    return enc;
+}
+
+/// Appends one pre-quantized `Plain8DenseV7` as safetensors fields:
+/// `{name_prefix}.hi2v7_codes` (`U32`), `{name_prefix}.hi2v7_row_scale` (`F32`),
+/// and `{name_prefix}.hi2v7_uniform_cid` (`U8`, `[1]` = `{23}`).
+pub fn appendPlain8FieldsV7(
+    allocator: Allocator,
+    fields: *std.ArrayList(sw.Field),
+    owned_bufs: *std.ArrayList([]u8),
+    owned_shapes: *std.ArrayList([]usize),
+    name_prefix: []const u8,
+    enc: *const Plain8DenseV7,
+) !void {
+    const addBuf = struct {
+        fn go(
+            alloc: Allocator,
+            fs: *std.ArrayList(sw.Field),
+            obs: *std.ArrayList([]u8),
+            osh: *std.ArrayList([]usize),
+            prefix: []const u8,
+            suf: []const u8,
+            dtype: []const u8,
+            shape: []const usize,
+            raw: []const u8,
+        ) !void {
+            const name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, suf });
+            errdefer alloc.free(name);
+            const data = try alloc.dupe(u8, raw);
+            errdefer alloc.free(data);
+            const shp = try alloc.dupe(usize, shape);
+            errdefer alloc.free(shp);
+            try obs.append(alloc, name);
+            try obs.append(alloc, data);
+            try osh.append(alloc, shp);
+            try fs.append(alloc, .{
+                .name = name,
+                .dtype = dtype,
+                .shape = shp,
+                .data = data,
+            });
+        }
+    }.go;
+
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_codes", "U32", &.{enc.codes.len}, std.mem.sliceAsBytes(enc.codes));
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_row_scale", "F32", &.{enc.row_scale.len}, std.mem.sliceAsBytes(enc.row_scale));
+    const meta_cid = [_]u8{q4_cfg.CID_PLAIN8};
+    try addBuf(allocator, fields, owned_bufs, owned_shapes, name_prefix, ".hi2v7_uniform_cid", "U8", &.{1}, &meta_cid);
 }
 
 /// Result from chunked BLAS/AMX frozen-code head KL calibration.
@@ -792,13 +991,15 @@ test "qad_qwen4_model expert knapsack promotes top 1-2% to plain8 and honors rec
 
     const cids_375 = try planRoutedExpertCodecs(alloc, &energies, .bpw_375);
     defer alloc.free(cids_375);
+    // ceil(128 * 0.020) = 3 worst-Fisher experts -> plain8.
     try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cids_375[127]);
     try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cids_375[126]);
+    try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cids_375[125]);
     var sum_bpw_375: f64 = 0.0;
     for (cids_375) |cid| {
         const spec = try hi2_v7.codeSpecV7(cid);
         if (cid != q4_cfg.CID_PLAIN8) {
-            try std.testing.expect(spec.bpw_x100 >= 300 and spec.bpw_x100 <= 400);
+            try std.testing.expect(spec.bpw_x100 >= 325 and spec.bpw_x100 <= 425);
         }
         sum_bpw_375 += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
     }
@@ -816,4 +1017,75 @@ test "qad_qwen4_model expert knapsack promotes top 1-2% to plain8 and honors rec
     defer alloc.free(hb);
     try std.testing.expectEqual(@as(usize, 128 * 128), hb.len);
     try std.testing.expectApproxEqAbs(hb[3 * 128 + 11], hb[11 * 128 + 3], 1e-12);
+}
+
+test "qad_qwen4_model upgraded bpw_375 knapsack on 256 experts honors 3.25..4.25 ladder and 2.0% plain8 promotion" {
+    const alloc = std.testing.allocator;
+    var energies: [256]f64 = undefined;
+    for (&energies, 0..) |*e, i| e.* = 1.0 + @as(f64, @floatFromInt(i)) * 0.05;
+    // Top 6 worst-Fisher experts (ceil(256 * 0.020) = 6).
+    for (250..256) |i| energies[i] = 100.0 + @as(f64, @floatFromInt(i - 250)) * 10.0;
+
+    const cids_375 = try planRoutedExpertCodecs(alloc, &energies, .bpw_375);
+    defer alloc.free(cids_375);
+
+    var n_p8: usize = 0;
+    var sum_bpw: f64 = 0.0;
+    for (cids_375, 0..) |cid, i| {
+        if (i >= 250) try std.testing.expectEqual(@as(u8, q4_cfg.CID_PLAIN8), cid);
+        const spec = try hi2_v7.codeSpecV7(cid);
+        if (cid == q4_cfg.CID_PLAIN8) {
+            n_p8 += 1;
+        } else {
+            // No 3.00 bpw floor; unlocks 4.25 bpw (cid=10).
+            try std.testing.expect(spec.bpw_x100 >= 325 and spec.bpw_x100 <= 425);
+        }
+        sum_bpw += @as(f64, @floatFromInt(spec.bpw_x100)) / 100.0;
+    }
+    try std.testing.expectEqual(@as(usize, 6), n_p8);
+    try std.testing.expect(sum_bpw / 256.0 <= q4_cfg.Recipe.bpw_375.routedMeanTargetBpw() + 0.05);
+    try std.testing.expect(sum_bpw / 256.0 >= 3.55);
+}
+
+test "qad_qwen4_model plain8 dense export round-trip achieves NMSE < 1e-4" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xC0DE_8823);
+    const rng = prng.random();
+    const rows: u32 = 64;
+    const cols: u32 = 256;
+    const orig = try alloc.alloc(f32, @as(usize, rows) * cols);
+    defer alloc.free(orig);
+    for (orig) |*v| v.* = rng.floatNorm(f32) * 0.35;
+    // Also exercise an all-zero row edge case.
+    @memset(orig[7 * cols ..][0..cols], 0.0);
+
+    var enc = try quantizeDensePlain8V7(alloc, orig, rows, cols);
+    defer enc.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, (rows / 16) * (cols / 16) * 64), enc.codes.len);
+    try std.testing.expectEqual(@as(usize, rows), enc.row_scale.len);
+    try std.testing.expectEqual(@as(f32, 0.0), enc.row_scale[7]);
+
+    const deq = try alloc.alloc(f32, orig.len);
+    defer alloc.free(deq);
+    try dequantizePlain8DenseV7Into(alloc, &enc, deq);
+
+    var err_ss: f64 = 0.0;
+    var sig_ss: f64 = 0.0;
+    for (orig, deq) |a, b| {
+        const d = @as(f64, a) - @as(f64, b);
+        err_ss += d * d;
+        sig_ss += @as(f64, a) * @as(f64, a);
+    }
+    const nmse = err_ss / @max(sig_ss, 1e-12);
+    try std.testing.expect(nmse < 1e-4);
+    for (deq[7 * cols ..][0..cols]) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+
+    // Verify in-place helper matches standalone encode + dequantize.
+    const inplace = try alloc.dupe(f32, orig);
+    defer alloc.free(inplace);
+    var enc2 = try quantizePlain8AndDequantInplace(alloc, inplace, rows, cols);
+    defer enc2.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, enc.codes, enc2.codes);
+    try std.testing.expectEqualSlices(f32, enc.row_scale, enc2.row_scale);
+    try std.testing.expectEqualSlices(f32, deq, inplace);
 }

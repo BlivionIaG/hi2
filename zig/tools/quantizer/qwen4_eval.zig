@@ -101,6 +101,43 @@ fn readF32(alloc: Allocator, sr: *shards.SourceReader, name: []const u8) ![]f32 
     return (try readF32Opt(alloc, sr, name)) orelse error.MissingTensor;
 }
 
+/// Reads a dense or `lm_head` projection from either pre-quantized `hi2v7` `plain8`
+/// (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`) or legacy BF16/F16/F32 `{prefix}.weight`.
+fn readDenseOrPlain8F32(
+    alloc: Allocator,
+    sr: *shards.SourceReader,
+    prefix: []const u8,
+    rows: usize,
+    cols: usize,
+) ![]f32 {
+    var nbuf: [256]u8 = undefined;
+    const codes_k = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix});
+    if (sr.getField(codes_k)) |_| {
+        const cb = try sr.readByName(alloc, codes_k);
+        defer alloc.free(cb);
+        const rs_k = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix});
+        const rsf = sr.getField(rs_k) orelse return error.MissingTensor;
+        const rsb = try sr.readField(alloc, rsf);
+        defer alloc.free(rsb);
+        const rs = try q4_model.decodeTensorToF32(alloc, rsf.dtype, rsb);
+        defer alloc.free(rs);
+        const cid_k = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix});
+        const cidb = try sr.readByName(alloc, cid_k);
+        defer alloc.free(cidb);
+        if (cidb.len != 1 or cidb[0] != q4_cfg.CID_PLAIN8) return error.InvalidPlain8CodecId;
+        const codes = try alloc.alloc(u32, cb.len / 4);
+        defer alloc.free(codes);
+        for (codes, 0..) |*w, i| w.* = std.mem.readInt(u32, cb[i * 4 ..][0..4], .little);
+        const out = try alloc.alloc(f32, rows * cols);
+        errdefer alloc.free(out);
+        const enc = q4_model.Plain8DenseV7{ .rows = @intCast(rows), .cols = @intCast(cols), .codes = codes, .row_scale = rs };
+        try q4_model.dequantizePlain8DenseV7Into(alloc, &enc, out);
+        return out;
+    }
+    const wt_k = try std.fmt.bufPrint(&nbuf, "{s}.weight", .{prefix});
+    return readF32(alloc, sr, wt_k);
+}
+
 fn readI64(alloc: Allocator, sr: *shards.SourceReader, name: []const u8) ![]i64 {
     const f = sr.getField(name) orelse return error.MissingTensor;
     const bytes = try sr.readField(alloc, f);
@@ -504,20 +541,20 @@ fn runEvalPass(
         defer alloc.free(router_gate);
         const sh_gate_w = try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}));
         defer alloc.free(sh_gate_w);
-        const sh_gate = try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{l}));
+        const sh_gate = try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), cfg.shared_expert_intermediate_size, h);
         defer alloc.free(sh_gate);
-        const sh_up = try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{l}));
+        const sh_up = try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), cfg.shared_expert_intermediate_size, h);
         defer alloc.free(sh_up);
-        const sh_down = try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{l}));
+        const sh_down = try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), h, cfg.shared_expert_intermediate_size);
         defer alloc.free(sh_down);
 
         const is_qsa = cfg.isFullAttnLayer(l);
         const is_ple = cfg.isPleLayer(l);
-        const gdn_qkv = if (!is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{l})) else null;
+        const gdn_qkv = if (!is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), cfg.gdnConvDim(), h) else null;
         defer if (gdn_qkv) |p| alloc.free(p);
-        const gdn_z = if (!is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{l})) else null;
+        const gdn_z = if (!is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), cfg.gdnVDim(), h) else null;
         defer if (gdn_z) |p| alloc.free(p);
-        const gdn_out = if (!is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{l})) else null;
+        const gdn_out = if (!is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), h, cfg.gdnVDim()) else null;
         defer if (gdn_out) |p| alloc.free(p);
         const gdn_a = if (!is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l})) else null;
         defer if (gdn_a) |p| alloc.free(p);
@@ -532,13 +569,13 @@ fn runEvalPass(
         const gdn_norm = if (!is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l})) else null;
         defer if (gdn_norm) |p| alloc.free(p);
 
-        const qsa_q = if (is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{l})) else null;
+        const qsa_q = if (is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), cfg.num_attention_heads * 2 * cfg.head_dim, h) else null;
         defer if (qsa_q) |p| alloc.free(p);
-        const qsa_k = if (is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{l})) else null;
+        const qsa_k = if (is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), cfg.num_key_value_heads * cfg.head_dim, h) else null;
         defer if (qsa_k) |p| alloc.free(p);
-        const qsa_v = if (is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{l})) else null;
+        const qsa_v = if (is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), cfg.num_key_value_heads * cfg.head_dim, h) else null;
         defer if (qsa_v) |p| alloc.free(p);
-        const qsa_o = if (is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{l})) else null;
+        const qsa_o = if (is_qsa) try readDenseOrPlain8F32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), h, cfg.num_attention_heads * cfg.head_dim) else null;
         defer if (qsa_o) |p| alloc.free(p);
         const qsa_qn = if (is_qsa) try readF32(alloc, sr_p, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l})) else null;
         defer if (qsa_qn) |p| alloc.free(p);
@@ -737,7 +774,7 @@ fn runEvalPass(
     defer alloc.free(f_down);
     const f_up = try readF32(alloc, head_sr, if (is_quant) "final_hc.up" else "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
     defer alloc.free(f_up);
-    const lm_w = try readF32(alloc, head_sr, "lm_head.weight");
+    const lm_w = try readDenseOrPlain8F32(alloc, head_sr, "lm_head", cfg.vocab_size, h);
     defer alloc.free(lm_w);
 
     const x_final = try alloc.alloc(f32, n_tok * h);
