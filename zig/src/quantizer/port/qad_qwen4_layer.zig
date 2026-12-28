@@ -967,14 +967,18 @@ pub const QadWorkspace = struct {
         };
         const gu_bytes_tot = if (any_outliers) (std.math.mul(usize, gu_bytes_one, 2) catch std.math.maxInt(usize)) else gu_bytes_one;
 
-        if (gu_bytes_tot <= self.w13_cache_max_bytes) {
-            self.w13_gu_raw = try allocator.alloc(f32, gu_elems);
+        if (gu_bytes_tot <= self.w13_cache_max_bytes) gu_blk: {
+            self.w13_gu_raw = allocator.alloc(f32, gu_elems) catch break :gu_blk;
             errdefer {
                 allocator.free(self.w13_gu_raw);
                 self.w13_gu_raw = &.{};
             }
             if (any_outliers) {
-                self.w13_out_term = try allocator.alloc(f32, gu_elems);
+                self.w13_out_term = allocator.alloc(f32, gu_elems) catch {
+                    allocator.free(self.w13_gu_raw);
+                    self.w13_gu_raw = &.{};
+                    break :gu_blk;
+                };
             }
             errdefer if (self.w13_out_term.len > 0) {
                 allocator.free(self.w13_out_term);
@@ -1122,8 +1126,8 @@ pub const QadWorkspace = struct {
                 self.w13_cache_mode = .none;
                 return;
             };
-            if (xq_bytes <= self.w13_cache_max_bytes) {
-                self.w13_x_q = try allocator.alloc(f32, xq_elems);
+            if (xq_bytes <= self.w13_cache_max_bytes) xq_blk: {
+                self.w13_x_q = allocator.alloc(f32, xq_elems) catch break :xq_blk;
                 var sgn_buf: [2048]f32 = undefined;
                 const sgn = if (h <= sgn_buf.len) sgn_buf[0..h] else try allocator.alloc(f32, h);
                 defer if (h > sgn_buf.len) allocator.free(sgn);
