@@ -1042,6 +1042,38 @@ pub fn build(b: *std.Build) void {
     port_qad_inkling2_engine_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_inkling2_engine_tests).step);
 
+    const port_qad_inkling2_bench = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_inkling2_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (kfd_hal) |kh| port_qad_inkling2_bench.addImport("kfd_aql", kh);
+    port_qad_inkling2_bench.addImport("hi2_v6", v6);
+    port_qad_inkling2_bench.addImport("hi2_v7", v7_loader);
+    port_qad_inkling2_bench.addImport("hi2_v7_quant", v7_quant);
+    port_qad_inkling2_bench.addImport("kir_compute", kir_compute);
+    port_qad_inkling2_bench.addImport("dsv_source", port_dsv_source);
+    port_qad_inkling2_bench.addImport("safetensors_write", sfw);
+    port_qad_inkling2_bench.addImport("safetensors_shards", sf_shards);
+    port_qad_inkling2_bench.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) {
+        port_qad_inkling2_bench.addCSourceFile(.{
+            .file = b.path("../../src/quantizer/port/hi4_calib_accel.m"),
+            .flags = &.{ "-fobjc-arc", "-fblocks" },
+            .language = .objective_c,
+        });
+        port_qad_inkling2_bench.linkFramework("Metal", .{ .needed = true });
+        port_qad_inkling2_bench.linkFramework("Foundation", .{ .needed = true });
+        port_qad_inkling2_bench.linkFramework("QuartzCore", .{ .needed = true });
+        port_qad_inkling2_bench.linkFramework("Accelerate", .{ .needed = true });
+        port_qad_inkling2_bench.linkSystemLibrary("objc", .{ .needed = true, .use_pkg_config = .no });
+    }
+    const bench_i2_exe = b.addExecutable(.{ .name = "qad-inkling2-bench", .root_module = port_qad_inkling2_bench });
+    bench_i2_exe.link_gc_sections = false;
+    const bench_i2_step = b.step("bench-qad-inkling2", "Run Inkling-2 MoE QAD microbenchmark");
+    bench_i2_step.dependOn(&b.addRunArtifact(bench_i2_exe).step);
+
     const port_qad_inkling2_run = b.createModule(.{
         .root_source_file = b.path("../../src/quantizer/port/qad_inkling2_run.zig"),
         .target = target,

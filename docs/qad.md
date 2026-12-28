@@ -824,10 +824,13 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   - On macOS Metal, `HI2_QAD_METAL=auto|0|1` (default `auto`) offloads the
     entire post-`w13` microbatch step into one `storageModeShared` command
     buffer (`qad_qwen4_metal.zig`, zero link-time Metal dependency via `dlopen`)
-    using bit-exact `int8` `w2` packing when integer-valued (else `f32`) and
-    double-float reductions. Metal is eligible when `w13_cache_mode == .gu_raw`,
-    all experts have `rot_in == 128`, `rot_out <= 1`, `out_idx.len == 0`,
-    `h % 64 == 0`, `inter % 128 == 0`, `inter <= 2048`, and (in `auto` mode)
+    using bit-exact `int8` `w2` packing when integer-valued (else `f32`),
+    `qad_cos_pi_norm_plus_int` matching CPU `fastCosPiNormPlusIntVec8`,
+    optional additive `w13_out_term` (`k_out > 0`), optional softcapped SwiGLU
+    (`gate_cap > 0`), and double-float reductions. In `qad_qwen4_layer.zig`,
+    Metal is eligible when `w13_cache_mode == .gu_raw`, all experts have
+    `rot_in == 128`, `rot_out <= 1`, `out_idx.len == 0`, `h % 64 == 0`,
+    `inter % 128 == 0`, `inter <= 2048`, and (in `auto` mode)
     `total_pairs >= 256`; otherwise execution falls back cleanly to the cached
     CPU path with no silent approximation.
 - **Qwen4 `plain8` dense/`lm_head` export & `3.75bpw` rate plan (`qad-qwen4`):**
@@ -859,7 +862,13 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   pending the companion runtime HI2 v7 serving loader (the existing Inkling
   loader only accepts stock NVFP4/MXFP8 `hf_quant_config.json`; see
   `docs/inkling-source.md`). `--final-kl` is not yet implemented for Inkling-2
-  and fails closed with `error.FinalKlNotSupportedForInkling2`.
+  and fails closed with `error.FinalKlNotSupportedForInkling2`. Execution uses
+  `InklingQadWorkspace` (`qad_pool.parallelDispatch` for both 48-visit forward
+  and MoE QAD, full-layer frozen `w13` `gu_raw`+`out_term` caching up to `2 GiB`
+  with OOM/streaming per-microbatch fallback, fused `vvtanhf`/`vvexpf` scaled
+  softcapped SwiGLU, orthogonal `OUTER_SVH` target transform for `w2`
+  `rot_out=128`, and optional `qad_qwen4_metal.zig` Metal offload with
+  per-layer `hessian_s`/`viterbi_s`/`qad_s`/`export_s` telemetry).
 
 ---
 

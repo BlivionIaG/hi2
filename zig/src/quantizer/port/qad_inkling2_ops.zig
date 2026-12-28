@@ -650,6 +650,130 @@ pub fn softcappedSwiGluForwardSplit(
     }
 }
 
+/// Fused scaled softcapped SwiGLU forward for cached `w13` `gu_raw` (+ optional additive outlier term):
+/// computes `gv = gr * rs_g + ot_g`, `uv = ur * rs_u + ot_u`, then `(gc * tanh(gv/gc)) * sig(gv) * (uc * tanh(uv/uc))`.
+pub fn softcappedSwiGluFwdScaledRow(
+    gr: []const f32,
+    ur: []const f32,
+    ot_g: ?[]const f32,
+    ot_u: ?[]const f32,
+    rs_g: []const f32,
+    rs_u: []const f32,
+    dst: []f32,
+    gate_cap: f32,
+    up_cap: f32,
+) void {
+    const n_tot = gr.len;
+    if (comptime use_vforce) {
+        const CHUNK: usize = 1024;
+        var tg_b: [CHUNK]f32 = undefined;
+        var tu_b: [CHUNK]f32 = undefined;
+        var eg_b: [CHUNK]f32 = undefined;
+        const inv_gc: f32 = 1.0 / gate_cap;
+        const inv_uc: f32 = 1.0 / up_cap;
+        var j0: usize = 0;
+        while (j0 < n_tot) : (j0 += CHUNK) {
+            const n = @min(CHUNK, n_tot - j0);
+            for (0..n) |k| {
+                const idx = j0 + k;
+                const gv = gr[idx] * rs_g[idx] + if (ot_g) |og| og[idx] else 0.0;
+                const uv = ur[idx] * rs_u[idx] + if (ot_u) |ou| ou[idx] else 0.0;
+                tg_b[k] = gv * inv_gc;
+                tu_b[k] = uv * inv_uc;
+                eg_b[k] = std.math.clamp(-gv, -88.0, 88.0);
+            }
+            const nc: c_int = @intCast(n);
+            vvtanhf(&tg_b, &tg_b, &nc);
+            vvtanhf(&tu_b, &tu_b, &nc);
+            vvexpf(&eg_b, &eg_b, &nc);
+            for (0..n) |k| {
+                const sg = 1.0 / (1.0 + eg_b[k]);
+                dst[j0 + k] = (gate_cap * tg_b[k]) * sg * (up_cap * tu_b[k]);
+            }
+        }
+        return;
+    }
+    const gc: f64 = gate_cap;
+    const uc: f64 = up_cap;
+    for (0..n_tot) |j| {
+        const gv: f64 = @as(f64, gr[j]) * @as(f64, rs_g[j]) + if (ot_g) |og| @as(f64, og[j]) else 0.0;
+        const uv: f64 = @as(f64, ur[j]) * @as(f64, rs_u[j]) + if (ot_u) |ou| @as(f64, ou[j]) else 0.0;
+        dst[j] = @floatCast(softcappedSwiGlu(gv, uv, gc, uc));
+    }
+}
+
+/// Fused scaled softcapped SwiGLU backward + `f64` `w13.grad_row_scale` accumulation
+/// (`acc_g[j] += dg * gr[j]`, `acc_u[j] += du * ur[j]`) with zero intermediate `d_gu` buffer.
+pub fn softcappedSwiGluBwdAccumScaledRow(
+    gr: []const f32,
+    ur: []const f32,
+    ot_g: ?[]const f32,
+    ot_u: ?[]const f32,
+    rs_g: []const f32,
+    rs_u: []const f32,
+    gm: []const f32,
+    acc_g: []f64,
+    acc_u: []f64,
+    gate_cap: f32,
+    up_cap: f32,
+) void {
+    const n_tot = gr.len;
+    if (comptime use_vforce) {
+        const CHUNK: usize = 1024;
+        var tg_b: [CHUNK]f32 = undefined;
+        var tu_b: [CHUNK]f32 = undefined;
+        var eg_b: [CHUNK]f32 = undefined;
+        const inv_gc: f32 = 1.0 / gate_cap;
+        const inv_uc: f32 = 1.0 / up_cap;
+        var j0: usize = 0;
+        while (j0 < n_tot) : (j0 += CHUNK) {
+            const n = @min(CHUNK, n_tot - j0);
+            for (0..n) |k| {
+                const idx = j0 + k;
+                const gv = gr[idx] * rs_g[idx] + if (ot_g) |og| og[idx] else 0.0;
+                const uv = ur[idx] * rs_u[idx] + if (ot_u) |ou| ou[idx] else 0.0;
+                tg_b[k] = gv * inv_gc;
+                tu_b[k] = uv * inv_uc;
+                eg_b[k] = std.math.clamp(-gv, -88.0, 88.0);
+            }
+            const nc: c_int = @intCast(n);
+            vvtanhf(&tg_b, &tg_b, &nc);
+            vvtanhf(&tu_b, &tu_b, &nc);
+            vvexpf(&eg_b, &eg_b, &nc);
+            for (0..n) |k| {
+                const idx = j0 + k;
+                const tg = tg_b[k];
+                const tu = tu_b[k];
+                const sg = 1.0 / (1.0 + eg_b[k]);
+                const cg = gate_cap * tg;
+                const cu = up_cap * tu;
+                const go = gm[idx];
+                const dg_act = (1.0 - tg * tg) * sg + cg * sg * (1.0 - sg);
+                const du_act = 1.0 - tu * tu;
+                acc_g[idx] += @as(f64, go * dg_act * cu) * @as(f64, gr[idx]);
+                acc_u[idx] += @as(f64, go * cg * sg * du_act) * @as(f64, ur[idx]);
+            }
+        }
+        return;
+    }
+    const gc: f64 = gate_cap;
+    const uc: f64 = up_cap;
+    for (0..n_tot) |j| {
+        const gv: f64 = @as(f64, gr[j]) * @as(f64, rs_g[j]) + if (ot_g) |og| @as(f64, og[j]) else 0.0;
+        const uv: f64 = @as(f64, ur[j]) * @as(f64, rs_u[j]) + if (ot_u) |ou| @as(f64, ou[j]) else 0.0;
+        const go: f64 = gm[j];
+        const tg = std.math.tanh(gv / gc);
+        const tu = std.math.tanh(uv / uc);
+        const sg = sigmoidF64(gv);
+        const cg = gc * tg;
+        const cu = uc * tu;
+        const dg_act = (1.0 - tg * tg) * sg + cg * sg * (1.0 - sg);
+        const du_act = 1.0 - tu * tu;
+        acc_g[j] += (go * dg_act * cu) * @as(f64, gr[j]);
+        acc_u[j] += (go * cg * sg * du_act) * @as(f64, ur[j]);
+    }
+}
+
 /// Sigmoid + `e_score_correction_bias` top-k router scaled by `route_scale` (`8.0`),
 /// matching `hix2/src/model/inkling2/layer0.zig:evalRouterTopK8F64`.
 pub fn sigmoidRouterTopk(
