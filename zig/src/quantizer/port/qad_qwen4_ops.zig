@@ -72,12 +72,7 @@ inline fn expNegAbsSlice(src: []const f32, out: []f32) void {
         const n_c: c_int = @intCast(n);
         vvexpf(out.ptr, out.ptr, &n_c);
     } else {
-        i = 0;
-        while (i + 8 <= n) : (i += 8) {
-            const v: V8 = out[i..][0..8].*;
-            out[i..][0..8].* = @exp(v);
-        }
-        while (i < n) : (i += 1) out[i] = @exp(out[i]);
+        for (out[0..n]) |*ov| ov.* = @exp(ov.*);
     }
 }
 
@@ -147,9 +142,7 @@ pub fn scaledSwigluFwdRow(
             const n_c: c_int = @intCast(len);
             vvexpf(es.ptr, es.ptr, &n_c);
         } else {
-            j = 0;
-            while (j + 8 <= len) : (j += 8) es[j..][0..8].* = @exp(@as(V8, es[j..][0..8].*));
-            while (j < len) : (j += 1) es[j] = @exp(es[j]);
+            for (es[0..len]) |*ev| ev.* = @exp(ev.*);
         }
         j = 0;
         while (j + 8 <= len) : (j += 8) {
@@ -242,9 +235,7 @@ pub fn scaledSwigluBwdAccumRow(
             const n_c: c_int = @intCast(len);
             vvexpf(es.ptr, es.ptr, &n_c);
         } else {
-            j = 0;
-            while (j + 8 <= len) : (j += 8) es[j..][0..8].* = @exp(@as(V8, es[j..][0..8].*));
-            while (j < len) : (j += 1) es[j] = @exp(es[j]);
+            for (es[0..len]) |*ev| ev.* = @exp(ev.*);
         }
         j = 0;
         while (j + 8 <= len) : (j += 8) {
@@ -420,9 +411,7 @@ pub fn rfsActPertokForwardFast(
                 const n_c: c_int = @intCast(len);
                 vvcosf(cs_buf.ptr, cs_buf.ptr, &n_c);
             } else {
-                j = 0;
-                while (j + 8 <= len) : (j += 8) cs_buf[j..][0..8].* = @cos(@as(V8, cs_buf[j..][0..8].*));
-                while (j < len) : (j += 1) cs_buf[j] = @cos(cs_buf[j]);
+                for (cs_buf[0..len]) |*cv| cv.* = @cos(cv.*);
             }
             j = 0;
             while (j + 8 <= len) : (j += 8) {
