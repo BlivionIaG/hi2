@@ -42,7 +42,6 @@ extern fn cblas_sgemm(
 ) void;
 
 extern fn vvexpf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
-extern fn vvcosf(out: [*]f32, in: [*]const f32, n: *const c_int) void;
 
 pub const QAD_ACT_AMAX_MIN: f32 = 1.0e-12;
 pub const QAD_RFS_MEAN_MIN: f32 = 1.0e-3;
@@ -323,8 +322,67 @@ pub fn rfsActPertokForwardNoGradFast(
     }
 }
 
+/// Exact f32 `cos(pi * (x_norm + q))` for `x_norm = z - floor(z) in [0, 1)` and integer `q`,
+/// matching `qad_v6.fastCosPiNormPlusInt` (`< 2e-8` vs f64, eliminating `rem_pio2f` range reduction
+/// and `cos(pi_f32 * (x_norm + q))` precision loss at `|q| ~ 127`).
+inline fn fastCosPiNormPlusIntVec8(x_norm: @Vector(8, f32), q: @Vector(8, f32), pi_f32: f32) @Vector(8, f32) {
+    const V8 = @Vector(8, f32);
+    const VI8 = @Vector(8, i32);
+    const t: V8 = @as(V8, @splat(pi_f32)) * (x_norm - @as(V8, @splat(0.5)));
+    const t2: V8 = t * t;
+    const p: V8 = @mulAdd(
+        V8,
+        t2,
+        @mulAdd(
+            V8,
+            t2,
+            @mulAdd(
+                V8,
+                t2,
+                @mulAdd(
+                    V8,
+                    t2,
+                    @mulAdd(V8, t2, @splat(-1.0 / 39916800.0), @splat(1.0 / 362880.0)),
+                    @splat(-1.0 / 5040.0),
+                ),
+                @splat(1.0 / 120.0),
+            ),
+            @splat(-1.0 / 6.0),
+        ),
+        @splat(1.0),
+    );
+    const s: V8 = t * p;
+    const q_i: VI8 = @intFromFloat(q);
+    const odd = (q_i & @as(VI8, @splat(1))) != @as(VI8, @splat(0));
+    return @select(f32, odd, s, -s);
+}
+
+inline fn fastCosPiNormPlusIntF32(x_norm: f32, q: f32, pi_f32: f32) f32 {
+    const t: f32 = pi_f32 * (x_norm - 0.5);
+    const t2: f32 = t * t;
+    const p: f32 = @mulAdd(
+        f32,
+        t2,
+        @mulAdd(
+            f32,
+            t2,
+            @mulAdd(
+                f32,
+                t2,
+                @mulAdd(f32, t2, @mulAdd(f32, t2, -1.0 / 39916800.0, 1.0 / 362880.0), -1.0 / 5040.0),
+                1.0 / 120.0,
+            ),
+            -1.0 / 6.0,
+        ),
+        1.0,
+    );
+    const s: f32 = t * p;
+    const q_i: i32 = @intFromFloat(q);
+    return if ((q_i & 1) == 0) -s else s;
+}
+
 /// Fast SIMD symmetric INT8 activation quantization + RFS cosine straight-through gain.
-/// Uses Accelerate `vvcosf` on macOS (portable `@cos` SIMD fallback off macOS), zero heap alloc.
+/// Uses exact degree-11 polynomial `fastCosPiNormPlusIntVec8` (cross-platform, zero heap alloc).
 pub fn rfsActPertokForwardFast(
     x_rot: []const f32,
     rows: usize,
@@ -342,8 +400,6 @@ pub fn rfsActPertokForwardFast(
     const c_val: f32 = @floatCast(@sqrt(2.0) * std.math.pi * rfs_a);
     const c_v: V8 = @splat(c_val);
     const pi_val: f32 = @floatCast(std.math.pi);
-    const pi_v: V8 = @splat(pi_val);
-    var cbuf: [256]f32 = undefined;
 
     for (0..rows) |r| {
         const row = x_rot[r * cols ..][0..cols];
@@ -386,48 +442,29 @@ pub fn rfsActPertokForwardFast(
         }
 
         var sum_g: f64 = 0.0;
-        var off: usize = 0;
-        while (off < cols) {
-            const len = @min(cbuf.len, cols - off);
-            const cs_buf = cbuf[0..len];
-            var j: usize = 0;
-            while (j + 8 <= len) : (j += 8) {
-                const z: V8 = @as(V8, row[off + j ..][0..8].*) / dx_v;
-                const zc = @min(@max(z, lo), hi);
-                const q = roundHalfEvenVec8(zc);
-                q_row[off + j ..][0..8].* = q * dx_v;
-                const x_norm = z - @floor(z);
-                cs_buf[j..][0..8].* = pi_v * (x_norm + q);
-            }
-            while (j < len) : (j += 1) {
-                const z: f32 = row[off + j] / dx;
-                const zc: f32 = @min(@max(z, -127.0), 127.0);
-                const q: f32 = if (zc < 0.0) -(((-zc) + 8388608.0) - 8388608.0) else ((zc + 8388608.0) - 8388608.0);
-                q_row[off + j] = q * dx;
-                const x_norm = z - @floor(z);
-                cs_buf[j] = pi_val * (x_norm + q);
-            }
-            if (comptime use_cblas) {
-                const n_c: c_int = @intCast(len);
-                vvcosf(cs_buf.ptr, cs_buf.ptr, &n_c);
-            } else {
-                for (cs_buf[0..len]) |*cv| cv.* = @cos(cv.*);
-            }
-            j = 0;
-            while (j + 8 <= len) : (j += 8) {
-                const cs: V8 = cs_buf[j..][0..8].*;
-                const g = (one - c_v * cs) / (one + c_v * cs);
-                g_row[off + j ..][0..8].* = g;
-                const ga: [8]f32 = g;
-                inline for (0..8) |lane| sum_g += @as(f64, ga[lane]);
-            }
-            while (j < len) : (j += 1) {
-                const cs = cs_buf[j];
-                const g = (1.0 - c_val * cs) / (1.0 + c_val * cs);
-                g_row[off + j] = g;
-                sum_g += @as(f64, g);
-            }
-            off += len;
+        var j: usize = 0;
+        while (j + 8 <= cols) : (j += 8) {
+            const z: V8 = @as(V8, row[j..][0..8].*) / dx_v;
+            const zc = @min(@max(z, lo), hi);
+            const q = roundHalfEvenVec8(zc);
+            q_row[j..][0..8].* = q * dx_v;
+            const x_norm = z - @floor(z);
+            const cs = fastCosPiNormPlusIntVec8(x_norm, q, pi_val);
+            const g = (one - c_v * cs) / (one + c_v * cs);
+            g_row[j..][0..8].* = g;
+            const ga: [8]f32 = g;
+            inline for (0..8) |lane| sum_g += @as(f64, ga[lane]);
+        }
+        while (j < cols) : (j += 1) {
+            const z: f32 = row[j] / dx;
+            const zc: f32 = @min(@max(z, -127.0), 127.0);
+            const q: f32 = if (zc < 0.0) -(((-zc) + 8388608.0) - 8388608.0) else ((zc + 8388608.0) - 8388608.0);
+            q_row[j] = q * dx;
+            const x_norm = z - @floor(z);
+            const cs = fastCosPiNormPlusIntF32(x_norm, q, pi_val);
+            const g = (1.0 - c_val * cs) / (1.0 + c_val * cs);
+            g_row[j] = g;
+            sum_g += @as(f64, g);
         }
         const mean: f32 = @floatCast(sum_g / @as(f64, @floatFromInt(cols)));
         const denom: f32 = @max(mean, QAD_RFS_MEAN_MIN);

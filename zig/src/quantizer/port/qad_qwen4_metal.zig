@@ -181,6 +181,7 @@ const MSL_SOURCE =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\    float amax = red_hi[0];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if (!isfinite(amax)) {
     \\        for (uint b = 0u; b < n_blk; b++) {
     \\            uint j = b * 128u + lid;

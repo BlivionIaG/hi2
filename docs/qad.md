@@ -817,8 +817,10 @@ specification in [`docs/specs/hi2-v7.md`](specs/hi2-v7.md):
   - CPU execution reuses a persistent worker pool (`qad_pool.zig`: futex on
     Linux, `pthread_mutex_t`/`pthread_cond_t` on macOS), per-worker
     `WorkerScratch` buffers, precomputed-sign batched FWHT, SIMD `@Vector(8, f32)`
-    / `@Vector(4, f64)` loops, branchless IEEE-754 `roundHalfEvenVec8`, and
-    Accelerate `vvexpf`/`vvcosf` on macOS (portable scalar fallbacks off macOS).
+    / `@Vector(4, f64)` loops, branchless IEEE-754 `roundHalfEvenVec8`,
+    in-register `fastCosPiNormPlusIntVec8` RFS cosine polynomial (matching
+    `qad_v6.fastCosPiNormPlusInt`), and Accelerate `vvexpf` on macOS (portable
+    scalar fallbacks off macOS).
   - On macOS Metal, `HI2_QAD_METAL=auto|0|1` (default `auto`) offloads the
     entire post-`w13` microbatch step into one `storageModeShared` command
     buffer (`qad_qwen4_metal.zig`, zero link-time Metal dependency via `dlopen`)
