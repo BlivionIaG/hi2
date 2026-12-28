@@ -296,12 +296,16 @@ promoted outlier experts and protected projections), follow
   opt-in emits a shared warning (`qad_eval.warnFinalKlOptIn`; see
   [`docs/qad.md`](qad.md)).
 - **`qad-inkling2` (intermediate HI2 v7.0 export):** uses 48-visit looped
-  calibration with streaming disk-backed pooled `row_scale` QAD (`<= 128 MiB`
-  Hessian chunks, QAD-sized microbatches), `plain8` core dense/`lm_head`, and
-  preserves `vision.safetensors` and standalone `mtp.safetensors` (excluded
-  from `model.safetensors.index.json`). Emits intermediate HI2 v7.0 artifacts
-  pending the companion runtime Inkling HI2 v7 serving loader; `--final-kl`
-  fails closed with `error.FinalKlNotSupportedForInkling2`.
+  calibration (`qad_pool`) with streaming disk-backed pooled `row_scale` QAD
+  (`<= 128 MiB` Hessian chunks, `InklingQadWorkspace` with `2 GiB` `w13` cache
+  or per-microbatch `qad_pool` fallback, orthogonal `w2` `OUTER_SVH` target
+  transform, optional Metal offload via `qad_qwen4_metal.zig`, and
+  `hessian_s`/`viterbi_s`/`qad_s`/`export_s` telemetry), `plain8` core
+  dense/`lm_head`, and preserves `vision.safetensors` and standalone
+  `mtp.safetensors` (excluded from `model.safetensors.index.json`). Emits
+  intermediate HI2 v7.0 artifacts pending the companion runtime Inkling HI2 v7
+  serving loader; `--final-kl` fails closed with
+  `error.FinalKlNotSupportedForInkling2`.
 - Gate releases on the normative **6-pillar verification suite** in
   [`docs/specs/hi2-v7.md` §9](specs/hi2-v7.md#9-normative-6-pillar-verification-suite)
   (including Pillar 3 MoE router top-k agreement & gate KL vs BF16).

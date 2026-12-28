@@ -100,6 +100,17 @@ const MSL_SOURCE =
     \\    }
     \\}
     \\
+    \\inline float qad_cos_pi_norm_plus_int(float x_norm, float q) {
+    \\    float t = QAD_PI_F * (x_norm - 0.5f);
+    \\    float t2 = t * t;
+    \\    float p = fma(t2, fma(t2, fma(t2, fma(t2, fma(t2,
+    \\        -1.0f / 39916800.0f, 1.0f / 362880.0f),
+    \\        -1.0f / 5040.0f), 1.0f / 120.0f), -1.0f / 6.0f), 1.0f);
+    \\    float s = t * p;
+    \\    int q_i = (int)q;
+    \\    return ((q_i & 1) == 0) ? -s : s;
+    \\}
+    \\
     \\struct StepArgs {
     \\    uint n_exp;
     \\    uint total_tok;
@@ -116,7 +127,11 @@ const MSL_SOURCE =
     \\    uint n_tiles_m;
     \\    uint n_tiles_n_fwd;
     \\    uint n_tiles_n_bwd;
-    \\    uint reserved;
+    \\    uint has_w13_out;
+    \\    float gate_cap;
+    \\    float up_cap;
+    \\    uint pad0;
+    \\    uint pad1;
     \\};
     \\
     \\struct TileDesc {
@@ -137,6 +152,7 @@ const MSL_SOURCE =
     \\    device float* mid_q [[buffer(5)]],
     \\    device float* mid_g [[buffer(6)]],
     \\    constant StepArgs& args [[buffer(7)]],
+    \\    device const float* out_term [[buffer(8)]],
     \\    uint p [[threadgroup_position_in_grid]],
     \\    uint lid [[thread_position_in_threadgroup]])
     \\{
@@ -147,6 +163,7 @@ const MSL_SOURCE =
     \\    const uint sp = pair_src[p];
     \\    const uint eid = pair_exp[p];
     \\    device const float* gr_row = gu_raw + (ulong)sp * i2;
+    \\    device const float* ot_row = (args.has_w13_out != 0u) ? (out_term + (ulong)sp * i2) : nullptr;
     \\    device const float* rs_row = w13_rs + (ulong)eid * i2;
     \\    device float* mq_row = mid_q + (ulong)p * inter;
     \\    device float* mg_row = mid_g + (ulong)p * inter;
@@ -164,8 +181,20 @@ const MSL_SOURCE =
     \\        uint j = b * 128u + lid;
     \\        float gv = gr_row[j] * rs_row[j];
     \\        float uv = gr_row[inter + j] * rs_row[inter + j];
-    \\        float sig = qad_sigmoid_stable(gv);
-    \\        float md = (gv * sig) * uv;
+    \\        if (args.has_w13_out != 0u) {
+    \\            gv += ot_row[j];
+    \\            uv += ot_row[inter + j];
+    \\        }
+    \\        float md;
+    \\        if (args.gate_cap > 0.0f) {
+    \\            float tg = tanh(gv / args.gate_cap);
+    \\            float tu = tanh(uv / args.up_cap);
+    \\            float sig = qad_sigmoid_stable(gv);
+    \\            md = (args.gate_cap * tg) * sig * (args.up_cap * tu);
+    \\        } else {
+    \\            float sig = qad_sigmoid_stable(gv);
+    \\            md = (gv * sig) * uv;
+    \\        }
     \\        sh[lid] = md * sgn_i[j];
     \\        fwht128_tg(sh, lid);
     \\        float rot_v = sh[lid] * QAD_INV_SQRT128;
@@ -225,7 +254,7 @@ const MSL_SOURCE =
     \\        float q = rint(zc);
     \\        mq_row[j] = q * dx;
     \\        float x_norm = z - floor(z);
-    \\        float cs = cos(QAD_PI_F * (x_norm + q));
+    \\        float cs = qad_cos_pi_norm_plus_int(x_norm, q);
     \\        float g = (1.0f - args.rfs_c * cs) / (1.0f + args.rfs_c * cs);
     \\        mg_row[j] = g;
     \\        sum_g = dd_add_f32(sum_g, g);
@@ -652,6 +681,7 @@ const MSL_SOURCE =
     \\    device const uchar* w13_train [[buffer(6)]],
     \\    device float* w13_grad_rs [[buffer(7)]],
     \\    constant StepArgs& args [[buffer(8)]],
+    \\    device const float* out_term [[buffer(9)]],
     \\    uint2 gid [[thread_position_in_grid]])
     \\{
     \\    uint j = gid.x;
@@ -675,10 +705,28 @@ const MSL_SOURCE =
     \\        float gm = g_mid[(ulong)p * I + j];
     \\        float gv = gr * rs_g;
     \\        float uv = ur * rs_u;
-    \\        float sig = qad_sigmoid_stable(gv);
-    \\        float sgrad = sig * (1.0f + gv * (1.0f - sig));
-    \\        float dg = gm * uv * sgrad;
-    \\        float du = gm * (gv * sig);
+    \\        if (args.has_w13_out != 0u) {
+    \\            gv += out_term[(ulong)sp * i2 + j];
+    \\            uv += out_term[(ulong)sp * i2 + I + j];
+    \\        }
+    \\        float dg;
+    \\        float du;
+    \\        if (args.gate_cap > 0.0f) {
+    \\            float tg = tanh(gv / args.gate_cap);
+    \\            float tu = tanh(uv / args.up_cap);
+    \\            float sig = qad_sigmoid_stable(gv);
+    \\            float cg = args.gate_cap * tg;
+    \\            float cu = args.up_cap * tu;
+    \\            float dg_act = (1.0f - tg * tg) * sig + cg * sig * (1.0f - sig);
+    \\            float du_act = 1.0f - tu * tu;
+    \\            dg = gm * dg_act * cu;
+    \\            du = gm * cg * sig * du_act;
+    \\        } else {
+    \\            float sig = qad_sigmoid_stable(gv);
+    \\            float sgrad = sig * (1.0f + gv * (1.0f - sig));
+    \\            dg = gm * uv * sgrad;
+    \\            du = gm * (gv * sig);
+    \\        }
     \\        acc_g = dd_add(acc_g, dd_mul_f32(dg, gr));
     \\        acc_u = dd_add(acc_u, dd_mul_f32(du, ur));
     \\    }
@@ -725,7 +773,11 @@ pub const StepArgs = extern struct {
     n_tiles_m: u32,
     n_tiles_n_fwd: u32,
     n_tiles_n_bwd: u32,
-    reserved: u32 = 0,
+    has_w13_out: u32 = 0,
+    gate_cap: f32 = 0.0,
+    up_cap: f32 = 0.0,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
 };
 
 pub const TileDesc = extern struct {
@@ -1093,6 +1145,8 @@ pub const MetalQadState = struct {
     h: usize = 0,
     inter: usize = 0,
     w13_gu_raw_buf: Buf = .{},
+    w13_out_term_buf: Buf = .{},
+    has_w13_out: bool = false,
     w2_q_buf: Buf = .{},
     sgn_i_buf: Buf = .{},
     w13_train_buf: Buf = .{},
@@ -1130,6 +1184,7 @@ pub const MetalQadState = struct {
         }
         if (g_bridge) |*b| {
             self.w13_gu_raw_buf.deinit(b);
+            self.w13_out_term_buf.deinit(b);
             self.w2_q_buf.deinit(b);
             self.sgn_i_buf.deinit(b);
             self.w13_train_buf.deinit(b);
@@ -1179,6 +1234,21 @@ pub const MetalQadState = struct {
         w13_trainable: []const u8,
         w2_trainable: []const u8,
     ) bool {
+        return self.ensureStaticWithOutTerm(w13_gu_raw, null, n_exp, h, inter, sgn_i, w2_q_units, w13_trainable, w2_trainable);
+    }
+
+    pub fn ensureStaticWithOutTerm(
+        self: *MetalQadState,
+        w13_gu_raw: []const f32,
+        w13_out_term: ?[]const f32,
+        n_exp: usize,
+        h: usize,
+        inter: usize,
+        sgn_i: []const f32,
+        w2_q_units: []const []const f32,
+        w13_trainable: []const u8,
+        w2_trainable: []const u8,
+    ) bool {
         if (comptime builtin.os.tag != .macos) return false;
         const b = ensureBridge() orelse return false;
         if (self.valid_static and self.n_exp == n_exp and self.h == h and self.inter == inter) return true;
@@ -1186,9 +1256,27 @@ pub const MetalQadState = struct {
         const pool = b.pool_push();
         defer b.pool_pop(pool);
 
-        const gu_bytes = w13_gu_raw.len * @sizeOf(f32);
-        if (!self.w13_gu_raw_buf.ensure(b, gu_bytes)) return false;
-        @memcpy(std.mem.sliceAsBytes(self.w13_gu_raw_buf.ptr(b, f32)[0..w13_gu_raw.len]), std.mem.sliceAsBytes(w13_gu_raw));
+        if (w13_gu_raw.len > 0) {
+            const gu_bytes = w13_gu_raw.len * @sizeOf(f32);
+            if (!self.w13_gu_raw_buf.ensure(b, gu_bytes)) return false;
+            @memcpy(std.mem.sliceAsBytes(self.w13_gu_raw_buf.ptr(b, f32)[0..w13_gu_raw.len]), std.mem.sliceAsBytes(w13_gu_raw));
+        } else {
+            if (!self.w13_gu_raw_buf.ensure(b, 64)) return false;
+        }
+        if (w13_out_term) |ot| {
+            if (ot.len > 0) {
+                const ot_bytes = ot.len * @sizeOf(f32);
+                if (!self.w13_out_term_buf.ensure(b, ot_bytes)) return false;
+                @memcpy(std.mem.sliceAsBytes(self.w13_out_term_buf.ptr(b, f32)[0..ot.len]), std.mem.sliceAsBytes(ot));
+                self.has_w13_out = true;
+            } else {
+                if (!self.w13_out_term_buf.ensure(b, 64)) return false;
+                self.has_w13_out = false;
+            }
+        } else {
+            if (!self.w13_out_term_buf.ensure(b, 64)) return false;
+            self.has_w13_out = false;
+        }
 
         if (!self.sgn_i_buf.ensure(b, sgn_i.len * @sizeOf(f32))) return false;
         @memcpy(std.mem.sliceAsBytes(self.sgn_i_buf.ptr(b, f32)[0..sgn_i.len]), std.mem.sliceAsBytes(sgn_i));
@@ -1243,6 +1331,28 @@ pub const MetalQadState = struct {
         return true;
     }
 
+    pub fn updateW13Batch(self: *MetalQadState, w13_gu_raw: []const f32, w13_out_term: ?[]const f32) bool {
+        if (comptime builtin.os.tag != .macos) return false;
+        const b = ensureBridge() orelse return false;
+        const pool = b.pool_push();
+        defer b.pool_pop(pool);
+        if (!self.w13_gu_raw_buf.ensure(b, @max(w13_gu_raw.len * @sizeOf(f32), 64))) return false;
+        if (w13_gu_raw.len > 0) {
+            @memcpy(std.mem.sliceAsBytes(self.w13_gu_raw_buf.ptr(b, f32)[0..w13_gu_raw.len]), std.mem.sliceAsBytes(w13_gu_raw));
+        }
+        if (w13_out_term) |ot| {
+            if (!self.w13_out_term_buf.ensure(b, @max(ot.len * @sizeOf(f32), 64))) return false;
+            if (ot.len > 0) {
+                @memcpy(std.mem.sliceAsBytes(self.w13_out_term_buf.ptr(b, f32)[0..ot.len]), std.mem.sliceAsBytes(ot));
+            }
+            self.has_w13_out = (ot.len > 0);
+        } else {
+            if (!self.w13_out_term_buf.ensure(b, 64)) return false;
+            self.has_w13_out = false;
+        }
+        return true;
+    }
+
     pub fn ensureYStarTarget(self: *MetalQadState, seqs_y: []const []const f32, seqs_a: []const []const f32, idxs: []const usize, t_len: usize, h: usize) bool {
         if (comptime builtin.os.tag != .macos) return false;
         const b = ensureBridge() orelse return false;
@@ -1288,6 +1398,8 @@ pub const MetalQadState = struct {
         w2_rs_flat: []const f32,
         w13_grad_flat: []f32,
         w2_grad_flat: []f32,
+        gate_cap: f64 = 0.0,
+        up_cap: f64 = 0.0,
     };
 
     /// Dispatches the full microbatch step in ONE Metal command buffer.
@@ -1371,6 +1483,9 @@ pub const MetalQadState = struct {
             .n_tiles_m = @intCast(p.tiles.len),
             .n_tiles_n_fwd = @intCast((h + TILE_BN - 1) / TILE_BN),
             .n_tiles_n_bwd = @intCast((inter + TILE_BN - 1) / TILE_BN),
+            .has_w13_out = if (self.has_w13_out) 1 else 0,
+            .gate_cap = @floatCast(p.gate_cap),
+            .up_cap = @floatCast(p.up_cap),
         };
         const args_ptr: *const anyopaque = @ptrCast(&args);
 
@@ -1387,6 +1502,7 @@ pub const MetalQadState = struct {
         sendSetBuffer(b, enc, self.mid_q_buf.obj, 0, 5);
         sendSetBuffer(b, enc, self.mid_g_buf.obj, 0, 6);
         sendSetBytes(b, enc, args_ptr, @sizeOf(StepArgs), 7);
+        sendSetBuffer(b, enc, self.w13_out_term_buf.obj, 0, 8);
         sendDispatch(b, enc, .{ .width = total_pairs, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
 
         // 2. Forward w2 GEMM
@@ -1471,6 +1587,7 @@ pub const MetalQadState = struct {
             sendSetBuffer(b, enc, self.w13_train_buf.obj, 0, 6);
             sendSetBuffer(b, enc, self.w13_grad_buf.obj, 0, 7);
             sendSetBytes(b, enc, args_ptr, @sizeOf(StepArgs), 8);
+            sendSetBuffer(b, enc, self.w13_out_term_buf.obj, 0, 9);
             sendDispatch(b, enc, .{ .width = (inter + 127) / 128, .height = n_exp, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         }
 

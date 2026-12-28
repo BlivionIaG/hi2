@@ -49,7 +49,7 @@ inline fn fwhtButterfliesF32(s: []f32, t: usize) void {
     }
 }
 
-fn fillSignTable(signs: []f32, seed: u32, col_offset: usize) void {
+pub fn fillSignTable(signs: []f32, seed: u32, col_offset: usize) void {
     for (signs, 0..) |*s, i| {
         s.* = @floatCast(hi2_v6.pwSgnF64(@intCast(col_offset + i), seed));
     }

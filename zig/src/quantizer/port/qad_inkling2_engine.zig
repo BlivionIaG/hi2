@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const hi2_v6 = @import("hi2_v6");
 const hi2_v7 = @import("hi2_v7");
 const hi2_v7_quant = @import("hi2_v7_quant");
 const dsv_source = @import("dsv_source");
@@ -41,7 +42,10 @@ const sw = @import("safetensors_write");
 const tok_mod = @import("tokenizer");
 const calib_m = @import("calib_manifest.zig");
 const layerwise = @import("qad_layerwise.zig");
+const qad_pool = @import("qad_pool.zig");
+const q4_ops = @import("qad_qwen4_ops.zig");
 const q4_layer = @import("qad_qwen4_layer.zig");
+const q4_metal = @import("qad_qwen4_metal.zig");
 const q4_model = @import("qad_qwen4_model.zig");
 const q4_engine = @import("qad_qwen4_engine.zig");
 const i2_cfg = @import("inkling2_config.zig");
@@ -79,6 +83,10 @@ pub const LayerQadSummary = struct {
     skipped_steps: usize,
     dead_w13_cols: usize = 0,
     dead_w2_cols_tot: usize = 0,
+    hessian_s: f64 = 0.0,
+    viterbi_s: f64 = 0.0,
+    qad_s: f64 = 0.0,
+    export_s: f64 = 0.0,
 };
 
 /// Single `(seq, visit)` MoE calibration sample passed to pooled Hessian/QAD.
@@ -493,11 +501,1005 @@ pub fn forwardQuantExpertSoftcap(
 
 /// Evaluates normalized MSE (and optional exact analytic `row_scale` gradients
 /// with softcapped SwiGLU backward) across a microbatch of pooled `(seq, visit)`
-/// samples using **expert-grouped batched** `forwardBatch`/`backwardBatch` calls
-/// (`m = count_e` across the entire microbatch — eliminating `m=1` dispatch overhead).
-/// Reuses `qad_qwen4_layer.QuantExpertPair` directly; `plain8` experts stay strictly
-/// frozen (`isTrainable() == false`).
+/// samples using the persistent `qad_pool` + SIMD + optional Metal accelerator
+/// (`evalSoftcapMoeMicrobatchWs`). Preserves the exact standalone signature for
+/// callers and unit tests; `plain8` experts stay strictly frozen (`isTrainable() == false`).
 pub fn evalSoftcapMoeMicrobatch(
+    allocator: Allocator,
+    pairs: []q4_layer.QuantExpertPair,
+    samples: []const MoeVisitSample,
+    sample_idxs: []const usize,
+    gate_cap: f32,
+    up_cap: f32,
+    rfs_a: f64,
+    loss_scale: f64,
+    do_backward: bool,
+) !f64 {
+    var ws = InklingQadWorkspace{ .w13_cache_max_bytes = 0, .allow_metal = false };
+    defer ws.deinit(allocator);
+    return evalSoftcapMoeMicrobatchWs(allocator, &ws, pairs, samples, sample_idxs, null, gate_cap, up_cap, rfs_a, loss_scale, do_backward);
+}
+
+/// Reusable workspace for Inkling-2 routed MoE QAD (`qad_inkling2_engine.zig`).
+/// Supports:
+/// - Full-layer frozen `w13` `gu_raw` (+ additive `out_term` for `k_out > 0`) caching
+///   up to `w13_cache_max_bytes` (default `2 GiB`, graceful OOM fallback to per-microbatch).
+/// - Streaming per-microbatch parallel `w13` compute via `qad_pool.parallelDispatch`
+///   when full-layer cache exceeds the cap (e.g. `768 x 2048` looped calibration).
+/// - Orthogonal `OUTER_SVH` target transform for `w2` (`rot_out = 128` -> rotate `y_target`
+///   once via `FWHT_128`, eliminating all per-step `w2` output FWHTs on CPU and Metal).
+/// - Single-command-buffer Metal offload via `qad_qwen4_metal.zig` (`HI2_QAD_METAL=auto|0|1`).
+/// - Zero per-step heap allocations across all QAD steps and eval passes.
+pub const InklingQadWorkspace = struct {
+    pub const DEFAULT_W13_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+    const WorkerScratch = struct {
+        x_e: []f32 = &.{},
+        x_q: []f32 = &.{},
+        gu_tmp: []f32 = &.{},
+        mid_e: []f32 = &.{},
+        mid_q: []f32 = &.{},
+        mid_g: []f32 = &.{},
+        y_e: []f32 = &.{},
+        gy_sc: []f32 = &.{},
+        g_mid: []f32 = &.{},
+        sgn_h: []f32 = &.{},
+        sgn_i: []f32 = &.{},
+        acc_g13: []f64 = &.{},
+        acc_u13: []f64 = &.{},
+        acc_rs2: []f64 = &.{},
+
+        fn deinit(self: *WorkerScratch, allocator: Allocator) void {
+            inline for (.{ "x_e", "x_q", "gu_tmp", "mid_e", "mid_q", "mid_g", "y_e", "gy_sc", "g_mid", "sgn_h", "sgn_i" }) |f| {
+                const s = @field(self, f);
+                if (s.len > 0) allocator.free(s);
+                @field(self, f) = &.{};
+            }
+            inline for (.{ "acc_g13", "acc_u13", "acc_rs2" }) |f| {
+                const s = @field(self, f);
+                if (s.len > 0) allocator.free(s);
+                @field(self, f) = &.{};
+            }
+        }
+    };
+
+    w13_cache_max_bytes: usize = DEFAULT_W13_CACHE_MAX_BYTES,
+    allow_metal: bool = true,
+    use_metal_override: ?bool = null,
+
+    // Shared per-layer metadata/cache.
+    cache_inited: bool = false,
+    full_cache_valid: bool = false,
+    any_w13_outliers: bool = false,
+    w13_same_rot_in: bool = false,
+    w13_rot_out_plain: bool = false,
+    w2_same_rot_in: bool = false,
+    w2_same_rot_out: bool = false,
+    w2_rot_out: u16 = 1,
+    w2_no_out_strip: bool = false,
+    w13_gu_raw: []f32 = &.{},
+    w13_out_term: []f32 = &.{},
+    cache_seq_len: usize = 0,
+    cache_top_k: usize = 0,
+    cache_inter2: usize = 0,
+    sgn_o_w2: []f32 = &.{},
+
+    // Microbatch-reusable buffers.
+    counts: []usize = &.{},
+    offsets: []usize = &.{},
+    cursors: []usize = &.{},
+    tok_idx: []u32 = &.{},
+    pair_src: []u32 = &.{},
+    pair_exp: []u32 = &.{},
+    pair_rw: []f32 = &.{},
+    tok_dst_p: []u32 = &.{},
+    tok_exp: []u32 = &.{},
+    tok_rw: []f32 = &.{},
+    denoms: []f64 = &.{},
+    alpha_sum: []f32 = &.{},
+    y_star_rot: []f32 = &.{},
+    y_pred: []f32 = &.{},
+    g_rs: []f32 = &.{},
+    gu_batch: []f32 = &.{},
+    ot_batch: []f32 = &.{},
+    y_raw_save: []f32 = &.{},
+    mid_g_save: []f32 = &.{},
+    tiles: []q4_metal.TileDesc = &.{},
+    w13_rs: []f32 = &.{},
+    w2_rs: []f32 = &.{},
+    w13_grad: []f32 = &.{},
+    w2_grad: []f32 = &.{},
+    workers: []WorkerScratch = &.{},
+    metal_state: q4_metal.MetalQadState = .{},
+
+    fn ensureSlice(comptime T: type, allocator: Allocator, slice: *[]T, need: usize) !void {
+        if (slice.len >= need) return;
+        const next = try allocator.alloc(T, @max(need, 1));
+        if (slice.len > 0) allocator.free(slice.*);
+        slice.* = next;
+    }
+
+    pub fn deinit(self: *InklingQadWorkspace, allocator: Allocator) void {
+        self.metal_state.deinit();
+        for (self.workers) |*w| w.deinit(allocator);
+        if (self.workers.len > 0) allocator.free(self.workers);
+        inline for (.{ "w13_gu_raw", "w13_out_term", "sgn_o_w2", "pair_rw", "tok_rw", "alpha_sum", "y_star_rot", "y_pred", "g_rs", "gu_batch", "ot_batch", "y_raw_save", "mid_g_save", "w13_rs", "w2_rs", "w13_grad", "w2_grad" }) |f| {
+            const s = @field(self, f);
+            if (s.len > 0) allocator.free(s);
+        }
+        inline for (.{ "counts", "offsets", "cursors" }) |f| {
+            const s = @field(self, f);
+            if (s.len > 0) allocator.free(s);
+        }
+        inline for (.{ "tok_idx", "pair_src", "pair_exp", "tok_dst_p", "tok_exp" }) |f| {
+            const s = @field(self, f);
+            if (s.len > 0) allocator.free(s);
+        }
+        if (self.denoms.len > 0) allocator.free(self.denoms);
+        if (self.tiles.len > 0) allocator.free(self.tiles);
+        self.* = .{};
+    }
+
+    fn ensureWorkers(self: *InklingQadWorkspace, allocator: Allocator, n_workers: usize, chunk_cap: usize, h: usize, inter: usize) !void {
+        if (self.workers.len < n_workers) {
+            const next = try allocator.alloc(WorkerScratch, n_workers);
+            for (0..self.workers.len) |i| next[i] = self.workers[i];
+            for (self.workers.len..n_workers) |i| next[i] = .{};
+            if (self.workers.len > 0) allocator.free(self.workers);
+            self.workers = next;
+        }
+        const inter2 = 2 * inter;
+        for (self.workers[0..n_workers]) |*w| {
+            try ensureSlice(f32, allocator, &w.x_e, chunk_cap * h);
+            try ensureSlice(f32, allocator, &w.x_q, chunk_cap * h);
+            try ensureSlice(f32, allocator, &w.gu_tmp, chunk_cap * inter2);
+            try ensureSlice(f32, allocator, &w.mid_e, chunk_cap * inter);
+            try ensureSlice(f32, allocator, &w.mid_q, chunk_cap * inter);
+            try ensureSlice(f32, allocator, &w.mid_g, chunk_cap * inter);
+            try ensureSlice(f32, allocator, &w.y_e, chunk_cap * h);
+            try ensureSlice(f32, allocator, &w.gy_sc, chunk_cap * h);
+            try ensureSlice(f32, allocator, &w.g_mid, chunk_cap * inter);
+            if (w.sgn_h.len < h) {
+                try ensureSlice(f32, allocator, &w.sgn_h, h);
+                q4_layer.fillSignTable(w.sgn_h[0..h], hi2_v6.SEED_COL, 0);
+            }
+            if (w.sgn_i.len < inter) {
+                try ensureSlice(f32, allocator, &w.sgn_i, inter);
+                q4_layer.fillSignTable(w.sgn_i[0..inter], hi2_v6.SEED_COL, 0);
+            }
+            try ensureSlice(f64, allocator, &w.acc_g13, inter);
+            try ensureSlice(f64, allocator, &w.acc_u13, inter);
+            try ensureSlice(f64, allocator, &w.acc_rs2, h);
+        }
+    }
+
+    fn inspectLayerGeometry(self: *InklingQadWorkspace, allocator: Allocator, pairs: []const q4_layer.QuantExpertPair) !void {
+        if (self.cache_inited or pairs.len == 0) return;
+        const h = pairs[0].w2.rows;
+        const r13 = pairs[0].w13.rot_in;
+        const r2i = pairs[0].w2.rot_in;
+        const r2o = pairs[0].w2.rot_out;
+        var any_out = false;
+        var same_r13 = true;
+        var r13_plain = true;
+        var same_r2i = true;
+        var same_r2o = true;
+        var no_w2_out = true;
+        for (pairs) |*ep| {
+            if (ep.w13.out_idx.len > 0) any_out = true;
+            if (ep.w13.rot_in != r13) same_r13 = false;
+            if (ep.w13.rot_out > 1) r13_plain = false;
+            if (ep.w2.rot_in != r2i) same_r2i = false;
+            if (ep.w2.rot_out != r2o) same_r2o = false;
+            if (ep.w2.out_idx.len > 0) no_w2_out = false;
+        }
+        self.any_w13_outliers = any_out;
+        self.w13_same_rot_in = same_r13;
+        self.w13_rot_out_plain = r13_plain;
+        self.w2_same_rot_in = same_r2i;
+        self.w2_same_rot_out = same_r2o;
+        self.w2_rot_out = r2o;
+        self.w2_no_out_strip = no_w2_out;
+        if (same_r2o and r2o > 1) {
+            try ensureSlice(f32, allocator, &self.sgn_o_w2, h);
+            q4_layer.fillSignTable(self.sgn_o_w2[0..h], hi2_v6.SEED_ROW_V6, 0);
+        }
+        self.cache_inited = true;
+    }
+
+    /// Precomputes frozen `w13` `gu_raw` (+ additive `out_term`) across ALL pooled samples
+    /// when total footprint fits `w13_cache_max_bytes` (graceful OOM fallback to streaming).
+    pub fn tryBuildFullW13Cache(
+        self: *InklingQadWorkspace,
+        allocator: Allocator,
+        pairs: []const q4_layer.QuantExpertPair,
+        source: PooledVisitSource,
+        ordered_idxs: []const usize,
+    ) !void {
+        try self.inspectLayerGeometry(allocator, pairs);
+        if (self.full_cache_valid or self.w13_cache_max_bytes == 0 or pairs.len == 0 or !self.w13_rot_out_plain) return;
+        const h = pairs[0].w2.rows;
+        const inter = pairs[0].w2.cols;
+        const inter2 = 2 * inter;
+        const n_exp = pairs.len;
+        const n_samples = ordered_idxs.len;
+        const seq_len = source.seq_len;
+        const top_k = source.top_k;
+        const total_tok = std.math.mul(usize, n_samples, seq_len) catch return;
+        const total_pairs = std.math.mul(usize, total_tok, top_k) catch return;
+        const gu_elems = std.math.mul(usize, total_pairs, inter2) catch return;
+        const gu_bytes_one = std.math.mul(usize, gu_elems, @sizeOf(f32)) catch return;
+        const gu_bytes_tot = if (self.any_w13_outliers) (std.math.mul(usize, gu_bytes_one, 2) catch std.math.maxInt(usize)) else gu_bytes_one;
+        if (gu_bytes_tot > self.w13_cache_max_bytes) return;
+
+        self.w13_gu_raw = allocator.alloc(f32, gu_elems) catch return;
+        errdefer {
+            allocator.free(self.w13_gu_raw);
+            self.w13_gu_raw = &.{};
+        }
+        if (self.any_w13_outliers) {
+            self.w13_out_term = allocator.alloc(f32, gu_elems) catch {
+                allocator.free(self.w13_gu_raw);
+                self.w13_gu_raw = &.{};
+                return;
+            };
+        }
+        errdefer if (self.w13_out_term.len > 0) {
+            allocator.free(self.w13_out_term);
+            self.w13_out_term = &.{};
+        };
+
+        const x_one = try allocator.alloc(f32, seq_len * h);
+        defer allocator.free(x_one);
+        const rids_one = try allocator.alloc(u16, seq_len * top_k);
+        defer allocator.free(rids_one);
+        const rwts_one = try allocator.alloc(f32, seq_len * top_k);
+        defer allocator.free(rwts_one);
+        const s_cnt = try allocator.alloc(usize, n_exp);
+        defer allocator.free(s_cnt);
+        const s_off = try allocator.alloc(usize, n_exp + 1);
+        defer allocator.free(s_off);
+        const s_cur = try allocator.alloc(usize, n_exp);
+        defer allocator.free(s_cur);
+        const s_sp = try allocator.alloc(u32, seq_len * top_k);
+        defer allocator.free(s_sp);
+        const s_tok = try allocator.alloc(u32, seq_len * top_k);
+        defer allocator.free(s_tok);
+
+        const chunk_cap: usize = @min(seq_len * top_k, @as(usize, 512));
+        const n_workers: usize = if (n_exp >= 16 and seq_len >= 64) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+        try self.ensureWorkers(allocator, n_workers, chunk_cap, h, inter);
+
+        for (ordered_idxs, 0..) |raw_idx, si| {
+            try source.read_x_fn(source.ctx, raw_idx, x_one);
+            try source.read_route_fn(source.ctx, raw_idx, rids_one, rwts_one);
+            @memset(s_cnt, 0);
+            for (rids_one) |eid| s_cnt[eid] += 1;
+            s_off[0] = 0;
+            for (0..n_exp) |e| s_off[e + 1] = s_off[e] + s_cnt[e];
+            @memcpy(s_cur, s_off[0..n_exp]);
+            const base_p = si * seq_len * top_k;
+            for (0..seq_len) |t| {
+                for (0..top_k) |k| {
+                    const p = t * top_k + k;
+                    const e = rids_one[p];
+                    const dst = s_cur[e];
+                    s_cur[e] = dst + 1;
+                    s_sp[dst] = @intCast(base_p + p);
+                    s_tok[dst] = @intCast(t);
+                }
+            }
+            const PreCtx = struct {
+                pairs: []const q4_layer.QuantExpertPair,
+                x_one: []const f32,
+                s_cnt: []const usize,
+                s_off: []const usize,
+                s_sp: []const u32,
+                s_tok: []const u32,
+                workers: []WorkerScratch,
+                gu_raw: []f32,
+                out_term: []f32,
+                any_out: bool,
+                h: usize,
+                inter: usize,
+                chunk_cap: usize,
+                next_exp: std.atomic.Value(usize) = .init(0),
+
+                fn dispatch(raw: *anyopaque, wi: usize, _: usize) void {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    const w = &c.workers[wi];
+                    const hh = c.h;
+                    const i2_c = 2 * c.inter;
+                    while (true) {
+                        const e = c.next_exp.fetchAdd(1, .monotonic);
+                        if (e >= c.pairs.len) break;
+                        const cnt_e = c.s_cnt[e];
+                        if (cnt_e == 0) continue;
+                        const s0 = c.s_off[e];
+                        const ep = &c.pairs[e].w13;
+                        var off: usize = 0;
+                        while (off < cnt_e) {
+                            const m = @min(c.chunk_cap, cnt_e - off);
+                            for (0..m) |i| {
+                                const t: usize = c.s_tok[s0 + off + i];
+                                @memcpy(w.x_e[i * hh ..][0..hh], c.x_one[t * hh ..][0..hh]);
+                            }
+                            @memcpy(w.x_q[0 .. m * hh], w.x_e[0 .. m * hh]);
+                            q4_layer.forwardFwhtRowsWithSignsF32(w.x_q[0 .. m * hh], m, hh, ep.rot_in, w.sgn_h[0..hh]);
+                            q4_ops.rfsActPertokForwardNoGradFast(w.x_q[0 .. m * hh], m, hh, w.x_q[0 .. m * hh]);
+                            q4_ops.matmulNt(w.x_q[0 .. m * hh], ep.q_unit, w.gu_tmp[0 .. m * i2_c], m, i2_c, hh);
+                            for (0..m) |i| {
+                                const sp: usize = c.s_sp[s0 + off + i];
+                                @memcpy(c.gu_raw[sp * i2_c ..][0..i2_c], w.gu_tmp[i * i2_c ..][0..i2_c]);
+                            }
+                            if (c.any_out) {
+                                if (ep.out_idx.len > 0) {
+                                    const k_out = ep.out_idx.len;
+                                    for (0..m) |i| {
+                                        const sp: usize = c.s_sp[s0 + off + i];
+                                        const xt = w.x_e[i * hh ..][0..hh];
+                                        const ot = c.out_term[sp * i2_c ..][0..i2_c];
+                                        for (0..i2_c) |r| {
+                                            const sc = ep.out_scale[r];
+                                            var acc: f32 = 0.0;
+                                            for (ep.out_idx, 0..) |col, j| {
+                                                acc += xt[col] * @as(f32, @floatFromInt(ep.out_w[r * k_out + j]));
+                                            }
+                                            ot[r] = acc * sc;
+                                        }
+                                    }
+                                } else {
+                                    for (0..m) |i| {
+                                        const sp: usize = c.s_sp[s0 + off + i];
+                                        @memset(c.out_term[sp * i2_c ..][0..i2_c], 0.0);
+                                    }
+                                }
+                            }
+                            off += m;
+                        }
+                    }
+                }
+            };
+            var pctx = PreCtx{
+                .pairs = pairs,
+                .x_one = x_one,
+                .s_cnt = s_cnt,
+                .s_off = s_off,
+                .s_sp = s_sp,
+                .s_tok = s_tok,
+                .workers = self.workers[0..n_workers],
+                .gu_raw = self.w13_gu_raw,
+                .out_term = self.w13_out_term,
+                .any_out = self.any_w13_outliers,
+                .h = h,
+                .inter = inter,
+                .chunk_cap = chunk_cap,
+            };
+            qad_pool.parallelDispatch(n_workers, &pctx, PreCtx.dispatch);
+        }
+        self.cache_seq_len = seq_len;
+        self.cache_top_k = top_k;
+        self.cache_inter2 = inter2;
+        self.full_cache_valid = true;
+    }
+};
+
+/// Fast workspace-backed softcapped MoE forward/backward step using:
+/// - Full-layer cached `w13` `gu_raw` (+ `out_term`) OR streaming parallel `qad_pool` `w13`,
+/// - Orthogonal `OUTER_SVH` target rotation for `w2` (`rot_out = 128`),
+/// - Single-command-buffer Metal offload (`qad_qwen4_metal.zig`) when eligible,
+/// - Persistent `qad_pool.parallelDispatch` + SIMD + `fastCosPiNormPlusIntVec8` CPU fallback.
+pub fn evalSoftcapMoeMicrobatchWs(
+    allocator: Allocator,
+    ws: *InklingQadWorkspace,
+    pairs: []q4_layer.QuantExpertPair,
+    samples: []const MoeVisitSample,
+    sample_idxs: []const usize,
+    raw_sample_idxs: ?[]const usize,
+    gate_cap: f32,
+    up_cap: f32,
+    rfs_a: f64,
+    loss_scale: f64,
+    do_backward: bool,
+) !f64 {
+    if (sample_idxs.len == 0 or pairs.len == 0) return 0.0;
+    try ws.inspectLayerGeometry(allocator, pairs);
+    const h = pairs[0].w2.rows;
+    const inter = pairs[0].w2.cols;
+    const inter2 = 2 * inter;
+    const n_exp = pairs.len;
+    const seq_len = samples[sample_idxs[0]].seq_len;
+    const top_k = samples[sample_idxs[0]].top_k;
+    for (sample_idxs[1..]) |si| {
+        if (samples[si].seq_len != seq_len or samples[si].top_k != top_k) return error.InvalidLayerInputs;
+    }
+    const n_b = sample_idxs.len;
+    const total_tok = n_b * seq_len;
+    const total_pairs = total_tok * top_k;
+    if (total_pairs == 0) return 0.0;
+
+    // 1. Pre-allocate reusable CSR + target buffers (zero heap churn across steps).
+    try InklingQadWorkspace.ensureSlice(usize, allocator, &ws.counts, n_exp);
+    try InklingQadWorkspace.ensureSlice(usize, allocator, &ws.offsets, n_exp + 1);
+    try InklingQadWorkspace.ensureSlice(usize, allocator, &ws.cursors, n_exp);
+    try InklingQadWorkspace.ensureSlice(u32, allocator, &ws.tok_idx, total_pairs);
+    try InklingQadWorkspace.ensureSlice(u32, allocator, &ws.pair_src, total_pairs);
+    try InklingQadWorkspace.ensureSlice(u32, allocator, &ws.pair_exp, total_pairs);
+    try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.pair_rw, total_pairs);
+    try InklingQadWorkspace.ensureSlice(u32, allocator, &ws.tok_dst_p, total_pairs);
+    try InklingQadWorkspace.ensureSlice(u32, allocator, &ws.tok_exp, total_pairs);
+    try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.tok_rw, total_pairs);
+    try InklingQadWorkspace.ensureSlice(f64, allocator, &ws.denoms, n_b);
+    try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.alpha_sum, total_tok);
+    try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.y_star_rot, total_tok * h);
+
+    const counts = ws.counts[0..n_exp];
+    const offsets = ws.offsets[0 .. n_exp + 1];
+    const cursors = ws.cursors[0..n_exp];
+    const tok_idx = ws.tok_idx[0..total_pairs];
+    const pair_src = ws.pair_src[0..total_pairs];
+    const pair_exp = ws.pair_exp[0..total_pairs];
+    const pair_rw = ws.pair_rw[0..total_pairs];
+    const tok_dst_p = ws.tok_dst_p[0..total_pairs];
+    const tok_exp = ws.tok_exp[0..total_pairs];
+    const tok_rw = ws.tok_rw[0..total_pairs];
+    const denoms = ws.denoms[0..n_b];
+    const alpha_sum = ws.alpha_sum[0..total_tok];
+    const y_star_rot = ws.y_star_rot[0 .. total_tok * h];
+
+    const use_full_cache = ws.full_cache_valid and raw_sample_idxs != null and ws.cache_seq_len == seq_len and ws.cache_top_k == top_k and ws.cache_inter2 == inter2;
+    const use_fast_w2_ortho = ws.w13_rot_out_plain and ws.w2_same_rot_out and ws.w2_no_out_strip;
+
+    @memset(counts, 0);
+    for (sample_idxs, 0..) |si, bi| {
+        const s = samples[si];
+        var tgt_sq: f64 = 0.0;
+        const ys_dst = y_star_rot[bi * seq_len * h ..][0 .. seq_len * h];
+        const V8 = @Vector(8, f32);
+        var sq_v: @Vector(4, f64) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= seq_len * h) : (i += 8) {
+            const v: V8 = s.y_target[i..][0..8].*;
+            ys_dst[i..][0..8].* = v;
+            const va: [8]f32 = v;
+            const v0: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), va[0..4].*));
+            const v1: @Vector(4, f64) = @floatCast(@as(@Vector(4, f32), va[4..8].*));
+            sq_v += v0 * v0 + v1 * v1;
+        }
+        tgt_sq = @reduce(.Add, sq_v);
+        while (i < seq_len * h) : (i += 1) {
+            ys_dst[i] = s.y_target[i];
+            tgt_sq += @as(f64, s.y_target[i]) * @as(f64, s.y_target[i]);
+        }
+        denoms[bi] = tgt_sq + 1.0e-12;
+        const asum_val: f32 = @floatCast(@as(f64, @floatFromInt(seq_len * h)) / denoms[bi]);
+        @memset(alpha_sum[bi * seq_len ..][0..seq_len], asum_val);
+        for (s.route_ids[0 .. seq_len * top_k]) |eid| counts[eid] += 1;
+    }
+    if (use_fast_w2_ortho and ws.w2_rot_out > 1) {
+        q4_layer.forwardFwhtRowsWithSignsF32(y_star_rot, total_tok, h, ws.w2_rot_out, ws.sgn_o_w2[0..h]);
+    }
+
+    offsets[0] = 0;
+    var max_cnt: usize = 0;
+    for (0..n_exp) |e| {
+        offsets[e + 1] = offsets[e] + counts[e];
+        if (counts[e] > max_cnt) max_cnt = counts[e];
+    }
+    if (max_cnt == 0) return 0.0;
+    @memcpy(cursors, offsets[0..n_exp]);
+
+    for (sample_idxs, 0..) |si, bi| {
+        const s = samples[si];
+        const base_tok = bi * seq_len;
+        const src_base: usize = if (use_full_cache) raw_sample_idxs.?[bi] * seq_len * top_k else bi * seq_len * top_k;
+        for (0..seq_len) |t| {
+            const flat_t = base_tok + t;
+            const t_base = flat_t * top_k;
+            for (0..top_k) |k| {
+                const p = t * top_k + k;
+                const e: usize = s.route_ids[p];
+                const dst = cursors[e];
+                cursors[e] = dst + 1;
+                tok_idx[dst] = @intCast(flat_t);
+                pair_src[dst] = @intCast(if (use_full_cache) src_base + p else dst);
+                pair_exp[dst] = @intCast(e);
+                pair_rw[dst] = s.route_wts[p];
+                tok_dst_p[t_base + k] = @intCast(dst);
+                tok_exp[t_base + k] = @intCast(e);
+                tok_rw[t_base + k] = s.route_wts[p];
+            }
+        }
+    }
+
+    // 2. If not using the full-layer cache, compute w13 gu_raw (+ out_term) for this microbatch
+    //    in parallel using persistent qad_pool workers and reusable scratch.
+    const chunk_cap: usize = @min(max_cnt, @as(usize, 512));
+    const n_workers: usize = if (n_exp >= 8 and total_tok >= 32) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
+    try ws.ensureWorkers(allocator, n_workers, chunk_cap, h, inter);
+
+    if (use_fast_w2_ortho and !use_full_cache) {
+        try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.gu_batch, total_pairs * inter2);
+        if (ws.any_w13_outliers) {
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.ot_batch, total_pairs * inter2);
+        }
+        const gu_b = ws.gu_batch[0 .. total_pairs * inter2];
+        const ot_b = if (ws.any_w13_outliers) ws.ot_batch[0 .. total_pairs * inter2] else gu_b[0..0];
+
+        const W13Ctx = struct {
+            pairs: []const q4_layer.QuantExpertPair,
+            samples: []const MoeVisitSample,
+            sample_idxs: []const usize,
+            counts: []const usize,
+            offsets: []const usize,
+            tok_idx: []const u32,
+            workers: []InklingQadWorkspace.WorkerScratch,
+            gu_b: []f32,
+            ot_b: []f32,
+            any_out: bool,
+            h: usize,
+            inter: usize,
+            seq_len: usize,
+            chunk_cap: usize,
+            next_exp: std.atomic.Value(usize) = .init(0),
+
+            fn dispatch(raw: *anyopaque, wi: usize, _: usize) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const w = &c.workers[wi];
+                const hh = c.h;
+                const i2_c = 2 * c.inter;
+                while (true) {
+                    const e = c.next_exp.fetchAdd(1, .monotonic);
+                    if (e >= c.pairs.len) break;
+                    const cnt_e = c.counts[e];
+                    if (cnt_e == 0) continue;
+                    const s0 = c.offsets[e];
+                    const ep = &c.pairs[e].w13;
+                    var off: usize = 0;
+                    while (off < cnt_e) {
+                        const m = @min(c.chunk_cap, cnt_e - off);
+                        const p0 = s0 + off;
+                        for (0..m) |i| {
+                            const ft: usize = c.tok_idx[p0 + i];
+                            const bi = ft / c.seq_len;
+                            const t = ft % c.seq_len;
+                            @memcpy(w.x_e[i * hh ..][0..hh], c.samples[c.sample_idxs[bi]].x_in[t * hh ..][0..hh]);
+                        }
+                        @memcpy(w.x_q[0 .. m * hh], w.x_e[0 .. m * hh]);
+                        q4_layer.forwardFwhtRowsWithSignsF32(w.x_q[0 .. m * hh], m, hh, ep.rot_in, w.sgn_h[0..hh]);
+                        q4_ops.rfsActPertokForwardNoGradFast(w.x_q[0 .. m * hh], m, hh, w.x_q[0 .. m * hh]);
+                        q4_ops.matmulNt(w.x_q[0 .. m * hh], ep.q_unit, c.gu_b[p0 * i2_c ..][0 .. m * i2_c], m, i2_c, hh);
+                        if (c.any_out) {
+                            if (ep.out_idx.len > 0) {
+                                const k_out = ep.out_idx.len;
+                                for (0..m) |i| {
+                                    const xt = w.x_e[i * hh ..][0..hh];
+                                    const ot = c.ot_b[(p0 + i) * i2_c ..][0..i2_c];
+                                    for (0..i2_c) |r| {
+                                        const sc = ep.out_scale[r];
+                                        var acc: f32 = 0.0;
+                                        for (ep.out_idx, 0..) |col, j| {
+                                            acc += xt[col] * @as(f32, @floatFromInt(ep.out_w[r * k_out + j]));
+                                        }
+                                        ot[r] = acc * sc;
+                                    }
+                                }
+                            } else {
+                                @memset(c.ot_b[p0 * i2_c ..][0 .. m * i2_c], 0.0);
+                            }
+                        }
+                        off += m;
+                    }
+                }
+            }
+        };
+        var w13_ctx = W13Ctx{
+            .pairs = pairs,
+            .samples = samples,
+            .sample_idxs = sample_idxs,
+            .counts = counts,
+            .offsets = offsets,
+            .tok_idx = tok_idx,
+            .workers = ws.workers[0..n_workers],
+            .gu_b = gu_b,
+            .ot_b = ot_b,
+            .any_out = ws.any_w13_outliers,
+            .h = h,
+            .inter = inter,
+            .seq_len = seq_len,
+            .chunk_cap = chunk_cap,
+        };
+        qad_pool.parallelDispatch(n_workers, &w13_ctx, W13Ctx.dispatch);
+    }
+
+    // 3. Fast Metal GPU path (single command buffer for full post-w13 step, including softcap + k_out + w2 OUTER_SVH).
+    const try_metal = ws.allow_metal and (ws.use_metal_override orelse q4_metal.shouldTry(total_pairs, h, inter));
+    const metal_eligible = use_fast_w2_ortho and ws.w13_same_rot_in and ws.w2_same_rot_in and
+        pairs[0].w13.rot_in == 128 and pairs[0].w2.rot_in == 128 and
+        (h % 64) == 0 and (inter % 128) == 0 and inter <= 2048;
+    if (try_metal and metal_eligible and q4_metal.metalAvailable()) {
+        const gu_src: []const f32 = if (use_full_cache) ws.w13_gu_raw else ws.gu_batch[0 .. total_pairs * inter2];
+        const ot_src: ?[]const f32 = if (ws.any_w13_outliers) (if (use_full_cache) ws.w13_out_term else ws.ot_batch[0 .. total_pairs * inter2]) else null;
+        const metal_loss = blk: {
+            if (!ws.metal_state.valid_static) {
+                const sgn_i = try allocator.alloc(f32, inter);
+                defer allocator.free(sgn_i);
+                q4_layer.fillSignTable(sgn_i, hi2_v6.SEED_COL, 0);
+                const w2_qs = try allocator.alloc([]const f32, n_exp);
+                defer allocator.free(w2_qs);
+                const tr13 = try allocator.alloc(u8, n_exp);
+                defer allocator.free(tr13);
+                const tr2 = try allocator.alloc(u8, n_exp);
+                defer allocator.free(tr2);
+                for (pairs, 0..) |*ep, e| {
+                    w2_qs[e] = ep.w2.q_unit;
+                    tr13[e] = if (ep.w13.isTrainable()) 1 else 0;
+                    tr2[e] = if (ep.w2.isTrainable()) 1 else 0;
+                }
+                if (!ws.metal_state.ensureStaticWithOutTerm(gu_src, ot_src, n_exp, h, inter, sgn_i, w2_qs, tr13, tr2)) break :blk null;
+            } else if (!use_full_cache) {
+                if (!ws.metal_state.updateW13Batch(gu_src, ot_src)) break :blk null;
+            }
+
+            const tile_bm: usize = 32;
+            var n_tiles: usize = 0;
+            for (counts) |cnt| {
+                if (cnt > 0) n_tiles += (cnt + tile_bm - 1) / tile_bm;
+            }
+            try InklingQadWorkspace.ensureSlice(q4_metal.TileDesc, allocator, &ws.tiles, @max(n_tiles, 1));
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.w13_rs, n_exp * inter2);
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.w2_rs, n_exp * h);
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.w13_grad, n_exp * inter2);
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.w2_grad, n_exp * h);
+
+            var ti: usize = 0;
+            for (0..n_exp) |e| {
+                const cnt = counts[e];
+                if (cnt == 0) continue;
+                const s0 = offsets[e];
+                var off: usize = 0;
+                while (off < cnt) : (off += tile_bm) {
+                    ws.tiles[ti] = .{
+                        .exp_id = @intCast(e),
+                        .p_start = @intCast(s0 + off),
+                        .m_len = @intCast(@min(tile_bm, cnt - off)),
+                    };
+                    ti += 1;
+                }
+            }
+            for (pairs, 0..) |*ep, e| {
+                @memcpy(ws.w13_rs[e * inter2 ..][0..inter2], ep.w13.row_scale);
+                @memcpy(ws.w2_rs[e * h ..][0..h], ep.w2.row_scale);
+                if (do_backward) {
+                    @memcpy(ws.w13_grad[e * inter2 ..][0..inter2], ep.w13.grad_row_scale);
+                    @memcpy(ws.w2_grad[e * h ..][0..h], ep.w2.grad_row_scale);
+                }
+            }
+            const ys_one = [_][]const f32{y_star_rot};
+            const as_one = [_][]const f32{alpha_sum};
+            const idx_zero = [_]usize{0};
+            const res = ws.metal_state.runStep(.{
+                .n_exp = n_exp,
+                .total_tok = total_tok,
+                .total_pairs = total_pairs,
+                .t_len = seq_len,
+                .h = h,
+                .inter = inter,
+                .top_k = top_k,
+                .rfs_a = rfs_a,
+                .loss_scale = loss_scale,
+                .compute_grad = do_backward,
+                .counts = counts,
+                .offsets = offsets,
+                .tok_idx = tok_idx,
+                .pair_src = pair_src,
+                .pair_exp = pair_exp,
+                .pair_rw = pair_rw,
+                .tok_dst_p = tok_dst_p,
+                .tok_exp = tok_exp,
+                .tok_rw = tok_rw,
+                .tiles = ws.tiles[0..ti],
+                .y_star = ys_one[0],
+                .alpha_sum = as_one[0],
+                .w13_rs_flat = ws.w13_rs[0 .. n_exp * inter2],
+                .w2_rs_flat = ws.w2_rs[0 .. n_exp * h],
+                .w13_grad_flat = ws.w13_grad[0 .. n_exp * inter2],
+                .w2_grad_flat = ws.w2_grad[0 .. n_exp * h],
+                .gate_cap = gate_cap,
+                .up_cap = up_cap,
+            });
+            _ = idx_zero;
+            if (res != null and do_backward) {
+                for (pairs, 0..) |*ep, e| {
+                    @memcpy(ep.w13.grad_row_scale, ws.w13_grad[e * inter2 ..][0..inter2]);
+                    @memcpy(ep.w2.grad_row_scale, ws.w2_grad[e * h ..][0..h]);
+                }
+            }
+            break :blk res;
+        };
+        if (metal_loss) |ml| return ml;
+    }
+
+    // 4. Fast parallel CPU path (reusable qad_pool + WorkerScratch + SIMD + fastCosPiNormPlusIntVec8).
+    if (use_fast_w2_ortho) {
+        const gu_src: []const f32 = if (use_full_cache) ws.w13_gu_raw else ws.gu_batch[0 .. total_pairs * inter2];
+        const ot_src: ?[]const f32 = if (ws.any_w13_outliers) (if (use_full_cache) ws.w13_out_term else ws.ot_batch[0 .. total_pairs * inter2]) else null;
+
+        try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.y_raw_save, total_pairs * h);
+        try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.y_pred, total_tok * h);
+        if (do_backward) {
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.mid_g_save, total_pairs * inter);
+            try InklingQadWorkspace.ensureSlice(f32, allocator, &ws.g_rs, total_tok * h);
+        }
+        const y_raw_save = ws.y_raw_save[0 .. total_pairs * h];
+        const y_pred = ws.y_pred[0 .. total_tok * h];
+        const mid_g_save = if (do_backward) ws.mid_g_save[0 .. total_pairs * inter] else y_raw_save[0..0];
+        const g_rs = if (do_backward) ws.g_rs[0 .. total_tok * h] else y_raw_save[0..0];
+
+        const FwdCtx = struct {
+            pairs: []const q4_layer.QuantExpertPair,
+            counts: []const usize,
+            offsets: []const usize,
+            pair_src: []const u32,
+            gu_src: []const f32,
+            ot_src: ?[]const f32,
+            workers: []InklingQadWorkspace.WorkerScratch,
+            y_raw_save: []f32,
+            mid_g_save: []f32,
+            h: usize,
+            inter: usize,
+            chunk_cap: usize,
+            gate_cap: f32,
+            up_cap: f32,
+            rfs_a: f64,
+            do_bwd: bool,
+            next_exp: std.atomic.Value(usize) = .init(0),
+
+            fn dispatch(raw: *anyopaque, wi: usize, _: usize) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const w = &c.workers[wi];
+                const hh = c.h;
+                const ii = c.inter;
+                const i2_c = 2 * ii;
+                while (true) {
+                    const e = c.next_exp.fetchAdd(1, .monotonic);
+                    if (e >= c.pairs.len) break;
+                    const cnt_e = c.counts[e];
+                    if (cnt_e == 0) continue;
+                    const s0 = c.offsets[e];
+                    const ep = &c.pairs[e];
+                    const rs_g = ep.w13.row_scale[0..ii];
+                    const rs_u = ep.w13.row_scale[ii..i2_c];
+                    var off: usize = 0;
+                    while (off < cnt_e) {
+                        const m = @min(c.chunk_cap, cnt_e - off);
+                        const p0 = s0 + off;
+                        for (0..m) |i| {
+                            const sp: usize = c.pair_src[p0 + i];
+                            const gr_row = c.gu_src[sp * i2_c ..][0..i2_c];
+                            const ot_g: ?[]const f32 = if (c.ot_src) |ot| ot[sp * i2_c ..][0..ii] else null;
+                            const ot_u: ?[]const f32 = if (c.ot_src) |ot| ot[sp * i2_c + ii ..][0..ii] else null;
+                            i2_ops.softcappedSwiGluFwdScaledRow(gr_row[0..ii], gr_row[ii..i2_c], ot_g, ot_u, rs_g, rs_u, w.mid_e[i * ii ..][0..ii], c.gate_cap, c.up_cap);
+                        }
+                        q4_layer.forwardFwhtRowsWithSignsF32(w.mid_e[0 .. m * ii], m, ii, ep.w2.rot_in, w.sgn_i[0..ii]);
+                        if (c.do_bwd) {
+                            const mg_s = c.mid_g_save[p0 * ii ..][0 .. m * ii];
+                            q4_ops.rfsActPertokForwardFast(w.mid_e[0 .. m * ii], m, ii, c.rfs_a, w.mid_q[0 .. m * ii], mg_s);
+                        } else {
+                            q4_ops.rfsActPertokForwardNoGradFast(w.mid_e[0 .. m * ii], m, ii, w.mid_q[0 .. m * ii]);
+                        }
+                        q4_ops.matmulNt(w.mid_q[0 .. m * ii], ep.w2.q_unit, c.y_raw_save[p0 * hh ..][0 .. m * hh], m, hh, ii);
+                        off += m;
+                    }
+                }
+            }
+        };
+        var fctx = FwdCtx{
+            .pairs = pairs,
+            .counts = counts,
+            .offsets = offsets,
+            .pair_src = pair_src,
+            .gu_src = gu_src,
+            .ot_src = ot_src,
+            .workers = ws.workers[0..n_workers],
+            .y_raw_save = y_raw_save,
+            .mid_g_save = mid_g_save,
+            .h = h,
+            .inter = inter,
+            .chunk_cap = chunk_cap,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+            .rfs_a = rfs_a,
+            .do_bwd = do_backward,
+        };
+        qad_pool.parallelDispatch(n_workers, &fctx, FwdCtx.dispatch);
+
+        // Deterministic top_k gather + normalized MSE + g_rs.
+        var total_loss: f64 = 0.0;
+        for (0..total_tok) |ft| {
+            const bi = ft / seq_len;
+            const t_base = ft * top_k;
+            const pred = y_pred[ft * h ..][0..h];
+            const ys = y_star_rot[ft * h ..][0..h];
+            const inv_den: f64 = 1.0 / denoms[bi];
+            const w_grad: f64 = 2.0 * loss_scale * inv_den;
+            @memset(pred, 0.0);
+            for (0..top_k) |k| {
+                const p = tok_dst_p[t_base + k];
+                const eid = tok_exp[t_base + k];
+                const rw = tok_rw[t_base + k];
+                const yr = y_raw_save[p * h ..][0..h];
+                const rs = pairs[eid].w2.row_scale;
+                for (0..h) |d| pred[d] += rw * (yr[d] * rs[d]);
+            }
+            var diff_sq: f64 = 0.0;
+            if (do_backward) {
+                const gr = g_rs[ft * h ..][0..h];
+                for (0..h) |d| {
+                    const diff: f64 = @as(f64, pred[d]) - @as(f64, ys[d]);
+                    diff_sq += diff * diff;
+                    gr[d] = @floatCast(w_grad * diff);
+                }
+            } else {
+                for (0..h) |d| {
+                    const diff: f64 = @as(f64, pred[d]) - @as(f64, ys[d]);
+                    diff_sq += diff * diff;
+                }
+            }
+            total_loss += diff_sq * inv_den;
+        }
+
+        if (do_backward) {
+            const BwdCtx = struct {
+                pairs: []q4_layer.QuantExpertPair,
+                counts: []const usize,
+                offsets: []const usize,
+                tok_idx: []const u32,
+                pair_src: []const u32,
+                pair_rw: []const f32,
+                gu_src: []const f32,
+                ot_src: ?[]const f32,
+                y_raw_save: []const f32,
+                mid_g_save: []const f32,
+                g_rs: []const f32,
+                workers: []InklingQadWorkspace.WorkerScratch,
+                h: usize,
+                inter: usize,
+                chunk_cap: usize,
+                gate_cap: f32,
+                up_cap: f32,
+                next_exp: std.atomic.Value(usize) = .init(0),
+
+                fn dispatch(raw: *anyopaque, wi: usize, _: usize) void {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    const w = &c.workers[wi];
+                    const hh = c.h;
+                    const ii = c.inter;
+                    const i2_c = 2 * ii;
+                    while (true) {
+                        const e = c.next_exp.fetchAdd(1, .monotonic);
+                        if (e >= c.pairs.len) break;
+                        const cnt_e = c.counts[e];
+                        if (cnt_e == 0) continue;
+                        const ep = &c.pairs[e];
+                        const tr13 = ep.w13.isTrainable();
+                        const tr2 = ep.w2.isTrainable();
+                        if (!tr13 and !tr2) continue;
+                        const s0 = c.offsets[e];
+                        const acc_g13 = w.acc_g13[0..ii];
+                        const acc_u13 = w.acc_u13[0..ii];
+                        const acc_rs2 = w.acc_rs2[0..hh];
+                        if (tr13) {
+                            @memset(acc_g13, 0.0);
+                            @memset(acc_u13, 0.0);
+                        }
+                        if (tr2) @memset(acc_rs2, 0.0);
+                        const rs13_g = ep.w13.row_scale[0..ii];
+                        const rs13_u = ep.w13.row_scale[ii..i2_c];
+                        const rs2 = ep.w2.row_scale;
+
+                        var off: usize = 0;
+                        while (off < cnt_e) {
+                            const m = @min(c.chunk_cap, cnt_e - off);
+                            const p0 = s0 + off;
+                            for (0..m) |i| {
+                                const ft: usize = c.tok_idx[p0 + i];
+                                const rw: f32 = c.pair_rw[p0 + i];
+                                const gr = c.g_rs[ft * hh ..][0..hh];
+                                const yr = c.y_raw_save[(p0 + i) * hh ..][0..hh];
+                                const gys = w.gy_sc[i * hh ..][0..hh];
+                                if (tr2) {
+                                    for (0..hh) |d| {
+                                        const g_rot = rw * gr[d];
+                                        acc_rs2[d] += @as(f64, g_rot) * @as(f64, yr[d]);
+                                        gys[d] = g_rot * rs2[d];
+                                    }
+                                } else {
+                                    for (0..hh) |d| gys[d] = (rw * gr[d]) * rs2[d];
+                                }
+                            }
+                            if (tr13) {
+                                q4_ops.matmulNn(w.gy_sc[0 .. m * hh], ep.w2.q_unit, w.g_mid[0 .. m * ii], m, ii, hh);
+                                const mg_s = c.mid_g_save[p0 * ii ..][0 .. m * ii];
+                                for (0..m * ii) |k| w.g_mid[k] *= mg_s[k];
+                                q4_layer.inverseFwhtRowsWithSignsF32(w.g_mid[0 .. m * ii], m, ii, ep.w2.rot_in, w.sgn_i[0..ii]);
+                                for (0..m) |i| {
+                                    const sp: usize = c.pair_src[p0 + i];
+                                    const gr_row = c.gu_src[sp * i2_c ..][0..i2_c];
+                                    const ot_g: ?[]const f32 = if (c.ot_src) |ot| ot[sp * i2_c ..][0..ii] else null;
+                                    const ot_u: ?[]const f32 = if (c.ot_src) |ot| ot[sp * i2_c + ii ..][0..ii] else null;
+                                    i2_ops.softcappedSwiGluBwdAccumScaledRow(
+                                        gr_row[0..ii],
+                                        gr_row[ii..i2_c],
+                                        ot_g,
+                                        ot_u,
+                                        rs13_g,
+                                        rs13_u,
+                                        w.g_mid[i * ii ..][0..ii],
+                                        acc_g13,
+                                        acc_u13,
+                                        c.gate_cap,
+                                        c.up_cap,
+                                    );
+                                }
+                            }
+                            off += m;
+                        }
+                        if (tr2) {
+                            for (0..hh) |d| ep.w2.grad_row_scale[d] = @floatCast(@as(f64, ep.w2.grad_row_scale[d]) + acc_rs2[d]);
+                        }
+                        if (tr13) {
+                            for (0..ii) |j| {
+                                ep.w13.grad_row_scale[j] = @floatCast(@as(f64, ep.w13.grad_row_scale[j]) + acc_g13[j]);
+                                ep.w13.grad_row_scale[ii + j] = @floatCast(@as(f64, ep.w13.grad_row_scale[ii + j]) + acc_u13[j]);
+                            }
+                        }
+                    }
+                }
+            };
+            var bctx = BwdCtx{
+                .pairs = pairs,
+                .counts = counts,
+                .offsets = offsets,
+                .tok_idx = tok_idx,
+                .pair_src = pair_src,
+                .pair_rw = pair_rw,
+                .gu_src = gu_src,
+                .ot_src = ot_src,
+                .y_raw_save = y_raw_save,
+                .mid_g_save = mid_g_save,
+                .g_rs = g_rs,
+                .workers = ws.workers[0..n_workers],
+                .h = h,
+                .inter = inter,
+                .chunk_cap = chunk_cap,
+                .gate_cap = gate_cap,
+                .up_cap = up_cap,
+            };
+            qad_pool.parallelDispatch(n_workers, &bctx, BwdCtx.dispatch);
+        }
+        return total_loss * loss_scale;
+    }
+
+    // 5. Generic fallback for mixed rot_out / w2 outlier strips (should not occur on Inkling-2-Mini).
+    return evalSoftcapMoeMicrobatchGeneric(allocator, pairs, samples, sample_idxs, gate_cap, up_cap, rfs_a, loss_scale, do_backward);
+}
+
+pub fn evalSoftcapMoeMicrobatchRef(
+    allocator: Allocator,
+    pairs: []q4_layer.QuantExpertPair,
+    samples: []const MoeVisitSample,
+    sample_idxs: []const usize,
+    gate_cap: f32,
+    up_cap: f32,
+    rfs_a: f64,
+    loss_scale: f64,
+    do_backward: bool,
+) !f64 {
+    return evalSoftcapMoeMicrobatchGeneric(allocator, pairs, samples, sample_idxs, gate_cap, up_cap, rfs_a, loss_scale, do_backward);
+}
+
+fn evalSoftcapMoeMicrobatchGeneric(
     allocator: Allocator,
     pairs: []q4_layer.QuantExpertPair,
     samples: []const MoeVisitSample,
@@ -858,6 +1860,7 @@ pub fn quantizeAndTrainLayerStreamed(
     defer allocator.free(rwts_one);
 
     // 1. Pool shared w13 input Hessian + RMS and routed expert counts/importance across ALL train visits.
+    const t_hess_0 = std.Io.Timestamp.now(io, .awake);
     const n_blk_w13 = h / rot_in;
     const h_in_w13 = try allocator.alloc(f64, n_blk_w13 * rot_in * rot_in);
     defer allocator.free(h_in_w13);
@@ -946,6 +1949,9 @@ pub fn quantizeAndTrainLayerStreamed(
     var layer_bpw_sum: f64 = 0.0;
     var n_p8: usize = 0;
     var dead_w2_tot: usize = 0;
+    var hessian_ns: i96 = 0;
+    var viterbi_ns: i96 = 0;
+    hessian_ns += t_hess_0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
     {
         const h_blk_cap: usize = 512;
         const x_h_pack = try allocator.alloc(f32, h_blk_cap * h);
@@ -981,6 +1987,7 @@ pub fn quantizeAndTrainLayerStreamed(
             @memset(sum_sq_w2_chunk[0 .. ce * inter], 0.0);
             @memset(n_tr_e_chunk[0..ce], 0);
 
+            const t_w2h_0 = std.Io.Timestamp.now(io, .awake);
             for (ordered_idxs[0..n_train]) |raw_idx| {
                 try source.read_x_fn(source.ctx, raw_idx, x_one);
                 try source.read_route_fn(source.ctx, raw_idx, rids_one, rwts_one);
@@ -1052,6 +2059,8 @@ pub fn quantizeAndTrainLayerStreamed(
                     n_tr_e_chunk[le] += c_total;
                 }
             }
+            hessian_ns += t_w2h_0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+            const t_vit_0 = std.Io.Timestamp.now(io, .awake);
 
             for (0..ce) |le| {
                 const ei = e0 + le;
@@ -1115,11 +2124,13 @@ pub fn quantizeAndTrainLayerStreamed(
                 const spec = try hi2_v7.codeSpecV7(cid);
                 layer_bpw_sum += @as(f64, @floatFromInt(spec.bpw_x100)) * 0.01;
             }
+            viterbi_ns += t_vit_0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
             e0 = e1;
         }
     }
 
-    // 4. Frozen-code `row_scale` QAD streaming QAD-sized microbatches (`l2_reg`, keep-best val rollback).
+    // 4. Frozen-code `row_scale` QAD using persistent InklingQadWorkspace (cached w13 / qad_pool / Metal).
+    const t_qad_0 = std.Io.Timestamp.now(io, .awake);
     const params = try q4_layer.buildExpertParams(allocator, pairs, rcfg.recipe);
     defer allocator.free(params);
     var base_val_mse: f64 = 0.0;
@@ -1128,6 +2139,10 @@ pub fn quantizeAndTrainLayerStreamed(
     var skipped_steps: usize = 0;
 
     if (params.len > 0 and n_train > 0 and n_val > 0 and rcfg.steps > 0) {
+        var ws = InklingQadWorkspace{};
+        defer ws.deinit(allocator);
+        try ws.tryBuildFullW13Cache(allocator, pairs, source, ordered_idxs);
+
         const eff_batch = @min(rcfg.batch, n_train);
         const max_batch = @max(@as(usize, 1), eff_batch);
         const BatchBuf = struct { x: []f32, y: []f32, rids: []u16, rwts: []f32 };
@@ -1170,6 +2185,7 @@ pub fn quantizeAndTrainLayerStreamed(
 
         const Ctx = struct {
             alloc: Allocator,
+            ws: *InklingQadWorkspace,
             pairs: []q4_layer.QuantExpertPair,
             source: PooledVisitSource,
             ordered_idxs: []const usize,
@@ -1182,10 +2198,11 @@ pub fn quantizeAndTrainLayerStreamed(
             rfs_a: f64,
 
             fn loadBatch(c: *@This(), idxs: []const usize) !void {
+                const need_x = !c.ws.full_cache_valid;
                 for (idxs, 0..) |si, bi| {
                     const raw_idx = c.ordered_idxs[si];
                     const b = &c.batch_bufs[bi];
-                    try c.source.read_x_fn(c.source.ctx, raw_idx, b.x);
+                    if (need_x) try c.source.read_x_fn(c.source.ctx, raw_idx, b.x);
                     try c.source.read_route_fn(c.source.ctx, raw_idx, b.rids, b.rwts);
                     try c.source.read_y_fn(c.source.ctx, raw_idx, b.y);
                 }
@@ -1195,7 +2212,7 @@ pub fn quantizeAndTrainLayerStreamed(
                 const c: *@This() = @ptrCast(@alignCast(ptr.?));
                 const one = [_]usize{si};
                 try c.loadBatch(&one);
-                return @floatCast(try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..1], c.seq_idxs[0..1], c.gate_cap, c.up_cap, c.rfs_a, 1.0, false));
+                return @floatCast(try evalSoftcapMoeMicrobatchWs(c.alloc, c.ws, c.pairs, c.batch_samples[0..1], c.seq_idxs[0..1], &one, c.gate_cap, c.up_cap, c.rfs_a, 1.0, false));
             }
 
             fn evalLossBatch(ptr: ?*anyopaque, idxs: []const usize) anyerror!f32 {
@@ -1207,7 +2224,7 @@ pub fn quantizeAndTrainLayerStreamed(
                     const end = @min(off + c.max_batch, idxs.len);
                     const sub = idxs[off..end];
                     try c.loadBatch(sub);
-                    total += try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], c.gate_cap, c.up_cap, c.rfs_a, 1.0, false);
+                    total += try evalSoftcapMoeMicrobatchWs(c.alloc, c.ws, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], sub, c.gate_cap, c.up_cap, c.rfs_a, 1.0, false);
                     off = end;
                 }
                 return @floatCast(total / @as(f64, @floatFromInt(idxs.len)));
@@ -1221,7 +2238,7 @@ pub fn quantizeAndTrainLayerStreamed(
                     const end = @min(off + c.max_batch, idxs.len);
                     const sub = idxs[off..end];
                     try c.loadBatch(sub);
-                    total += try evalSoftcapMoeMicrobatch(c.alloc, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], c.gate_cap, c.up_cap, c.rfs_a, loss_scale, true);
+                    total += try evalSoftcapMoeMicrobatchWs(c.alloc, c.ws, c.pairs, c.batch_samples[0..sub.len], c.seq_idxs[0..sub.len], sub, c.gate_cap, c.up_cap, c.rfs_a, loss_scale, true);
                     off = end;
                 }
                 return @floatCast(total);
@@ -1229,6 +2246,7 @@ pub fn quantizeAndTrainLayerStreamed(
         };
         var lctx = Ctx{
             .alloc = allocator,
+            .ws = &ws,
             .pairs = pairs,
             .source = source,
             .ordered_idxs = ordered_idxs,
@@ -1261,13 +2279,16 @@ pub fn quantizeAndTrainLayerStreamed(
         accepted = report.accepted;
         skipped_steps = report.skipped_steps;
     }
+    const qad_s = @as(f64, @floatFromInt(t_qad_0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 
     // 5. Patch trained `row_scale` back into encoded shards and export.
+    const t_exp_0 = std.Io.Timestamp.now(io, .awake);
     for (0..n_exp) |ei| {
         @memcpy(enc_w13s[ei].row_scale, pairs[ei].w13.row_scale);
         @memcpy(enc_w2s[ei].row_scale, pairs[ei].w2.row_scale);
     }
     try writeLayerShardV7(allocator, io, out_dir, layer_idx, enc_w13s, enc_w2s);
+    const export_s = @as(f64, @floatFromInt(t_exp_0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 
     return .{
         .layer_idx = layer_idx,
@@ -1280,6 +2301,10 @@ pub fn quantizeAndTrainLayerStreamed(
         .skipped_steps = skipped_steps,
         .dead_w13_cols = pre_h_in_w13.n_dead_cols,
         .dead_w2_cols_tot = dead_w2_tot,
+        .hessian_s = @as(f64, @floatFromInt(hessian_ns)) / 1e9,
+        .viterbi_s = @as(f64, @floatFromInt(viterbi_ns)) / 1e9,
+        .qad_s = qad_s,
+        .export_s = export_s,
     };
 }
 
@@ -2318,20 +3343,15 @@ pub fn runInkling2Pipeline(
             .w2_list = @ptrCast(w2_list),
         };
         const n_workers: usize = if (total_seqs >= 8) @min(@as(usize, 16), std.Thread.getCpuCount() catch 4) else 1;
-        if (n_workers <= 1) {
-            wctx.run();
-        } else {
-            const threads = try allocator.alloc(std.Thread, n_workers);
-            defer allocator.free(threads);
-            var spawned: usize = 0;
-            errdefer for (threads[0..spawned]) |th| th.join();
-            for (0..n_workers) |wi| {
-                threads[wi] = try std.Thread.spawn(.{}, VisitWorkerCtx.run, .{&wctx});
-                spawned += 1;
+        const VisitPoolWrap = struct {
+            wctx: *VisitWorkerCtx,
+            fn dispatch(raw: *anyopaque, _: usize, _: usize) void {
+                const self_w: *@This() = @ptrCast(@alignCast(raw));
+                self_w.wctx.run();
             }
-            for (threads[0..spawned]) |th| th.join();
-            spawned = 0;
-        }
+        };
+        var vwrap = VisitPoolWrap{ .wctx = &wctx };
+        qad_pool.parallelDispatch(n_workers, &vwrap, VisitPoolWrap.dispatch);
         if (wctx.first_err) |err| return err;
         if (visit.is_boundary) n_blocks += 1;
 
@@ -2442,7 +3462,7 @@ pub fn runInkling2Pipeline(
             );
             bpw_sum += summaries[l].mean_routed_bpw;
             std.debug.print(
-                "qad-inkling2: L{d:0>2}/{d} visits={d} bpw={d:.3} plain8={d} base_val={e:.4} post_val={e:.4} accepted={} skipped={d}\n",
+                "qad-inkling2: L{d:0>2}/{d} visits={d} bpw={d:.3} plain8={d} base_val={e:.4} post_val={e:.4} accepted={} skipped={d} phases=[hess={d:.2}s vit={d:.2}s qad={d:.2}s exp={d:.2}s]\n",
                 .{
                     l + 1,
                     cfg.num_hidden_layers,
@@ -2453,6 +3473,10 @@ pub fn runInkling2Pipeline(
                     summaries[l].post_val_mse,
                     summaries[l].accepted,
                     summaries[l].skipped_steps,
+                    summaries[l].hessian_s,
+                    summaries[l].viterbi_s,
+                    summaries[l].qad_s,
+                    summaries[l].export_s,
                 },
             );
             pools[l].deinit(allocator, io);
@@ -2485,8 +3509,8 @@ pub fn runInkling2Pipeline(
     for (summaries, 0..) |sm, idx| {
         if (idx > 0) try w.writeAll(",");
         try w.print(
-            "{{\"layer\":{d},\"visits\":{d},\"bpw\":{d:.4},\"plain8\":{d},\"base_val_mse\":{e:.6},\"post_val_mse\":{e:.6},\"accepted\":{},\"skipped_steps\":{d},\"dead_w13\":{d},\"dead_w2_tot\":{d}}}",
-            .{ sm.layer_idx, sm.visit_count, sm.mean_routed_bpw, sm.n_plain8_experts, sm.base_val_mse, sm.post_val_mse, sm.accepted, sm.skipped_steps, sm.dead_w13_cols, sm.dead_w2_cols_tot },
+            "{{\"layer\":{d},\"visits\":{d},\"bpw\":{d:.4},\"plain8\":{d},\"base_val_mse\":{e:.6},\"post_val_mse\":{e:.6},\"accepted\":{},\"skipped_steps\":{d},\"dead_w13\":{d},\"dead_w2_tot\":{d},\"hessian_s\":{d:.3},\"viterbi_s\":{d:.3},\"qad_s\":{d:.3},\"export_s\":{d:.3}}}",
+            .{ sm.layer_idx, sm.visit_count, sm.mean_routed_bpw, sm.n_plain8_experts, sm.base_val_mse, sm.post_val_mse, sm.accepted, sm.skipped_steps, sm.dead_w13_cols, sm.dead_w2_cols_tot, sm.hessian_s, sm.viterbi_s, sm.qad_s, sm.export_s },
         );
     }
     try w.writeAll("]}\n");
@@ -3116,4 +4140,226 @@ test "qad_inkling2_engine exports plain8 core dense + padded unembed, reads back
     try std.testing.expectEqual(@as(usize, 3), n_p8);
     try std.testing.expect(sum_bpw / 128.0 <= i2_cfg.Recipe.bpw_375.routedMeanTargetBpw() + 0.05);
     try std.testing.expect(sum_bpw / 128.0 >= 3.55);
+}
+
+test "qad_inkling2_engine InklingQadWorkspace CPU/cache/Metal parity (k_out=4 w13 + OUTER_SVH w2 + softcap + rfs_a)" {
+    const alloc = std.testing.allocator;
+    if (comptime @import("builtin").os.tag == .macos) {
+        try std.testing.expect(q4_metal.metalAvailable());
+    }
+    const n_exp: usize = 16;
+    const h: usize = 128;
+    const inter: usize = 128;
+    const seq_len: usize = 32;
+    const top_k: usize = 4;
+    const n_seqs: usize = 4;
+    const gate_cap: f32 = 4.0;
+    const up_cap: f32 = 25.0;
+
+    var prng = std.Random.DefaultPrng.init(0x1234_ABCD);
+    const rng = prng.random();
+    const w13 = try alloc.alloc(f32, 2 * inter * h);
+    defer alloc.free(w13);
+    const w2 = try alloc.alloc(f32, h * inter);
+    defer alloc.free(w2);
+    for (w13) |*v| v.* = rng.floatNorm(f32) * 0.1;
+    for (w2) |*v| v.* = rng.floatNorm(f32) * 0.1;
+
+    var enc13 = try hi2_v7_quant.quantizeMatrixV7(alloc, .{ .cid = 17, .rot_in = 128, .rot_out = 1, .k_out = 4, .beam_width = 16, .scale_iters = 0 }, 2 * inter, h, w13);
+    defer enc13.deinit(alloc);
+    var enc2 = try hi2_v7_quant.quantizeMatrixV7(alloc, .{ .cid = 9, .rot_in = 128, .rot_out = 128, .k_out = 0, .beam_width = 16, .scale_iters = 0 }, h, inter, w2);
+    defer enc2.deinit(alloc);
+
+    const pairs = try alloc.alloc(q4_layer.QuantExpertPair, n_exp);
+    defer {
+        for (pairs) |*ep| ep.deinit(alloc);
+        alloc.free(pairs);
+    }
+    for (pairs) |*ep| {
+        ep.* = .{
+            .w13 = try q4_layer.QuantExpertProj.fromEncoded(alloc, &enc13),
+            .w2 = try q4_layer.QuantExpertProj.fromEncoded(alloc, &enc2),
+        };
+    }
+
+    const xs = try alloc.alloc(f32, n_seqs * seq_len * h);
+    defer alloc.free(xs);
+    const ys = try alloc.alloc(f32, n_seqs * seq_len * h);
+    defer alloc.free(ys);
+    const rids = try alloc.alloc(u16, n_seqs * seq_len * top_k);
+    defer alloc.free(rids);
+    const rwts = try alloc.alloc(f32, n_seqs * seq_len * top_k);
+    defer alloc.free(rwts);
+    for (xs) |*v| v.* = rng.floatNorm(f32) * 0.6;
+    for (ys) |*v| v.* = rng.floatNorm(f32) * 0.6;
+    for (0..n_seqs * seq_len) |t| {
+        for (0..top_k) |k| {
+            rids[t * top_k + k] = @intCast((t * 3 + k * 5) % n_exp);
+            rwts[t * top_k + k] = 8.0 / @as(f32, @floatFromInt(top_k));
+        }
+    }
+    var samples: [n_seqs]MoeVisitSample = undefined;
+    var ordered_idxs: [n_seqs]usize = undefined;
+    for (0..n_seqs) |si| {
+        samples[si] = .{
+            .seq_len = seq_len,
+            .top_k = top_k,
+            .x_in = xs[si * seq_len * h ..][0 .. seq_len * h],
+            .route_ids = rids[si * seq_len * top_k ..][0 .. seq_len * top_k],
+            .route_wts = rwts[si * seq_len * top_k ..][0 .. seq_len * top_k],
+            .y_target = ys[si * seq_len * h ..][0 .. seq_len * h],
+        };
+        ordered_idxs[si] = si;
+    }
+    const MemCtx = struct {
+        samples: []const MoeVisitSample,
+        fn isTrain(_: ?*const anyopaque, _: usize) bool {
+            return true;
+        }
+        fn readX(ptr: ?*const anyopaque, idx: usize, out: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(out, c.samples[idx].x_in);
+        }
+        fn readRoute(ptr: ?*const anyopaque, idx: usize, r_o: []u16, w_o: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(r_o, c.samples[idx].route_ids);
+            @memcpy(w_o, c.samples[idx].route_wts);
+        }
+        fn readY(ptr: ?*const anyopaque, idx: usize, out: []f32) anyerror!void {
+            const c: *const @This() = @ptrCast(@alignCast(ptr.?));
+            @memcpy(out, c.samples[idx].y_target);
+        }
+    };
+    const mctx = MemCtx{ .samples = &samples };
+    const src = PooledVisitSource{
+        .n_samples = n_seqs,
+        .seq_len = seq_len,
+        .top_k = top_k,
+        .h = h,
+        .ctx = @ptrCast(&mctx),
+        .is_train_fn = MemCtx.isTrain,
+        .read_x_fn = MemCtx.readX,
+        .read_route_fn = MemCtx.readRoute,
+        .read_y_fn = MemCtx.readY,
+    };
+
+    const ref_g13 = try alloc.alloc(f32, n_exp * 2 * inter);
+    defer alloc.free(ref_g13);
+    const ref_g2 = try alloc.alloc(f32, n_exp * h);
+    defer alloc.free(ref_g2);
+
+    var ws_cpu_stream = InklingQadWorkspace{ .w13_cache_max_bytes = 0, .allow_metal = false };
+    defer ws_cpu_stream.deinit(alloc);
+    var ws_cpu_cache = InklingQadWorkspace{ .allow_metal = false };
+    defer ws_cpu_cache.deinit(alloc);
+    try ws_cpu_cache.tryBuildFullW13Cache(alloc, pairs, src, &ordered_idxs);
+    try std.testing.expect(ws_cpu_cache.full_cache_valid);
+
+    var ws_gpu_stream = InklingQadWorkspace{ .w13_cache_max_bytes = 0, .use_metal_override = true };
+    defer ws_gpu_stream.deinit(alloc);
+    var ws_gpu_cache = InklingQadWorkspace{ .use_metal_override = true };
+    defer ws_gpu_cache.deinit(alloc);
+    try ws_gpu_cache.tryBuildFullW13Cache(alloc, pairs, src, &ordered_idxs);
+    try std.testing.expect(ws_gpu_cache.full_cache_valid);
+
+    const idxs = [_]usize{ 0, 1, 2, 3 };
+    const gpu_stream_g13 = try alloc.alloc(f32, n_exp * 2 * inter);
+    defer alloc.free(gpu_stream_g13);
+    for ([_]f64{ 0.0, 0.06 }) |ra| {
+        for (pairs) |*ep| {
+            @memset(ep.w13.grad_row_scale, 0.0);
+            @memset(ep.w2.grad_row_scale, 0.0);
+        }
+        const ref_loss = try evalSoftcapMoeMicrobatchRef(alloc, pairs, &samples, &idxs, gate_cap, up_cap, ra, 1.5, true);
+        var ref_g13_sq: f64 = 0.0;
+        for (pairs, 0..) |*ep, e| {
+            @memcpy(ref_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale);
+            @memcpy(ref_g2[e * h ..][0..h], ep.w2.grad_row_scale);
+            for (ep.w13.grad_row_scale) |v| ref_g13_sq += @as(f64, v) * @as(f64, v);
+        }
+        const ref_g13_norm = @sqrt(ref_g13_sq);
+
+        const ModeCase = struct { ws: *InklingQadWorkspace, expect_metal: bool, is_cache: bool };
+        const cases = [_]ModeCase{
+            .{ .ws = &ws_cpu_stream, .expect_metal = false, .is_cache = false },
+            .{ .ws = &ws_cpu_cache, .expect_metal = false, .is_cache = true },
+            .{ .ws = &ws_gpu_stream, .expect_metal = true, .is_cache = false },
+            .{ .ws = &ws_gpu_cache, .expect_metal = true, .is_cache = true },
+        };
+        for (cases) |mc| {
+            if (mc.expect_metal and !q4_metal.metalAvailable()) continue;
+            for (pairs) |*ep| {
+                @memset(ep.w13.grad_row_scale, 0.0);
+                @memset(ep.w2.grad_row_scale, 0.0);
+            }
+            const prev_calls = q4_metal.metalCalls();
+            const got_loss = try evalSoftcapMoeMicrobatchWs(alloc, mc.ws, pairs, &samples, &idxs, &idxs, gate_cap, up_cap, ra, 1.5, true);
+            if (mc.expect_metal) try std.testing.expect(q4_metal.metalCalls() > prev_calls);
+            try std.testing.expectApproxEqAbs(ref_loss, got_loss, 1e-4 * @max(1.0, @abs(ref_loss)));
+            var max_r13: f32 = 0.0;
+            var max_r2: f32 = 0.0;
+            var got_g13_sq: f64 = 0.0;
+            var exact_experts: usize = 0;
+            const tol: f32 = if (mc.expect_metal) 2e-4 else 2e-5;
+            for (pairs, 0..) |*ep, e| {
+                var e_ok = true;
+                for (ref_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale) |a, b| {
+                    const rel = @abs(a - b) / @max(@abs(a), 1.0);
+                    if (rel > tol) e_ok = false;
+                    max_r13 = @max(max_r13, rel);
+                    got_g13_sq += @as(f64, b) * @as(f64, b);
+                }
+                if (e_ok) exact_experts += 1;
+                for (ref_g2[e * h ..][0..h], ep.w2.grad_row_scale) |a, b| {
+                    max_r2 = @max(max_r2, @abs(a - b) / @max(@abs(a), 1.0));
+                }
+            }
+            try std.testing.expect(max_r2 <= tol);
+            if (!mc.expect_metal or ra == 0.0) {
+                if (max_r13 > tol) {
+                    std.debug.print("PARITY FAIL metal={} cache={} ra={d:.2} loss_ref={d:.6} loss_got={d:.6} max_r13={e:.4} max_r2={e:.4} exact_exp={d}/{d} tol={e:.2}\n", .{ mc.expect_metal, mc.is_cache, ra, ref_loss, got_loss, max_r13, max_r2, exact_experts, n_exp, tol });
+                }
+                try std.testing.expect(max_r13 <= tol);
+            } else {
+                // With ra > 0, rare 1-ULP MSL tanh() vs Accelerate vvtanhf() diffs at z = k + 0.5
+                // flip q by +-1, inverting cos(pi*(x_norm+q)) across that expert's FWHT-128 block.
+                try std.testing.expect(exact_experts >= n_exp / 2);
+                const g_rel = @abs(@sqrt(got_g13_sq) - ref_g13_norm) / @max(ref_g13_norm, 1.0);
+                try std.testing.expect(g_rel <= 2e-2);
+            }
+            // Streaming and cached Metal paths must match identically on every element.
+            if (mc.expect_metal) {
+                if (!mc.is_cache) {
+                    for (pairs, 0..) |*ep, e| {
+                        @memcpy(gpu_stream_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale);
+                    }
+                } else {
+                    for (pairs, 0..) |*ep, e| {
+                        for (gpu_stream_g13[e * 2 * inter ..][0 .. 2 * inter], ep.w13.grad_row_scale) |a, b| {
+                            try std.testing.expectApproxEqAbs(a, b, 1e-6 * @max(1.0, @abs(a)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "InklingQadWorkspace.ensureSlice preserves existing buffer on allocation failure" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const fa = failing.allocator();
+
+    var ws: InklingQadWorkspace = .{};
+    defer ws.deinit(fa);
+
+    try InklingQadWorkspace.ensureSlice(f32, fa, &ws.y_pred, 8);
+    ws.y_pred[0] = 42.0;
+    const old_ptr = ws.y_pred.ptr;
+    const old_len = ws.y_pred.len;
+
+    try std.testing.expectError(error.OutOfMemory, InklingQadWorkspace.ensureSlice(f32, fa, &ws.y_pred, 32));
+    try std.testing.expectEqual(old_ptr, ws.y_pred.ptr);
+    try std.testing.expectEqual(old_len, ws.y_pred.len);
+    try std.testing.expectEqual(@as(f32, 42.0), ws.y_pred[0]);
 }
