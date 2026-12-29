@@ -192,6 +192,28 @@ pub fn rotateActivationBackwardInPlace(
 /// Per-token symmetric int8 activation quantization with the mean-normalized
 /// RFS-Act backward multiplier. `out_q` receives quantized-dequantized values
 /// `q * dx`; `out_g` receives the saved backward multiplier.
+/// Exact f32 `cos(pi * (x_norm + q))` for `x_norm = z - floor(z) in [0, 1)` and integer `q`.
+/// Matches `qad_v6.fastCosPiNormPlusInt` across platforms (max error `< 6e-8`).
+inline fn fastCosPiNormPlusInt(x_norm: f32, q: f32, pi_f32: f32) f32 {
+    const t: f32 = pi_f32 * (x_norm - 0.5);
+    const t2: f32 = t * t;
+    const p: f32 = @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, @mulAdd(f32, t2, -1.0 / 39916800.0, 1.0 / 362880.0), -1.0 / 5040.0), 1.0 / 120.0), -1.0 / 6.0), 1.0);
+    const s: f32 = t * p;
+    const q_i: i32 = @intFromFloat(q);
+    return if ((q_i & 1) == 0) -s else s;
+}
+
+test "qad_run fastCosPiNormPlusInt matches f64 cos to < 1e-6 across signs and boundaries" {
+    const pi_f32: f32 = @floatCast(std.math.pi);
+    for ([_]f32{ -128.7, -127.0, -3.25, -0.9, -0.5, -0.01, 0.0, 0.25, 0.5, 0.9, 1.5, 42.3, 127.0, 129.4 }) |z| {
+        const q = roundHalfEvenF32(clampF32(z, -127.0, 127.0));
+        const x_norm = z - @floor(z);
+        const got: f64 = fastCosPiNormPlusInt(x_norm, q, pi_f32);
+        const ref: f64 = @cos(std.math.pi * (@as(f64, x_norm) + @as(f64, q)));
+        try std.testing.expectApproxEqAbs(ref, got, 1e-6);
+    }
+}
+
 pub fn rfsActPertokForward(
     x_rot: []const f32,
     rows: usize,
@@ -231,7 +253,7 @@ pub fn rfsActPertokForward(
             q_row[i] = q * dx;
             if (rfs_a > 0.0) {
                 const x_norm: f32 = z - @floor(z);
-                const cs: f32 = @cos(pi_f32 * (x_norm + q));
+                const cs: f32 = fastCosPiNormPlusInt(x_norm, q, pi_f32);
                 const g: f32 = (1.0 - c * cs) / (1.0 + c * cs);
                 g_row[i] = g;
                 sum_g += @as(f64, g);

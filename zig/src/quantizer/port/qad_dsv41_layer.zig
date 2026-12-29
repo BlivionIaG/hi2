@@ -50,6 +50,7 @@ const hi2_v6 = @import("hi2_v6");
 const ops = @import("qad_dsv41_ops.zig");
 const sparse_mla = @import("qad_dsv41_sparse_mla.zig");
 const hi4_calib_accel = @import("hi4_calib_accel.zig");
+const qad_pool = @import("qad_pool.zig");
 
 /// Codec used for dense plain8 projections.
 const CID_PLAIN8: u8 = hi2_v6.PLAIN8_CODE_ID; // 23
@@ -5375,7 +5376,6 @@ pub const TeacherLayer = struct {
             else
                 1;
             var worker_ctxs: [32]ExpertWorkerCtx = undefined;
-            var threads: [31]std.Thread = undefined;
             for (0..want_workers) |wi| {
                 worker_ctxs[wi] = .{
                     .teacher = self,
@@ -5388,13 +5388,15 @@ pub const TeacherLayer = struct {
                     .next_e = &next_e,
                 };
             }
-            var spawned: usize = 0;
-            for (1..want_workers) |wi| {
-                threads[spawned] = std.Thread.spawn(.{}, ExpertWorkerCtx.run, .{&worker_ctxs[wi]}) catch break;
-                spawned += 1;
-            }
-            ExpertWorkerCtx.run(&worker_ctxs[0]);
-            for (threads[0..spawned]) |th| th.join();
+            const Wrap = struct {
+                ctxs: *[32]ExpertWorkerCtx,
+                fn dispatch(raw: *anyopaque, wi: usize, _: usize) void {
+                    const self_w: *@This() = @ptrCast(@alignCast(raw));
+                    ExpertWorkerCtx.run(&self_w.ctxs[wi]);
+                }
+            };
+            var wrap = Wrap{ .ctxs = &worker_ctxs };
+            qad_pool.parallelDispatch(want_workers, &wrap, Wrap.dispatch);
             for (0..want_workers) |wi| {
                 if (worker_ctxs[wi].err) |e| return e;
             }

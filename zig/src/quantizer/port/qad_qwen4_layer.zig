@@ -829,8 +829,9 @@ pub const QadWorkspace = struct {
 
     fn ensureSlice(comptime T: type, allocator: Allocator, slot: *[]T, need: usize) !void {
         if (slot.len >= need) return;
+        const next = try allocator.alloc(T, need);
         if (slot.len > 0) allocator.free(slot.*);
-        slot.* = try allocator.alloc(T, need);
+        slot.* = next;
     }
 
     fn ensureWorkers(self: *QadWorkspace, allocator: Allocator, n_workers: usize, cap: usize, h: usize, inter: usize, need_grad: bool) !void {
@@ -2854,4 +2855,23 @@ test "qad_qwen4_layer SIMD fast ops + w13 cache modes (.gu_raw, .x_q, .none) wit
             try std.testing.expect(max_g2 <= 1e-5);
         }
     }
+}
+
+test "QadWorkspace.ensureSlice preserves existing buffer on allocation failure" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const fa = failing.allocator();
+
+    var ws: QadWorkspace = .{};
+    defer ws.deinit(fa);
+
+    try QadWorkspace.ensureSlice(f32, fa, &ws.r_sum, 8);
+    ws.r_sum[0] = 42.0;
+    const old_ptr = ws.r_sum.ptr;
+    const old_len = ws.r_sum.len;
+
+    try std.testing.expectError(error.OutOfMemory, QadWorkspace.ensureSlice(f32, fa, &ws.r_sum, 32));
+    try std.testing.expectEqual(old_ptr, ws.r_sum.ptr);
+    try std.testing.expectEqual(old_len, ws.r_sum.len);
+    try std.testing.expectEqual(@as(f32, 42.0), ws.r_sum[0]);
 }
