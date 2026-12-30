@@ -43,3 +43,6 @@ pub const inkling2_config = @import("inkling2_config.zig");
 pub const qad_inkling2_ops = @import("qad_inkling2_ops.zig");
 pub const qad_inkling2_engine = @import("qad_inkling2_engine.zig");
 pub const qad_inkling2_run = @import("qad_inkling2_run.zig");
+pub const glimmer_config = @import("glimmer_config.zig");
+pub const qad_glimmer_engine = @import("qad_glimmer_engine.zig");
+pub const qad_glimmer_run = @import("qad_glimmer_run.zig");
