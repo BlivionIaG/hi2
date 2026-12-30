@@ -1412,6 +1412,8 @@ fn loadTokenizedSplits(
     io: std.Io,
     model_dir: []const u8,
     corpus_path: []const u8,
+    corpus_paths: calib_m.CorpusPaths,
+    prov: *const calib_m.Provenance,
     n_train: usize,
     n_eval: usize,
     seq_len: usize,
@@ -1420,6 +1422,79 @@ fn loadTokenizedSplits(
     defer allocator.free(tok_path);
     var tok = try tok_mod.BpeTokenizer.loadFromFile(allocator, tok_path);
     defer tok.deinit();
+
+    // Prefer true 15-domain stratified sampling with strict per-category 10% disjoint eval tail
+    // whenever `categories/<domain>.txt` files exist alongside the corpus bundle.
+    var has_cats = true;
+    for (0..calib_m.DOMAIN_WEIGHTS.len) |ci| {
+        const cp = try prov.categoryFilePath(allocator, corpus_paths, ci);
+        defer allocator.free(cp);
+        if (!fileExists(io, cp)) {
+            has_cats = false;
+            break;
+        }
+    }
+
+    if (has_cats) {
+        var train_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
+        var eval_quotas: [calib_m.DOMAIN_WEIGHTS.len]usize = undefined;
+        calib_m.allocateDomainQuotas(n_train, &train_quotas);
+        calib_m.allocateDomainQuotas(n_eval, &eval_quotas);
+
+        var train_list = std.ArrayList([]u32).empty;
+        errdefer {
+            for (train_list.items) |s| allocator.free(s);
+            train_list.deinit(allocator);
+        }
+        var eval_list = std.ArrayList([]u32).empty;
+        errdefer {
+            for (eval_list.items) |s| allocator.free(s);
+            eval_list.deinit(allocator);
+        }
+
+        for (0..calib_m.DOMAIN_WEIGHTS.len) |ci| {
+            const nt = train_quotas[ci];
+            const ne = eval_quotas[ci];
+            if (nt == 0 and ne == 0) continue;
+            const cp = try prov.categoryFilePath(allocator, corpus_paths, ci);
+            defer allocator.free(cp);
+            const cf = try openFileFlex(io, cp, .{});
+            defer cf.close(io);
+            var fr = cf.reader(io, &.{});
+            const text = fr.interface.allocRemaining(allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+                error.ReadFailed => return fr.err.?,
+                else => |e| return e,
+            };
+            defer allocator.free(text);
+            const ids = try tok.encode(allocator, text, false);
+            defer allocator.free(ids);
+
+            const tail_cut_pct: usize = @intFromFloat(@as(f64, @floatFromInt(ids.len)) * (1.0 - calib_m.EVAL_TAIL_FRAC));
+            const eval_need = ne * seq_len;
+            const eval_start = if (ids.len >= eval_need) @min(tail_cut_pct, ids.len - eval_need) else return error.CorpusTooSmall;
+            if (eval_start < nt * seq_len) return error.CorpusTooSmall;
+
+            if (nt > 0) {
+                const stride: usize = if (nt > 1) (eval_start - seq_len) / (nt - 1) else 0;
+                for (0..nt) |wi| {
+                    const off = @min(wi * stride, eval_start - seq_len);
+                    try train_list.append(allocator, try allocator.dupe(u32, ids[off .. off + seq_len]));
+                }
+            }
+            if (ne > 0) {
+                const ev_avail = ids.len - eval_start;
+                const stride: usize = if (ne > 1) (ev_avail - seq_len) / (ne - 1) else 0;
+                for (0..ne) |wi| {
+                    const off = eval_start + @min(wi * stride, ev_avail - seq_len);
+                    try eval_list.append(allocator, try allocator.dupe(u32, ids[off .. off + seq_len]));
+                }
+            }
+        }
+        return .{
+            .train = try train_list.toOwnedSlice(allocator),
+            .eval = try eval_list.toOwnedSlice(allocator),
+        };
+    }
 
     const cf = try openFileFlex(io, corpus_path, .{});
     defer cf.close(io);
@@ -1435,7 +1510,6 @@ fn loadTokenizedSplits(
     const need_tok = (n_train + n_eval) * seq_len;
     if (all_ids.len < need_tok) return error.CorpusTooSmall;
 
-    // Disjoint held-out tail: eval comes strictly from the final EVAL_TAIL_FRAC / tail.
     const eval_start = all_ids.len - n_eval * seq_len;
     const train_avail = eval_start;
     if (train_avail < n_train * seq_len) return error.CorpusTooSmall;
@@ -1539,7 +1613,7 @@ pub fn runGlimmerPipeline(
     const layer_prefix = detectLayerPrefix(&sr);
     const emb_name = detectEmbedName(&sr) orelse return error.MissingEmbedTokens;
 
-    const splits = try loadTokenizedSplits(allocator, io, model_dir, corpus_path, train_seqs, eval_seqs, seq_len);
+    const splits = try loadTokenizedSplits(allocator, io, model_dir, corpus_path, corpus_paths, &prov, train_seqs, eval_seqs, seq_len);
     defer freeSplits(allocator, splits.train, splits.eval);
 
     try std.Io.Dir.cwd().createDirPath(io, out_dir);
