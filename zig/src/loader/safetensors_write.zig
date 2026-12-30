@@ -90,7 +90,15 @@ pub fn writeWithMetadata(
     defer file.close(io);
     try file.writeStreamingAll(io, &len_buf);
     try file.writeStreamingAll(io, header_bytes);
-    for (fields) |field| try file.writeStreamingAll(io, field.data);
+    const max_chunk: usize = 64 * 1024 * 1024;
+    for (fields) |field| {
+        var off_w: usize = 0;
+        while (off_w < field.data.len) {
+            const take: usize = @min(max_chunk, field.data.len - off_w);
+            try file.writeStreamingAll(io, field.data[off_w..][0..take]);
+            off_w += take;
+        }
+    }
 }
 
 pub fn dtypeSize(dtype: []const u8) ?usize {
