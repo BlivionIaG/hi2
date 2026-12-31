@@ -1105,6 +1105,48 @@ pub fn build(b: *std.Build) void {
     port_qad_inkling2_run_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_inkling2_run_tests).step);
 
+    const port_glimmer_config = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/glimmer_config.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    port_glimmer_config.addImport("hi2_v7", v7_loader);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = port_glimmer_config })).step);
+
+    const port_qad_glimmer_engine = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_glimmer_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    port_qad_glimmer_engine.addImport("hi2_v6", v6);
+    port_qad_glimmer_engine.addImport("hi2_v7", v7_loader);
+    port_qad_glimmer_engine.addImport("hi2_v7_quant", v7_quant);
+    port_qad_glimmer_engine.addImport("safetensors_write", sfw);
+    port_qad_glimmer_engine.addImport("safetensors_shards", sf_shards);
+    port_qad_glimmer_engine.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) port_qad_glimmer_engine.linkFramework("Accelerate", .{ .needed = true });
+    const port_qad_glimmer_engine_tests = b.addTest(.{ .root_module = port_qad_glimmer_engine });
+    port_qad_glimmer_engine_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_glimmer_engine_tests).step);
+
+    const port_qad_glimmer_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_glimmer_run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    port_qad_glimmer_run.addImport("hi2_v6", v6);
+    port_qad_glimmer_run.addImport("hi2_v7", v7_loader);
+    port_qad_glimmer_run.addImport("hi2_v7_quant", v7_quant);
+    port_qad_glimmer_run.addImport("safetensors_write", sfw);
+    port_qad_glimmer_run.addImport("safetensors_shards", sf_shards);
+    port_qad_glimmer_run.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) port_qad_glimmer_run.linkFramework("Accelerate", .{ .needed = true });
+    const port_qad_glimmer_run_tests = b.addTest(.{ .root_module = port_qad_glimmer_run });
+    port_qad_glimmer_run_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_glimmer_run_tests).step);
+
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
         .target = target,

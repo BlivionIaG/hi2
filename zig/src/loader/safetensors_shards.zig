@@ -823,8 +823,16 @@ pub const SourceReader = struct {
         if (shard.file == null) {
             shard.file = try openFileAny(self.io, shard.path, .{});
         }
-        const n = try shard.file.?.readPositionalAll(self.io, buf, field.data_offset);
-        if (n != field.data_len) return error.TruncatedSafetensors;
+        // Chunk reads to <= 64 MiB so >2 GiB tensors (e.g. BF16 embed_tokens / lm_head) never hit Darwin EINVAL.
+        const max_chunk: usize = 64 * 1024 * 1024;
+        var done: usize = 0;
+        while (done < field.data_len) {
+            const take: usize = @min(max_chunk, field.data_len - done);
+            const n = try shard.file.?.readPositionalAll(self.io, buf[done..][0..take], field.data_offset + done);
+            if (n != take) return error.TruncatedSafetensors;
+            done += n;
+        }
+        const n = done;
         self.stats.payload_reads += 1;
         self.stats.payload_bytes_read = std.math.add(u64, self.stats.payload_bytes_read, @intCast(n)) catch
             return error.TotalSizeOverflow;
