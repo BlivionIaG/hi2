@@ -1,90 +1,49 @@
-# Agent Instructions — hi2 Zig quantizer
+# Agent Instructions — `hi2` Quantizer
 
-Operational rules for `hi2-zig-migration`. These override convenience paths in
-older notes.
+Operational rules for contributors and coding agents working on `hi2` (`HI2 v7`, `HI4 v2`, and `hi2-zig`). See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the contributor workflow, quality gates, and Hugging Face packaging checklist.
 
-## Production invariants
+## Production Invariants
 
-1. **Exact QAD port, not a lookalike.** The production QAD reference is the
-   Python layer-wise implementation in `../hi2-v6/hi2/streaming_v6.py` (QAD
-   block around lines 2865-3303), surfaced through
-   `zig/src/quantizer/port/qad_dsv41_run.zig`.
-   - `quantize-model --qad 1` is only
-     `qadRefineRowScalesForCodec`, a closed-form row-scale polish. It is a PTQ
-     finalizer and a smoke-test path, **never** an accepted production QAD.
-   - Production order is PTQ first (`--qad 0 --allow-nonproduction`), then
-     `hi2-zig qad-dsv41` on the PTQ checkpoint.
-   - A QAD receipt must include the layer-wise `--report` JSON. A
-     `hi2v6_qad_manifest.json` is not emitted by `qad-dsv41` yet; do not claim
-     one. `qad: true` in a `quantize-model` config is not sufficient evidence.
-2. **Quality-first defaults.** `qad-dsv41` uses 200 steps/layer (quality choice
-   over the Python streaming default 64), batch 4, held-out 8, window 2048,
-   `lr_cb=1e-2`, RFS-Act `rfs_a=0.06`, and
-   `default_qad_lr_v6(target_bpw)` (5e-4 at 2.75). Do not lower these to make a
-   run finish without an explicit user decision and a recorded quality delta.
-3. **Calibration floor.** MoE QAD requires >=524,288 tokens; dense >=262,144.
-   `--allow-short-calib` is a research escape, not production.
-4. **Rate plan.** For DeepSeek-V4.1-Flash-1214 2.75 body:
-   - routed experts: **discovered per-expert distribution**, not a uniform codec;
-   - attention/MLA/indexer/compressor/shared expert: plain8 cid 23;
-   - embed/head/router/norms/hc/vision/aligner: BF16 raw;
-   - Engram deferred; MTP excluded unless explicitly requested.
-5. **MoE distribution is a first-class gate.** The default ladder is
-   `2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0` at a 2.75 mean; 3.5 is included,
-   6/8 are opt-in. The allocator is `tools/dsv41/expert_distribution.py`;
-   it must constrain **routing-weighted bpw** separately from mean bpw.
-   Do not call a uniform 2.75 encode the default. `quantize-model --bpw-map`
-   now streams one codec per tensor and emits every used codec in `requires`;
-   the parallel merge still assumes a uniform actual bpw and must be updated
-   before a 543 GB production claim.
-6. **QAD is mandatory at every width and uses real calibration text.**
-   A production checkpoint runs
-   `qad-dsv41` over every quantized matrix; there is no PTQ-only exception for
-   `>= 3.0` bpw. High-codec layers use the low-LR (`<= 1e-4`)
-   `scale_mult + norm` heal; low-codec layers use the full `5e-4` pass.
-   `--qad 0` is only the PTQ stage before that pass. QAD calibration must be
-   real tokenized text, never generated tokens or synthetic activations;
-   the DSV4.1 corpus is `~/models/dsv41-calib/corpus-curated-real.txt`
-   (67.2 MB, 1,780,704 lines; real local text/source, Tatoeba, real chat and
-   tool traces, Wikipedia long-form, and public science/security feeds, above
-   the 524,288-token MoE floor). The provenance manifest is
-   `~/models/dsv41-calib/categories/manifest.json`; do not substitute generated
-   text.
-7. **No fabricated production claim.** A run is qualified only after the
-   verifier checks tensor coverage, cid5/cid23, `qad=true` from the layer-wise
-   runner, and the report. Partial worker logs are not a receipt.
+1. **Layer-Wise Real-Text QAD Is Mandatory (No `--final-kl`, No Synthetic Text):**
+   - Production checkpoints run **layer-wise real-text QAD** over every quantized matrix via `hi2-zig` (`qad-dsv41`, `qad-glimmer`, `qad-qwen4`, `qad-mistral5`, `qad-inkling2`, or `qad-model` — matching the reference Python implementation in `hi2/streaming_v6.py`).
+   - **`--final-kl` is deprecated and NOT recommended.** Do not rely on it for production checkpoints.
+   - `quantize-model --qad 1` is only `qadRefineRowScalesForCodec`, a closed-form row-scale polish for PTQ smoke tests — **never** an accepted production QAD.
+   - Production order is PTQ first (`--qad 0 --allow-nonproduction`), then the matching `hi2-zig qad-<family>` command on the PTQ checkpoint.
+   - There is **no PTQ-only exception** for `>= 3.0` bpw. High-codec layers use the low-LR (`<= 1e-4`) `scale_mult + norm` heal; low-codec layers use the full LR pass.
+   - **Real tokenized text only:** Calibration MUST use real human/code/web/multilingual text — **never** generated tokens or synthetic activations — with a recorded provenance manifest and strict holdout separation from all evaluation prompts.
+2. **Calibration Floors & Quality-First Defaults:**
+   - MoE QAD requires `>= 524,288` tokens; dense requires `>= 262,144` tokens. `--allow-short-calib` is a research escape hatch, never production.
+   - Default `qad-dsv41` settings: `200` steps/layer, batch `4`, held-out `8`, window `2048`, `lr_cb=1e-2`, RFS-Act `rfs_a=0.06`, and `default_qad_lr_v6(target_bpw)` (`5e-4` at `2.75` bpw). Do not lower these without an explicit decision and a recorded quality delta.
+3. **Current Format & Rate Plans (`HI2 v7` + `HI4 v2` + `FITQ 2.0` + `hi2-zig`):**
+   - Primary formats are **`HI2 v7`** (weight trellis/sdot4 codecs), **`HI4 v2`** (KV/activation formats), and **`FITQ 2.0`** export (`fitq2_convert.zig`), built and evaluated with **`hi2-zig`** (`zig/tools/quantizer`).
+   - For DeepSeek-V4.1-Flash-1214 `2.75` body: routed experts use a **discovered per-expert distribution** (never a uniform encode by default; ladder `2.0, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0` constraining routing-weighted bpw separately from mean bpw via `tools/dsv41/expert_distribution.py`); attention/MLA/indexer/compressor/shared expert use `plain8` (`cid=23`); embed/head/router/norms/hc/vision/aligner stay raw `BF16`; Engram deferred; MTP excluded unless explicitly requested.
+   - On Mistral-5-Nano (`params.json` + `tekken.json`), `quantize-model` drops `*.qscale_weight` without scaling, splits `mtp_*` into `mtp.safetensors`, synthesizes HF `config.json`, and seeds Stage 2 `hi2-zig qad-mistral5`.
+4. **Honest Receipts & Clean HF Artifacts:**
+   - A QAD receipt MUST include the layer-wise `--report` JSON, full-vocab KL/PPL vs BF16, tensor coverage, codec IDs (`requires`), and downstream `hix2` `64K–262K` needle verification. Partial worker logs or `qad: true` alone are not receipts.
+   - Published Hugging Face repos must **exclude** internal scratch files (`qad.json`, `qad_plan.json`) and ship a crisp, zero-fluff, evidence-backed model card.
+5. **Hardware & Safety Hygiene:**
+   - Never hardcode private IPs, SSH aliases, or personal paths in docs, code, or configs.
+   - Multi-GPU KFD quantization (`--gpus ...`) filters nodes by target arch (e.g., `arch_filter = "gfx1030"`) so runs never touch co-hosted GPUs of another architecture.
+   - Store remote run logs outside `/tmp`. Never run `pkill -f` with a pattern present in your own SSH command.
+   - Do not edit reference Python implementations solely to make Zig parity tests pass.
 
-## Toolchain
-
-- Local source of truth: this tree.
-- Apple M5U: `ssh kletorch@192.168.1.51`; Zig at
-  `/Users/kletorch/Apps/zig-aarch64-macos-0.17.1/zig`;
-  build `zig/tools/quantizer`, binary `zig-out/bin/hi2-zig`.
-- `par1-cs25` (`192.168.1.84`, key `~/.ssh/id_ed25519_ansible`) is the
-  gfx1030 qualification host; never `192.168.1.176`.
-- Never store run logs in `/tmp` on the remote; use `~/w4a8_runs/…`.
-- Never run `pkill -f` with a pattern that is present in your own SSH command.
-
-## Verification
+## Build & Verification
 
 ```bash
 cd zig/tools/quantizer
 zig build
 zig build test --summary all
 ./zig-out/bin/hi2-zig qad-dsv41 --help
+./zig-out/bin/hi2-zig qad-glimmer --help
+./zig-out/bin/hi2-zig qad-qwen4 --help
 ./zig-out/bin/hi2-zig qad-mistral5 --help
 ./zig-out/bin/hi2-zig qad-inkling2 --help
 ```
 
-- Multi-GPU KFD quantization (`--gpus 0,1,...,7`) strictly filters KFD nodes by `arch_filter = "gfx1030"` so Radeon PRO V620 runs never touch co-hosted `gfx1100` (W7800) devices on `par1-cs25`.
-- On Mistral-5-Nano (`params.json` + `tekken.json`), `quantize-model` drops `*.qscale_weight` without scaling, splits `mtp_*` into `mtp.safetensors`, synthesizes HF `config.json`, and seeds Stage 2 `hi2-zig qad-mistral5`.
+Supported host toolchains include **Apple Silicon (Metal 4 Viterbi/eval)**, **Linux AMD (`/dev/kfd` RDNA1/2/3)**, and **CPU SIMD**.
 
-When changing QAD, `--final-kl`, or DSV4.1 recipe behavior or flags, update all of:
+## Doc Sync, Deduplication & PR Style
 
-- `docs/architecture.md` (module and data flow),
-- `docs/qad.md` (authoritative QAD behavior),
-- `docs/dsv41-2p75-production.md` and `docs/dsv41-2p75-parallel.md`
-  (operational recipe),
-- this file when rules or hardware change.
-
-Do not edit `../hi2-v6` Python reference code to make parity tests pass.
+- **Mandatory code deduplication (no copy-paste drift):** Never copy-paste kernels, headers, codecs, loaders, or host logic across models, arches, or `hi2`↔`hix2`. Reuse shared primitives (`hix2-kir`, shared Zig quant/eval/codec modules) and migrate touched duplicates instead of cloning.
+- **Anti-drift (single source of truth):** Keep one canonical doc home per rule and cross-link instead of duplicating prose walls. Same-PR sync when changing QAD, recipes, or CLI flags: [`docs/architecture.md`](./docs/architecture.md), [`docs/qad.md`](./docs/qad.md), [`docs/dsv41-2p75-production.md`](./docs/dsv41-2p75-production.md), [`docs/dsv41-2p75-parallel.md`](./docs/dsv41-2p75-parallel.md), and update/close linked GitHub issues on merge.
+- **PR style (no fluff, facts only):** Use [`.github/pull_request_template.md`](./.github/pull_request_template.md) — 2–3 sentence summary, optional `<= 78`-col ```` ```text ```` schematic, 1 short bullet per change with file paths, and strictly factual verification (mark skipped/unrun checks explicitly; raw logs inside `<details>`).
