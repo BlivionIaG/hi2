@@ -5,7 +5,7 @@ Operational rules for contributors and coding agents working on `hi2` (`HI2 v7`,
 ## Production Invariants
 
 1. **Layer-Wise Real-Text QAD Is Mandatory (No `--final-kl`, No Synthetic Text):**
-   - Production checkpoints run **layer-wise real-text QAD** over every quantized matrix via `hi2-zig` (`qad-dsv41`, `qad-glimmer`, `qad-qwen4`, `qad-mistral5`, `qad-inkling2`, or `qad-model` — matching the reference Python implementation in `hi2/streaming_v6.py`).
+   - Production checkpoints run **layer-wise real-text QAD** over every quantized matrix via `hi2-zig` (`qad-dsv41`, `qad-glimmer`, `qad-qwen4`, `qad-mistral5`, `qad-inkling2`, or `qad-model` — matching the external/legacy `hi2-v6` Python reference `hi2/streaming_v6.py`, not in this repo).
    - **`--final-kl` is deprecated and NOT recommended.** Do not rely on it for production checkpoints.
    - `quantize-model --qad 1` is only `qadRefineRowScalesForCodec`, a closed-form row-scale polish for PTQ smoke tests — **never** an accepted production QAD.
    - Production order is PTQ first (`--qad 0 --allow-nonproduction`), then the matching `hi2-zig qad-<family>` command on the PTQ checkpoint.
