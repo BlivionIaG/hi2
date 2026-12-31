@@ -173,13 +173,13 @@ pub const Recipe = enum {
         if (std.mem.eql(u8, raw, "6700xt-200k") or std.mem.eql(u8, raw, "6700xt_200k") or std.mem.eql(u8, raw, "default")) {
             return .r6700xt_200k;
         }
-        if (std.mem.eql(u8, raw, "6700xt-200k-int8") or std.mem.eql(u8, raw, "6700xt_200k_int8") or std.mem.eql(u8, raw, "i8-2")) {
+        if (std.mem.eql(u8, raw, "6700xt-200k-int8") or std.mem.eql(u8, raw, "6700xt_200k_int8") or std.mem.eql(u8, raw, "i8-4")) {
             return .r6700xt_200k_int8;
         }
         if (std.mem.eql(u8, raw, "6700xt-200k-fp16") or std.mem.eql(u8, raw, "6700xt_200k_fp16") or std.mem.eql(u8, raw, "f16-3")) {
             return .r6700xt_200k_fp16;
         }
-        if (std.mem.eql(u8, raw, "6700xt-200k-k2p5") or std.mem.eql(u8, raw, "6700xt_200k_k2p5") or std.mem.eql(u8, raw, "i8-4")) {
+        if (std.mem.eql(u8, raw, "6700xt-200k-k2p5") or std.mem.eql(u8, raw, "6700xt_200k_k2p5")) {
             return .r6700xt_200k_k2p5;
         }
         if (std.mem.eql(u8, raw, "3.5") or std.mem.eql(u8, raw, "3.5bpw")) return .bpw_35;
@@ -537,6 +537,10 @@ test "glimmer_config default 6700xt-200k recipe uses hix2-main-safe codecs and f
     try std.testing.expectEqual(CID_U24_TRI_F1_K3_D3, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .q_proj).cid);
     try std.testing.expectEqual(CID_U24_TRI_F1_K2P75_D4, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_down).cid);
     try std.testing.expectEqual(CID_U24_TRI_K2P5, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_gate).cid);
+    try std.testing.expectEqual(Recipe.r6700xt_200k_int8, try Recipe.parse("i8-4"));
+    try std.testing.expectEqual(Recipe.r6700xt_200k_int8, try Recipe.parse("6700xt-200k-int8"));
+    try std.testing.expectEqual(Recipe.r6700xt_200k_k2p5, try Recipe.parse("6700xt-200k-k2p5"));
+    try std.testing.expectError(error.UnknownGlimmerRecipe, Recipe.parse("i8-2"));
     try std.testing.expect(!Recipe.r6700xt_200k_int8.isHix2MainSafe());
 
     // fp16 200K KV preset fits 12 GiB RX 6700 XT (~8.2 GiB + 2.616 GiB fp16 KV = 10.8 GiB).

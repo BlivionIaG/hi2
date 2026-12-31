@@ -1195,6 +1195,7 @@ pub fn writeQuantizedConfigJson(
     src_cfg_bytes: []const u8,
     out_dir: []const u8,
     recipe: g_cfg.Recipe,
+    overrides: g_cfg.RecipeOverrides,
     fp: g_cfg.FootprintSummary,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1205,6 +1206,13 @@ pub fn writeQuantizedConfigJson(
     if (parsed.value != .object) return error.InvalidGlimmerConfig;
     const root = &parsed.value.object;
 
+    const lm_head_spec = g_cfg.resolveProjSpec(recipe, overrides, .edge, .lm_head);
+    const kv_spec = g_cfg.resolveProjSpec(recipe, overrides, .interior_swa, .k_proj);
+    const lm_head_name = (try hi2_v7.codeSpecV7(lm_head_spec.cid)).name;
+    const kv_name = (try hi2_v7.codeSpecV7(kv_spec.cid)).name;
+    const lm_head_dtype = try std.fmt.allocPrint(arena, "hi2v7_{s}", .{lm_head_name});
+    const kv_proj_dtype = try std.fmt.allocPrint(arena, "hi2v7_{s}", .{kv_name});
+
     var qc_obj: std.json.ObjectMap = .empty;
     try qc_obj.put(arena, "quant_method", .{ .string = "hi2" });
     try qc_obj.put(arena, "format_version", .{ .string = "7.0" });
@@ -1213,8 +1221,8 @@ pub fn writeQuantizedConfigJson(
     try qc_obj.put(arena, "gpu_bytes_est", .{ .integer = @intCast(fp.gpu_bytes) });
     try qc_obj.put(arena, "host_embed_bytes", .{ .integer = @intCast(fp.host_embed_bytes) });
     try qc_obj.put(arena, "embed_dtype", .{ .string = "bfloat16" });
-    try qc_obj.put(arena, "lm_head_dtype", .{ .string = "hi2v7_plain8" });
-    try qc_obj.put(arena, "kv_proj_dtype", .{ .string = "hi2v7_plain8" });
+    try qc_obj.put(arena, "lm_head_dtype", .{ .string = lm_head_dtype });
+    try qc_obj.put(arena, "kv_proj_dtype", .{ .string = kv_proj_dtype });
     try qc_obj.put(arena, "blob_format", .{ .string = "HI2BLOB7" });
     try root.put(arena, "quantization_config", .{ .object = qc_obj });
 
@@ -2265,7 +2273,7 @@ pub fn runGlimmerPipeline(
         head_q_opt = head_q;
     }
     const n_sidecars = try copyGlimmerSidecars(allocator, io, model_dir, out_dir);
-    try writeQuantizedConfigJson(allocator, io, cfg_bytes, out_dir, run_cfg.recipe, fp);
+    try writeQuantizedConfigJson(allocator, io, cfg_bytes, out_dir, run_cfg.recipe, run_cfg.overrides, fp);
     const n_indexed = try writeSafetensorsIndex(allocator, io, out_dir);
 
     // Optional 6-pillar held-out eval gate (teacher BF16 vs student HI2 v7), reusing quantized lm_head.
@@ -2444,7 +2452,7 @@ test "glimmer export emits config.json HI2 v7.0 metadata and valid index" {
     const cfg = g_cfg.Config{};
     const fp = try g_cfg.estimateFootprint(cfg, .r6700xt_200k, .{});
     const base_cfg = "{\"model_type\":\"muse_glimmer\",\"hidden_size\":6656,\"num_hidden_layers\":52}";
-    try writeQuantizedConfigJson(alloc, std.testing.io, base_cfg, out_dir, .r6700xt_200k, fp);
+    try writeQuantizedConfigJson(alloc, std.testing.io, base_cfg, out_dir, .r6700xt_200k, .{}, fp);
 
     const cp = try std.fs.path.join(alloc, &.{ out_dir, "config.json" });
     defer alloc.free(cp);
@@ -2459,7 +2467,27 @@ test "glimmer export emits config.json HI2 v7.0 metadata and valid index" {
     try std.testing.expectEqualStrings("hi2", qc.get("quant_method").?.string);
     try std.testing.expectEqualStrings("7.0", qc.get("format_version").?.string);
     try std.testing.expectEqualStrings("6700xt-200k", qc.get("recipe").?.string);
+    try std.testing.expectEqualStrings("hi2v7_plain8", qc.get("lm_head_dtype").?.string);
+    try std.testing.expectEqualStrings("hi2v7_plain8", qc.get("kv_proj_dtype").?.string);
     try std.testing.expectEqualStrings("HI2BLOB7", qc.get("blob_format").?.string);
+
+    // Non-plain8 recipe / override emits actual codec names.
+    const fp_f16 = try g_cfg.estimateFootprint(cfg, .r6700xt_200k_fp16, .{ .kv_cid = g_cfg.CID_U24_P3SUM_K3P5 });
+    try writeQuantizedConfigJson(alloc, std.testing.io, base_cfg, out_dir, .r6700xt_200k_fp16, .{ .kv_cid = g_cfg.CID_U24_P3SUM_K3P5 }, fp_f16);
+    const f2 = try openFileFlex(std.testing.io, cp, .{});
+    defer f2.close(std.testing.io);
+    var fr2 = f2.reader(std.testing.io, &.{});
+    const raw2 = try fr2.interface.allocRemaining(alloc, .limited(64 * 1024));
+    defer alloc.free(raw2);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, raw2, .{});
+    defer parsed2.deinit();
+    const qc2 = parsed2.value.object.get("quantization_config").?.object;
+    const expected_lm = try std.fmt.allocPrint(alloc, "hi2v7_{s}", .{(try hi2_v7.codeSpecV7(g_cfg.CID_V7_W4NL_PERM)).name});
+    defer alloc.free(expected_lm);
+    const expected_kv = try std.fmt.allocPrint(alloc, "hi2v7_{s}", .{(try hi2_v7.codeSpecV7(g_cfg.CID_U24_P3SUM_K3P5)).name});
+    defer alloc.free(expected_kv);
+    try std.testing.expectEqualStrings(expected_lm, qc2.get("lm_head_dtype").?.string);
+    try std.testing.expectEqualStrings(expected_kv, qc2.get("kv_proj_dtype").?.string);
 }
 
 test "causalGqaGatedAttn AMX path matches scalar causal+SWA reference" {
