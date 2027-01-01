@@ -15,9 +15,9 @@ Every release checkpoint must clear all four stages in order. Structural validat
 Run before loading the checkpoint on a serving engine:
 
 ```bash
-hi2 validate OUT
-hi2 verify MODEL OUT          # or: hi2 verify-model ... (see docs/usage.md)
-hi2 size OUT --src MODEL --by kind --top 10
+hi2 inspect <path>                       # metadata & safetensors structure
+hi2 verify-model <src_path> <quant_path> # structural & numerical verification
+hi2 eval-v7 --mode sweep|e2e|dsv|all ... # HI2 v7.0 6-pillar verification (see docs/usage.md)
 ```
 
 Confirm all of the following across `HI2 v6.2`, `HI2 v7.0`, and `FITQ 2.0` artifacts:
@@ -99,7 +99,7 @@ Index v0.3 = (DeepSWE + Terminal-Bench 2.1 + AutomationBench-300) / 3
 | Benchmark | Pinned Revision & Scope | Access / Sandbox | Command / Execution |
 | --- | --- | --- | --- |
 | **AutomationBench-300** | `zapier/AutomationBench @ 6d210543` (`300` tasks, MIT) | No Docker or HF gating | `evals/api/ab_pi.py --base-url http://127.0.0.1:8080/v1 --max-concurrent 4 --max-steps 50` |
-| **Terminal-Bench 2.1** | `3e235df` (`88` scored tasks, `2.5×` timeout) | Local Docker (`harbor run` + `PiAgent`) or HF Jobs CPU sandboxes + outbound WebSocket relay (`docs/MLX.md`, zero GPU cost) | `harbor run` with `PiAgent` against `http://127.0.0.1:8080/v1` |
+| **Terminal-Bench 2.1** | `3e235df` (`88` scored tasks, `2.5×` timeout) | Local Docker (`harbor run` + `PiAgent`) or HF Jobs CPU sandboxes + outbound WebSocket relay (see `OpenEvals/local-llm-leaderboard`'s `docs/MLX.md`, zero GPU cost) | `harbor run` with `PiAgent` against `http://127.0.0.1:8080/v1` |
 | **DeepSWE** | `6d6f134` (`113` tasks; fast `40`-task `set:index-40` screen) | One-time gated HF access request; same Docker or HF Jobs CPU sandbox setup | `harbor run` with `PiAgent` against `http://127.0.0.1:8080/v1` |
 
 ### `hix2 serve` Preflight Checklist
