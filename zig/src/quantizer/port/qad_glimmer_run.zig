@@ -12,7 +12,7 @@ const shards = @import("safetensors_shards");
 
 pub const usage =
     \\usage: hi2-zig qad-glimmer <glimmer_model_dir> <corpus_curated_real_txt> <out_dir> [options]
-    \\  --recipe NAME          6700xt-200k|6700xt-200k-int8|6700xt-200k-fp16|6700xt-200k-k2p5|3.5|4.0
+    \\  --recipe NAME          6700xt-200k|6700xt-200k-int8|6700xt-200k-fp16|6700xt-200k-k2p5|3.5|3.75|4.0
     \\  --lm-head-cid N        override lm_head codec ID (23=plain8, 40=w4nl_perm)
     \\  --steps N              layerwise QAD AdamW steps per layer (default: 120)
     \\  --batch N              sequences per micro-batch (default: 4)
