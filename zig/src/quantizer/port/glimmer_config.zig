@@ -167,6 +167,7 @@ pub const Recipe = enum {
     r6700xt_200k_fp16,
     r6700xt_200k_k2p5, // optional future alias using cid=2 (requires hix2 cid=2 kernel PR)
     bpw_35,
+    bpw_375,
     bpw_40,
 
     pub fn parse(raw: []const u8) !Recipe {
@@ -183,6 +184,7 @@ pub const Recipe = enum {
             return .r6700xt_200k_k2p5;
         }
         if (std.mem.eql(u8, raw, "3.5") or std.mem.eql(u8, raw, "3.5bpw")) return .bpw_35;
+        if (std.mem.eql(u8, raw, "3.75") or std.mem.eql(u8, raw, "3.75bpw")) return .bpw_375;
         if (std.mem.eql(u8, raw, "4.0") or std.mem.eql(u8, raw, "4.0bpw")) return .bpw_40;
         return error.UnknownGlimmerRecipe;
     }
@@ -194,6 +196,7 @@ pub const Recipe = enum {
             .r6700xt_200k_fp16 => "6700xt-200k-fp16",
             .r6700xt_200k_k2p5 => "6700xt-200k-k2p5",
             .bpw_35 => "3.5",
+            .bpw_375 => "3.75",
             .bpw_40 => "4.0",
         };
     }
@@ -316,6 +319,28 @@ pub fn resolveProjSpec(recipe: Recipe, ov: RecipeOverrides, layer_role: LayerRol
                 .{ .cid = ov.swa_down_cid orelse CID_U24_P3SUM_K3P25, .k_out = down_k_out, .blk_k = down_blk_k }
             else
                 .{ .cid = ov.swa_gu_cid orelse CID_U24_TRI_F1_K3_D3 },
+        },
+        // 3.75 bpw preset: ~11.58 GiB GPU weights (3.752 bpw GPU avg), plain8 lm_head + k/v,
+        // no cid=2 (100% hix2-main-native codecs).
+        .bpw_375 => switch (layer_role) {
+            .edge => if (proj.isAttnQgo())
+                .{ .cid = ov.edge_qgo_cid orelse CID_U24_TRI_F2_K4_D2 }
+            else if (proj == .mlp_down)
+                .{ .cid = ov.edge_down_cid orelse CID_U24_TRI_F2_K4_D2, .k_out = down_k_out, .blk_k = down_blk_k }
+            else
+                .{ .cid = ov.edge_gu_cid orelse CID_U24_P3SUM_K3P5 },
+            .interior_global => if (proj.isAttnQgo())
+                .{ .cid = ov.global_qgo_cid orelse CID_U24_TRI_F2_K4_D2 }
+            else if (proj == .mlp_down)
+                .{ .cid = ov.global_down_cid orelse CID_U24_TRI_F2_K4_D2, .k_out = down_k_out, .blk_k = down_blk_k }
+            else
+                .{ .cid = ov.global_gu_cid orelse CID_U24_P3SUM_K3P25 },
+            .interior_swa => if (proj.isAttnQgo())
+                .{ .cid = ov.swa_qgo_cid orelse CID_U24_P3SUM_K3P75 }
+            else if (proj == .mlp_down)
+                .{ .cid = ov.swa_down_cid orelse CID_U24_P3SUM_K3P5, .k_out = down_k_out, .blk_k = down_blk_k }
+            else
+                .{ .cid = ov.swa_gu_cid orelse CID_U24_P3SUM_K3P25 },
         },
         .bpw_40 => switch (layer_role) {
             .edge => if (proj.isAttnQgo())
@@ -560,6 +585,26 @@ test "glimmer_config default 6700xt-200k recipe uses hix2-main-safe codecs and f
     const f16_gib = @as(f64, @floatFromInt(fp_f16.gpu_bytes)) / gib;
     try std.testing.expect(f16_gib > 7.9 and f16_gib < 8.6);
     try std.testing.expect(Recipe.r6700xt_200k_fp16.isHix2MainSafe());
+
+    // 3.75 bpw preset: ~11.58 GiB GPU weights (3.752 bpw avg), no cid=2, all hix2-main-native.
+    try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("3.75"));
+    try std.testing.expectEqual(Recipe.bpw_375, try Recipe.parse("3.75bpw"));
+    try std.testing.expectEqualStrings("3.75", Recipe.bpw_375.name());
+    try std.testing.expect(Recipe.bpw_375.isHix2MainSafe());
+    const fp_375 = try estimateFootprint(cfg, .bpw_375, .{});
+    const b375_gib = @as(f64, @floatFromInt(fp_375.gpu_bytes)) / gib;
+    try std.testing.expect(b375_gib > 11.4 and b375_gib < 11.8);
+    try std.testing.expect(fp_375.avg_gpu_bpw > 3.73 and fp_375.avg_gpu_bpw < 3.77);
+    try std.testing.expectEqual(CID_PLAIN8, resolveProjSpec(.bpw_375, .{}, .edge, .lm_head).cid);
+    try std.testing.expectEqual(CID_PLAIN8, resolveProjSpec(.bpw_375, .{}, .interior_swa, .k_proj).cid);
+    for (0..cfg.num_hidden_layers) |li| {
+        const role = cfg.layerRole(li);
+        inline for (.{ ProjRole.q_proj, ProjRole.k_proj, ProjRole.v_proj, ProjRole.gate_proj, ProjRole.o_proj, ProjRole.mlp_gate, ProjRole.mlp_up, ProjRole.mlp_down }) |pr| {
+            const sp = resolveProjSpec(.bpw_375, .{}, role, pr);
+            try std.testing.expect(sp.cid != CID_U24_TRI_K2P5);
+            try std.testing.expect(isCodecSupportedOnHix2Main(sp.cid));
+        }
+    }
 }
 
 test "glimmer_config parseConfigJson handles nested text_config and flat config" {
