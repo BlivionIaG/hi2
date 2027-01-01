@@ -56,7 +56,7 @@ pub const Options = struct {
     train_seqs: usize = 128, // 128 * 2048 = 262,144 tok dense floor
     eval_seqs: usize = 8,
     lr: f64 = 5e-3,
-    l2_reg: f32 = 1e-2,
+    l2_reg: f32 = 5e-2,
     eval_every: usize = 20,
     beam_width: u16 = 0,
     damp: f64 = @import("hi2_v7_quant").DEFAULT_DAMP,

@@ -61,7 +61,7 @@ pub const RunConfig = struct {
     batch: usize = 4,
     eval_seqs: usize = 8,
     lr: f64 = 5e-3,
-    l2_reg: f32 = 1e-2,
+    l2_reg: f32 = 5e-2,
     eval_every: usize = 20,
     beam_width: u16 = 0, // 0 => auto (128 when Metal Viterbi active, else 256)
     damp: f64 = hi2_v7_quant.DEFAULT_DAMP,
@@ -799,77 +799,177 @@ fn applyRowMult(y: []const f32, mult: []const f32, m: usize, rows: usize, out: [
     }
 }
 
-/// Optimizes per-row `scale_mult[rows]` via AdamW so `x @ (W_q * diag(scale_mult))^T`
-/// matches `target_y[n_train_rows, rows]` with L2 trust region toward `1.0`,
-/// evaluating keep-best on disjoint `val_y[n_val_rows, rows]`.
-fn tuneRowScaleMult(
-    allocator: Allocator,
-    y_q_train: []const f32,
-    y_ref_train: []const f32,
-    y_q_val: []const f32,
-    y_ref_val: []const f32,
-    n_train: usize,
-    n_val: usize,
+const SCALE_MULT_MIN: f64 = 0.85;
+const SCALE_MULT_MAX: f64 = 1.15;
+
+/// O(rows)-RAM sufficient-statistics accumulator for per-row `scale_mult[rows]` QAD:
+///   MSE(m_r) = (m_r^2 * a - 2*m_r*b + c) / N + l2_reg * (m_r - 1)^2
+/// Allows streaming over 100% of `train_seqs` and `eval_seqs` with zero token caps.
+const RowScaleStats = struct {
     rows: usize,
+    n_tr: usize = 0,
+    n_va: usize = 0,
+    a_tr: []f64,
+    b_tr: []f64,
+    c_tr: []f64,
+    a_va: []f64,
+    b_va: []f64,
+    c_va: []f64,
+
+    fn init(allocator: Allocator, rows: usize) !RowScaleStats {
+        const a_tr = try allocator.alloc(f64, rows);
+        errdefer allocator.free(a_tr);
+        const b_tr = try allocator.alloc(f64, rows);
+        errdefer allocator.free(b_tr);
+        const c_tr = try allocator.alloc(f64, rows);
+        errdefer allocator.free(c_tr);
+        const a_va = try allocator.alloc(f64, rows);
+        errdefer allocator.free(a_va);
+        const b_va = try allocator.alloc(f64, rows);
+        errdefer allocator.free(b_va);
+        const c_va = try allocator.alloc(f64, rows);
+        errdefer allocator.free(c_va);
+        @memset(a_tr, 0.0);
+        @memset(b_tr, 0.0);
+        @memset(c_tr, 0.0);
+        @memset(a_va, 0.0);
+        @memset(b_va, 0.0);
+        @memset(c_va, 0.0);
+        return .{
+            .rows = rows,
+            .a_tr = a_tr,
+            .b_tr = b_tr,
+            .c_tr = c_tr,
+            .a_va = a_va,
+            .b_va = b_va,
+            .c_va = c_va,
+        };
+    }
+
+    fn deinit(self: *RowScaleStats, allocator: Allocator) void {
+        allocator.free(self.a_tr);
+        allocator.free(self.b_tr);
+        allocator.free(self.c_tr);
+        allocator.free(self.a_va);
+        allocator.free(self.b_va);
+        allocator.free(self.c_va);
+        self.* = undefined;
+    }
+
+    fn accumulateTrain(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
+        for (0..n_tok) |t| {
+            const qrow = y_q[t * self.rows ..][0..self.rows];
+            const rrow = y_ref[t * self.rows ..][0..self.rows];
+            for (0..self.rows) |r| {
+                const qv: f64 = qrow[r];
+                const rv: f64 = rrow[r];
+                self.a_tr[r] += qv * qv;
+                self.b_tr[r] += qv * rv;
+                self.c_tr[r] += rv * rv;
+            }
+        }
+        self.n_tr += n_tok;
+    }
+
+    fn accumulateVal(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
+        for (0..n_tok) |t| {
+            const qrow = y_q[t * self.rows ..][0..self.rows];
+            const rrow = y_ref[t * self.rows ..][0..self.rows];
+            for (0..self.rows) |r| {
+                const qv: f64 = qrow[r];
+                const rv: f64 = rrow[r];
+                self.a_va[r] += qv * qv;
+                self.b_va[r] += qv * rv;
+                self.c_va[r] += rv * rv;
+            }
+        }
+        self.n_va += n_tok;
+    }
+};
+
+/// Subtracts the unscaled sparse outlier-strip contribution `y_out[t, r]` from both
+/// `y_q` and `y_ref` so `scale_mult[r]` fits `hix2`'s exact runtime formula:
+///   `y[t, r] = scale_mult[r] * (x_i8 @ W_base^T)[t, r] + out_sc[r] * dot(out_w[r], x_raw[t, out_idx])`.
+fn subtractOutlierStripDot(
+    x_raw: []const f32,
+    n_tok: usize,
+    rows: usize,
+    cols: usize,
+    outliers: ?hi2_v7.OutlierStrip,
+    y_q: []f32,
+    y_ref: []f32,
+) void {
+    const strip = outliers orelse return;
+    if (strip.k_out == 0) return;
+    const k_out: usize = strip.k_out;
+    for (0..n_tok) |t| {
+        const xr = x_raw[t * cols ..][0..cols];
+        const yqr = y_q[t * rows ..][0..rows];
+        const yrr = y_ref[t * rows ..][0..rows];
+        for (0..rows) |r| {
+            const osc: f32 = @floatCast(hi2_v6.f16BitsToF64(strip.scale[r]));
+            const ow = strip.w[r * k_out ..][0..k_out];
+            var acc: f32 = 0.0;
+            for (strip.idx, 0..) |col, j| {
+                acc += @as(f32, @floatFromInt(ow[j])) * xr[col];
+            }
+            const yo = acc * osc;
+            yqr[r] -= yo;
+            yrr[r] -= yo;
+        }
+    }
+}
+
+/// Applies `scale_mult[r]` strictly to `W_base` while leaving sparse `OutlierStrip`
+/// columns unscaled (`W_eff = mult * W_base + W_outlier`), matching `hix2` kernels.
+fn applyScaleMultToWeight(
+    w_q_f32: []f32,
+    rows: usize,
+    cols: usize,
+    mult: []const f32,
+    outliers: ?hi2_v7.OutlierStrip,
+) void {
+    const strip_opt = if (outliers) |s| (if (s.k_out > 0) s else null) else null;
+    for (0..rows) |r| {
+        const sm = mult[r];
+        const row = w_q_f32[r * cols ..][0..cols];
+        for (row) |*wv| wv.* *= sm;
+        if (strip_opt) |strip| {
+            const k_out: usize = strip.k_out;
+            const osc: f32 = @floatCast(hi2_v6.f16BitsToF64(strip.scale[r]));
+            const ow = strip.w[r * k_out ..][0..k_out];
+            const unscaled_fac: f32 = 1.0 - sm;
+            for (strip.idx, 0..) |col, j| {
+                const out_v: f32 = @as(f32, @floatFromInt(ow[j])) * osc;
+                row[col] += out_v * unscaled_fac;
+            }
+        }
+    }
+}
+
+const ScaleMultResult = struct {
+    mult: []f32,
+    ptq_mse: f64,
+    best_val_mse: f64,
+    best_step: usize,
+    applied: bool,
+};
+
+fn tuneRowScaleMultFromStats(
+    allocator: Allocator,
+    stats: *const RowScaleStats,
     steps: usize,
     lr: f64,
     l2_reg: f32,
     eval_every: usize,
-) !struct { mult: []f32, ptq_mse: f64, best_val_mse: f64, best_step: usize, applied: bool } {
+) !ScaleMultResult {
+    const rows = stats.rows;
     const mult = try allocator.alloc(f32, rows);
     errdefer allocator.free(mult);
     const best_m = try allocator.alloc(f32, rows);
     defer allocator.free(best_m);
     @memset(mult, 1.0);
     @memset(best_m, 1.0);
-
-    // Precompute sufficient statistics per row:
-    //   a[r] = sum(y_q[t,r]^2), b[r] = sum(y_q[t,r] * y_ref[t,r]), c[r] = sum(y_ref[t,r]^2)
-    // Closed-form MSE(m_r) = (m_r^2 * a - 2*m_r*b + c) / N + l2_reg * (m_r - 1)^2
-    // Sufficient statistics give exact gradient in O(1)/row/step!
-    const a_tr = try allocator.alloc(f64, rows);
-    defer allocator.free(a_tr);
-    const b_tr = try allocator.alloc(f64, rows);
-    defer allocator.free(b_tr);
-    const c_tr = try allocator.alloc(f64, rows);
-    defer allocator.free(c_tr);
-    @memset(a_tr, 0.0);
-    @memset(b_tr, 0.0);
-    @memset(c_tr, 0.0);
-
-    for (0..n_train) |t| {
-        const qrow = y_q_train[t * rows ..][0..rows];
-        const rrow = y_ref_train[t * rows ..][0..rows];
-        for (0..rows) |r| {
-            const qv: f64 = qrow[r];
-            const rv: f64 = rrow[r];
-            a_tr[r] += qv * qv;
-            b_tr[r] += qv * rv;
-            c_tr[r] += rv * rv;
-        }
-    }
-
-    const a_va = try allocator.alloc(f64, rows);
-    defer allocator.free(a_va);
-    const b_va = try allocator.alloc(f64, rows);
-    defer allocator.free(b_va);
-    const c_va = try allocator.alloc(f64, rows);
-    defer allocator.free(c_va);
-    @memset(a_va, 0.0);
-    @memset(b_va, 0.0);
-    @memset(c_va, 0.0);
-
-    for (0..n_val) |t| {
-        const qrow = y_q_val[t * rows ..][0..rows];
-        const rrow = y_ref_val[t * rows ..][0..rows];
-        for (0..rows) |r| {
-            const qv: f64 = qrow[r];
-            const rv: f64 = rrow[r];
-            a_va[r] += qv * qv;
-            b_va[r] += qv * rv;
-            c_va[r] += rv * rv;
-        }
-    }
 
     const valMse = struct {
         fn eval(a: []const f64, b: []const f64, c: []const f64, m: []const f32, n: usize) f64 {
@@ -883,11 +983,11 @@ fn tuneRowScaleMult(
         }
     }.eval;
 
-    const ptq_mse = valMse(a_va, b_va, c_va, mult, n_val);
+    const ptq_mse = valMse(stats.a_va, stats.b_va, stats.c_va, mult, stats.n_va);
     var best_val_mse = ptq_mse;
     var best_step: usize = 0;
 
-    if (steps > 0 and n_train > 0) {
+    if (steps > 0 and stats.n_tr > 0) {
         const adam_m = try allocator.alloc(f64, rows);
         defer allocator.free(adam_m);
         const adam_v = try allocator.alloc(f64, rows);
@@ -897,7 +997,7 @@ fn tuneRowScaleMult(
         const beta1: f64 = 0.9;
         const beta2: f64 = 0.999;
         const eps: f64 = 1e-8;
-        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n_train));
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(stats.n_tr));
         const reg_f: f64 = l2_reg;
         const eff_eval = @max(@as(usize, 1), eval_every);
 
@@ -909,16 +1009,16 @@ fn tuneRowScaleMult(
             const cur_lr = lr * (0.1 + 0.45 * (1.0 + @cos(std.math.pi * t_frac)));
             for (0..rows) |r| {
                 const mf: f64 = mult[r];
-                const g = 2.0 * (mf * a_tr[r] - b_tr[r]) * inv_n + 2.0 * reg_f * (mf - 1.0);
+                const g = 2.0 * (mf * stats.a_tr[r] - stats.b_tr[r]) * inv_n + 2.0 * reg_f * (mf - 1.0);
                 adam_m[r] = beta1 * adam_m[r] + (1.0 - beta1) * g;
                 adam_v[r] = beta2 * adam_v[r] + (1.0 - beta2) * g * g;
                 const mh = adam_m[r] / bc1;
                 const vh = adam_v[r] / bc2;
-                const nxt = std.math.clamp(mf - cur_lr * mh / (@sqrt(vh) + eps), 0.5, 1.5);
+                const nxt = std.math.clamp(mf - cur_lr * mh / (@sqrt(vh) + eps), SCALE_MULT_MIN, SCALE_MULT_MAX);
                 mult[r] = @floatCast(nxt);
             }
             if ((step % eff_eval) == 0 or step == steps) {
-                const vm = valMse(a_va, b_va, c_va, mult, n_val);
+                const vm = valMse(stats.a_va, stats.b_va, stats.c_va, mult, stats.n_va);
                 if (vm < best_val_mse) {
                     best_val_mse = vm;
                     best_step = step;
@@ -940,15 +1040,55 @@ fn tuneRowScaleMult(
     };
 }
 
+/// Optimizes per-row `scale_mult[rows]` via AdamW so `x @ (W_q * diag(scale_mult))^T`
+/// matches `target_y[n_train_rows, rows]` with L2 trust region toward `1.0`,
+/// evaluating keep-best on disjoint `val_y[n_val_rows, rows]`.
+fn tuneRowScaleMult(
+    allocator: Allocator,
+    y_q_train: []const f32,
+    y_ref_train: []const f32,
+    y_q_val: []const f32,
+    y_ref_val: []const f32,
+    n_train: usize,
+    n_val: usize,
+    rows: usize,
+    steps: usize,
+    lr: f64,
+    l2_reg: f32,
+    eval_every: usize,
+) !ScaleMultResult {
+    var stats = try RowScaleStats.init(allocator, rows);
+    defer stats.deinit(allocator);
+    stats.accumulateTrain(y_q_train, y_ref_train, n_train);
+    stats.accumulateVal(y_q_val, y_ref_val, n_val);
+    return tuneRowScaleMultFromStats(allocator, &stats, steps, lr, l2_reg, eval_every);
+}
+
 // ---------------------------------------------------------------------------
 // Quantization + dequantization helper for one projection
 // ---------------------------------------------------------------------------
+
+fn cloneOutlierStrip(allocator: Allocator, src: hi2_v7.OutlierStripOwned) !?hi2_v7.OutlierStripOwned {
+    if (src.k_out == 0) return null;
+    const idx = try allocator.alloc(u16, src.idx.len);
+    errdefer allocator.free(idx);
+    const w = try allocator.alloc(i8, src.w.len);
+    errdefer allocator.free(w);
+    const sc = try allocator.alloc(u16, src.scale.len);
+    errdefer allocator.free(sc);
+    @memcpy(idx, src.idx);
+    @memcpy(w, src.w);
+    @memcpy(sc, src.scale);
+    return .{ .k_out = src.k_out, .idx = idx, .w = w, .scale = sc };
+}
 
 const QuantizedProj = struct {
     prefix: []u8,
     blob: []align(64) u8,
     w_q_f32: []f32, // dequantized [rows * cols] matching hix2 forward (before scale_mult)
-    scale_mult: ?[]f32 = null, // optional learned [rows] overlay
+    scale_mult: ?[]f32 = null, // optional learned [rows] overlay applied ONLY to W_base
+    outliers: ?hi2_v7.OutlierStripOwned = null, // kept unscaled when scale_mult is applied
+    cid: u8 = 0,
     rows: usize,
     cols: usize,
 
@@ -957,6 +1097,7 @@ const QuantizedProj = struct {
         allocator.free(self.blob);
         allocator.free(self.w_q_f32);
         if (self.scale_mult) |sm| allocator.free(sm);
+        if (self.outliers) |*o| o.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -1012,10 +1153,15 @@ fn quantizeOneProj(
     errdefer allocator.free(w_q_f32);
     for (w_q_f64, w_q_f32) |v, *o| o.* = @floatCast(v);
 
+    var outliers_copy = try cloneOutlierStrip(allocator, enc.outliers);
+    errdefer if (outliers_copy) |*o| o.deinit(allocator);
+
     return .{
         .prefix = try allocator.dupe(u8, prefix),
         .blob = blob,
         .w_q_f32 = w_q_f32,
+        .outliers = outliers_copy,
+        .cid = spec.cid,
         .rows = rows,
         .cols = cols,
     };
@@ -2017,87 +2163,113 @@ pub fn runGlimmerPipeline(
             );
         }
 
-        // Pass 3: per-row QAD scale_mult refinement against BF16 projection outputs (train + disjoint val tail).
-        // Uses compact sampled token slice (up to 4096 train tokens) for bounded peak memory.
-        const n_tr_qad: usize = @min(train_seqs * seq_len, @as(usize, 4096));
-        const n_va_qad: usize = @min(eval_seqs * seq_len, @as(usize, 1024));
-        const max_tr_seqs = @max(@as(usize, 1), (n_tr_qad + seq_len - 1) / seq_len);
-        const max_va_seqs = @max(@as(usize, 1), (n_va_qad + seq_len - 1) / seq_len);
+        // Pass 3: streaming per-row QAD scale_mult refinement across 100% of train_seqs and eval_seqs
+        // in O(rows) RAM (zero token cap). Tunes all non-plain8 projections (q, attn.gate, o, mlp.gate,
+        // mlp.up, mlp.down); for projections with sparse OutlierStrip (k_out > 0), subtracts y_out so
+        // scale_mult matches hix2's exact runtime formula `scale_mult * W_base + W_outlier`.
+        const qad_projs = [_]usize{ 0, 3, 4, 5, 6, 7 };
+        var proj_stats: [qad_projs.len]?RowScaleStats = .{ null, null, null, null, null, null };
+        defer for (&proj_stats) |*ps_opt| {
+            if (ps_opt.*) |*ps| ps.deinit(allocator);
+        };
+        for (qad_projs, 0..) |pi, qi| {
+            if (q_projs[pi].cid == g_cfg.CID_PLAIN8) continue;
+            proj_stats[qi] = try RowScaleStats.init(allocator, proj_dims[pi][0]);
+        }
 
-        const tr_rows_actual = @min(train_seqs, max_tr_seqs) * seq_len;
-        const va_rows_actual = @min(eval_seqs, max_va_seqs) * seq_len;
-        const x_tr_attn = try allocator.alloc(f32, tr_rows_actual * H);
-        defer allocator.free(x_tr_attn);
-        const x_va_attn = try allocator.alloc(f32, va_rows_actual * H);
-        defer allocator.free(x_va_attn);
-        const x_tr_mlp = try allocator.alloc(f32, tr_rows_actual * H);
-        defer allocator.free(x_tr_mlp);
-        const x_va_mlp = try allocator.alloc(f32, va_rows_actual * H);
-        defer allocator.free(x_va_mlp);
+        const max_qad_rows: usize = @max(Q, @max(H, I));
+        const y_q_seq = try allocator.alloc(f32, seq_len * max_qad_rows);
+        defer allocator.free(y_q_seq);
+        const y_r_seq = try allocator.alloc(f32, seq_len * max_qad_rows);
+        defer allocator.free(y_r_seq);
 
-        for (0..@min(train_seqs, max_tr_seqs)) |si| {
+        for (0..total_seqs) |si| {
+            const is_val = (si >= train_seqs);
             try store_in.readSeqInto(si, x_seq);
-            rmsNormRows(x_seq, norm_f32[0], seq_len, H, cfg.rms_norm_eps, x_tr_attn[si * seq_len * H ..][0 .. seq_len * H]);
-            gemmMtF32(x_tr_attn[si * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[0], seq_len, Q, H, q_buf);
-            gemmMtF32(x_tr_attn[si * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[1], seq_len, KV, H, k_buf);
-            gemmMtF32(x_tr_attn[si * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[2], seq_len, KV, H, v_buf);
-            gemmMtF32(x_tr_attn[si * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[3], seq_len, Q, H, g_buf);
+            rmsNormRows(x_seq, norm_f32[0], seq_len, H, cfg.rms_norm_eps, hn);
+
+            // q_proj (pi=0) and attn.gate_proj (pi=3)
+            for ([_]struct { pi: usize, qi: usize }{ .{ .pi = 0, .qi = 0 }, .{ .pi = 3, .qi = 1 } }) |entry| {
+                const pi = entry.pi;
+                const rows_p = proj_dims[pi][0];
+                const cols_p = proj_dims[pi][1];
+                const y_r_dst: []f32 = if (pi == 0) q_buf else g_buf;
+                gemmMtF32(hn, w_bf16_f32[pi], seq_len, rows_p, cols_p, y_r_dst);
+                if (proj_stats[entry.qi]) |*st| {
+                    const yq = y_q_seq[0 .. seq_len * rows_p];
+                    const yr = y_r_seq[0 .. seq_len * rows_p];
+                    gemmMtF32(hn, q_projs[pi].w_q_f32, seq_len, rows_p, cols_p, yq);
+                    @memcpy(yr, y_r_dst);
+                    const strip = if (q_projs[pi].outliers) |o| o.view() else null;
+                    subtractOutlierStripDot(hn, seq_len, rows_p, cols_p, strip, yq, yr);
+                    if (is_val) st.accumulateVal(yq, yr, seq_len) else st.accumulateTrain(yq, yr, seq_len);
+                }
+            }
+            gemmMtF32(hn, w_bf16_f32[1], seq_len, KV, H, k_buf);
+            gemmMtF32(hn, w_bf16_f32[2], seq_len, KV, H, v_buf);
             qkPrepHeads(q_buf, k_buf, cfg, seq_len, 0, theta);
             try causalGqaGatedAttn(allocator, q_buf, k_buf, v_buf, g_buf, cfg, seq_len, win_sz, attn_o);
+
+            // o_proj (pi=4)
             gemmMtF32(attn_o, w_bf16_f32[4], seq_len, H, Q, o_buf);
+            if (proj_stats[2]) |*st| {
+                const yq = y_q_seq[0 .. seq_len * H];
+                const yr = y_r_seq[0 .. seq_len * H];
+                gemmMtF32(attn_o, q_projs[4].w_q_f32, seq_len, H, Q, yq);
+                @memcpy(yr, o_buf);
+                const strip = if (q_projs[4].outliers) |o| o.view() else null;
+                subtractOutlierStripDot(attn_o, seq_len, H, Q, strip, yq, yr);
+                if (is_val) st.accumulateVal(yq, yr, seq_len) else st.accumulateTrain(yq, yr, seq_len);
+            }
+
             @memcpy(h_mid, x_seq);
             rmsNormAddRows(o_buf, norm_f32[1], seq_len, H, cfg.post_norm_eps, h_mid);
-            rmsNormRows(h_mid, norm_f32[2], seq_len, H, cfg.rms_norm_eps, x_tr_mlp[si * seq_len * H ..][0 .. seq_len * H]);
-        }
-        for (0..@min(eval_seqs, max_va_seqs)) |ei| {
-            try store_in.readSeqInto(train_seqs + ei, x_seq);
-            rmsNormRows(x_seq, norm_f32[0], seq_len, H, cfg.rms_norm_eps, x_va_attn[ei * seq_len * H ..][0 .. seq_len * H]);
-            gemmMtF32(x_va_attn[ei * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[0], seq_len, Q, H, q_buf);
-            gemmMtF32(x_va_attn[ei * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[1], seq_len, KV, H, k_buf);
-            gemmMtF32(x_va_attn[ei * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[2], seq_len, KV, H, v_buf);
-            gemmMtF32(x_va_attn[ei * seq_len * H ..][0 .. seq_len * H], w_bf16_f32[3], seq_len, Q, H, g_buf);
-            qkPrepHeads(q_buf, k_buf, cfg, seq_len, 0, theta);
-            try causalGqaGatedAttn(allocator, q_buf, k_buf, v_buf, g_buf, cfg, seq_len, win_sz, attn_o);
-            gemmMtF32(attn_o, w_bf16_f32[4], seq_len, H, Q, o_buf);
-            @memcpy(h_mid, x_seq);
-            rmsNormAddRows(o_buf, norm_f32[1], seq_len, H, cfg.post_norm_eps, h_mid);
-            rmsNormRows(h_mid, norm_f32[2], seq_len, H, cfg.rms_norm_eps, x_va_mlp[ei * seq_len * H ..][0 .. seq_len * H]);
+            rmsNormRows(h_mid, norm_f32[2], seq_len, H, cfg.rms_norm_eps, hn);
+
+            // mlp.gate_proj (pi=5) and mlp.up_proj (pi=6)
+            for ([_]struct { pi: usize, qi: usize }{ .{ .pi = 5, .qi = 3 }, .{ .pi = 6, .qi = 4 } }) |entry| {
+                const pi = entry.pi;
+                const rows_p = proj_dims[pi][0];
+                const cols_p = proj_dims[pi][1];
+                const y_r_dst: []f32 = if (pi == 5) mg_buf else mu_buf;
+                gemmMtF32(hn, w_bf16_f32[pi], seq_len, rows_p, cols_p, y_r_dst);
+                if (proj_stats[entry.qi]) |*st| {
+                    const yq = y_q_seq[0 .. seq_len * rows_p];
+                    const yr = y_r_seq[0 .. seq_len * rows_p];
+                    gemmMtF32(hn, q_projs[pi].w_q_f32, seq_len, rows_p, cols_p, yq);
+                    @memcpy(yr, y_r_dst);
+                    const strip = if (q_projs[pi].outliers) |o| o.view() else null;
+                    subtractOutlierStripDot(hn, seq_len, rows_p, cols_p, strip, yq, yr);
+                    if (is_val) st.accumulateVal(yq, yr, seq_len) else st.accumulateTrain(yq, yr, seq_len);
+                }
+            }
+
+            // mlp.down_proj (pi=7, typically k_out=8 OutlierStrip!)
+            swiglu(mg_buf, mu_buf, mh_buf);
+            if (proj_stats[5]) |*st| {
+                const yq = y_q_seq[0 .. seq_len * H];
+                const yr = y_r_seq[0 .. seq_len * H];
+                gemmMtF32(mh_buf, q_projs[7].w_q_f32, seq_len, H, I, yq);
+                gemmMtF32(mh_buf, w_bf16_f32[7], seq_len, H, I, yr);
+                const strip = if (q_projs[7].outliers) |o| o.view() else null;
+                subtractOutlierStripDot(mh_buf, seq_len, H, I, strip, yq, yr);
+                if (is_val) st.accumulateVal(yq, yr, seq_len) else st.accumulateTrain(yq, yr, seq_len);
+            }
         }
 
-        // Apply QAD scale_mult on attn Q/Gate and MLP Gate/Up (skip plain8 K/V).
         var sum_ptq_mse: f64 = 0.0;
         var sum_qad_mse: f64 = 0.0;
         var n_tuned: usize = 0;
         var any_applied = false;
         var max_best_step: usize = 0;
 
-        for ([_]usize{ 0, 3, 5, 6 }) |pi| {
+        for (qad_projs, 0..) |pi, qi| {
+            const st = if (proj_stats[qi]) |*s| s else continue;
             const rows_p = proj_dims[pi][0];
             const cols_p = proj_dims[pi][1];
-            const x_tr_p = if (pi < 4) x_tr_attn else x_tr_mlp;
-            const x_va_p = if (pi < 4) x_va_attn else x_va_mlp;
-            const y_qt = try allocator.alloc(f32, tr_rows_actual * rows_p);
-            defer allocator.free(y_qt);
-            const y_rt = try allocator.alloc(f32, tr_rows_actual * rows_p);
-            defer allocator.free(y_rt);
-            const y_qv = try allocator.alloc(f32, va_rows_actual * rows_p);
-            defer allocator.free(y_qv);
-            const y_rv = try allocator.alloc(f32, va_rows_actual * rows_p);
-            defer allocator.free(y_rv);
-            gemmMtF32(x_tr_p, q_projs[pi].w_q_f32, tr_rows_actual, rows_p, cols_p, y_qt);
-            gemmMtF32(x_tr_p, w_bf16_f32[pi], tr_rows_actual, rows_p, cols_p, y_rt);
-            gemmMtF32(x_va_p, q_projs[pi].w_q_f32, va_rows_actual, rows_p, cols_p, y_qv);
-            gemmMtF32(x_va_p, w_bf16_f32[pi], va_rows_actual, rows_p, cols_p, y_rv);
-
-            const res = try tuneRowScaleMult(
+            const res = try tuneRowScaleMultFromStats(
                 allocator,
-                y_qt,
-                y_rt,
-                y_qv,
-                y_rv,
-                tr_rows_actual,
-                va_rows_actual,
-                rows_p,
+                st,
                 run_cfg.steps,
                 run_cfg.lr,
                 run_cfg.l2_reg,
@@ -2110,11 +2282,8 @@ pub fn runGlimmerPipeline(
                 any_applied = true;
                 max_best_step = @max(max_best_step, res.best_step);
                 q_projs[pi].scale_mult = res.mult;
-                for (0..rows_p) |r| {
-                    const sm = res.mult[r];
-                    const row = q_projs[pi].w_q_f32[r * cols_p ..][0..cols_p];
-                    for (row) |*wv| wv.* *= sm;
-                }
+                const strip = if (q_projs[pi].outliers) |o| o.view() else null;
+                applyScaleMultToWeight(q_projs[pi].w_q_f32, rows_p, cols_p, res.mult, strip);
             } else {
                 allocator.free(res.mult);
             }
@@ -2440,6 +2609,121 @@ test "tuneRowScaleMult strictly improves val MSE on scaled mismatch" {
     defer alloc.free(res.mult);
     try std.testing.expect(res.applied);
     try std.testing.expect(res.best_val_mse < res.ptq_mse * 0.05);
+    for (res.mult) |mv| {
+        try std.testing.expect(mv >= @as(f32, @floatCast(SCALE_MULT_MIN)) and mv <= @as(f32, @floatCast(SCALE_MULT_MAX)));
+    }
+}
+
+test "streaming RowScaleStats matches dense tuneRowScaleMult past 4096 tokens and clamps trust region" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 8;
+    const chunk: usize = 2048;
+    const n_chunks: usize = 3; // 6144 train tokens (> legacy 4096 cap)
+    const n_tr: usize = chunk * n_chunks;
+    const n_va: usize = 2048;
+
+    const yqt = try alloc.alloc(f32, n_tr * rows);
+    defer alloc.free(yqt);
+    const yrt = try alloc.alloc(f32, n_tr * rows);
+    defer alloc.free(yrt);
+    const yqv = try alloc.alloc(f32, n_va * rows);
+    defer alloc.free(yqv);
+    const yrv = try alloc.alloc(f32, n_va * rows);
+    defer alloc.free(yrv);
+
+    var rng = qad_ops.TestRng{};
+    rng.fill(yqt, -1.0, 1.0);
+    rng.fill(yqv, -1.0, 1.0);
+    for (0..n_tr) |t| {
+        for (0..rows) |r| {
+            // Extreme 1.40x mismatch on row 0 must clamp at 1.15; row 1 stays near 0.92.
+            const target: f32 = if (r == 0) 1.40 else if (r == 1) 0.92 else 1.05;
+            yrt[t * rows + r] = yqt[t * rows + r] * target;
+        }
+    }
+    for (0..n_va) |t| {
+        for (0..rows) |r| {
+            const target: f32 = if (r == 0) 1.40 else if (r == 1) 0.92 else 1.05;
+            yrv[t * rows + r] = yqv[t * rows + r] * target;
+        }
+    }
+
+    var stats = try RowScaleStats.init(alloc, rows);
+    defer stats.deinit(alloc);
+    for (0..n_chunks) |ci| {
+        const s = ci * chunk * rows;
+        const e = s + chunk * rows;
+        stats.accumulateTrain(yqt[s..e], yrt[s..e], chunk);
+    }
+    stats.accumulateVal(yqv, yrv, n_va);
+    try std.testing.expectEqual(n_tr, stats.n_tr);
+    try std.testing.expectEqual(n_va, stats.n_va);
+
+    const r_stream = try tuneRowScaleMultFromStats(alloc, &stats, 120, 5e-3, 5e-2, 20);
+    defer alloc.free(r_stream.mult);
+    const r_dense = try tuneRowScaleMult(alloc, yqt, yrt, yqv, yrv, n_tr, n_va, rows, 120, 5e-3, 5e-2, 20);
+    defer alloc.free(r_dense.mult);
+
+    try std.testing.expect(r_stream.applied);
+    try std.testing.expectEqual(r_dense.best_step, r_stream.best_step);
+    try std.testing.expectApproxEqAbs(r_dense.ptq_mse, r_stream.ptq_mse, 1e-12);
+    try std.testing.expectApproxEqAbs(r_dense.best_val_mse, r_stream.best_val_mse, 1e-12);
+    for (r_stream.mult, r_dense.mult) |ms, md| {
+        try std.testing.expectEqual(md, ms);
+        try std.testing.expect(ms >= @as(f32, @floatCast(SCALE_MULT_MIN)) and ms <= @as(f32, @floatCast(SCALE_MULT_MAX)));
+    }
+    try std.testing.expect(r_stream.mult[0] <= @as(f32, @floatCast(SCALE_MULT_MAX)));
+}
+
+test "applyScaleMultToWeight and subtractOutlierStripDot match hix2 W_base * mult + W_outlier contract" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 2;
+    const cols: usize = 16;
+    const n_tok: usize = 3;
+    const idx = [_]u16{ 1, 7 };
+    const out_w = [_]i8{ 10, -20, 5, 15 }; // [2, 2]
+    const out_sc = [_]u16{ @bitCast(@as(f16, 0.25)), @bitCast(@as(f16, 0.5)) };
+    const strip = hi2_v7.OutlierStrip{ .k_out = 2, .idx = &idx, .w = &out_w, .scale = &out_sc };
+
+    var w_base: [rows * cols]f32 = @splat(0.1);
+    var w_q: [rows * cols]f32 = w_base;
+    for (0..rows) |r| {
+        const sc: f32 = @floatCast(hi2_v6.f16BitsToF64(out_sc[r]));
+        for (idx, 0..) |c, j| w_q[r * cols + c] += @as(f32, @floatFromInt(out_w[r * 2 + j])) * sc;
+    }
+    const mult = [_]f32{ 1.12, 0.88 };
+    applyScaleMultToWeight(&w_q, rows, cols, &mult, strip);
+
+    var x: [n_tok * cols]f32 = undefined;
+    var rng = qad_ops.TestRng{};
+    rng.fill(&x, -1.0, 1.0);
+
+    var y_applied: [n_tok * rows]f32 = undefined;
+    gemmMtF32(&x, &w_q, n_tok, rows, cols, &y_applied);
+
+    var y_base: [n_tok * rows]f32 = undefined;
+    gemmMtF32(&x, &w_base, n_tok, rows, cols, &y_base);
+    var y_ref_copy = y_base;
+    // Build full unscaled y_q then subtract outlier strip to confirm exact recovery of y_base.
+    var w_q_orig: [rows * cols]f32 = w_base;
+    for (0..rows) |r| {
+        const sc: f32 = @floatCast(hi2_v6.f16BitsToF64(out_sc[r]));
+        for (idx, 0..) |c, j| w_q_orig[r * cols + c] += @as(f32, @floatFromInt(out_w[r * 2 + j])) * sc;
+    }
+    var y_full: [n_tok * rows]f32 = undefined;
+    gemmMtF32(&x, &w_q_orig, n_tok, rows, cols, &y_full);
+    subtractOutlierStripDot(&x, n_tok, rows, cols, strip, &y_full, &y_ref_copy);
+    for (0..n_tok) |t| {
+        for (0..rows) |r| {
+            try std.testing.expectApproxEqAbs(y_base[t * rows + r], y_full[t * rows + r], 1e-5);
+            const sc: f32 = @floatCast(hi2_v6.f16BitsToF64(out_sc[r]));
+            const out_dot = (@as(f32, @floatFromInt(out_w[r * 2 + 0])) * x[t * cols + idx[0]] +
+                @as(f32, @floatFromInt(out_w[r * 2 + 1])) * x[t * cols + idx[1]]) * sc;
+            const hix2_expected = mult[r] * y_base[t * rows + r] + out_dot;
+            try std.testing.expectApproxEqAbs(hix2_expected, y_applied[t * rows + r], 1e-5);
+        }
+    }
+    _ = alloc;
 }
 
 test "glimmer export emits config.json HI2 v7.0 metadata and valid index" {

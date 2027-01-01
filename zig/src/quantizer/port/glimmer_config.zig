@@ -199,7 +199,8 @@ pub const Recipe = enum {
     }
 
     pub fn isHix2MainSafe(self: Recipe) bool {
-        return self != .r6700xt_200k_k2p5 and self != .r6700xt_200k_int8;
+        _ = self;
+        return true;
     }
 };
 
@@ -234,7 +235,8 @@ pub fn resolveProjSpec(recipe: Recipe, ov: RecipeOverrides, layer_role: LayerRol
     const down_blk_k: u32 = ov.down_blk_k orelse 64;
 
     return switch (recipe) {
-        // I8-4: ~9.46 GiB GPU weights (3.066 bpw GPU avg), plain8 lm_head + k/v, cid=2 on 36L SWA mlp.gate/up.
+        // Upgraded I8-4: ~9.88 GiB GPU weights (3.202 bpw GPU avg), plain8 lm_head + k/v,
+        // cid=5 on 36L SWA mlp.gate/up and cid=6 on 36L SWA mlp.down (no cid=2).
         .r6700xt_200k_int8 => switch (layer_role) {
             .edge => if (proj.isAttnQgo())
                 .{ .cid = ov.edge_qgo_cid orelse CID_U24_P3SUM_K3P75 }
@@ -251,9 +253,9 @@ pub fn resolveProjSpec(recipe: Recipe, ov: RecipeOverrides, layer_role: LayerRol
             .interior_swa => if (proj.isAttnQgo())
                 .{ .cid = ov.swa_qgo_cid orelse CID_U24_TRI_F1_K3_D3 }
             else if (proj == .mlp_down)
-                .{ .cid = ov.swa_down_cid orelse CID_U24_TRI_F1_K2P75_D4, .k_out = down_k_out, .blk_k = down_blk_k }
+                .{ .cid = ov.swa_down_cid orelse CID_U24_TRI_F1_K3_D3, .k_out = down_k_out, .blk_k = down_blk_k }
             else
-                .{ .cid = ov.swa_gu_cid orelse CID_U24_TRI_K2P5 },
+                .{ .cid = ov.swa_gu_cid orelse CID_U24_TRI_F1_K2P75_D4 },
         },
         .r6700xt_200k, .r6700xt_200k_k2p5 => switch (layer_role) {
             .edge => if (proj.isAttnQgo())
@@ -423,7 +425,7 @@ pub fn estimateFootprint(cfg: Config, recipe: Recipe, ov: RecipeOverrides) !Foot
 /// (`isGpuDirectCodec` in `hix2/src/quant/hi2_v7_loader.zig`).
 pub fn isCodecSupportedOnHix2Main(cid: u8) bool {
     return switch (cid) {
-        5, 6, 9, 10, 17, 18, 23, 38, 40, 41, 42, 43 => true,
+        2, 5, 6, 9, 10, 17, 18, 23, 38, 40, 41, 42, 43 => true,
         else => false,
     };
 }
@@ -516,18 +518,19 @@ test "glimmer_config default 6700xt-200k recipe uses hix2-main-safe codecs and f
     try std.testing.expectEqual(@as(u16, 8), resolveProjSpec(.r6700xt_200k, .{}, .interior_swa, .mlp_down).k_out);
     try std.testing.expectEqual(@as(u32, 64), resolveProjSpec(.r6700xt_200k, .{}, .interior_swa, .mlp_down).blk_k);
 
-    // Optional cid=2 alias is strictly smaller (~9.68 GiB) and flagged non-main-safe.
+    // Legacy cid=2 alias is ~9.68 GiB and now natively supported on hix2 main (#694).
     const fp_k25 = try estimateFootprint(cfg, .r6700xt_200k_k2p5, .{});
     const k25_gib = @as(f64, @floatFromInt(fp_k25.gpu_bytes)) / gib;
     try std.testing.expect(k25_gib > 9.5 and k25_gib < 9.9);
-    try std.testing.expect(!Recipe.r6700xt_200k_k2p5.isHix2MainSafe());
+    try std.testing.expect(isCodecSupportedOnHix2Main(CID_U24_TRI_K2P5));
+    try std.testing.expect(Recipe.r6700xt_200k_k2p5.isHix2MainSafe());
     try std.testing.expect(Recipe.r6700xt_200k.isHix2MainSafe());
 
-    // I8-4 (6700xt-200k-int8): ~9.46 GiB GPU weights (3.066 bpw avg), plain8 lm_head + k/v, cid=2 on 36L SWA mlp.gate/up.
+    // Upgraded I8-4 (6700xt-200k-int8): ~9.88 GiB GPU weights (3.202 bpw avg), no cid=2 (SWA gate/up=5, down=6).
     const fp_i8 = try estimateFootprint(cfg, .r6700xt_200k_int8, .{});
     const i8_gib = @as(f64, @floatFromInt(fp_i8.gpu_bytes)) / gib;
-    try std.testing.expect(i8_gib > 9.35 and i8_gib < 9.58);
-    try std.testing.expect(fp_i8.avg_gpu_bpw > 3.00 and fp_i8.avg_gpu_bpw < 3.12);
+    try std.testing.expect(i8_gib > 9.80 and i8_gib < 9.95);
+    try std.testing.expect(fp_i8.avg_gpu_bpw > 3.16 and fp_i8.avg_gpu_bpw < 3.25);
     try std.testing.expectEqual(CID_PLAIN8, resolveProjSpec(.r6700xt_200k_int8, .{}, .edge, .lm_head).cid);
     try std.testing.expectEqual(CID_PLAIN8, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .k_proj).cid);
     try std.testing.expectEqual(CID_U24_P3SUM_K3P75, resolveProjSpec(.r6700xt_200k_int8, .{}, .edge, .q_proj).cid);
@@ -535,13 +538,22 @@ test "glimmer_config default 6700xt-200k recipe uses hix2-main-safe codecs and f
     try std.testing.expectEqual(CID_U24_P3SUM_K3P25, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_global, .q_proj).cid);
     try std.testing.expectEqual(CID_U24_TRI_F1_K3_D3, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_global, .mlp_down).cid);
     try std.testing.expectEqual(CID_U24_TRI_F1_K3_D3, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .q_proj).cid);
-    try std.testing.expectEqual(CID_U24_TRI_F1_K2P75_D4, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_down).cid);
-    try std.testing.expectEqual(CID_U24_TRI_K2P5, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_gate).cid);
+    try std.testing.expectEqual(CID_U24_TRI_F1_K3_D3, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_down).cid);
+    try std.testing.expectEqual(CID_U24_TRI_F1_K2P75_D4, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_gate).cid);
+    try std.testing.expectEqual(CID_U24_TRI_F1_K2P75_D4, resolveProjSpec(.r6700xt_200k_int8, .{}, .interior_swa, .mlp_up).cid);
     try std.testing.expectEqual(Recipe.r6700xt_200k_int8, try Recipe.parse("i8-4"));
     try std.testing.expectEqual(Recipe.r6700xt_200k_int8, try Recipe.parse("6700xt-200k-int8"));
     try std.testing.expectEqual(Recipe.r6700xt_200k_k2p5, try Recipe.parse("6700xt-200k-k2p5"));
     try std.testing.expectError(error.UnknownGlimmerRecipe, Recipe.parse("i8-2"));
-    try std.testing.expect(!Recipe.r6700xt_200k_int8.isHix2MainSafe());
+    try std.testing.expect(Recipe.r6700xt_200k_int8.isHix2MainSafe());
+    for (0..cfg.num_hidden_layers) |li| {
+        const role = cfg.layerRole(li);
+        inline for (.{ ProjRole.q_proj, ProjRole.k_proj, ProjRole.v_proj, ProjRole.gate_proj, ProjRole.o_proj, ProjRole.mlp_gate, ProjRole.mlp_up, ProjRole.mlp_down }) |pr| {
+            const sp = resolveProjSpec(.r6700xt_200k_int8, .{}, role, pr);
+            try std.testing.expect(sp.cid != CID_U24_TRI_K2P5);
+            try std.testing.expect(isCodecSupportedOnHix2Main(sp.cid));
+        }
+    }
 
     // fp16 200K KV preset fits 12 GiB RX 6700 XT (~8.2 GiB + 2.616 GiB fp16 KV = 10.8 GiB).
     const fp_f16 = try estimateFootprint(cfg, .r6700xt_200k_fp16, .{});
