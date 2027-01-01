@@ -84,6 +84,7 @@ hi2 qad-mistral5 --help
 | Install and build `hi2-zig` | [installation.md](docs/installation.md), [getting-started.md](docs/getting-started.md) |
 | CLI subcommands and flags | [usage.md](docs/usage.md), `hi2 <command> --help` |
 | Prepare data and interpret checks | [evaluation.md](docs/evaluation.md) |
+| Qualify quants, model cards & Index v0.3 | [EVALUATION.md](EVALUATION.md) |
 | Plan resources, resume, distribute | [operations.md](docs/operations.md) |
 | HI2 v6.2 spec & RDNA2 production policy | [format-spec-v6.md](docs/format-spec-v6.md), [rdna2-v62-production.md](docs/rdna2-v62-production.md) |
 | HI2 v7.0 (`HI2BLOB7`) spec | [specs/hi2-v7.md](docs/specs/hi2-v7.md) |

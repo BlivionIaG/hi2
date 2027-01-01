@@ -40,6 +40,7 @@ tables and model-specific runbooks record stated runs; they do not replace
 
 | Document | Content |
 | --- | --- |
+| [../EVALUATION.md](../EVALUATION.md) | End-to-end quant qualification, model-card checklist, and OpenEvals Index v0.3 reproduction |
 | [architecture.md](architecture.md) | Pipeline, module map, and format/runtime boundaries |
 | [usage.md](usage.md) | `hi2` / `hi2-zig` CLI commands, flags, calibration, and workflows |
 | [format-spec-v6.md](format-spec-v6.md) | Normative HI2 v6.2 (`hi2v6_*`) specification: 16×16 `u24_trellis`, `plain6`/`plain7`/`plain8`, row tables, MoE protection, and QAD |
