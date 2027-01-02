@@ -189,7 +189,7 @@ fn addSliceInPlace(dst: []f32, src: []const f32) void {
     for (dst, src) |*d, s| d.* += s;
 }
 
-fn denseLinearNoAlloc(
+pub fn denseLinearNoAlloc(
     x: []const f32,
     w: []const f32,
     out: []f32,
@@ -4100,7 +4100,7 @@ test "qad_mistral5_layer lossAndBackward matches full backward parameter gradien
     try testing.expect(rel_l2 <= 1e-5);
 }
 
-fn runGdpBatch(
+pub fn runGdpBatch(
     c: LayerConfig,
     allocator: Allocator,
     q_proj: []const f32,
@@ -4380,7 +4380,7 @@ fn runGdpBatch(
     return gdp_out;
 }
 
-fn runDsaBatch(
+pub fn runDsaBatch(
     c: LayerConfig,
     allocator: Allocator,
     q_proj: []const f32,

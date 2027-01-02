@@ -860,7 +860,7 @@ pub const ClampedRelu2Forward = struct {
     }
 };
 
-fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
+pub fn fillClampedRelu2Out(x: []const f32, out: []f32, clamp_scale: f32) !void {
     if (!(clamp_scale > 0.0) or !std.math.isFinite(clamp_scale)) return error.InvalidConfig;
     const cs = toF64(clamp_scale);
     if (x.len < 1_048_576) {

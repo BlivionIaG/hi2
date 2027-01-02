@@ -269,7 +269,7 @@ fn f32ToBf16Truncate(v: f32) u16 {
     return @intCast(rounded >> 16);
 }
 
-fn readDenseF32(
+pub fn readDenseF32(
     allocator: Allocator,
     reader: *shards.SourceReader,
     name: []const u8,
@@ -309,7 +309,7 @@ fn readDenseF32(
     return out;
 }
 
-fn readEmbedWeightF32(
+pub fn readEmbedWeightF32(
     allocator: Allocator,
     reader: *shards.SourceReader,
     vocab_size: usize,
@@ -1220,7 +1220,7 @@ pub const CheckpointExporter = struct {
 // LayerLoader & ModelShell
 // ---------------------------------------------------------------------------
 
-fn makeLayerConfig(
+pub fn makeLayerConfig(
     cfg: *const cfg_mod.Config,
     quant: QuantMeta,
     block_index: usize,
@@ -1262,7 +1262,7 @@ fn makeLayerConfig(
     };
 }
 
-fn populateInitialStreamsWithEmbed(
+pub fn populateInitialStreamsWithEmbed(
     allocator: Allocator,
     embed_weight: []const f32,
     cfg: *const cfg_mod.Config,
@@ -2392,7 +2392,7 @@ pub const FrozenPrefixCache = struct {
     }
 };
 
-fn readRawLinear(
+pub fn readRawLinear(
     allocator: Allocator,
     rdr: *shards.SourceReader,
     base: []const u8,

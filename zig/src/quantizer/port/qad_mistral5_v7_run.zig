@@ -33,6 +33,7 @@ pub const usage =
     \\  --manifest-sha HEX     corpus manifest SHA-256 recorded in provenance
     \\  --scratch DIR          scratch directory for ping-pong BF16 stores
     \\  --resume               resume interrupted run from scratch state
+    \\  --max-layers N         optional cap on blocks to process (0 = all 44; smoke test)
     \\  --report PATH          optional JSON report path
     \\  --help                 show this help
     \\
@@ -58,6 +59,7 @@ pub const Options = struct {
     final_kl: bool = false,
     plan_only: bool = false,
     resume_run: bool = false,
+    max_layers: usize = 0,
     manifest_sha: []const u8 = "unverified-local",
     scratch_dir: ?[]const u8 = null,
     report_path: ?[]const u8 = null,
@@ -137,6 +139,8 @@ pub fn parseArgs(raw_args: []const []const u8) !ParseResult {
             opts.plan_only = true;
         } else if (std.mem.eql(u8, name, "resume")) {
             opts.resume_run = true;
+        } else if (std.mem.eql(u8, name, "max-layers") or std.mem.eql(u8, name, "max_layers")) {
+            opts.max_layers = std.fmt.parseInt(usize, try nextVal(raw_args, &i, inline_v), 10) catch return error.InvalidMaxLayers;
         } else if (std.mem.eql(u8, name, "manifest-sha")) {
             opts.manifest_sha = try nextVal(raw_args, &i, inline_v);
         } else if (std.mem.eql(u8, name, "scratch")) {
@@ -214,7 +218,9 @@ pub fn runCliWithEncoder(
         .full_corpus = opts.full_corpus,
         .batch = opts.batch,
         .seq_len = opts.seq_len,
+        .train_seqs = opts.train_seqs,
         .eval_seqs = opts.eval_seqs,
+        .max_layers = opts.max_layers,
         .lr = opts.lr,
         .l2_reg = opts.l2_reg,
         .eval_every = opts.eval_every,
@@ -245,11 +251,18 @@ pub fn runCliWithEncoder(
         return;
     }
 
-    std.debug.print(
-        "qad-mistral5-v7: Phase 1 Draft PR — --plan-only, MXFP4 decode, LADDER_375_V7 knapsack (zero cid=2), HI2BLOB7 plain8, and companion SHA-256 preservation are ready; full 44-block Metal 4 streaming QAD loop lands in Phase 2 once m5u GPU is free.\n",
-        .{},
+    try m5_v7.runMistral5V7Pipeline(
+        allocator,
+        io,
+        opts.model_dir,
+        opts.corpus_path,
+        opts.out_dir,
+        opts.scratch_dir,
+        opts.manifest_sha,
+        opts.report_path,
+        &cfg,
+        rcfg,
     );
-    return error.StreamingLoopPendingPhase2;
 }
 
 test "qad_mistral5_v7_run keeps final_kl OFF by default and enforces 524,288 real-token MoE floor" {
