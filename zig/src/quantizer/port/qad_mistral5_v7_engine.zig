@@ -32,6 +32,61 @@ const calib_m = @import("calib_manifest.zig");
 const g_engine = @import("qad_glimmer_engine.zig");
 const v5 = @import("v5.zig");
 
+const CBLAS_ROW_MAJOR: c_int = 101;
+const CBLAS_NO_TRANS: c_int = 111;
+const CBLAS_TRANS: c_int = 112;
+
+extern "c" fn cblas_sgemm(
+    order: c_int,
+    trans_a: c_int,
+    trans_b: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+/// Fast `out[rows, out_dim] = x[rows, in_dim] @ w[out_dim, in_dim]^T` that uses
+/// Accelerate AMX `cblas_sgemm` directly on macOS so parallel expert workers never
+/// contend with Metal Viterbi command buffers.
+fn gemmNtF32Fast(
+    x: []const f32,
+    w: []const f32,
+    out: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+) void {
+    if (rows == 0 or in_dim == 0 or out_dim == 0) return;
+    if (comptime builtin.os.tag == .macos) {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_NO_TRANS,
+            CBLAS_TRANS,
+            @intCast(rows),
+            @intCast(out_dim),
+            @intCast(in_dim),
+            1.0,
+            x.ptr,
+            @intCast(in_dim),
+            w.ptr,
+            @intCast(in_dim),
+            0.0,
+            out.ptr,
+            @intCast(out_dim),
+        );
+        return;
+    }
+    m5_layer.denseLinearNoAlloc(x, w, out, rows, in_dim, out_dim);
+}
+
 pub const MANIFEST_FILENAME: []const u8 = v5.MANIFEST_FILENAME_V5; // "tensor_sha256_manifest.json"
 pub const SCHEMA_NAME: []const u8 = "qad_mistral5_v7_run_v1";
 pub const ROUTING_BPW_CAP: f64 = 4.65;
@@ -657,6 +712,7 @@ fn quantizeMatrixAndBuildBlob(
     act_rms: ?[]const f64,
     dead_thresh: f64,
     rcfg: RunConfig,
+    allow_inner_threads: bool,
 ) !QuantResult {
     const use_gpu = (rcfg.trellis_batch_fn != null);
     const beam: u16 = if (rcfg.beam_width > 0)
@@ -681,7 +737,7 @@ fn quantizeMatrixAndBuildBlob(
         .scale_grid_init = false,
         .trellis_batch_fn = rcfg.trellis_batch_fn,
         .trellis_batch_ctx = rcfg.trellis_batch_ctx,
-        .allow_inner_threads = true,
+        .allow_inner_threads = allow_inner_threads,
     };
 
     var enc = try hi2_v7_quant.quantizeMatrixV7(allocator, opts, @intCast(rows), @intCast(cols), w_f32);
@@ -733,6 +789,7 @@ fn quantizePlain8InPlace(
         null,
         0.0,
         rcfg,
+        true,
     );
     var outliers = qr.outliers;
     if (outliers) |*o| o.deinit(allocator);
@@ -959,8 +1016,8 @@ fn runExpertQadFromBatch(
         const xs = x_tr[off * cols ..][0 .. take * cols];
         const yqs = y_q[0 .. take * rows];
         const yrs = y_ref[0 .. take * rows];
-        m5_layer.denseLinearNoAlloc(xs, w_q, yqs, take, cols, rows);
-        m5_layer.denseLinearNoAlloc(xs, w_ref, yrs, take, cols, rows);
+        gemmNtF32Fast(xs, w_q, yqs, take, cols, rows);
+        gemmNtF32Fast(xs, w_ref, yrs, take, cols, rows);
         g_engine.subtractOutlierStripDot(xs, take, rows, cols, outliers, yqs, yrs);
         stats.accumulateTrain(yqs, yrs, take);
         off += take;
@@ -972,8 +1029,8 @@ fn runExpertQadFromBatch(
         const xs = x_va[off * cols ..][0 .. take * cols];
         const yqs = y_q[0 .. take * rows];
         const yrs = y_ref[0 .. take * rows];
-        m5_layer.denseLinearNoAlloc(xs, w_q, yqs, take, cols, rows);
-        m5_layer.denseLinearNoAlloc(xs, w_ref, yrs, take, cols, rows);
+        gemmNtF32Fast(xs, w_q, yqs, take, cols, rows);
+        gemmNtF32Fast(xs, w_ref, yrs, take, cols, rows);
         g_engine.subtractOutlierStripDot(xs, take, rows, cols, outliers, yqs, yrs);
         stats.accumulateVal(yqs, yrs, take);
         off += take;
@@ -1033,16 +1090,16 @@ fn runExpertW2QadWithTeacherRef(
     var off: usize = 0;
     while (off < n_tr) {
         const take = @min(chunk, n_tr - off);
-        m5_layer.denseLinearNoAlloc(act_q_tr[off * cols ..][0 .. take * cols], w2_q, y_q[0 .. take * rows], take, cols, rows);
-        m5_layer.denseLinearNoAlloc(act_ref_tr[off * cols ..][0 .. take * cols], w2_ref, y_ref[0 .. take * rows], take, cols, rows);
+        gemmNtF32Fast(act_q_tr[off * cols ..][0 .. take * cols], w2_q, y_q[0 .. take * rows], take, cols, rows);
+        gemmNtF32Fast(act_ref_tr[off * cols ..][0 .. take * cols], w2_ref, y_ref[0 .. take * rows], take, cols, rows);
         stats.accumulateTrain(y_q[0 .. take * rows], y_ref[0 .. take * rows], take);
         off += take;
     }
     off = 0;
     while (off < n_va) {
         const take = @min(chunk, n_va - off);
-        m5_layer.denseLinearNoAlloc(act_q_va[off * cols ..][0 .. take * cols], w2_q, y_q[0 .. take * rows], take, cols, rows);
-        m5_layer.denseLinearNoAlloc(act_ref_va[off * cols ..][0 .. take * cols], w2_ref, y_ref[0 .. take * rows], take, cols, rows);
+        gemmNtF32Fast(act_q_va[off * cols ..][0 .. take * cols], w2_q, y_q[0 .. take * rows], take, cols, rows);
+        gemmNtF32Fast(act_ref_va[off * cols ..][0 .. take * cols], w2_ref, y_ref[0 .. take * rows], take, cols, rows);
         stats.accumulateVal(y_q[0 .. take * rows], y_ref[0 .. take * rows], take);
         off += take;
     }
@@ -1607,183 +1664,339 @@ pub fn runMistral5V7Pipeline(
             }
 
             const t_e0 = std.Io.Timestamp.now(io, .awake);
+            const cpu_n = std.Thread.getCpuCount() catch 4;
+            const n_exp_workers: usize = @min(@as(usize, 8), @min(cpu_n, n_exp));
+
+            const exp_slots = try allocator.alloc(?EncodedTensorOut, n_exp * 2);
+            defer {
+                for (exp_slots) |*slot| {
+                    if (slot.*) |*e| e.deinit(allocator);
+                }
+                allocator.free(exp_slots);
+            }
+            @memset(exp_slots, null);
+
+            const ExpWorkerCtx = struct {
+                allocator: Allocator,
+                io: std.Io,
+                b: usize,
+                L: usize,
+                n_exp: usize,
+                lat_d: usize,
+                exp_h: usize,
+                clamp_scale: f32,
+                rcfg: RunConfig,
+                allow_inner: bool,
+                tl: *m5_layer.TeacherLayer,
+                chosen_cid: []const u8,
+                pre_h_w1: *const hi2_v7_quant.PreFactoredInHessian,
+                down_out_all: []const f32,
+                tr_counts: []const usize,
+                va_counts: []const usize,
+                tr_off: []const usize,
+                va_off: []const usize,
+                tr_toks_csr: []const u32,
+                va_toks_csr: []const u32,
+                exp_slots: []?EncodedTensorOut,
+                blk_routed_bpw: f64,
+                t_e0: std.Io.Timestamp,
+                next_exp: std.atomic.Value(usize) = .init(0),
+                done_exp: std.atomic.Value(usize) = .init(0),
+                blk_n_p8: std.atomic.Value(usize) = .init(0),
+                blk_n_qad: std.atomic.Value(usize) = .init(0),
+                stats_lock: std.atomic.Value(u32) = .init(0),
+                blk_ptq_mse_sum: f64 = 0.0,
+                blk_qad_mse_sum: f64 = 0.0,
+                blk_mse_cnt: usize = 0,
+                t_vit_ns: u64 = 0,
+                t_qad_ns: u64 = 0,
+                t_w2h_ns: u64 = 0,
+                first_err: ?anyerror = null,
+
+                fn recordErr(ctx: *@This(), err: anyerror) void {
+                    while (ctx.stats_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+                    defer ctx.stats_lock.store(0, .release);
+                    if (ctx.first_err == null) ctx.first_err = err;
+                }
+
+                fn run(ctx: *@This()) void {
+                    const a = ctx.allocator;
+                    const lat = ctx.lat_d;
+                    const eh = ctx.exp_h;
+                    while (true) {
+                        if (ctx.first_err != null) return;
+                        const e = ctx.next_exp.fetchAdd(1, .monotonic);
+                        if (e >= ctx.n_exp) break;
+                        const cid = ctx.chosen_cid[e];
+                        if (cid == m5_cfg.CID_MOE_TRUNK_250) {
+                            ctx.recordErr(error.ForbiddenCid2);
+                            return;
+                        }
+                        if (cid == m5_cfg.CID_PLAIN8) _ = ctx.blk_n_p8.fetchAdd(1, .monotonic);
+
+                        const n_tr_e = ctx.tr_counts[e];
+                        const n_va_e = ctx.va_counts[e];
+                        const x_tr_e = a.alloc(f32, n_tr_e * lat) catch |err| return ctx.recordErr(err);
+                        defer a.free(x_tr_e);
+                        const x_va_e = a.alloc(f32, n_va_e * lat) catch |err| return ctx.recordErr(err);
+                        defer a.free(x_va_e);
+                        for (0..n_tr_e) |j| {
+                            const ti: usize = ctx.tr_toks_csr[ctx.tr_off[e] + j];
+                            @memcpy(x_tr_e[j * lat ..][0..lat], ctx.down_out_all[ti * lat ..][0..lat]);
+                        }
+                        for (0..n_va_e) |j| {
+                            const ti: usize = ctx.va_toks_csr[ctx.va_off[e] + j];
+                            @memcpy(x_va_e[j * lat ..][0..lat], ctx.down_out_all[ti * lat ..][0..lat]);
+                        }
+
+                        // 1) Quantize + QAD experts.{e}.w1 (`k_out=4` for non-plain8, `0` for plain8).
+                        const w1_k_out: u16 = if (cid == m5_cfg.CID_PLAIN8) 0 else 4;
+                        const tv1_0 = std.Io.Timestamp.now(ctx.io, .awake);
+                        const qr1 = quantizeMatrixAndBuildBlob(
+                            a,
+                            ctx.tl.experts_w1[e].weight,
+                            eh,
+                            lat,
+                            cid,
+                            w1_k_out,
+                            ctx.pre_h_w1,
+                            null,
+                            null,
+                            0.0,
+                            ctx.rcfg,
+                            ctx.allow_inner,
+                        ) catch |err| return ctx.recordErr(err);
+                        const tv1_1 = std.Io.Timestamp.now(ctx.io, .awake);
+                        var outliers1 = qr1.outliers;
+                        defer if (outliers1) |*o| o.deinit(a);
+                        var sm1: ?[]f32 = null;
+                        var qad1_applied = false;
+                        var ptq1_mse: f64 = 0.0;
+                        var qad1_mse: f64 = 0.0;
+                        const tq1_0 = std.Io.Timestamp.now(ctx.io, .awake);
+                        if (cid != m5_cfg.CID_PLAIN8 and n_tr_e > 0) {
+                            const qres1 = runExpertQadFromBatch(
+                                a,
+                                x_tr_e,
+                                x_va_e,
+                                ctx.tl.experts_w1[e].weight,
+                                qr1.w_q_f32,
+                                if (outliers1) |o| o.view() else null,
+                                eh,
+                                lat,
+                                ctx.rcfg,
+                            ) catch |err| return ctx.recordErr(err);
+                            sm1 = qres1.mult;
+                            qad1_applied = qres1.applied;
+                            ptq1_mse = qres1.ptq_mse;
+                            qad1_mse = qres1.best_mse;
+                            if (qad1_applied) _ = ctx.blk_n_qad.fetchAdd(1, .monotonic);
+                        }
+                        const tq1_1 = std.Io.Timestamp.now(ctx.io, .awake);
+
+                        // 2) Teacher & quantized w1 activations for w2 Hessian + QAD.
+                        const th2_0 = std.Io.Timestamp.now(ctx.io, .awake);
+                        const act_q_tr = a.alloc(f32, n_tr_e * eh) catch |err| return ctx.recordErr(err);
+                        defer a.free(act_q_tr);
+                        const act_ref_tr = a.alloc(f32, n_tr_e * eh) catch |err| return ctx.recordErr(err);
+                        defer a.free(act_ref_tr);
+                        const act_q_va = a.alloc(f32, n_va_e * eh) catch |err| return ctx.recordErr(err);
+                        defer a.free(act_q_va);
+                        const act_ref_va = a.alloc(f32, n_va_e * eh) catch |err| return ctx.recordErr(err);
+                        defer a.free(act_ref_va);
+
+                        if (n_tr_e > 0) {
+                            gemmNtF32Fast(x_tr_e, qr1.w_q_f32, act_q_tr, n_tr_e, lat, eh);
+                            gemmNtF32Fast(x_tr_e, ctx.tl.experts_w1[e].weight, act_ref_tr, n_tr_e, lat, eh);
+                            m5_ops.fillClampedRelu2Out(act_q_tr, act_q_tr, ctx.clamp_scale) catch |err| return ctx.recordErr(err);
+                            m5_ops.fillClampedRelu2Out(act_ref_tr, act_ref_tr, ctx.clamp_scale) catch |err| return ctx.recordErr(err);
+                        }
+                        if (n_va_e > 0) {
+                            gemmNtF32Fast(x_va_e, qr1.w_q_f32, act_q_va, n_va_e, lat, eh);
+                            gemmNtF32Fast(x_va_e, ctx.tl.experts_w1[e].weight, act_ref_va, n_va_e, lat, eh);
+                            m5_ops.fillClampedRelu2Out(act_q_va, act_q_va, ctx.clamp_scale) catch |err| return ctx.recordErr(err);
+                            m5_ops.fillClampedRelu2Out(act_ref_va, act_ref_va, ctx.clamp_scale) catch |err| return ctx.recordErr(err);
+                        }
+                        replaceDenseLinearWeight(&ctx.tl.experts_w1[e], qr1.w_q_f32);
+                        const p1_name = std.fmt.allocPrint(a, "layers.{d}.experts.{d}.w1", .{ ctx.L, e }) catch |err| return ctx.recordErr(err);
+                        ctx.exp_slots[e * 2] = .{
+                            .prefix = p1_name,
+                            .blob = qr1.blob,
+                            .scale_mult = sm1,
+                            .cid = cid,
+                            .rows = eh,
+                            .cols = lat,
+                            .ptq_mse = ptq1_mse,
+                            .qad_mse = qad1_mse,
+                            .qad_applied = qad1_applied,
+                        };
+
+                        // 3) Per-expert w2 input Hessian + quantize + QAD.
+                        var h_w2 = BlockHessian.init(a, eh) catch |err| return ctx.recordErr(err);
+                        defer h_w2.deinit(a);
+                        if (n_tr_e > 0) h_w2.accum(act_q_tr, n_tr_e);
+                        const act_rms_w2 = h_w2.computeActRms(a) catch |err| return ctx.recordErr(err);
+                        defer a.free(act_rms_w2);
+                        const th2_1 = std.Io.Timestamp.now(ctx.io, .awake);
+
+                        const tv2_0 = std.Io.Timestamp.now(ctx.io, .awake);
+                        const qr2 = quantizeMatrixAndBuildBlob(
+                            a,
+                            ctx.tl.experts_w2[e].weight,
+                            lat,
+                            eh,
+                            cid,
+                            0,
+                            null,
+                            if (n_tr_e > 0) h_w2.h_blocks else null,
+                            if (n_tr_e > 0) act_rms_w2 else null,
+                            if (n_tr_e > 0) DEAD_NEURON_RMS_THRESH else 0.0,
+                            ctx.rcfg,
+                            ctx.allow_inner,
+                        ) catch |err| return ctx.recordErr(err);
+                        const tv2_1 = std.Io.Timestamp.now(ctx.io, .awake);
+                        var outliers2 = qr2.outliers;
+                        if (outliers2) |*o| o.deinit(a);
+
+                        var sm2: ?[]f32 = null;
+                        var qad2_applied = false;
+                        var ptq2_mse: f64 = 0.0;
+                        var qad2_mse: f64 = 0.0;
+                        const tq2_0 = std.Io.Timestamp.now(ctx.io, .awake);
+                        if (cid != m5_cfg.CID_PLAIN8 and n_tr_e > 0) {
+                            const qres2 = runExpertW2QadWithTeacherRef(
+                                a,
+                                act_q_tr,
+                                act_ref_tr,
+                                act_q_va,
+                                act_ref_va,
+                                ctx.tl.experts_w2[e].weight,
+                                qr2.w_q_f32,
+                                lat,
+                                eh,
+                                ctx.rcfg,
+                            ) catch |err| return ctx.recordErr(err);
+                            sm2 = qres2.mult;
+                            qad2_applied = qres2.applied;
+                            ptq2_mse = qres2.ptq_mse;
+                            qad2_mse = qres2.best_mse;
+                            if (qad2_applied) _ = ctx.blk_n_qad.fetchAdd(1, .monotonic);
+                        }
+                        const tq2_1 = std.Io.Timestamp.now(ctx.io, .awake);
+                        replaceDenseLinearWeight(&ctx.tl.experts_w2[e], qr2.w_q_f32);
+                        const p2_name = std.fmt.allocPrint(a, "layers.{d}.experts.{d}.w2", .{ ctx.L, e }) catch |err| return ctx.recordErr(err);
+                        ctx.exp_slots[e * 2 + 1] = .{
+                            .prefix = p2_name,
+                            .blob = qr2.blob,
+                            .scale_mult = sm2,
+                            .cid = cid,
+                            .rows = lat,
+                            .cols = eh,
+                            .ptq_mse = ptq2_mse,
+                            .qad_mse = qad2_mse,
+                            .qad_applied = qad2_applied,
+                        };
+
+                        const vit_ns: u64 = @intCast(@max(@as(i128, 0), tv1_0.durationTo(tv1_1).toNanoseconds() + tv2_0.durationTo(tv2_1).toNanoseconds()));
+                        const qad_ns: u64 = @intCast(@max(@as(i128, 0), tq1_0.durationTo(tq1_1).toNanoseconds() + tq2_0.durationTo(tq2_1).toNanoseconds()));
+                        const w2h_ns: u64 = @intCast(@max(@as(i128, 0), th2_0.durationTo(th2_1).toNanoseconds()));
+                        {
+                            while (ctx.stats_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+                            defer ctx.stats_lock.store(0, .release);
+                            ctx.t_vit_ns += vit_ns;
+                            ctx.t_qad_ns += qad_ns;
+                            ctx.t_w2h_ns += w2h_ns;
+                            if (cid != m5_cfg.CID_PLAIN8 and n_tr_e > 0) {
+                                ctx.blk_ptq_mse_sum += ptq1_mse + ptq2_mse;
+                                ctx.blk_qad_mse_sum += qad1_mse + qad2_mse;
+                                ctx.blk_mse_cnt += 2;
+                            }
+                        }
+
+                        const done = ctx.done_exp.fetchAdd(1, .monotonic) + 1;
+                        if (done % 64 == 0 or done == ctx.n_exp) {
+                            const t_en = std.Io.Timestamp.now(ctx.io, .awake);
+                            std.debug.print(
+                                "  block {d:0>2} experts {d}/{d} ({d:.1}s, w={d}, mean_bpw={d:.3}, p8={d}, qad={d}, avg_ms vit={d:.0} w2h={d:.0} qad={d:.0})\n",
+                                .{
+                                    ctx.b,
+                                    done,
+                                    ctx.n_exp,
+                                    @as(f64, @floatFromInt(ctx.t_e0.durationTo(t_en).toNanoseconds())) / 1e9,
+                                    @as(usize, if (ctx.allow_inner) 1 else 8),
+                                    ctx.blk_routed_bpw,
+                                    ctx.blk_n_p8.load(.monotonic),
+                                    ctx.blk_n_qad.load(.monotonic),
+                                    @as(f64, @floatFromInt(ctx.t_vit_ns)) / (@as(f64, @floatFromInt(done)) * 1e6),
+                                    @as(f64, @floatFromInt(ctx.t_w2h_ns)) / (@as(f64, @floatFromInt(done)) * 1e6),
+                                    @as(f64, @floatFromInt(ctx.t_qad_ns)) / (@as(f64, @floatFromInt(done)) * 1e6),
+                                },
+                            );
+                        }
+                    }
+                }
+            };
+
+            var ew_ctx = ExpWorkerCtx{
+                .allocator = allocator,
+                .io = io,
+                .b = b,
+                .L = L,
+                .n_exp = n_exp,
+                .lat_d = lat_d,
+                .exp_h = exp_h,
+                .clamp_scale = lc.clamp_scale,
+                .rcfg = rcfg,
+                .allow_inner = (n_exp_workers <= 1),
+                .tl = &tl,
+                .chosen_cid = rate_alloc.chosen_cid,
+                .pre_h_w1 = &pre_h_w1,
+                .down_out_all = down_out_all.?,
+                .tr_counts = tr_counts,
+                .va_counts = va_counts,
+                .tr_off = tr_off,
+                .va_off = va_off,
+                .tr_toks_csr = tr_toks_csr,
+                .va_toks_csr = va_toks_csr,
+                .exp_slots = exp_slots,
+                .blk_routed_bpw = blk_routed_bpw,
+                .t_e0 = t_e0,
+            };
+
+            if (n_exp_workers <= 1) {
+                ew_ctx.run();
+            } else {
+                const threads = try allocator.alloc(std.Thread, n_exp_workers - 1);
+                defer allocator.free(threads);
+                var spawned: usize = 0;
+                errdefer {
+                    for (threads[0..spawned]) |th| th.join();
+                }
+                for (0..n_exp_workers - 1) |ti| {
+                    threads[ti] = try std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 }, ExpWorkerCtx.run, .{&ew_ctx});
+                    spawned += 1;
+                }
+                ew_ctx.run();
+                for (threads[0..spawned]) |th| th.join();
+            }
+            if (ew_ctx.first_err) |err| return err;
+
             for (0..n_exp) |e| {
                 const cid = rate_alloc.chosen_cid[e];
-                if (cid == m5_cfg.CID_MOE_TRUNK_250) {
-                    blk_n_cid2 += 1;
-                    return error.ForbiddenCid2;
-                }
-                if (cid == m5_cfg.CID_PLAIN8) blk_n_p8 += 1;
                 if (cid < codec_hist.len) codec_hist[cid] += 2;
                 const spec_e = try hi2_v7.codeSpecV7(cid);
                 total_expert_count += 2;
                 total_expert_bpw_sum += 2.0 * (@as(f64, @floatFromInt(spec_e.bpw_x100)) / 100.0);
-
-                const n_tr_e = tr_counts[e];
-                const n_va_e = va_counts[e];
-                const x_tr_e = try allocator.alloc(f32, n_tr_e * lat_d);
-                defer allocator.free(x_tr_e);
-                const x_va_e = try allocator.alloc(f32, n_va_e * lat_d);
-                defer allocator.free(x_va_e);
-                for (0..n_tr_e) |j| {
-                    const ti: usize = tr_toks_csr[tr_off[e] + j];
-                    @memcpy(x_tr_e[j * lat_d ..][0..lat_d], down_out_all.?[ti * lat_d ..][0..lat_d]);
-                }
-                for (0..n_va_e) |j| {
-                    const ti: usize = va_toks_csr[va_off[e] + j];
-                    @memcpy(x_va_e[j * lat_d ..][0..lat_d], down_out_all.?[ti * lat_d ..][0..lat_d]);
-                }
-
-                // 1) Quantize + QAD experts.{e}.w1 (`k_out=4` for non-plain8, `0` for plain8).
-                const w1_k_out: u16 = if (cid == m5_cfg.CID_PLAIN8) 0 else 4;
-                const qr1 = try quantizeMatrixAndBuildBlob(
-                    allocator,
-                    tl.experts_w1[e].weight,
-                    exp_h,
-                    lat_d,
-                    cid,
-                    w1_k_out,
-                    &pre_h_w1,
-                    null,
-                    null,
-                    0.0,
-                    rcfg,
-                );
-                var outliers1 = qr1.outliers;
-                defer if (outliers1) |*o| o.deinit(allocator);
-                var sm1: ?[]f32 = null;
-                var qad1_applied = false;
-                var ptq1_mse: f64 = 0.0;
-                var qad1_mse: f64 = 0.0;
-                if (cid != m5_cfg.CID_PLAIN8 and n_tr_e > 0) {
-                    const qres1 = try runExpertQadFromBatch(
-                        allocator,
-                        x_tr_e,
-                        x_va_e,
-                        tl.experts_w1[e].weight,
-                        qr1.w_q_f32,
-                        if (outliers1) |o| o.view() else null,
-                        exp_h,
-                        lat_d,
-                        rcfg,
-                    );
-                    sm1 = qres1.mult;
-                    qad1_applied = qres1.applied;
-                    ptq1_mse = qres1.ptq_mse;
-                    qad1_mse = qres1.best_mse;
-                    if (qad1_applied) blk_n_qad += 1;
-                    blk_ptq_mse_sum += ptq1_mse;
-                    blk_qad_mse_sum += qad1_mse;
-                    blk_mse_cnt += 1;
-                }
-
-                // 2) Compute teacher & quantized w1 activations for w2 Hessian + QAD.
-                const act_q_tr = try allocator.alloc(f32, n_tr_e * exp_h);
-                defer allocator.free(act_q_tr);
-                const act_ref_tr = try allocator.alloc(f32, n_tr_e * exp_h);
-                defer allocator.free(act_ref_tr);
-                const act_q_va = try allocator.alloc(f32, n_va_e * exp_h);
-                defer allocator.free(act_q_va);
-                const act_ref_va = try allocator.alloc(f32, n_va_e * exp_h);
-                defer allocator.free(act_ref_va);
-
-                if (n_tr_e > 0) {
-                    m5_layer.denseLinearNoAlloc(x_tr_e, qr1.w_q_f32, act_q_tr, n_tr_e, lat_d, exp_h);
-                    m5_layer.denseLinearNoAlloc(x_tr_e, tl.experts_w1[e].weight, act_ref_tr, n_tr_e, lat_d, exp_h);
-                    try m5_ops.fillClampedRelu2Out(act_q_tr, act_q_tr, lc.clamp_scale);
-                    try m5_ops.fillClampedRelu2Out(act_ref_tr, act_ref_tr, lc.clamp_scale);
-                }
-                if (n_va_e > 0) {
-                    m5_layer.denseLinearNoAlloc(x_va_e, qr1.w_q_f32, act_q_va, n_va_e, lat_d, exp_h);
-                    m5_layer.denseLinearNoAlloc(x_va_e, tl.experts_w1[e].weight, act_ref_va, n_va_e, lat_d, exp_h);
-                    try m5_ops.fillClampedRelu2Out(act_q_va, act_q_va, lc.clamp_scale);
-                    try m5_ops.fillClampedRelu2Out(act_ref_va, act_ref_va, lc.clamp_scale);
-                }
-
-                // Swap w1 to quantized weights before w2.
-                replaceDenseLinearWeight(&tl.experts_w1[e], qr1.w_q_f32);
-                try out_entries.append(allocator, .{
-                    .prefix = try std.fmt.allocPrint(allocator, "layers.{d}.experts.{d}.w1", .{ L, e }),
-                    .blob = qr1.blob,
-                    .scale_mult = sm1,
-                    .cid = cid,
-                    .rows = exp_h,
-                    .cols = lat_d,
-                    .ptq_mse = ptq1_mse,
-                    .qad_mse = qad1_mse,
-                    .qad_applied = qad1_applied,
-                });
-
-                // 3) Per-expert w2 input Hessian + quantize + QAD (compensates w1 quant error!).
-                var h_w2 = try BlockHessian.init(allocator, exp_h);
-                defer h_w2.deinit(allocator);
-                if (n_tr_e > 0) h_w2.accum(act_q_tr, n_tr_e);
-                const act_rms_w2 = try h_w2.computeActRms(allocator);
-                defer allocator.free(act_rms_w2);
-
-                const qr2 = try quantizeMatrixAndBuildBlob(
-                    allocator,
-                    tl.experts_w2[e].weight,
-                    lat_d,
-                    exp_h,
-                    cid,
-                    0,
-                    null,
-                    if (n_tr_e > 0) h_w2.h_blocks else null,
-                    if (n_tr_e > 0) act_rms_w2 else null,
-                    if (n_tr_e > 0) DEAD_NEURON_RMS_THRESH else 0.0,
-                    rcfg,
-                );
-                var outliers2 = qr2.outliers;
-                if (outliers2) |*o| o.deinit(allocator);
-
-                var sm2: ?[]f32 = null;
-                var qad2_applied = false;
-                var ptq2_mse: f64 = 0.0;
-                var qad2_mse: f64 = 0.0;
-                if (cid != m5_cfg.CID_PLAIN8 and n_tr_e > 0) {
-                    const qres2 = try runExpertW2QadWithTeacherRef(
-                        allocator,
-                        act_q_tr,
-                        act_ref_tr,
-                        act_q_va,
-                        act_ref_va,
-                        tl.experts_w2[e].weight,
-                        qr2.w_q_f32,
-                        lat_d,
-                        exp_h,
-                        rcfg,
-                    );
-                    sm2 = qres2.mult;
-                    qad2_applied = qres2.applied;
-                    ptq2_mse = qres2.ptq_mse;
-                    qad2_mse = qres2.best_mse;
-                    if (qad2_applied) blk_n_qad += 1;
-                    blk_ptq_mse_sum += ptq2_mse;
-                    blk_qad_mse_sum += qad2_mse;
-                    blk_mse_cnt += 1;
-                }
-                replaceDenseLinearWeight(&tl.experts_w2[e], qr2.w_q_f32);
-                try out_entries.append(allocator, .{
-                    .prefix = try std.fmt.allocPrint(allocator, "layers.{d}.experts.{d}.w2", .{ L, e }),
-                    .blob = qr2.blob,
-                    .scale_mult = sm2,
-                    .cid = cid,
-                    .rows = lat_d,
-                    .cols = exp_h,
-                    .ptq_mse = ptq2_mse,
-                    .qad_mse = qad2_mse,
-                    .qad_applied = qad2_applied,
-                });
-
-                if ((e + 1) % 64 == 0 or (e + 1) == n_exp) {
-                    const t_en = std.Io.Timestamp.now(io, .awake);
-                    std.debug.print(
-                        "  block {d:0>2} experts {d}/{d} ({d:.1}s, mean_bpw={d:.3}, p8={d}, qad_applied={d})\n",
-                        .{ b, e + 1, n_exp, @as(f64, @floatFromInt(t_e0.durationTo(t_en).toNanoseconds())) / 1e9, blk_routed_bpw, blk_n_p8, blk_n_qad },
-                    );
-                }
+                try out_entries.append(allocator, exp_slots[e * 2].?);
+                exp_slots[e * 2] = null;
+                try out_entries.append(allocator, exp_slots[e * 2 + 1].?);
+                exp_slots[e * 2 + 1] = null;
             }
+            blk_n_p8 = ew_ctx.blk_n_p8.load(.monotonic);
+            blk_n_qad = ew_ctx.blk_n_qad.load(.monotonic);
+            blk_ptq_mse_sum = ew_ctx.blk_ptq_mse_sum;
+            blk_qad_mse_sum = ew_ctx.blk_qad_mse_sum;
+            blk_mse_cnt = ew_ctx.blk_mse_cnt;
         }
 
         // Step D: Write atomic `layer_{b:0>2}.safetensors`.
