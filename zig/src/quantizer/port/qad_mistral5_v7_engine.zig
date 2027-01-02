@@ -161,7 +161,7 @@ pub fn planRoutedExpertCodecs(
     allocator: Allocator,
     curves: []const hi2_v7_quant.ExpertRateCurve,
     target_mean_bpw: f64,
-    routing_cap_bpw: f64,
+    routing_cap_bpw: ?f64,
     outlier_promote_frac: f64,
 ) !hi2_v7_quant.RateAllocation {
     if (m5_cfg.ladderContainsCid2(&m5_cfg.LADDER_375_V7)) return error.ForbiddenCid2;
@@ -227,7 +227,7 @@ pub fn allocateLayerExpertCodecsV7(
         };
     }
 
-    return planRoutedExpertCodecs(allocator, curves, target_mean_bpw, ROUTING_BPW_CAP, outlier_promote_frac);
+    return planRoutedExpertCodecs(allocator, curves, target_mean_bpw, null, outlier_promote_frac);
 }
 
 /// Encodes a matrix as an HI2 v7.0 `plain8` (`cid=23`) `HI2BLOB7` byte buffer.
