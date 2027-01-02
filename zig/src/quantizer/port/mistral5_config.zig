@@ -24,11 +24,36 @@ pub const CID_MOE_HIGH_275: u8 = 5; // u24_tri_f1_k2p75_d4 (2.75 bpw)
 pub const CID_SHARED_DENSE_400: u8 = 9; // u24_tri_f2_k4_d2 (4.00 bpw)
 pub const CID_VOCAB_300: u8 = 6; // u24_tri_f1_k3_d3 (3.00 bpw)
 pub const CID_PLAIN6: u8 = 22; // plain6 (6.00 bpw)
+pub const CID_U24_P3SUM_K3P25: u8 = 17; // 3.25 bpw (HI2 v7)
+pub const CID_U24_P3SUM_K3P5: u8 = 38; // 3.50 bpw (HI2 v7)
+pub const CID_TRI_K4P25: u8 = 10; // 4.25 bpw (HI2 v7)
 pub const MAX_VALU_4W: u8 = 12;
+
+/// HI2 v7.0 `3.75 bpw` routed-expert codec ladder for Mistral-5-Nano.
+/// Strictly excludes `cid=2` (2.50 bpw) per #201/#202 for full `hix2` native kernel parity.
+pub const LADDER_375_V7 = [_]u8{
+    CID_U24_P3SUM_K3P25,
+    CID_U24_P3SUM_K3P5,
+    CID_EXPERT_P3SUM_375,
+    CID_SHARED_DENSE_400,
+    CID_TRI_K4P25,
+    CID_PLAIN8,
+};
+
+pub const V7_375_TARGET_ROUTED_BPW: f64 = 3.75;
+pub const V7_375_OUTLIER_PROMOTE_FRAC: f64 = 0.020;
+
+pub fn ladderContainsCid2(ladder: []const u8) bool {
+    for (ladder) |cid| {
+        if (cid == CID_MOE_TRUNK_250) return true;
+    }
+    return false;
+}
 
 pub const PlanProfile = enum {
     v390_baseline,
     option_c4,
+    v7_375,
 };
 
 /// 14 high-sensitivity MoE block indices (`0..43`) upgraded from 2.50 bpw (`cid=2`)
@@ -567,6 +592,13 @@ pub fn codecForTensor(name: []const u8) ?u8 {
 pub fn codecForTensorWithConfig(cfg: *const Config, name: []const u8, profile: PlanProfile) ?u8 {
     if (profile == .v390_baseline) return codecForTensor(name);
     const info = classifyTensor(name);
+    if (profile == .v7_375) {
+        return switch (info.role) {
+            .quant_plain8 => CID_PLAIN8, // dense, attn, shared_experts, routed_proj -> plain8
+            .quant_expert_mxfp4 => CID_EXPERT_P3SUM_375, // default seed before knapsack over LADDER_375_V7
+            else => if (std.mem.eql(u8, name, "output.weight")) CID_PLAIN8 else null,
+        };
+    }
     switch (info.role) {
         .quant_plain8 => {
             if (isSharedOrDenseTensor(name)) return CID_SHARED_DENSE_400;
@@ -705,11 +737,14 @@ pub fn planFromConfigWithProfile(cfg: *const Config, profile: PlanProfile) Error
         }
     }
 
-    const total = plain8_weights + shared_dense_weights + expert_weights;
+    const lm_head_w: u64 = if (profile == .v7_375) @as(u64, cfg.vocab_size) * @as(u64, cfg.dim) else 0;
+    const total = plain8_weights + shared_dense_weights + expert_weights + lm_head_w;
     if (total == 0) return Error.InvalidConfig;
     const weighted_bpw: f64 = switch (profile) {
         .v390_baseline => (@as(f64, @floatFromInt(plain8_weights)) * 8.0 +
             @as(f64, @floatFromInt(expert_weights)) * 3.75) / @as(f64, @floatFromInt(total)),
+        .v7_375 => (@as(f64, @floatFromInt(plain8_weights + lm_head_w)) * 8.0 +
+            @as(f64, @floatFromInt(expert_weights)) * V7_375_TARGET_ROUTED_BPW) / @as(f64, @floatFromInt(total)),
         .option_c4 => (@as(f64, @floatFromInt(plain8_weights)) * 8.0 +
             @as(f64, @floatFromInt(shared_dense_weights)) * 4.0 +
             @as(f64, @floatFromInt(expert_high_weights)) * 2.75 +
@@ -719,20 +754,21 @@ pub fn planFromConfigWithProfile(cfg: *const Config, profile: PlanProfile) Error
         0.0
     else switch (profile) {
         .v390_baseline => 3.75,
+        .v7_375 => V7_375_TARGET_ROUTED_BPW,
         .option_c4 => (@as(f64, @floatFromInt(expert_high_weights)) * 2.75 +
             @as(f64, @floatFromInt(expert_trunk_weights)) * 2.50) / @as(f64, @floatFromInt(expert_weights)),
     };
     const max_valu: u8 = switch (profile) {
-        .v390_baseline => if (expert_tensors > 0) 10 else 0,
+        .v390_baseline, .v7_375 => if (expert_tensors > 0) 10 else 0,
         .option_c4 => if (expert_high_tensors > 0 or shared_dense_tensors > 0) 7 else if (expert_trunk_tensors > 0) 5 else 0,
     };
     const compliant = (max_valu <= MAX_VALU_4W);
     if (!compliant) return Error.NonNormativeV62Plan;
 
     return .{
-        .plain8_tensors = plain8_tensors,
+        .plain8_tensors = plain8_tensors + @as(usize, if (profile == .v7_375) 1 else 0),
         .expert_tensors = expert_tensors,
-        .plain8_weights = plain8_weights,
+        .plain8_weights = plain8_weights + lm_head_w,
         .expert_weights = expert_weights,
         .total_quant_weights = total,
         .weighted_bpw = weighted_bpw,
@@ -785,17 +821,19 @@ pub fn projectedPackBytes(
     // HIX2VHB1: 4%@p8 (8.0) + 10%@p6 (6.0) + 32%@cid9 (4.0) + 54%@cid6 (3.0) = 3.82 bpw + scales/row_ids
     const lm_head_bytes: u64 = if (vocab_head)
         @as(u64, @intFromFloat(@round(@as(f64, @floatFromInt(embed_elems)) * 3.82 / 8.0))) + vocab_u64 * 8
+    else if (profile == .v7_375)
+        embed_elems // plain8 (1 B/weight)
     else
         embed_elems * 2;
 
-    const attn_routed_bytes: u64 = plan.plain8_weights; // 8 bpw (1 byte/weight)
+    const attn_routed_bytes: u64 = if (profile == .v7_375) plan.plain8_weights - embed_elems else plan.plain8_weights; // 8 bpw (1 byte/weight)
     const shared_dense_bytes: u64 = (plan.shared_dense_weights * 4) / 8; // cid=9 (4.00 bpw)
     const expert_high_bytes: u64 = switch (profile) {
-        .v390_baseline => (plan.expert_weights * 15) / 32, // 3.75 bpw
+        .v390_baseline, .v7_375 => (plan.expert_weights * 15) / 32, // 3.75 bpw
         .option_c4 => (plan.expert_high_weights * 11) / 32, // cid=5 (2.75 bpw)
     };
     const expert_trunk_bytes: u64 = switch (profile) {
-        .v390_baseline => 0,
+        .v390_baseline, .v7_375 => 0,
         .option_c4 => (plan.expert_trunk_weights * 5) / 16, // cid=2 (2.50 bpw)
     };
 
@@ -867,15 +905,33 @@ pub fn synthesizeHfConfigJson(
         "plain6",
         "plain8",
     };
+    const default_reqs_v7_375 = [_][]const u8{
+        "u24_p3sum_k3p25",
+        "u24_p3sum_k3p5",
+        "u24_p3sum_k3p75",
+        "u24_tri_f2_k4_d2",
+        "u24_tri_k4p25",
+        "plain8",
+    };
     const reqs: []const []const u8 = if (opts.requires.len > 0)
         opts.requires
     else if (opts.profile == .option_c4)
         &default_reqs_c4
+    else if (opts.profile == .v7_375)
+        &default_reqs_v7_375
     else
         &default_reqs_v390;
-    const low_code = opts.low_code orelse if (opts.profile == .option_c4) "u24_tri_k2p5" else "u24_p3sum_k3p75";
+    const low_code = opts.low_code orelse switch (opts.profile) {
+        .option_c4 => "u24_tri_k2p5",
+        .v7_375 => "u24_p3sum_k3p25",
+        .v390_baseline => "u24_p3sum_k3p75",
+    };
     const high_code = opts.high_code orelse "plain8";
-    const target_bpw = opts.target_bpw orelse if (opts.profile == .option_c4) @as(f64, 2.625) else @as(f64, 3.90);
+    const target_bpw = opts.target_bpw orelse switch (opts.profile) {
+        .option_c4 => @as(f64, 2.625),
+        .v7_375 => V7_375_TARGET_ROUTED_BPW,
+        .v390_baseline => @as(f64, 3.90),
+    };
 
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
@@ -947,7 +1003,17 @@ pub fn synthesizeHfConfigJson(
     try w.writeAll("  },\n");
     try w.writeAll("  \"quantization_config\": {\n");
     try w.writeAll("    \"quant_method\": \"hi2\",\n");
-    try w.writeAll("    \"format_version\": \"6.2\",\n");
+    if (opts.profile == .v7_375) {
+        try w.writeAll("    \"format_version\": \"7.0\",\n");
+        try w.writeAll("    \"blob_magic\": \"HI2BLOB7\",\n");
+        try w.writeAll("    \"recipe\": \"3.75bpw\",\n");
+        try w.writeAll("    \"zero_cid2\": true,\n");
+        try w.writeAll("    \"plain8_dense_and_lm_head\": true,\n");
+        try w.writeAll("    \"final_kl_enabled\": false,\n");
+        try w.print("    \"outlier_promote_frac\": {d:.3},\n", .{V7_375_OUTLIER_PROMOTE_FRAC});
+    } else {
+        try w.writeAll("    \"format_version\": \"6.2\",\n");
+    }
     try w.writeAll("    \"codebook\": \"u24_trellis\",\n");
     try w.writeAll("    \"transform\": \"fwht_1d\",\n");
     try w.writeAll("    \"activation_quant\": \"pertok_sym_int8\",\n");
@@ -1170,4 +1236,63 @@ test "mistral5_config Option C4 mixed-rate 2.625 bpw plan, dynamic requires, and
     try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"embed_format\": \"hi2v5_row_i8\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"lm_head_format\": \"hix2vhb1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, hf_c4, "\"mtp_quant\": \"u24_tri_k2p5\"") != null);
+}
+
+test "mistral5_config HI2 v7.0 3.75 bpw recipe excludes cid=2 and preserves plain8 dense+lm_head" {
+    const allocator = std.testing.allocator;
+    const params_json =
+        \\{
+        \\  "dim": 3072,
+        \\  "n_layers": 72,
+        \\  "head_dim": 256,
+        \\  "hidden_dim": 12288,
+        \\  "n_heads": 16,
+        \\  "n_kv_heads": 1,
+        \\  "rope_theta": 10000.0,
+        \\  "norm_eps": 1e-05,
+        \\  "vocab_size": 262144,
+        \\  "tied_embeddings": false,
+        \\  "max_position_embeddings": 1048576,
+        \\  "nope": "nope",
+        \\  "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "rope_head_dim": 0, "match_nope": true, "norm_eps": 1e-06},
+        \\  "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768, "expert_latent_rms_norm": true, "shortcut_moe_pos1": true},
+        \\  "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        \\  "ffn_type": "squared_relu",
+        \\  "squared_relu_tanh_clamp_scale": 16.0,
+        \\  "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        \\  "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": false, "retention": {"max_forget": 0.1}}}
+        \\}
+    ;
+    var cfg = try parse(allocator, params_json);
+    defer cfg.deinit();
+
+    // Zero cid=2 in v7.0 3.75 bpw ladder.
+    try std.testing.expect(!ladderContainsCid2(&LADDER_375_V7));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "output.weight", .v7_375));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.0.attention.wq.weight", .v7_375));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.1.ffn.ffn.w1.weight", .v7_375));
+    try std.testing.expectEqual(@as(?u8, CID_PLAIN8), codecForTensorWithConfig(&cfg, "layers.7.shared_experts.w2.weight", .v7_375));
+    try std.testing.expectEqual(@as(?u8, CID_EXPERT_P3SUM_375), codecForTensorWithConfig(&cfg, "layers.12.experts.0.w1.weight", .v7_375));
+    // Vision & MTP stay preserved (null = unquantized).
+    try std.testing.expectEqual(@as(?u8, null), codecForTensorWithConfig(&cfg, "vision_encoder.ln_pre.weight", .v7_375));
+    try std.testing.expectEqual(@as(?u8, null), codecForTensorWithConfig(&cfg, "mtp_layers.0.experts.0.w1.weight", .v7_375));
+
+    const v7 = try planFromConfigWithProfile(&cfg, .v7_375);
+    try std.testing.expectEqual(@as(usize, 28672), v7.expert_tensors);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.75), v7.expert_bpw, 1e-9);
+    try std.testing.expect(v7.weighted_bpw > 3.90 and v7.weighted_bpw < 4.00);
+
+    const hf_v7 = try synthesizeHfConfigJson(allocator, &cfg, .{
+        .profile = .v7_375,
+        .qad = true,
+    });
+    defer allocator.free(hf_v7);
+    try std.testing.expect(std.mem.indexOf(u8, hf_v7, "\"format_version\": \"7.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_v7, "\"blob_magic\": \"HI2BLOB7\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_v7, "\"zero_cid2\": true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_v7, "\"final_kl_enabled\": false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hf_v7, "\"u24_tri_k2p5\"") == null);
+    var cfg_rt = try parse(allocator, hf_v7);
+    defer cfg_rt.deinit();
+    try std.testing.expectEqual(cfg.blockCount(), cfg_rt.blockCount());
 }

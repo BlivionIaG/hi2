@@ -704,7 +704,7 @@ fn applyOutputSoftcap(logits: []f32, cfg: g_cfg.Config) void {
 
 /// Accumulates block-diagonal `[cols / blk, blk, blk]` input Hessian `X^T X` +
 /// per-column `act_amax` + `sum_sq` (for `act_rms`).
-fn accumBlockHessian(
+pub fn accumBlockHessian(
     x: []const f32,
     rows: usize,
     cols: usize,
@@ -805,7 +805,7 @@ const SCALE_MULT_MAX: f64 = 1.15;
 /// O(rows)-RAM sufficient-statistics accumulator for per-row `scale_mult[rows]` QAD:
 ///   MSE(m_r) = (m_r^2 * a - 2*m_r*b + c) / N + l2_reg * (m_r - 1)^2
 /// Allows streaming over 100% of `train_seqs` and `eval_seqs` with zero token caps.
-const RowScaleStats = struct {
+pub const RowScaleStats = struct {
     rows: usize,
     n_tr: usize = 0,
     n_va: usize = 0,
@@ -816,7 +816,7 @@ const RowScaleStats = struct {
     b_va: []f64,
     c_va: []f64,
 
-    fn init(allocator: Allocator, rows: usize) !RowScaleStats {
+    pub fn init(allocator: Allocator, rows: usize) !RowScaleStats {
         const a_tr = try allocator.alloc(f64, rows);
         errdefer allocator.free(a_tr);
         const b_tr = try allocator.alloc(f64, rows);
@@ -846,7 +846,7 @@ const RowScaleStats = struct {
         };
     }
 
-    fn deinit(self: *RowScaleStats, allocator: Allocator) void {
+    pub fn deinit(self: *RowScaleStats, allocator: Allocator) void {
         allocator.free(self.a_tr);
         allocator.free(self.b_tr);
         allocator.free(self.c_tr);
@@ -856,7 +856,7 @@ const RowScaleStats = struct {
         self.* = undefined;
     }
 
-    fn accumulateTrain(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
+    pub fn accumulateTrain(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
         for (0..n_tok) |t| {
             const qrow = y_q[t * self.rows ..][0..self.rows];
             const rrow = y_ref[t * self.rows ..][0..self.rows];
@@ -871,7 +871,7 @@ const RowScaleStats = struct {
         self.n_tr += n_tok;
     }
 
-    fn accumulateVal(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
+    pub fn accumulateVal(self: *RowScaleStats, y_q: []const f32, y_ref: []const f32, n_tok: usize) void {
         for (0..n_tok) |t| {
             const qrow = y_q[t * self.rows ..][0..self.rows];
             const rrow = y_ref[t * self.rows ..][0..self.rows];
@@ -890,7 +890,7 @@ const RowScaleStats = struct {
 /// Subtracts the unscaled sparse outlier-strip contribution `y_out[t, r]` from both
 /// `y_q` and `y_ref` so `scale_mult[r]` fits `hix2`'s exact runtime formula:
 ///   `y[t, r] = scale_mult[r] * (x_i8 @ W_base^T)[t, r] + out_sc[r] * dot(out_w[r], x_raw[t, out_idx])`.
-fn subtractOutlierStripDot(
+pub fn subtractOutlierStripDot(
     x_raw: []const f32,
     n_tok: usize,
     rows: usize,
@@ -922,7 +922,7 @@ fn subtractOutlierStripDot(
 
 /// Applies `scale_mult[r]` strictly to `W_base` while leaving sparse `OutlierStrip`
 /// columns unscaled (`W_eff = mult * W_base + W_outlier`), matching `hix2` kernels.
-fn applyScaleMultToWeight(
+pub fn applyScaleMultToWeight(
     w_q_f32: []f32,
     rows: usize,
     cols: usize,
@@ -955,7 +955,7 @@ const ScaleMultResult = struct {
     applied: bool,
 };
 
-fn tuneRowScaleMultFromStats(
+pub fn tuneRowScaleMultFromStats(
     allocator: Allocator,
     stats: *const RowScaleStats,
     steps: usize,
@@ -1068,7 +1068,7 @@ fn tuneRowScaleMult(
 // Quantization + dequantization helper for one projection
 // ---------------------------------------------------------------------------
 
-fn cloneOutlierStrip(allocator: Allocator, src: hi2_v7.OutlierStripOwned) !?hi2_v7.OutlierStripOwned {
+pub fn cloneOutlierStrip(allocator: Allocator, src: hi2_v7.OutlierStripOwned) !?hi2_v7.OutlierStripOwned {
     if (src.k_out == 0) return null;
     const idx = try allocator.alloc(u16, src.idx.len);
     errdefer allocator.free(idx);

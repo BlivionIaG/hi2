@@ -1147,6 +1147,42 @@ pub fn build(b: *std.Build) void {
     port_qad_glimmer_run_tests.link_gc_sections = false;
     test_step.dependOn(&b.addRunArtifact(port_qad_glimmer_run_tests).step);
 
+    const port_qad_mistral5_v7_engine = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_v7_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    port_qad_mistral5_v7_engine.addImport("hi2_v6", v6);
+    port_qad_mistral5_v7_engine.addImport("hi2_v7", v7_loader);
+    port_qad_mistral5_v7_engine.addImport("hi2_v7_quant", v7_quant);
+    port_qad_mistral5_v7_engine.addImport("safetensors_write", sfw);
+    port_qad_mistral5_v7_engine.addImport("safetensors_shards", sf_shards);
+    port_qad_mistral5_v7_engine.addImport("mx_source_decode", port_mx_source_decode);
+    port_qad_mistral5_v7_engine.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) port_qad_mistral5_v7_engine.linkFramework("Accelerate", .{ .needed = true });
+    const port_qad_mistral5_v7_engine_tests = b.addTest(.{ .root_module = port_qad_mistral5_v7_engine });
+    port_qad_mistral5_v7_engine_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_v7_engine_tests).step);
+
+    const port_qad_mistral5_v7_run = b.createModule(.{
+        .root_source_file = b.path("../../src/quantizer/port/qad_mistral5_v7_run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = is_macos,
+    });
+    port_qad_mistral5_v7_run.addImport("hi2_v6", v6);
+    port_qad_mistral5_v7_run.addImport("hi2_v7", v7_loader);
+    port_qad_mistral5_v7_run.addImport("hi2_v7_quant", v7_quant);
+    port_qad_mistral5_v7_run.addImport("safetensors_write", sfw);
+    port_qad_mistral5_v7_run.addImport("safetensors_shards", sf_shards);
+    port_qad_mistral5_v7_run.addImport("mx_source_decode", port_mx_source_decode);
+    port_qad_mistral5_v7_run.addImport("tokenizer", tokenizer_mod);
+    if (is_macos) port_qad_mistral5_v7_run.linkFramework("Accelerate", .{ .needed = true });
+    const port_qad_mistral5_v7_run_tests = b.addTest(.{ .root_module = port_qad_mistral5_v7_run });
+    port_qad_mistral5_v7_run_tests.link_gc_sections = false;
+    test_step.dependOn(&b.addRunArtifact(port_qad_mistral5_v7_run_tests).step);
+
     const shard_test_mod = b.createModule(.{
         .root_source_file = b.path("shard_test.zig"),
         .target = target,
