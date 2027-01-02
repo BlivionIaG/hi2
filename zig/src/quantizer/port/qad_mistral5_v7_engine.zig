@@ -1579,7 +1579,7 @@ pub fn runMistral5V7Pipeline(
         // Step C (MoE blocks): knapsack codec allocation + per-expert Viterbi + RowScaleStats QAD.
         var blk_routed_bpw: f64 = 0.0;
         var blk_n_p8: usize = 0;
-        var blk_n_cid2: usize = 0;
+        const blk_n_cid2: usize = 0;
         var blk_n_qad: usize = 0;
         var blk_ptq_mse_sum: f64 = 0.0;
         var blk_qad_mse_sum: f64 = 0.0;
