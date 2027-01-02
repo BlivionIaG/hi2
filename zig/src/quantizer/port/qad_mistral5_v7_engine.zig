@@ -129,6 +129,7 @@ pub fn classifyPreserved(name: []const u8) ?PreservedKind {
     if (m5_cfg.isVisionTensor(name)) return .vision;
     if (m5_cfg.isMtpTensor(name)) return .mtp;
     if (std.mem.eql(u8, name, "tok_embeddings.weight")) return .embed;
+    if (std.mem.eql(u8, name, "output.weight")) return null; // quantized to plain8 HI2BLOB7 in head.safetensors
     const info = m5_cfg.classifyTensor(name);
     return switch (info.role) {
         .static_bf16 => .static_param,
@@ -2192,10 +2193,28 @@ test "qad_mistral5_v7_engine keeps final_kl OFF and forbids cid=2 in knapsack" {
         .{ .expert_id = 0, .routing_weight = 0.5, .outlier_score = 10.0, .points = &pts_a },
         .{ .expert_id = 1, .routing_weight = 0.5, .outlier_score = 1.0, .points = &pts_b },
     };
-    var alloc_res = try planRoutedExpertCodecs(allocator, &curves, 3.75, 4.65, 0.02);
+    var alloc_res = try planRoutedExpertCodecs(allocator, &curves, 3.75, 4.65, 0.0);
     defer alloc_res.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), alloc_res.chosen_cid.len);
     for (alloc_res.chosen_cid) |cid| {
+        try std.testing.expect(cid != m5_cfg.CID_MOE_TRUNK_250);
+    }
+
+    // With 64 experts and 2% outlier promotion (ceil(64*0.02)=2 plain8), mean target 3.75 stays feasible.
+    var many_curves: [64]hi2_v7_quant.ExpertRateCurve = undefined;
+    for (0..64) |i| {
+        many_curves[i] = .{
+            .expert_id = @intCast(i),
+            .routing_weight = 1.0 / 64.0,
+            .outlier_score = @floatFromInt(i + 1),
+            .points = if (i % 2 == 0) &pts_a else &pts_b,
+        };
+    }
+    var many_res = try planRoutedExpertCodecs(allocator, &many_curves, 3.75, 4.65, 0.02);
+    defer many_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 64), many_res.chosen_cid.len);
+    try std.testing.expectEqual(@as(usize, 2), many_res.n_plain8_promoted);
+    for (many_res.chosen_cid) |cid| {
         try std.testing.expect(cid != m5_cfg.CID_MOE_TRUNK_250);
     }
 }
